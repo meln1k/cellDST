@@ -1547,22 +1547,29 @@ async fn request_payload(
     let body = collect_limited_body(body, max_body_bytes)
         .await
         .map_err(|error| Box::new(body_read_error("request", error)))?;
-    let headers = parts
-        .headers
-        .iter()
-        .filter_map(|(name, value)| {
-            value
-                .to_str()
-                .ok()
-                .map(|value| (name.to_string(), value.to_string()))
-        })
-        .collect();
     Ok((
         request_url(&parts, trust_forwarded_headers),
         parts.method.to_string(),
         body.to_vec(),
-        headers,
+        worker_headers(&parts.headers),
     ))
+}
+
+/// Every request header, as the Worker reads it. A value's bytes decode as
+/// UTF-8, as in workerd, and a byte that is not UTF-8 becomes U+FFFD:
+/// `HeaderValue::to_str` accepts only visible ASCII, and a header it refused
+/// was dropped whole, so one `x=café` cookie hid every cookie
+/// (denoland/celld#327).
+fn worker_headers(headers: &hyper::HeaderMap) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .map(|(name, value)| {
+            (
+                name.to_string(),
+                String::from_utf8_lossy(value.as_bytes()).into_owned(),
+            )
+        })
+        .collect()
 }
 
 /// A body at or above this many bytes reaches the Worker as a stream.
@@ -1746,16 +1753,7 @@ fn ingress_payload_parts(
     max_body_bytes: usize,
 ) -> Result<IngressPayloadParts, String> {
     let (parts, body) = request.into_parts();
-    let headers: Vec<(String, String)> = parts
-        .headers
-        .iter()
-        .filter_map(|(name, value)| {
-            value
-                .to_str()
-                .ok()
-                .map(|value| (name.to_string(), value.to_string()))
-        })
-        .collect();
+    let headers = worker_headers(&parts.headers);
     let url = request_url(&parts, trust_forwarded_headers);
     let method = parts.method.to_string();
     let declared = parts
