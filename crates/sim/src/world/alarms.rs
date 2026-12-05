@@ -152,8 +152,8 @@ impl World {
 
     /// Record that `write`, committed at `epoch`, sets the cell's alarm
     /// `ahead_ms` from now (or clears it). Setting it starts its arm gate:
-    /// the wake entry write that `gate` waits on. Returns the cell's alarm,
-    /// and whether `gate` now waits.
+    /// the wake entry write that `gate`, if any, waits on. Returns the
+    /// cell's alarm, and whether a gate now waits.
     pub(super) fn alarm_written(
         &mut self,
         node: usize,
@@ -170,10 +170,11 @@ impl World {
         }
         let content = self.seen(node, cell, epoch).expect("an open database");
         let alarm = self.alarm_of(content, epoch);
+        let gated = at_ms.is_some() && gate.is_some();
         if at_ms.is_some() {
             self.publish_wake(node, cell, alarm, false, gate);
         }
-        (alarm, at_ms.is_some())
+        (alarm, gated)
     }
 
     /// What the shell tells the core about an alarm: what it is, unless a
