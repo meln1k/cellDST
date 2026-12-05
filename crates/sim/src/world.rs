@@ -506,6 +506,10 @@ pub struct World {
     /// Which swap restarts fail.
     start_rng: Rng,
     cold_start_rng: Rng,
+    slow_start_rng: Rng,
+    publish_rng: Rng,
+    reuse_rng: Rng,
+    background_rng: Rng,
     checker: Checker,
     stats: Stats,
     hash: Fnv,
@@ -545,6 +549,10 @@ impl World {
         let call_rng = master.fork();
         let start_rng = master.fork();
         let cold_start_rng = master.fork();
+        let slow_start_rng = master.fork();
+        let publish_rng = master.fork();
+        let reuse_rng = master.fork();
+        let background_rng = master.fork();
         let skew = config.faults.max_skew_ms;
         let machines = (0..config.nodes)
             .map(|index| Machine::new(index, fault_rng.range(0, 2 * skew) as i64 - skew as i64))
@@ -581,6 +589,10 @@ impl World {
             call_rng,
             start_rng,
             cold_start_rng,
+            slow_start_rng,
+            publish_rng,
+            reuse_rng,
+            background_rng,
             checker: Checker::default(),
             stats: Stats::default(),
             coverage: Coverage::new(),
@@ -940,7 +952,7 @@ fn core_config(config: &SimConfig) -> Config {
         peer_protocol: PEER_PROTOCOL,
         operation_deadline_ms: Some(OPERATION_DEADLINE_MS),
         owner_log_recovery_backoff_ms: 1_000,
-        owner_log_recovery_attempts: 240,
+        owner_log_recovery_attempts: config.log_recovery_attempts,
         // Production keeps a cell resident for an alarm due within the hour
         // (`CELLD_ALARM_RESIDENT_MS`). One second lets most alarms here be
         // evicted behind a wake entry, so a scan must find them.

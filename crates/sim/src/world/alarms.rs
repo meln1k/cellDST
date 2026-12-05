@@ -43,6 +43,8 @@ use crate::{Mutation, WriteId};
 
 /// How far ahead a handler sets an alarm.
 const ALARM_AHEAD_MS: (u64, u64) = (50, 3_000);
+/// How long after a request a background task of its handler writes.
+const BACKGROUND_LAG_MS: (u64, u64) = (1, 3_000);
 /// How long an alarm handler runs.
 const ALARM_RUN_MS: (u64, u64) = (1, 30);
 /// An alarm that came due this long before the probe's deadline must have
@@ -98,6 +100,9 @@ pub(super) enum AlarmWork {
     },
     /// The wake entry write an arm gate waits on failed.
     GateFailed { waiter: Waiter },
+    /// A background task a request's handler left behind (a timer, or
+    /// `waitUntil` work) sets or clears the cell's alarm.
+    Background { cell: String, epoch: Epoch },
 }
 
 impl World {
@@ -121,6 +126,7 @@ impl World {
                 }
             }
             AlarmWork::GateFailed { waiter } => self.arm_gate_settled(node, waiter, false),
+            AlarmWork::Background { cell, epoch } => self.background_alarm(node, cell, epoch),
         }
     }
 
@@ -155,7 +161,7 @@ impl World {
         epoch: Epoch,
         write: WriteId,
         ahead_ms: Option<u64>,
-        gate: Waiter,
+        gate: Option<Waiter>,
     ) -> (AlarmSnapshot, bool) {
         let at_ms = ahead_ms.map(|ahead| (self.wall(node) + ahead) as i64);
         self.alarm_writes.insert(write, at_ms);
@@ -165,7 +171,7 @@ impl World {
         let content = self.seen(node, cell, epoch).expect("an open database");
         let alarm = self.alarm_of(content, epoch);
         if at_ms.is_some() {
-            self.publish_wake(node, cell, alarm, false, Some(gate));
+            self.publish_wake(node, cell, alarm, false, gate);
         }
         (alarm, at_ms.is_some())
     }
@@ -256,6 +262,45 @@ impl World {
             self.drive(node, observed(cell, alarm, covered));
         }
         self.drive(node, Event::ActivityFinished { request });
+        // The handler may leave a background task that writes the alarm
+        // later, outside any activity (`SimConfig::background_alarms`),
+        // from a stream of its own.
+        let chance = self.config.background_alarms;
+        let epoch = self.machines[node].proc().published.get(cell).copied();
+        if let Some(epoch) = epoch.filter(|_| chance > 0.0) {
+            if self.background_rng.chance(chance) {
+                let (lo, hi) = BACKGROUND_LAG_MS;
+                let lag = self.background_rng.range(lo, hi);
+                let cell = cell.to_string();
+                self.work(
+                    node,
+                    lag,
+                    Work::Alarm(AlarmWork::Background { cell, epoch }),
+                );
+            }
+        }
+    }
+
+    /// A background task sets or clears the alarm with one write. Nothing
+    /// gates it, as no response waits on it, and the runtime's alarm
+    /// observer reports the change at once, uncovered (`alarm_reporter`).
+    /// A runtime that stopped, or began to, took its tasks with it.
+    fn background_alarm(&mut self, node: usize, cell: String, epoch: Epoch) {
+        let p = self.machines[node].proc();
+        let live = p.published.get(&cell) == Some(&epoch)
+            && (p.replicas.get(&(cell.clone(), epoch))).is_some_and(|r| r.stop.is_none());
+        if !live {
+            return;
+        }
+        let Some((write, _)) = self.commit_write(node, &cell, epoch) else {
+            return;
+        };
+        let (lo, hi) = ALARM_AHEAD_MS;
+        let ahead = (!self.background_rng.chance(0.2)).then(|| self.background_rng.range(lo, hi));
+        let (alarm, _) = self.alarm_written(node, &cell, epoch, write, ahead, None);
+        let alarm = self.reported(alarm);
+        self.stats.background_alarms += 1;
+        self.deliver(node, 0, observed(&cell, alarm, false));
     }
 
     /// Write the wake entry for an alarm. When `report` is set, tell the
@@ -407,7 +452,7 @@ impl World {
                         .commits
                         .insert((cell.clone(), epoch, position), write);
                     let fired_at = alarms.fired_at.get(&op).copied().unwrap_or(self.t);
-                    let gate = Waiter::Alarm(op);
+                    let gate = Some(Waiter::Alarm(op));
                     let keep = rearm.is_none()
                         && self.config.mutation == Some(Mutation::KeepConsumedAlarm);
                     let (alarm, gated) = if keep {

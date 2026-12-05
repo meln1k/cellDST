@@ -252,7 +252,15 @@ A runtime can fail to start during the faults: a swap's restart in half the
 swarm seeds (the new generation's code does not load), and any other start
 in another half (the code does not load, or the database does not open).
 As production's `start_cell` does, a failed start leaves the database its
-restore opened, or the swap left, open.
+restore opened, or the swap left, open. In half the swarm seeds a start can
+also be slow (`Faults::slow_starts`): it reports, started or failed, only
+after up to 20 or 30 s more, as code that takes long to load. The core gives
+a start 15 s; past that it fails the callers and keeps the operation, since
+no shell can cancel a start. In another half a publish can fail
+(`Faults::publish_failures`) and publish nothing. Production's fails when
+its registry holds no started runtime of that epoch (`publish_cell`);
+nothing simulated empties the registry, so the shell fails the publish
+outright.
 
 A seed fixes the whole run. With `--swarm`, the seed also draws the run's
 configuration: the fleet size, the cell count, the lease lifetime, the
@@ -331,15 +339,129 @@ seeds took each. Before a fix is judged by the seeds that stop failing, the
 probes on the branch it changes show whether any seed reaches it at all.
 When they were added, 43 of the 51 probes were taken in 100,000 swarm
 seeds, and 8 never were.
-`PublishFailed` cannot be: the simulated `Publish` always succeeds, while
-production's can fail. `LogRecoveryGaveUp` needs 240 failed recoveries a
+`PublishFailed` could not be: the simulated `Publish` always succeeded,
+while production's can fail. `LogRecoveryGaveUp` needs 240 failed recoveries a
 second apart, longer than a run. The other six (`StartTimedOut`,
 `EvictionDeadline`, `GateProofShort`, `ResumeFailed`,
-`AlarmTimerDroppedFenced`, `AlarmCancelledEviction`) are branches no
-simulated schedule reaches yet. A fix to any of them needs a schedule that
-takes it first. Some are taken rarely: a swap stop on a draining node (the
+`AlarmTimerDroppedFenced`, `AlarmCancelledEviction`) were branches no
+simulated schedule reached. A fix to any of them needs a schedule that
+takes it first. The faults below now reach `PublishFailed`,
+`LogRecoveryGaveUp`, `StartTimedOut`, `EvictionDeadline`, `ResumeFailed` and
+`AlarmCancelledEviction`. Some are taken rarely: a swap stop on a draining node (the
 lost-write fix below) in 4 seeds, a dormant cell released with sockets
 parked on it in 3.
+
+Slow starts reach `StartTimedOut`: in 100,000 swarm seeds, 9,142 time a start
+out (9,650 with validation compiled out). The fault changed only seeds that
+drew it: of 250 reference seeds in each mode, the 127 without it kept their
+trace hash, and 52 of the 123 with it changed. No failure kind is new: 9,818
+seeds fail in a debug build against 10,105 before, and 781 against 805 with
+validation compiled out. In `known-failures.txt` 314 lines changed (22),
+every one a seed that drew the fault, each to another known failure (traced:
+swarms 7662 and 9605 fail liveness on a cell whose restore fails 113 and 117
+times, as swarms 1000 and 2062 did before the fault, 134 and 321 times). No
+watched property fired that had not: with a timed-out start reached,
+**runtime-duplicated** and **stranded-request** stay silent. One fires far
+more often. A slow start widens the window between a start and its publish,
+and **local-route-unauthoritative** went from 0 seeds to 43 (1 to 46): the
+`published` bug below (swarm 5140: n2 started c2 at t=11297, was paused from
+t=15551 to t=24068, past its lease, then took the late `RuntimeStarted`,
+published, and routed 17 waiting requests to itself at the instant it
+resumed, before it halted on `NodeLeaseExpired`). The suite runs swarms 10
+and 51.
+
+Failed publishes reach `PublishFailed`: in 100,000 swarm seeds, 21,114 fail a
+publish (21,368 with validation compiled out). The core fails the callers
+with `PublishFailed` and stops the started runtime with a cleanup stop (swarm
+32: c2 on n1 at t=355). The fault changed only seeds that drew it: of the 250
+reference seeds, the 128 without it kept the trace hash they had with slow
+starts, and 40 of the 122 with it changed. No failure kind is new, and no
+watched property fired that had not: 9,729 seeds fail in a debug build
+against 9,818, and 775 against 781 with validation compiled out. In
+`known-failures.txt` 297 lines changed (25), every one a seed that drew the
+fault, each to another known failure (traced: swarms 5792 and 6453 fail one
+publish early and fail liveness on another cell, whose restore fails 51 and
+133 times on its owner until the probe's deadline). The suite runs swarms 32
+and 74.
+
+Eviction proofs reach `EvictionDeadline`. Production waits for an eviction's
+proof as for an output gate's (`wait_for_durability_ticket`): its deadline
+moves with the node's other proofs and the cell's capture, up to six budgets.
+The simulator gave it a fixed 10 s budget, so the core's 15 s operation
+deadline never won. With the moving deadline, 19 of 100,000 swarm seeds take
+the branch (20 with validation compiled out). Of 250 reference seeds, three
+changed their trace hash in each mode, each at an eviction proof that now
+outlives its old budget (swarm 225: n0's proof of op 463 answers `Ok` at
+t=19432 where it timed out at t=18570). No line of `known-failures.txt`
+changed. Of 100,000 seeds in a debug build, four fail that did not and five
+pass that failed, each on a known kind; with validation compiled out nothing
+changed.
+
+Failed reuses reach `ResumeFailed`. Production's `restore_cell` renames and
+opens a database left on its node's disk, an eviction snapshot or a clean
+reload's resumed file, and either step can fail. The simulated reuse always
+succeeded, so no resume failed. `Faults::reuse_failures` fails a reuse from a
+stream of its own, and the file stays where it was. In 100,000 swarm seeds,
+1,372 fail a resume (1,396 with validation compiled out), and seeds that fail a restore
+rise from 13,480 to 26,969. Of 250 reference seeds, the 135 without the
+fault kept their trace hash, and 33 of the 115 with it changed. No failure
+kind is new: 9,739 seeds fail in a debug build against 9,728, and 758 against
+775 with validation compiled out. In `known-failures.txt` 209 lines changed,
+every one a seed that drew the fault, each to another known failure (traced:
+swarms 174 and 247 first diverge at a failed reuse of c2 at t=1258 and of c5
+at t=12242, then reach the known alarm-firing and release-ceiling
+invariants). One watched property fires more often: a resume that fails
+leaves its cell dormant on a kept record, and **stranded-on-kept-record**
+went from 466 seeds to 654 (551 to 771). The suite runs swarms 8 and 278.
+
+A low recovery limit reaches `LogRecoveryGaveUp`. Production reads the limit
+on failed log recoveries in a row from `CELLD_OWNER_LOG_RECOVERY_ATTEMPTS`,
+240 by default, four minutes at one second apart and longer than a run. Half
+the swarm seeds now draw a limit of 1 or 3, from a stream of their own, and
+557 of 100,000 give up an activation (587 with validation compiled out). Of
+250 reference seeds, the 125 at 240 kept their trace hash, and 3 of the 125
+with a low limit changed. No line of `known-failures.txt` changed, and no
+failure kind is new. The suite runs swarms 49 and 203.
+
+Background alarm writes reach `AlarmCancelledEviction`. A handler can leave a
+background task, a timer or `waitUntil` work, that sets or clears its cell's
+alarm after the request ended, outside any activity, and production's alarm
+reporter tells the core at once, uncovered. The simulator wrote alarms only
+inside handlers, which report before their activity ends, so no alarm changed
+while an eviction proved its cell durable. Half the swarm seeds now draw
+`SimConfig::background_alarms`, from streams of their own: in 100,000, 1,399
+cancel an eviction for an alarm (1,567 with validation compiled out). Of 150
+reference seeds in each mode, the 81 without background writes kept their
+trace hash and all 69 with them changed. In `known-failures.txt` 885 lines
+changed, every one a seed that drew background writes, each to another known
+failure (traced: swarms 15 and 19 first diverge at a background write, c8 on
+n0 at t=1644 and c5 on n1 at t=1368). 10,754 seeds fail in a debug build
+against 9,748, mostly on the known alarm-firing invariant (3,619 seeds against
+2,551), and 736 against 757 with validation compiled out. **alarm-not-due**
+fires in 2,380 seeds against 1,622: a restore that reads no alarm keeps the
+armed one the core held from an earlier epoch here (`RestoreKeepsArmedAlarm`),
+and fires it on a database a handler elsewhere already consumed it from
+(swarm 133: c2 at epoch 9 on n0, consumed at epoch 7 on n3). The suite runs
+swarms 9 and 50.
+
+They also find a new kind, outside the seeds `known-failures.txt` lists: in
+22 of 100,000 seeds (23 with validation compiled out) the core evicts a cell
+whose database holds an alarm no wake entry covers (**uncovered-alarm**). An
+eviction proves the position it asked for, and a background write can land
+after it, before the proof's answer. Its report and the answer are not
+ordered, in production as here, and when the answer comes first the core
+stops the runtime for eviction with an alarm it has not heard of (swarm
+14255: n2 asks to prove c0 at t=27365, a write sets its alarm at position 69,
+and the report arrives just after `StopRuntime`). The core then takes the
+alarm in `Cleaning`, writes its wake entry, but does not abandon the stop as
+it does for a request. Swarm 12786 does the same with c2 on n0 at t=31728.
+
+Three probes stay untaken, and no schedule should take them.
+`GateProofShort` needs a proof shorter than the position asked for, and
+production's `LtxRepl::await_durable` answers with that position.
+`AlarmTimerDroppedFenced` needs an armed alarm on a fenced cell, and fencing
+clears every cell's alarm before the timer can look. `OwnerReleaseWhileBusy`
+was taken in 15 seeds before the handoff wake fix below, and in none since.
 
 Each check has a planted bug (`Mutation` in `crates/sim/src/lib.rs`) in the
 simulated shell or bucket. A test requires every check to catch its bug, so a

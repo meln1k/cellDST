@@ -72,6 +72,14 @@ pub struct SimConfig {
     pub sticky_eviction: bool,
     /// Give back a cell nobody has used for this long.
     pub idle_evict_ms: Option<u64>,
+    /// Failed log recoveries in a row after which a cell's activation gives
+    /// up (`CELLD_OWNER_LOG_RECOVERY_ATTEMPTS`, 240 by default: four minutes
+    /// at one second apart, longer than a run).
+    pub log_recovery_attempts: u32,
+    /// Chance that a finished request leaves a background task behind
+    /// that sets or clears its cell's alarm up to 3 s later, outside any
+    /// activity.
+    pub background_alarms: f64,
     /// The fleet posture (`CELLD_DURABILITY=fleet`): each process ships its
     /// writes to followers on other machines and acknowledges once they all
     /// hold them, and flushes to the bucket only every couple of seconds.
@@ -402,6 +410,23 @@ pub struct Faults {
     /// open. Production's `start_cell` then returns with the restored
     /// database still open, and so does the shell. Only in the chaos window.
     pub cold_start_failures: f64,
+    /// Chance that a runtime start is slow: it succeeds or fails only after
+    /// up to `max_slow_start_ms` more, as code that takes long to load.
+    /// Past the core's operation deadline the start has timed out and still
+    /// runs: the shell cannot cancel it. Only in the chaos window.
+    pub slow_starts: f64,
+    pub max_slow_start_ms: u64,
+    /// Chance that publishing a started runtime fails, and publishes
+    /// nothing. Production's publish fails when its registry holds no
+    /// started runtime of that epoch (`publish_cell`); nothing simulated
+    /// empties the registry, so the shell fails the publish outright. Only
+    /// in the chaos window.
+    pub publish_failures: f64,
+    /// Chance that a restore which reuses a database left on this node's
+    /// disk (an eviction snapshot, or a clean reload's resumed file) fails:
+    /// production's `restore_cell` renames and opens that file, and either
+    /// can fail. The file stays where it was. Only in the chaos window.
+    pub reuse_failures: f64,
 }
 
 impl SimConfig {
@@ -437,6 +462,8 @@ impl SimConfig {
             max_activations: 4,
             sticky_eviction: false,
             idle_evict_ms: None,
+            log_recovery_attempts: 240,
+            background_alarms: 0.0,
             fleet: false,
             cells_per_heap: 32,
             memory: None,
@@ -537,6 +564,34 @@ impl SimConfig {
         if cold.chance(0.5) {
             faults.cold_start_failures = *cold.pick(&[0.05, 0.2]).unwrap();
         }
+        // Slow starts, likewise.
+        let mut slow = Rng::new(seed ^ 0x534c_4f57_0000_0000);
+        if slow.chance(0.5) {
+            faults.slow_starts = *slow.pick(&[0.02, 0.1]).unwrap();
+            faults.max_slow_start_ms = *slow.pick(&[20_000, 30_000]).unwrap();
+        }
+        // Failed publishes, likewise.
+        let mut publishing = Rng::new(seed ^ 0x5055_424c_0000_0000);
+        if publishing.chance(0.5) {
+            faults.publish_failures = *publishing.pick(&[0.02, 0.1]).unwrap();
+        }
+        // Failed reuses of a local database, likewise.
+        let mut reusing = Rng::new(seed ^ 0x5245_5553_4500_0000);
+        if reusing.chance(0.5) {
+            faults.reuse_failures = *reusing.pick(&[0.1, 0.5]).unwrap();
+        }
+        // A low recovery limit, likewise: an operator's setting.
+        let mut recovering = Rng::new(seed ^ 0x5245_434f_5600_0000);
+        let log_recovery_attempts = match recovering.chance(0.5) {
+            true => *recovering.pick(&[1, 3]).unwrap(),
+            false => 240,
+        };
+        // Background alarm writes, likewise.
+        let mut background = Rng::new(seed ^ 0x4241_434b_0000_0000);
+        let background_alarms = match background.chance(0.5) {
+            true => *background.pick(&[0.05, 0.2]).unwrap(),
+            false => 0.0,
+        };
         // Paging, likewise.
         let mut paging = Rng::new(seed ^ 0x5041_4745_0000_0000);
         let paged = match paging.chance(0.5) {
@@ -554,6 +609,8 @@ impl SimConfig {
             max_activations: r.range(1, 4) as usize,
             sticky_eviction: r.chance(0.5),
             idle_evict_ms: r.chance(0.3).then(|| r.range(500, 5_000)),
+            log_recovery_attempts,
+            background_alarms,
             // Drawn last, so the draws above keep the shapes they had.
             cancel_probability: *r.pick(&[0.0, 0.02, 0.1]).unwrap(),
             // A quarter of the seeds: see `chaos`.
@@ -613,6 +670,10 @@ impl Faults {
             max_surge_mb: 0,
             start_failures: 0.0,
             cold_start_failures: 0.0,
+            slow_starts: 0.0,
+            max_slow_start_ms: 0,
+            publish_failures: 0.0,
+            reuse_failures: 0.0,
         }
     }
 }
@@ -693,6 +754,8 @@ pub struct Stats {
     /// Planned replacements, and databases a replacement resumed in place.
     pub preserves: u64,
     pub resumed: u64,
+    /// Alarm writes background tasks made.
+    pub background_alarms: u64,
     /// WebSockets handlers opened.
     pub sockets: u64,
     /// New application generations nodes adopted.

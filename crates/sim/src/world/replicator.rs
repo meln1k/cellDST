@@ -117,8 +117,9 @@ enum Waiter {
     /// ticket is the position.
     Gate { op: OpId, wait: ProofWait },
     /// An eviction's proof that everything so far is durable
-    /// (`EnsureDurable`).
-    Evict { op: OpId, position: u64 },
+    /// (`EnsureDurable`). Production waits for it as for a gate's
+    /// (`wait_for_durability_ticket`), so its deadline moves the same way.
+    Evict { op: OpId, wait: ProofWait },
 }
 
 impl Waiter {
@@ -128,11 +129,14 @@ impl Waiter {
         }
     }
 
-    fn position(&self) -> u64 {
+    fn wait(&self) -> &ProofWait {
         match self {
-            Waiter::Gate { wait, .. } => wait.ticket,
-            Waiter::Evict { position, .. } => *position,
+            Waiter::Gate { wait, .. } | Waiter::Evict { wait, .. } => wait,
         }
+    }
+
+    fn position(&self) -> u64 {
+        self.wait().ticket
     }
 
     /// The event that answers this proof.
@@ -348,7 +352,22 @@ impl World {
             let delay = self.net_rng.range(1, 5);
             let event = self.restore_completed(node, op, &cell, spec.epoch, false);
             self.deliver(node, delay, event);
-        } else if let Some(content) = self.take_snapshot(node, &cell, &spec) {
+        } else if let Some((key, content)) = self.take_snapshot(node, &cell, &spec) {
+            // A reuse may fail (`Faults::reuse_failures`), from a stream of
+            // its own: the rename or the open fails, and the file stays.
+            let faults = &self.config.faults;
+            if self.t < self.config.chaos_ms
+                && faults.reuse_failures > 0.0
+                && self.reuse_rng.chance(faults.reuse_failures)
+            {
+                self.machines[node].disk.evicted.insert(key, content);
+                let delay = self.net_rng.range(1, 5);
+                let event = Event::RestoreCompleted {
+                    op,
+                    result: Err(Failure::Definite),
+                };
+                return self.deliver(node, delay, event);
+            }
             // The snapshot an eviction here left is the previous epoch's
             // database: renamed into place, with no bucket read and no fold.
             self.stats.reused += 1;
@@ -378,7 +397,7 @@ impl World {
         node: usize,
         cell: &str,
         spec: &RestoreSpec,
-    ) -> Option<Vec<WriteId>> {
+    ) -> Option<((String, Epoch), Vec<WriteId>)> {
         let evicted = &mut self.machines[node].disk.evicted;
         let key = if self.config.mutation == Some(Mutation::StaleSnapshot) {
             // The planted bug takes the newest snapshot of any earlier
@@ -390,7 +409,8 @@ impl World {
         } else {
             return None;
         };
-        evicted.remove(&key)
+        let content = evicted.remove(&key)?;
+        Some((key, content))
     }
 
     /// The bucket answered a restore. Open the database it describes.
@@ -566,7 +586,12 @@ impl World {
             .replicas
             .get(&(cell.to_string(), epoch))
             .map_or(0, |replica| replica.content.len() as u64);
-        self.wait_for_upload(node, cell, epoch, Waiter::Evict { op, position });
+        let wait = ProofWait {
+            started_ms: self.mono(node),
+            ticket: position,
+            budget_ms: PROOF_BUDGET_MS,
+        };
+        self.wait_for_upload(node, cell, epoch, Waiter::Evict { op, wait });
     }
 
     fn wait_for_upload(&mut self, node: usize, cell: &str, epoch: Epoch, waiter: Waiter) {
@@ -588,7 +613,7 @@ impl World {
             epoch,
             op,
         });
-        // A gate's deadline only ever moves later, so its first wake is at
+        // A proof's deadline only ever moves later, so its first wake is at
         // the earliest it can be: one budget from now.
         let key = self.work(node, PROOF_BUDGET_MS, deadline);
         self.replica_mut(node, cell, epoch)
@@ -619,28 +644,27 @@ impl World {
         };
         let event = if let Some(i) = replica.waiters.iter().position(|w| w.op() == op) {
             replica.deadlines.remove(&op);
-            if let Waiter::Gate { wait, .. } = &replica.waiters[i] {
-                // As production does on every wake: recompute, and fail only
-                // a deadline still in the past.
-                let progress = ProofProgress {
-                    node_proof_ms,
-                    capture_seq: replica.capture_len,
-                    capture_started_ms: replica.capture_started_ms,
-                };
-                let deadline = proof_deadline(wait, &progress);
-                if mono < deadline {
-                    let work = Work::Replica(ReplicaWork::ProofDeadline {
-                        cell: cell.clone(),
-                        epoch,
-                        op,
-                    });
-                    let delay = self.agenda_ms(deadline - mono);
-                    let key = self.work(node, delay, work);
-                    self.replica_mut(node, &cell, epoch)
-                        .deadlines
-                        .insert(op, key);
-                    return;
-                }
+            let wait = replica.waiters[i].wait();
+            // As production does on every wake: recompute, and fail only
+            // a deadline still in the past.
+            let progress = ProofProgress {
+                node_proof_ms,
+                capture_seq: replica.capture_len,
+                capture_started_ms: replica.capture_started_ms,
+            };
+            let deadline = proof_deadline(wait, &progress);
+            if mono < deadline {
+                let work = Work::Replica(ReplicaWork::ProofDeadline {
+                    cell: cell.clone(),
+                    epoch,
+                    op,
+                });
+                let delay = self.agenda_ms(deadline - mono);
+                let key = self.work(node, delay, work);
+                self.replica_mut(node, &cell, epoch)
+                    .deadlines
+                    .insert(op, key);
+                return;
             }
             replica.waiters.remove(i).answer(Err(Failure::Ambiguous))
         } else {

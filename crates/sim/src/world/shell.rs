@@ -228,7 +228,19 @@ impl World {
                 // The generation and the heap the runtime was placed on.
                 let generation = self.machines[node].proc().generation;
                 let isolate = result.is_ok().then(|| self.place_cell(node, &cell));
-                let delay = self.net_rng.range(1, 10);
+                let mut delay = self.net_rng.range(1, 10);
+                // A start may also be slow (`Faults::slow_starts`), from a
+                // stream of its own again: the shell reports it, started or
+                // failed, only once it ends, which may be after the core's
+                // deadline for it.
+                let faults = &self.config.faults;
+                if chaos
+                    && faults.slow_starts > 0.0
+                    && self.slow_start_rng.chance(faults.slow_starts)
+                {
+                    delay += self.slow_start_rng.range(1, faults.max_slow_start_ms);
+                    self.disturbed_until(self.t + delay);
+                }
                 let event = Event::RuntimeStarted {
                     op,
                     isolate,
@@ -238,13 +250,24 @@ impl World {
                 self.deliver(node, delay, event);
             }
             Effect::Publish { op, cell, epoch } => {
+                // A publish may fail (`Faults::publish_failures`), from a
+                // stream of its own: the registry takes nothing, and the
+                // started runtime stays up until the core stops it.
+                let faults = &self.config.faults;
+                let fails = self.t < self.config.chaos_ms
+                    && faults.publish_failures > 0.0
+                    && self.publish_rng.chance(faults.publish_failures);
+                let result = match fails {
+                    true => Err(Failure::Definite),
+                    false => Ok(()),
+                };
                 // Production inserts into its registry inside the same step.
-                if self.config.mutation != Some(Mutation::SkipPublish) {
+                if result.is_ok() && self.config.mutation != Some(Mutation::SkipPublish) {
                     let p = self.machines[node].proc_mut();
                     p.watch.touched.insert(cell.clone(), self.t);
                     p.published.insert(cell, epoch);
                 }
-                immediate.push_back(Event::Published { op, result: Ok(()) });
+                immediate.push_back(Event::Published { op, result });
             }
             Effect::Complete { request, result } => {
                 match self.machines[node].proc().pending.get(&request) {
