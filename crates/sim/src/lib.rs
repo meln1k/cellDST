@@ -11,7 +11,7 @@
 //!
 //! V8 is not part of the simulation. A cell is a scripted handler that may
 //! commit one write, runs for a while, and answers through the output gate.
-//! The properties the run is checked against are in `checks.rs`.
+//! The properties the run is checked against are in `checks.rs` and `checks/`.
 
 mod checks;
 pub mod coverage;

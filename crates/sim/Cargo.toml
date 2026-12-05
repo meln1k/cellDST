@@ -11,4 +11,4 @@ description = "Deterministic simulation of the celld coordination core"
 # randomness and no hash iteration order can reach it, so a run depends only
 # on its seed.
 [dependencies]
-celld-logic.workspace = true
+celld-logic = { workspace = true, features = ["ledger"] }

@@ -21,6 +21,9 @@ use celld_logic::Epoch;
 use crate::store::Store;
 use crate::WriteId;
 
+mod contract;
+mod ledger;
+
 /// One broken property, with when it broke.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Violation {
@@ -39,6 +42,28 @@ pub struct Reveal {
     pub committed: Option<(WriteId, u64)>,
     pub seen: Vec<WriteId>,
     pub sent_at: u64,
+}
+
+/// Where a judge reports its hits on watched properties at one instant.
+struct Hits<'a> {
+    at_ms: u64,
+    watched: &'a mut Vec<Violation>,
+    keys: &'a mut BTreeSet<(&'static str, String)>,
+}
+
+impl Hits<'_> {
+    /// Record a hit, once per kind and `subject`. A judge that runs at
+    /// every step hits the same subject again and again, so the detail is
+    /// written only for the hit that is recorded.
+    fn hit(&mut self, kind: &'static str, subject: String, detail: impl FnOnce() -> String) {
+        if self.keys.insert((kind, subject)) {
+            self.watched.push(Violation {
+                at_ms: self.at_ms,
+                kind,
+                detail: detail(),
+            });
+        }
+    }
 }
 
 #[derive(Default)]
@@ -75,6 +100,12 @@ pub struct Checker {
     lineages: BTreeMap<(String, Epoch), Vec<Vec<WriteId>>>,
     /// The newest epoch the bucket ever recorded for each cell.
     newest_epoch: BTreeMap<String, Epoch>,
+    /// When the bucket first applied a claim of each cell epoch.
+    claimed_at: BTreeMap<(String, Epoch), u64>,
+    /// The process that first restored each cell epoch.
+    restorers: BTreeMap<(String, Epoch), String>,
+    /// Each process's core, as its shell has seen it (`contract.rs`).
+    cores: BTreeMap<String, contract::Core>,
     /// The longest database of each cell epoch the bucket ever held, in
     /// its prefix or in a bundle a recovery can drain, deleted since or
     /// not: what the bucket proved durable.
@@ -132,13 +163,21 @@ impl Checker {
 
     /// Record a hit on a watched property, once per `subject`.
     fn watch(&mut self, at_ms: u64, kind: &'static str, subject: String, detail: String) {
-        if self.watched_keys.insert((kind, subject)) {
-            self.watched.push(Violation {
-                at_ms,
-                kind,
-                detail,
-            });
+        self.hits(at_ms).hit(kind, subject, || detail);
+    }
+
+    fn hits(&mut self, at_ms: u64) -> Hits<'_> {
+        Hits {
+            at_ms,
+            watched: &mut self.watched,
+            keys: &mut self.watched_keys,
         }
+    }
+
+    #[cfg(test)]
+    fn watched_kinds(&self) -> Vec<&'static str> {
+        assert!(self.violations.is_empty(), "these are watched");
+        self.watched.iter().map(|hit| hit.kind).collect()
     }
 
     /// Watched: **donors hand off one at a time.** Two processes began
@@ -304,6 +343,19 @@ impl Checker {
             format!(
                 "{who} released {cell}'s record holding its unfolded tail of epochs {epochs:?}"
             ),
+        );
+    }
+
+    /// Watched: **a released cell is closed.** The core releases a cell's
+    /// owner record only once its runtime has stopped and its database is
+    /// proven and closed, or was never opened: a peer adopts the record at
+    /// once, and restores from the bucket alone.
+    pub fn released_open(&mut self, t: u64, who: &str, cell: &str, open: Epoch) {
+        self.watch(
+            t,
+            "released-open",
+            format!("{who} {cell}"),
+            format!("{who} released {cell}'s record with epoch {open}'s database open"),
         );
     }
 
@@ -682,6 +734,9 @@ impl Checker {
     pub fn claim_applied(&mut self, t: u64, cell: &str, epoch: Epoch, node: &str) {
         self.claims
             .insert((cell.to_string(), epoch, node.to_string()));
+        (self.claimed_at)
+            .entry((cell.to_string(), epoch))
+            .or_insert(t);
         let newest = self.newest_epoch.entry(cell.to_string()).or_insert(0);
         if epoch <= *newest {
             let newest = *newest;
@@ -693,7 +748,20 @@ impl Checker {
                 ),
             );
         } else {
+            // Watched: **a claim takes the next epoch.** Every claim is
+            // guarded on the record it read and names that record's epoch
+            // plus one (`next_writer_epoch`), or one for a cell with no
+            // record, so the epochs of a cell have no gap.
+            let skipped = (epoch != *newest + 1).then_some(*newest);
             *newest = epoch;
+            if let Some(newest) = skipped {
+                self.watch(
+                    t,
+                    "epoch-skipped",
+                    format!("{cell} {epoch}"),
+                    format!("{node} claimed {cell} at epoch {epoch} over epoch {newest}"),
+                );
+            }
         }
     }
 
@@ -910,6 +978,27 @@ impl Checker {
                 ),
             );
         }
+        // Watched: **a superseded epoch answers nothing new.** Once a later
+        // epoch's claim has applied, the old epoch's owner has stopped its
+        // runtime, released the cell or lost its lease, so no request sent
+        // after that claim is answered from the old epoch, whether or not
+        // a write came between (`stale-read` needs one).
+        let superseded = self
+            .claimed_at
+            .range((cell.to_string(), epoch + 1)..=(cell.to_string(), Epoch::MAX))
+            .find(|(_, at)| **at < sent_at)
+            .map(|((_, later), at)| (*later, *at));
+        if let Some((later, at)) = superseded {
+            self.watch(
+                t,
+                "superseded-read",
+                format!("{who} {cell} {epoch}"),
+                format!(
+                    "{who} answered a request for {cell} sent at {sent_at} from epoch {epoch}, \
+                     which epoch {later}'s claim superseded at {at}"
+                ),
+            );
+        }
         if let Some((write, position)) = committed {
             let durable_since = self
                 .durable_at
@@ -1092,4 +1181,34 @@ fn first_writer(
         .entry((cell.to_string(), epoch))
         .or_insert_with(|| node.to_string());
     (first != node).then(|| first.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_claim_past_the_next_epoch_and_a_superseded_answer_are_watched() {
+        let mut checker = Checker::default();
+        checker.claim_applied(10, "c0", 1, "n0");
+        checker.claim_applied(20, "c0", 2, "n1");
+        let reveal = |sent_at| Reveal {
+            cell: "c0".to_string(),
+            epoch: 1,
+            committed: None,
+            seen: Vec::new(),
+            sent_at,
+        };
+        let store = Store::new(None);
+        // Sent before the claim that superseded its epoch: in flight.
+        checker.response_released(30, &store, "n0#1", &reveal(15));
+        assert_eq!(checker.watched_kinds(), [] as [&str; 0]);
+        checker.response_released(30, &store, "n0#1", &reveal(25));
+        assert_eq!(checker.watched_kinds(), ["superseded-read"]);
+        checker.claim_applied(40, "c0", 4, "n0");
+        assert_eq!(
+            checker.watched_kinds(),
+            ["superseded-read", "epoch-skipped"]
+        );
+    }
 }
