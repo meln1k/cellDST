@@ -1072,27 +1072,31 @@ What it finds on `main`:
   (**actor-panic**): `confirming cell … left the owner read in Fenced` and
   `indexed cell op N has no owning slot`, both listed above.
 - **A degraded log waits forever on a tail**, the core's known bug, with the
-  real shell (**liveness**; fleet posture with epoch GC, seed 771399 at
-  `de4b9b9`). n0 leads a log whose only follower is n1. n0 resets `do:c3`
-  after a bucket partition while n1 is paused, and the restore waits for
-  n1's tail. n1's disk is emptied, and from then on every restore of
+  real shell (**liveness**; fleet posture with epoch GC, seeds 771399 and
+  910440 at `de4b9b9`). In seed 771399, n0 leads a log whose only follower
+  is n1. n0 resets `do:c3` after a bucket partition while n1 is paused, and
+  the restore waits for n1's tail. n1's disk is emptied, and from then on every restore of
   `do:c3` on n0 fails with `fold session n0/… has no complete follower tail
   for do:c3`. n0 keeps its lease, so nothing recovers its log or declares a
   loss; no node serves the cell 600 s after healing, and each attempt
   claims a new epoch (122 by then). n0's own disk is never touched.
 
-A sweep of 669,220 seeds of the fleet posture with epoch GC (seeds
-6000..595460 and parts of 595460..881720, at `de4b9b9`, validation on; 314,571,458
-acknowledged writes, 147,587,583 reads) broke no enforced property but
-**liveness**, in 109 seeds. In 66 the actor had panicked on one of the two
-invariants above; the harness then left the node running without an actor,
-and now exits it as `main` does. In 42 a booting node was still in its
-recovery ladder: the third attempt failed just before the faults healed,
-and the ladder sleeps three lease TTLs, 30 s here, before the fourth. All
-42 serve every cell with 60 s healed, which is the window now. The last is
-seed 771399. Watched: **lease-expiry-regress** in 6.4% of seeds,
+A sweep of 994,000 seeds of the fleet posture with epoch GC (seeds
+6000..1000000, at `de4b9b9`, validation on; 467,280,876 acknowledged
+writes, 219,224,577 reads) broke no enforced property but **liveness**, in
+154 seeds. In 96 the actor had panicked on one of the two invariants above;
+the harness then left the node running without an actor, and now exits it
+as `main` does. In 56 a booting node was still in its recovery ladder: the
+third attempt failed just before the faults healed, and the ladder sleeps
+three lease TTLs, 30 s here, before the fourth. All 56 serve every cell
+with 60 s healed, which is the window now. The last two are seeds 771399
+and 910440, the same bug: both still fail with 600 s healed.
+Watched: **lease-expiry-regress** in 6.4% of seeds,
 **declared-loss** in 3.1%, **declared-fork** in 1.0%, **read-unowned** in
-0.3% and **stale-read** in 0.1%; no other watched property hit. Every
+0.3% and **stale-read** in 0.1%. **log-degraded-at-end** hit beside the
+liveness failures and in one more seed, 390413: a node whose wall clock
+ended 7.8 s ahead seals a live peer's log. No other watched property hit.
+Every
 sampled declared loss (100) has an emptied disk, which one run in ten has;
 every sampled **read-unowned** (60) has a stepped wall clock; every sampled
 **lease-expiry-regress** (80) is on a node whose own clock stepped back.

@@ -47,8 +47,8 @@ const CLIENTS: usize = 8;
 const RUN_MS: u64 = 40_000;
 /// Twice the shell's longest wait: a boot whose third recovery attempt
 /// failed backs off three lease TTLs (30 s here), and a stale recovery
-/// claim and the log's maintenance tick are 30 s too. With 30 s healed, 42
-/// of 669,220 seeds failed liveness on a node still in that backoff.
+/// claim and the log's maintenance tick are 30 s too. With 30 s healed, 56
+/// of 994,000 seeds failed liveness on a node still in that backoff.
 const HEAL_MS: u64 = 60_000;
 
 /// How long the fleet runs healed before the liveness check.
