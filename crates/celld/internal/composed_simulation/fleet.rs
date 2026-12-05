@@ -50,6 +50,9 @@ const CELLS: [&str; 6] = ["do:c0", "do:c1", "do:c2", "do:c3", "do:c4", "do:c5"];
 const CLIENTS: usize = 8;
 /// Virtual time with clients and faults, then with neither.
 const RUN_MS: u64 = 40_000;
+/// How long an owner record must have stood before the lost-record extra
+/// deletes it.
+const LOST_RECORD_MIN_AGE_MS: i64 = 10_000;
 /// Twice the shell's longest wait: a boot whose third recovery attempt
 /// failed backs off three lease TTLs (30 s here), and a stale recovery
 /// claim and the log's maintenance tick are 30 s too. With 30 s healed, 56
@@ -417,11 +420,23 @@ impl Fleet {
         }
         // Only a record beside LTX: celld tells a lost record from a cell
         // never claimed by the LTX under the cell's prefix, and a loss
-        // before any LTX starts the cell empty, as documented.
+        // before any LTX starts the cell empty, as documented. And only a
+        // record unchanged for `LOST_RECORD_MIN_AGE_MS`: a lifecycle rule or
+        // a cleanup deletes old objects, not one a claim wrote a moment ago
+        // while a competing claim is still in flight.
+        let wall_ms = asyncrt::sim::WALL_EPOCH_MS + now as i64;
+        let mutations = self.store.mutations();
         let candidates: Vec<&'static str> = CELLS
             .into_iter()
             .filter(|cell| {
-                self.store.object(&record_key(cell)).is_some()
+                let key = record_key(cell);
+                let written_ms = mutations
+                    .iter()
+                    .rev()
+                    .find(|mutation| mutation.path == key)
+                    .map(|mutation| mutation.at_ms);
+                self.store.object(&key).is_some()
+                    && written_ms.is_some_and(|at| wall_ms - at >= LOST_RECORD_MIN_AGE_MS)
                     && !self.store.keys(&format!("cells/{cell}/ltx/")).is_empty()
             })
             .collect();
@@ -433,7 +448,6 @@ impl Fleet {
         operator.lose_at = None;
         let key = record_key(cell);
         let record = self.store.object(&key).expect("a candidate has a record");
-        let wall_ms = asyncrt::sim::WALL_EPOCH_MS + now as i64;
         self.store.outside_delete(&key, wall_ms);
         self.note(format!(
             "operator: {key} is lost; it was {}",
@@ -1400,7 +1414,7 @@ fn a_lost_owner_record_is_refused_until_repaired() {
     // LTX, and an epoch that shipped nothing is given out again. Few seeds
     // reach that; these are from a lost-record sweep with the mutation
     // (`CELLD_SIM_MUTATION=ungapped-repair`).
-    for seed in [210, 258] {
+    for seed in [210, 379] {
         let outcome = run_in(seed, None, options);
         assert!(
             outcome.violations.is_empty(),
