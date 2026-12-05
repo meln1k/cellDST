@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# Sweep the system DST fleet over seeds FROM..TO on every core.
+#
+#   crates/celld/internal/sweep.sh 0 200 [mutation]
+#
+# Prints one line per failing seed (FAIL) and per watched hit (WATCH), then
+# the totals. Replay one seed with its whole trace:
+#
+#   CELLD_SIM_SEEDS=N..N+1 CELLD_SIM_TRACE=1 cargo test -p celld --lib \
+#     composed_simulation::fleet::fleet_sweep -- --ignored --nocapture
+set -euo pipefail
+from=$1 to=$2 mutation=${3:-}
+export RUSTFLAGS='--cfg celld_internal_tests' CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target/internal}
+export CARGO_PROFILE_DEV_DEBUG=0
+binary=$(cargo test --locked -p celld --lib --no-run --message-format=json 2>/dev/null |
+  jq -r 'select(.profile.test == true and .target.name == "celld") | .executable' | tail -1)
+jobs=$(nproc)
+out=$(mktemp -d)
+step=$(( (to - from + jobs - 1) / jobs ))
+for job in $(seq 0 $((jobs - 1))); do
+  lo=$((from + job * step)) hi=$((from + (job + 1) * step))
+  ((hi > to)) && hi=$to
+  ((lo >= hi)) && continue
+  env CELLD_SIM_SEEDS="$lo..$hi" ${mutation:+CELLD_SIM_MUTATION=$mutation} \
+    "$binary" --ignored --exact composed_simulation::fleet::fleet_sweep --nocapture \
+    >"$out/$job.txt" 2>&1 &
+done
+wait || true
+cat "$out"/*.txt | grep -E '^(FAIL|WATCH) ' | sort -t' ' -k3n || true
+echo "seeds: $(cat "$out"/*.txt | grep -c '^seed ')," \
+  "failing: $(cat "$out"/*.txt | grep '^FAIL ' | awk '{print $3}' | sort -u | wc -l)," \
+  "watched kinds: $(cat "$out"/*.txt | grep '^WATCH ' | awk '{print $4}' | sort | uniq -c | tr '\n' ' ')"
+cat "$out"/*.txt >"${SWEEP_LOG:-/dev/null}"
+rm -rf "$out"

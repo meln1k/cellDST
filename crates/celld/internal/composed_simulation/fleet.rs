@@ -26,6 +26,7 @@
 //!
 //! Each `Mutation` plants a bug that one of these must catch.
 
+use super::props;
 use super::storage::{serve, start_storage_node, Runtimes, Served, StorageNode};
 use super::History;
 use crate::asyncrt::{self, sim::Simulation};
@@ -50,6 +51,9 @@ pub(super) enum Mutation {
     EarlyAck,
     /// The bucket's compare-and-swap writes apply whatever the tag.
     BlindCas,
+    /// The output gate takes a bucket proof for a fleet proof, so it
+    /// acknowledges without reading the owner record.
+    UnverifiedAck,
 }
 
 /// One operation as its client saw it, timed on the simulation's clock.
@@ -63,11 +67,15 @@ struct Op {
     /// The answer: `Ok` with the log for a read, `Ok` with nothing for a
     /// write, the failure otherwise.
     result: Result<Option<Vec<String>>, String>,
+    /// The node and the epoch that answered.
+    served: Option<(String, u64)>,
 }
 
 /// What one fleet run did and what the checks found.
 pub(super) struct FleetRun {
     pub(super) violations: Vec<String>,
+    /// Hits of the watched properties (`props.rs`), which fail nothing.
+    pub(super) watched: Vec<String>,
     pub(super) acknowledged: usize,
     pub(super) reads: usize,
     pub(super) faults: Vec<String>,
@@ -141,6 +149,13 @@ impl Fleet {
                 .as_ref()
                 .expect("a storage node has a host")
                 .set_ack_before_proof(true);
+        }
+        if self.mutation == Some(Mutation::UnverifiedAck) {
+            node.app
+                .scripted_activity_host
+                .as_ref()
+                .expect("a storage node has a host")
+                .set_claim_fleet_proof(true);
         }
         self.directory
             .lock()
@@ -293,14 +308,15 @@ impl Fleet {
 }
 
 /// One request from a client: travel to `node`, have it served there, and
-/// follow redirects to the owner.
+/// follow redirects to the owner. An answer comes with the node and the
+/// epoch that gave it.
 async fn request(
     directory: &Directory,
     mut node: String,
     cell: &str,
     method: &'static str,
     body: &str,
-) -> Result<String, String> {
+) -> Result<(String, String, u64), String> {
     let mut rng = asyncrt::rng("network");
     for _ in 0..3 {
         asyncrt::sleep(Duration::from_millis(rng.gen_range(1..5))).await;
@@ -315,7 +331,7 @@ async fn request(
         let served = asyncrt::timeout(Duration::from_secs(10), served).await;
         asyncrt::sleep(Duration::from_millis(rng.gen_range(1..5))).await;
         match served {
-            Ok(Ok(Served::Answer(answer))) => return Ok(answer),
+            Ok(Ok(Served::Answer(answer, epoch))) => return Ok((answer, node, epoch)),
             Ok(Ok(Served::Elsewhere(owner))) => node = owner,
             Ok(Ok(Served::Failed(error))) => return Err(error),
             Ok(Err(_)) => return Err(format!("{node} died mid-request")),
@@ -351,20 +367,21 @@ async fn client(
             format!("k{index}.{writes}")
         });
         let start_ms = asyncrt::sim::world_wall_ms();
-        let result = match &write {
-            Some(value) => request(&directory, node, cell, "POST", value)
-                .await
-                .map(|_| None),
-            None => request(&directory, node, cell, "GET", "")
-                .await
-                .map(|answer| Some(log_of(&answer))),
-        };
+        let method = if write.is_some() { "POST" } else { "GET" };
+        let body = write.as_deref().unwrap_or_default();
+        let answered = request(&directory, node, cell, method, body).await;
+        let served = answered
+            .as_ref()
+            .ok()
+            .map(|(_, node, epoch)| (node.clone(), *epoch));
+        let result = answered.map(|(answer, _, _)| write.is_none().then(|| log_of(&answer)));
         ops.lock().unwrap().push(Op {
             cell,
             write,
             start_ms,
             end_ms: asyncrt::sim::world_wall_ms(),
             result,
+            served,
         });
     }
 }
@@ -452,7 +469,11 @@ pub(super) fn run(seed: u64, mutation: Option<Mutation>) -> FleetRun {
                 write: None,
                 start_ms,
                 end_ms: checker.enter(asyncrt::sim::world_wall_ms),
-                result: served.map(|answer| Some(log_of(&answer))),
+                served: served
+                    .as_ref()
+                    .ok()
+                    .map(|(_, node, epoch)| (node.clone(), *epoch)),
+                result: served.map(|(answer, _, _)| Some(log_of(&answer))),
             });
         }
     }
@@ -460,11 +481,39 @@ pub(super) fn run(seed: u64, mutation: Option<Mutation>) -> FleetRun {
     let ops = ops.lock().unwrap().clone();
     violations.extend(check(&ops));
     violations.extend(one_writer_per_epoch(&fleet.processes));
+    let answers: Vec<props::Answer> = ops
+        .iter()
+        .filter_map(|op| {
+            let (node, epoch) = op.served.clone()?;
+            Some(props::Answer {
+                cell: op.cell.to_string(),
+                node,
+                epoch,
+                write: op.write.is_some(),
+                start_ms: op.start_ms,
+                end_ms: op.end_ms,
+            })
+        })
+        .collect();
+    let mut watched = Vec::new();
+    for (kind, finding) in props::check(
+        &fleet.store.mutations_with_bodies(),
+        &fleet.processes,
+        &answers,
+    ) {
+        let line = format!("{kind}: {finding}");
+        if props::ENFORCED.contains(&kind) {
+            violations.push(line);
+        } else {
+            watched.push(line);
+        }
+    }
     let mut trace = fleet.faults.clone();
     trace.extend(ops.iter().map(|op| format!("{op:?}")));
     trace.extend(fleet.history.lock().unwrap().iter().cloned());
     FleetRun {
         violations,
+        watched,
         acknowledged: ops
             .iter()
             .filter(|op| op.write.is_some() && op.result.is_ok())
@@ -482,8 +531,11 @@ pub(super) fn run(seed: u64, mutation: Option<Mutation>) -> FleetRun {
 fn one_writer_per_epoch(processes: &[(String, Runtimes)]) -> Vec<String> {
     let mut writers: BTreeMap<(String, u64), BTreeSet<&str>> = BTreeMap::new();
     for (process, runtimes) in processes {
-        for claim in runtimes.lock().unwrap().iter() {
-            writers.entry(claim.clone()).or_default().insert(process);
+        for started in runtimes.lock().unwrap().iter() {
+            writers
+                .entry((started.cell.clone(), started.epoch))
+                .or_default()
+                .insert(process);
         }
     }
     writers
@@ -550,6 +602,127 @@ fn check(ops: &[Op]) -> Vec<String> {
     violations
 }
 
+/// One stale-owner run: n0 serves a cell to a steady writer and keeps its
+/// lease throughout. n1's wall clock runs 9.9 s ahead, so it reads n0's
+/// 10 s lease as expired and takes the cell, and nothing tells n0. Returns
+/// what `props` found, the acknowledged writes n1's log lacks at the end,
+/// and how many writes n0 acknowledged.
+///
+/// A pause cannot make this owner: a node that stops past its lease fences
+/// on its first timer when it runs again, before any proof completes.
+fn stale_owner_run(
+    seed: u64,
+    mutation: Option<Mutation>,
+) -> (Vec<props::Finding>, Vec<String>, usize) {
+    use super::storage::read_log;
+    const CELL: &str = "do:c0";
+    let sim = Simulation::new(seed);
+    let store = SimStore::new(StoreFaults::default());
+    let history = History::default();
+    let (disk0, disk1) = (SimDisk::new(), SimDisk::new());
+    let n0 = start_storage_node(&sim, "n0", &store, &disk0, &history);
+    if mutation == Some(Mutation::UnverifiedAck) {
+        let host = n0.app.scripted_activity_host.as_ref();
+        host.expect("a storage node has a host")
+            .set_claim_fleet_proof(true);
+    }
+    let answers = Arc::new(Mutex::new(Vec::<props::Answer>::new()));
+    let acked = Arc::new(Mutex::new(Vec::<String>::new()));
+    let (node, seen, written) = (n0.clone(), answers.clone(), acked.clone());
+    sim.domain("client")
+        .spawn(async move {
+            for write in 1.. {
+                let value = format!("w{write}");
+                let start_ms = asyncrt::sim::world_wall_ms();
+                let (app, body) = (node.app.clone(), value.clone());
+                // The request runs on n0, so it stops and resumes with it.
+                let served = node
+                    .domain
+                    .spawn(async move { serve(&app, CELL, "POST", &body).await });
+                match served.await {
+                    Ok(Served::Answer(_, epoch)) => {
+                        written.lock().unwrap().push(value);
+                        seen.lock().unwrap().push(props::Answer {
+                            cell: CELL.to_string(),
+                            node: "n0".into(),
+                            epoch,
+                            write: true,
+                            start_ms,
+                            end_ms: asyncrt::sim::world_wall_ms(),
+                        });
+                    }
+                    Ok(_) => asyncrt::sleep(Duration::from_millis(50)).await,
+                    Err(_) => return,
+                }
+            }
+        })
+        .detach();
+    sim.run_for(2_000 + seed.wrapping_mul(7_919) % 3_000);
+    let n1 = start_storage_node(&sim, "n1", &store, &disk1, &history);
+    n1.domain.step_wall_clock(9_900);
+    read_log(&sim, &n1, CELL);
+    sim.run_for(5_000);
+    let log = read_log(&sim, &n1, CELL);
+    if std::env::var_os("CELLD_SIM_TRACE").is_some() {
+        for line in history.lock().unwrap().iter() {
+            eprintln!("{line}");
+        }
+    }
+    let acked = acked.lock().unwrap().clone();
+    let lost = acked
+        .iter()
+        .filter(|value| !log.contains(value))
+        .cloned()
+        .collect();
+    let findings = props::check(
+        &store.mutations_with_bodies(),
+        &[
+            ("n0#0".to_string(), n0.runtimes.clone()),
+            ("n1#0".to_string(), n1.runtimes.clone()),
+        ],
+        &answers.lock().unwrap(),
+    );
+    (findings, lost, acked.len())
+}
+
+/// A node whose cell a peer took behind its back acknowledges nothing
+/// more: the gate reads the owner record after its bucket proof, and the
+/// record, unlike the node's lease, says the cell is gone. Without that
+/// read (`Mutation::UnverifiedAck`) the node goes on acknowledging writes
+/// that the new owner never restores.
+#[test]
+fn a_stale_owner_acknowledges_nothing_after_a_takeover() {
+    let mut acknowledged = 0;
+    for seed in 0..12 {
+        let (findings, lost, acked) = stale_owner_run(seed, None);
+        acknowledged += acked;
+        let enforced: Vec<_> = findings
+            .iter()
+            .filter(|(kind, _)| props::ENFORCED.contains(kind))
+            .collect();
+        assert!(enforced.is_empty(), "seed {seed}: {enforced:#?}");
+        assert!(
+            lost.is_empty(),
+            "seed {seed}: n1 lacks acknowledged {lost:?}"
+        );
+    }
+    assert!(
+        acknowledged >= 300,
+        "only {acknowledged} writes acknowledged"
+    );
+    let caught = (0..12)
+        .filter(|seed| {
+            let (findings, _, _) = stale_owner_run(*seed, Some(Mutation::UnverifiedAck));
+            findings.iter().any(|(kind, _)| *kind == "ack-unowned")
+        })
+        .count();
+    assert!(
+        caught > 0,
+        "UnverifiedAck passed ack-unowned for twelve seeds"
+    );
+    eprintln!("UnverifiedAck caught by ack-unowned in {caught} of 12 seeds");
+}
+
 /// Under every fault the seed draws, no acknowledged write is lost, the
 /// cells' histories never fork, no epoch has two writers, and the fleet
 /// serves again once healed.
@@ -581,6 +754,7 @@ fn every_planted_bug_is_caught() {
     for (mutation, check) in [
         (Mutation::EarlyAck, "lost-write"),
         (Mutation::BlindCas, "one-writer"),
+        (Mutation::BlindCas, "epoch-reuse"),
     ] {
         let caught = (0..8).any(|seed| {
             let outcome = run(seed, Some(mutation));
@@ -607,6 +781,7 @@ fn fleet_sweep() {
         .map(|name| match name.as_str() {
             "early-ack" => Mutation::EarlyAck,
             "blind-cas" => Mutation::BlindCas,
+            "unverified-ack" => Mutation::UnverifiedAck,
             other => panic!("no mutation {other}"),
         });
     let mut failed = Vec::new();
@@ -624,12 +799,19 @@ fn fleet_sweep() {
             outcome.reads,
             outcome.faults.len(),
         );
+        for hit in &outcome.watched {
+            eprintln!("WATCH seed {seed}: {hit}");
+        }
         if !outcome.violations.is_empty() {
-            eprintln!("{:#?}\nfaults: {:#?}", outcome.violations, outcome.faults);
-            if std::env::var_os("CELLD_SIM_TRACE").is_some() {
-                eprintln!("{}", outcome.trace.join("\n"));
+            for violation in &outcome.violations {
+                eprintln!("FAIL seed {seed}: {violation}");
             }
+            eprintln!("faults: {:#?}", outcome.faults);
             failed.push(seed);
+        }
+        let hit = !outcome.violations.is_empty() || !outcome.watched.is_empty();
+        if hit && std::env::var_os("CELLD_SIM_TRACE").is_some() {
+            eprintln!("{}", outcome.trace.join("\n"));
         }
     }
     assert!(failed.is_empty(), "failing seeds: {failed:?}");

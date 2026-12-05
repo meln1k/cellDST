@@ -14,6 +14,9 @@ mod storage;
 #[path = "composed_simulation/fleet.rs"]
 mod fleet;
 
+#[path = "composed_simulation/props.rs"]
+mod props;
+
 use crate::actor::{Actor, ActorIdentity, AdmissionLimits, Message};
 use crate::asyncrt::{self, sim::Domain, sim::Simulation};
 use std::sync::{Arc, Mutex};

@@ -27,8 +27,18 @@ pub(super) struct StorageNode {
     pub(super) runtimes: Runtimes,
 }
 
-/// Each cell and epoch a process started a runtime for.
-pub(super) type Runtimes = Arc<Mutex<Vec<(String, u64)>>>;
+/// Each runtime a process started, in order.
+pub(super) type Runtimes = Arc<Mutex<Vec<Started>>>;
+
+/// One `Effect::StartRuntime`.
+#[derive(Clone, Debug)]
+pub(super) struct Started {
+    pub(super) cell: String,
+    pub(super) epoch: u64,
+    /// The core took an eviction back (`RuntimeStopCancelled`) and put the
+    /// cell into service again at the epoch it already held.
+    pub(super) resumed: bool,
+}
 
 /// Start node `name` over `store` and `disk`: a scripted cell host on the
 /// real replicator, bucket ownership, and the actor on `Actor::run`.
@@ -91,7 +101,11 @@ pub(super) fn start_storage_node(
         actor.observe_core_for_test(Arc::new(move |event, effects| {
             for effect in effects {
                 if let Effect::StartRuntime { cell, epoch, .. } = effect {
-                    started.lock().unwrap().push((cell.clone(), *epoch));
+                    started.lock().unwrap().push(Started {
+                        cell: cell.clone(),
+                        epoch: *epoch,
+                        resumed: matches!(event, celld_logic::Event::RuntimeStopCancelled { .. }),
+                    });
                 }
             }
             history
@@ -144,8 +158,9 @@ pub(super) fn start_storage_node(
 /// How a node answered one request.
 #[derive(Debug)]
 pub(super) enum Served {
-    /// The cell ran here, and its answer passed the output gate.
-    Answer(String),
+    /// The cell ran here, at this epoch, and its answer passed the output
+    /// gate.
+    Answer(String, u64),
     /// Another node owns the cell.
     Elsewhere(String),
     /// Routing, the handler or the output gate refused.
@@ -184,7 +199,15 @@ pub(super) async fn serve(app: &AppHandle, cell: &str, method: &str, body: &str)
         })
         .await;
     match completed.result {
-        Ok(response) => Served::Answer(String::from_utf8_lossy(&response.body).into_owned()),
+        Ok(response) => {
+            let epoch = response
+                .headers
+                .iter()
+                .find(|(name, _)| name == crate::conformance_sim_cell_host::EPOCH_HEADER)
+                .and_then(|(_, epoch)| epoch.parse().ok())
+                .expect("the scripted host names its epoch");
+            Served::Answer(String::from_utf8_lossy(&response.body).into_owned(), epoch)
+        }
         Err(failure) => Served::Failed(format!(
             "{:#}",
             crate::cell_dispatch::local_request_error(failure)
@@ -200,7 +223,7 @@ pub(super) async fn call(
     body: &str,
 ) -> anyhow::Result<String> {
     match serve(app, cell, method, body).await {
-        Served::Answer(answer) => Ok(answer),
+        Served::Answer(answer, _) => Ok(answer),
         other => anyhow::bail!("{other:?}"),
     }
 }

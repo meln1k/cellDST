@@ -10,6 +10,9 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+/// The response header that names the epoch whose runtime answered.
+pub const EPOCH_HEADER: &str = "x-sim-epoch";
+
 /// One node's scripted cell host. Clones share the node.
 #[derive(Clone)]
 pub struct SimCellHost {
@@ -24,6 +27,9 @@ struct HostInner {
     /// A planted bug: the output gate starts the durability proof and
     /// releases the answer without waiting for it.
     ack_before_proof: std::sync::atomic::AtomicBool,
+    /// A planted bug: a bucket proof is reported as a fleet proof, which
+    /// the core acknowledges without a read of the owner record.
+    claim_fleet_proof: std::sync::atomic::AtomicBool,
 }
 
 /// A started cell: its open database, and whether requests may reach it.
@@ -65,6 +71,7 @@ impl SimCellHost {
                 ltx: Arc::new(ltx),
                 cells: Mutex::new(BTreeMap::new()),
                 ack_before_proof: Default::default(),
+                claim_fleet_proof: Default::default(),
             }),
         })
     }
@@ -74,6 +81,13 @@ impl SimCellHost {
         self.inner
             .ack_before_proof
             .store(early, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Plant the unverified-acknowledgement bug; see `HostInner`.
+    pub fn set_claim_fleet_proof(&self, claim: bool) {
+        self.inner
+            .claim_fleet_proof
+            .store(claim, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// The cells running here now.
@@ -90,12 +104,13 @@ impl SimCellHost {
             .join("db.sqlite")
     }
 
-    fn published(&self, cell: &str) -> anyhow::Result<Arc<Mutex<rusqlite::Connection>>> {
+    /// The published runtime of `cell`: its database and its epoch.
+    fn published(&self, cell: &str) -> anyhow::Result<(Arc<Mutex<rusqlite::Connection>>, u64)> {
         let cells = self.inner.cells.lock().unwrap();
         cells
             .get(cell)
             .filter(|resident| resident.published)
-            .map(|resident| resident.connection.clone())
+            .map(|resident| (resident.connection.clone(), resident.epoch))
             .ok_or_else(|| anyhow!("cell runtime is not published: {cell}"))
     }
 
@@ -117,7 +132,7 @@ impl SimCellHost {
         request: crate::engine_api::RuntimeFetch,
         _cancel: Option<tokio::sync::oneshot::Receiver<()>>,
     ) -> anyhow::Result<crate::engine_api::HttpResponse> {
-        let connection = self.published(&cell)?;
+        let (connection, epoch) = self.published(&cell)?;
         let connection = connection.lock().unwrap();
         let RuntimeFetch { method, body, .. } = request;
         let (body, write_position) = match method.as_str() {
@@ -139,7 +154,9 @@ impl SimCellHost {
             status: 200,
             body,
             stream: None,
-            headers: Vec::new(),
+            // The epoch that ran the handler, for the checks: a world reads
+            // it to hold an answer against the owner record.
+            headers: vec![(EPOCH_HEADER.to_string(), epoch.to_string())],
             websocket: None,
             write_position,
             observed_position: None,
@@ -258,7 +275,15 @@ impl SimCellHost {
             .detach();
             return Ok((position, celld_logic::ProofSource::Bucket));
         }
-        self.inner.ltx.await_durable(cell, epoch, position).await
+        let (durable, source) = self.inner.ltx.await_durable(cell, epoch, position).await?;
+        if self
+            .inner
+            .claim_fleet_proof
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Ok((durable, celld_logic::ProofSource::Fleet));
+        }
+        Ok((durable, source))
     }
 
     pub(crate) async fn stop_cell(

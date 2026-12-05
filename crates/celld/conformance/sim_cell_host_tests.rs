@@ -24,4 +24,4 @@
 mod host;
 
 #[cfg(test)]
-pub use host::SimCellHost;
+pub use host::{SimCellHost, EPOCH_HEADER};

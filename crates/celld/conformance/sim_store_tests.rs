@@ -84,6 +84,11 @@ struct StoreState {
     partitioned: BTreeSet<String>,
     blind_writes: bool,
     mutations: Vec<Mutation>,
+    /// The bytes each mutation left at its path, beside `mutations`; `None`
+    /// for a delete. Kept apart from `Mutation` because the bytes of a
+    /// database object carry SQLite's process-wide WAL salts, so they
+    /// repeat only in a process of their own, and a `Mutation` must replay.
+    bodies: Vec<Option<Bytes>>,
 }
 
 #[derive(Clone, Debug)]
@@ -160,6 +165,18 @@ impl SimStore {
     /// Every change the store applied, oldest first.
     pub fn mutations(&self) -> Vec<Mutation> {
         self.inner.lock().unwrap().mutations.clone()
+    }
+
+    /// Every change the store applied, oldest first, each with the bytes it
+    /// left at its path (`None` for a delete).
+    pub fn mutations_with_bodies(&self) -> Vec<(Mutation, Option<Bytes>)> {
+        let state = self.inner.lock().unwrap();
+        state
+            .mutations
+            .iter()
+            .cloned()
+            .zip(state.bodies.iter().cloned())
+            .collect()
     }
 
     /// The object at `key`, read directly, outside any request.
@@ -251,6 +268,8 @@ impl StoreState {
             e_tag: e_tag.map(|e_tag| e_tag.to_string()),
             answered: false,
         });
+        let body = self.objects.get(location).map(|object| object.data.clone());
+        self.bodies.push(e_tag.and(body));
     }
 
     fn put(&mut self, location: &Path, data: Bytes, attributes: Attributes, stamp: &Stamp) -> u64 {
