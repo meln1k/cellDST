@@ -64,6 +64,8 @@ crates/celld/internal/sweep.sh 0 400               # a sweep, bucket posture
 CELLD_SIM_POSTURE=fleet CELLD_SIM_EPOCH_GC=1 \
   crates/celld/internal/sweep.sh 0 400             # fleet posture, epoch GC on
 crates/celld/internal/sweep.sh 0 24 blind-cas      # with a planted bug
+CELLD_SIM_EXTRAS=lost-record \
+  crates/celld/internal/sweep.sh 0 400             # with an extra (or all, swarm)
 CELLD_SIM_POSTURE=fleet CELLD_SIM_SEEDS=9..10 CELLD_SIM_TRACE=1 \
   cargo test --locked -p celld --lib \
   composed_simulation::fleet::fleet_sweep -- --ignored --nocapture   # replay
@@ -78,7 +80,14 @@ what no seed reached: core effects, events, timers, probes and phases, and
 peer requests (`internal/composed_simulation/coverage.rs`).
 `CELLD_SIM_COVERAGE=1` prints every count. A property over an effect, a
 phase or a probe on a `NEVER` line passes without testing anything: extend
-what the fleet generates first, and check that a sweep reaches it. The properties are in
+what the fleet generates first, and check that a sweep reaches it.
+
+What a run generates beyond its base faults and clients is an *extra*
+(`Extras` in `storage.rs`), off unless `CELLD_SIM_EXTRAS` names it. A new
+extra draws from a stream of its own and adds nothing to a run it is off
+in: the trace hash a sweep prints per seed must not change for seeds
+without it. Compare the hashes of a set of seeds in the four configurations
+before and after. The properties are in
 `internal/composed_simulation/fleet.rs` (what clients saw) and `props.rs`
 (the bucket's history). The rules for a new check are the core DST's: it
 starts watched, and is enforced only with a planted bug (`Mutation` in

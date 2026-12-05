@@ -26,6 +26,10 @@ pub(super) struct StorageNode {
     /// actor stops, exits as `celld`'s main loop does: everything on it
     /// stops at once, and a supervisor may start it again.
     pub(super) exited: Arc<Mutex<Option<String>>>,
+    /// Whether this process has recovered its predecessor's log, which is
+    /// when a booting `celld` goes on to install its lease and report
+    /// healthy.
+    pub(super) recovered: Arc<std::sync::atomic::AtomicBool>,
     pub(super) runtimes: Runtimes,
     /// What this process reached (`coverage.rs`).
     pub(super) coverage: SharedTally,
@@ -53,6 +57,7 @@ pub(super) struct NodeOptions {
     pub(super) posture: Posture,
     /// Epoch GC (`CELLD_LTX_RETENTION_SECS`), with no grace.
     pub(super) epoch_gc: bool,
+    pub(super) extras: Extras,
 }
 
 impl From<Posture> for NodeOptions {
@@ -60,7 +65,61 @@ impl From<Posture> for NodeOptions {
         Self {
             posture,
             epoch_gc: false,
+            extras: Extras::default(),
         }
+    }
+}
+
+/// What a fleet run generates beyond its base faults and clients; some of
+/// it configures the nodes. Each is off unless asked for, draws from a
+/// stream of its own, and adds nothing to a run it is off in, so that run
+/// stays the run it was before the extra existed: its trace hash does not
+/// move.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Extras {
+    /// Someone outside the fleet deletes a cell's owner record, and an
+    /// operator repairs it by the procedure of `docs/guarantees.md`.
+    pub(super) lost_record: bool,
+}
+
+impl Extras {
+    const NAMES: [&'static str; 1] = ["lost-record"];
+
+    fn set(&mut self, name: &str) {
+        match name {
+            "lost-record" => self.lost_record = true,
+            other => panic!("no extra {other}; there are {:?}", Self::NAMES),
+        }
+    }
+
+    /// The names of the extras that are on.
+    pub(super) fn names(&self) -> Vec<&'static str> {
+        let on = [self.lost_record];
+        (Self::NAMES.into_iter().zip(on))
+            .filter_map(|(name, on)| on.then_some(name))
+            .collect()
+    }
+
+    /// The extras `spec` asks for in the run of `seed`: a comma-separated
+    /// list of names, `all`, or `swarm`, which gives each seed its own
+    /// subset, each extra with even odds.
+    pub(super) fn parse(spec: &str, seed: u64) -> Self {
+        use rand::{Rng as _, SeedableRng as _};
+        let mut extras = Self::default();
+        match spec {
+            "" => {}
+            "all" => Self::NAMES.iter().for_each(|name| extras.set(name)),
+            "swarm" => {
+                let mut rng = rand::rngs::StdRng::seed_from_u64(seed ^ 0x5a17_e87a);
+                for name in Self::NAMES {
+                    if rng.gen_bool(0.5) {
+                        extras.set(name);
+                    }
+                }
+            }
+            names => names.split(',').for_each(|name| extras.set(name.trim())),
+        }
+        extras
     }
 }
 
@@ -217,6 +276,8 @@ pub(super) fn start_storage_node(
     let exited = Arc::new(Mutex::new(None));
     let (process, exit) = (domain.clone(), exited.clone());
     let node_name = name.to_string();
+    let recovered_log = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let log_recovered = recovered_log.clone();
     let background = follower.clone();
     domain
         .spawn(async move {
@@ -249,6 +310,7 @@ pub(super) fn start_storage_node(
                     "refused to install a lease over an unrecovered predecessor log: {error:#}"
                 ),
                 Ok(()) => {
+                    log_recovered.store(true, std::sync::atomic::Ordering::SeqCst);
                     let mut durability = crate::node_log::DurabilityOwner::new(
                         manager,
                         options.posture == Posture::Fleet,
@@ -276,6 +338,7 @@ pub(super) fn start_storage_node(
         domain,
         app,
         exited,
+        recovered: recovered_log,
         runtimes,
         coverage,
         follower,

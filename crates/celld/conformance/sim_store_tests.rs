@@ -83,6 +83,7 @@ struct StoreState {
     faults: StoreFaults,
     partitioned: BTreeSet<String>,
     blind_writes: bool,
+    hide_ltx: bool,
     mutations: Vec<Mutation>,
     /// The bytes each mutation left at its path, beside `mutations`; `None`
     /// for a delete. Kept apart from `Mutation` because the bytes of a
@@ -119,6 +120,17 @@ struct Stamp {
     op: &'static str,
 }
 
+/// The domain recorded for a change made outside every node.
+pub const OUTSIDE: &str = "operator";
+
+fn outside(op: &'static str, at_ms: i64) -> Stamp {
+    Stamp {
+        at_ms,
+        domain: OUTSIDE.to_string(),
+        op,
+    }
+}
+
 /// What a request does once it reaches the store.
 type Apply<T> = Box<dyn FnOnce(&mut StoreState, &Stamp) -> object_store::Result<T> + Send>;
 
@@ -146,13 +158,45 @@ impl SimStore {
         self.inner.lock().unwrap().faults = faults;
     }
 
-    /// Cut `domain` off from the store, or reconnect it.
     /// A planted bug: conditional writes apply whatever the object's tag,
     /// so two nodes can both win one compare-and-swap.
     pub fn set_blind_writes(&self, blind: bool) {
         self.inner.lock().unwrap().blind_writes = blind;
     }
 
+    /// A planted bug: a plain listing of `cells/<cell>/ltx` finds nothing,
+    /// so a cell whose owner record is lost looks like one never claimed.
+    /// Restores list each epoch's prefix, or this one with a delimiter, and
+    /// see everything.
+    pub fn set_hide_ltx(&self, hide: bool) {
+        self.inner.lock().unwrap().hide_ltx = hide;
+    }
+
+    /// Delete `key` as someone outside every node does: an operator, or a
+    /// lifecycle rule. It applies at once, at `at_ms` on the simulation's
+    /// wall clock, and is recorded under the domain [`OUTSIDE`]. Returns
+    /// whether the object existed.
+    pub fn outside_delete(&self, key: &str, at_ms: i64) -> bool {
+        let mut state = self.inner.lock().unwrap();
+        let location = Path::from(key);
+        let existed = state.objects.remove(&location).is_some();
+        if existed {
+            state.record(&outside("delete", at_ms), &location, None);
+            state.mutations.last_mut().unwrap().answered = true;
+        }
+        existed
+    }
+
+    /// Write `key` as someone outside every node does; see
+    /// [`Self::outside_delete`].
+    pub fn outside_put(&self, key: &str, data: Bytes, at_ms: i64) {
+        let mut state = self.inner.lock().unwrap();
+        let stamp = outside("put", at_ms);
+        state.put(&Path::from(key), data, Attributes::default(), &stamp);
+        state.mutations.last_mut().unwrap().answered = true;
+    }
+
+    /// Cut `domain` off from the store, or reconnect it.
     pub fn set_partitioned(&self, domain: &str, partitioned: bool) {
         let mut state = self.inner.lock().unwrap();
         if partitioned {
@@ -450,7 +494,17 @@ impl ObjectStore for SimStore {
             store
                 .request(
                     "list",
-                    Box::new(move |state, _| Ok(state.list(prefix.as_ref()))),
+                    Box::new(move |state, _| {
+                        let hidden = state.hide_ltx
+                            && prefix
+                                .as_ref()
+                                .is_some_and(|prefix| prefix.filename() == Some("ltx"));
+                        Ok(if hidden {
+                            Vec::new()
+                        } else {
+                            state.list(prefix.as_ref())
+                        })
+                    }),
                 )
                 .await
         })

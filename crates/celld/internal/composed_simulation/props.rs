@@ -15,7 +15,7 @@
 //! until a sweep has shown what the hits are.
 
 use super::storage::Runtimes;
-use crate::conformance_sim_store::Mutation;
+use crate::conformance_sim_store::{Mutation, OUTSIDE};
 use bytes::Bytes;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -46,6 +46,15 @@ struct Record {
     epoch: u64,
 }
 
+/// One loss of a cell's owner record to someone outside the fleet.
+struct Loss {
+    at_ms: i64,
+    /// When a record was next written, by the repair or by a claim.
+    written_ms: Option<i64>,
+    /// Whether the bucket held LTX for the cell when the record went.
+    beside_ltx: bool,
+}
+
 /// A finding: its kind, then what happened.
 pub(super) type Finding = (&'static str, String);
 
@@ -66,16 +75,23 @@ pub(super) struct Judged {
     /// The index of each answer that left while the record did not name
     /// its node at its epoch.
     pub(super) unowned: BTreeSet<usize>,
+    /// Each `(cell, repaired, lost)`: the repair of a lost record wrote
+    /// epoch `repaired` where the lost record held `lost`, so the claims
+    /// after it take the epochs above `repaired` up to `lost` again.
+    pub(super) reissued: Vec<(String, u64, u64)>,
 }
 
 /// Judge one run: every change the bucket applied, every runtime each
-/// process started, and every answer a client had.
+/// process started, and every answer a client had. `bucket_proofs` says
+/// that every acknowledgement took a bucket proof (`CELLD_DURABILITY=bucket`).
 pub(super) fn check(
     changes: &[(Mutation, Option<Bytes>)],
     processes: &[(String, Runtimes)],
     answers: &[Answer],
+    bucket_proofs: bool,
 ) -> Judged {
     let mut unowned = BTreeSet::new();
+    let mut reissued = Vec::new();
     let mut findings: Vec<Finding> = Vec::new();
     let mut records: BTreeMap<String, Vec<Record>> = BTreeMap::new();
     // Each (cell, node, epoch) a record ever named, with when it first did.
@@ -87,11 +103,23 @@ pub(super) fn check(
     // Each node's lease as last written: generation, expiry, and the whole
     // record without its folded log.
     let mut leases: BTreeMap<String, (String, u64, serde_json::Value)> = BTreeMap::new();
+    // Each time someone outside the fleet deleted a cell's record.
+    let mut losses: BTreeMap<String, Vec<Loss>> = BTreeMap::new();
+    // Each cell's LTX objects in the bucket now.
+    let mut ltx: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
 
     for (change, body) in changes {
         if let Some((cell, rest)) = cell_key(&change.path) {
             if rest == "own.json" {
                 let Some(body) = body else {
+                    if change.domain == OUTSIDE {
+                        losses.entry(cell.to_string()).or_default().push(Loss {
+                            at_ms: change.at_ms,
+                            written_ms: None,
+                            beside_ltx: ltx.get(cell).is_some_and(|ltx| !ltx.is_empty()),
+                        });
+                        continue;
+                    }
                     findings.push((
                         "owner-record-deleted",
                         format!(
@@ -115,6 +143,37 @@ pub(super) fn check(
                     epoch: wire["epoch"].as_u64().unwrap_or_default(),
                 };
                 let history = records.entry(cell.to_string()).or_default();
+                if record.writer == OUTSIDE {
+                    // The repair of a lost record (docs/guarantees.md): a
+                    // released record at the newest epoch that holds LTX.
+                    // A record lost at a later epoch, which never shipped,
+                    // gives that epoch to the next claim a second time.
+                    if let Some(last) = history.last().filter(|last| record.epoch < last.epoch) {
+                        reissued.push((cell.to_string(), record.epoch, last.epoch));
+                        findings.push((
+                            "repair-below-record",
+                            format!("{cell}: {record:?} repairs the loss of {last:?}"),
+                        ));
+                    }
+                    if let Some(loss) = losses.get_mut(cell).and_then(|losses| losses.last_mut()) {
+                        loss.written_ms.get_or_insert(record.at_ms);
+                    }
+                    history.push(record);
+                    continue;
+                }
+                // A missing record beside LTX is a lost record, and no node
+                // may claim the cell as a new one over it. Without LTX the
+                // loss cannot be told from a cell never claimed
+                // (docs/guarantees.md).
+                if let Some(loss) = losses.get_mut(cell).and_then(|losses| losses.last_mut()) {
+                    if loss.written_ms.is_none() && loss.beside_ltx {
+                        findings.push((
+                            "claim-over-lost-record",
+                            format!("{cell}: {record:?} was written over a lost record"),
+                        ));
+                    }
+                    loss.written_ms.get_or_insert(record.at_ms);
+                }
                 if let Some(last) = history.last() {
                     if record.epoch < last.epoch {
                         findings.push((
@@ -146,6 +205,12 @@ pub(super) fn check(
                 }
                 history.push(record);
             } else if let Some(epoch) = ltx_epoch(rest) {
+                let objects = ltx.entry(cell.to_string()).or_default();
+                if body.is_some() {
+                    objects.insert(change.path.clone());
+                } else {
+                    objects.remove(&change.path);
+                }
                 // A claim writes the record before any LTX, and the epoch
                 // in the key is the fence: a node only ever writes under an
                 // epoch the record named it at.
@@ -280,6 +345,17 @@ pub(super) fn check(
                     .get(index + 1)
                     .is_none_or(|next| next.at_ms >= answer.start_ms)
         });
+        // A bucket proof reads the record, so nothing is acknowledged on
+        // one while the record is lost.
+        let record_lost = (losses.get(&answer.cell).into_iter().flatten()).any(|loss| {
+            loss.at_ms < answer.start_ms && loss.written_ms.is_none_or(|at| answer.end_ms < at)
+        });
+        if bucket_proofs && answer.write && record_lost {
+            findings.push((
+                "ack-record-lost",
+                format!("{answer:?} was acknowledged while the record was lost"),
+            ));
+        }
         if !owned {
             unowned.insert(index);
             let kind = if answer.write {
@@ -296,5 +372,9 @@ pub(super) fn check(
             ));
         }
     }
-    Judged { findings, unowned }
+    Judged {
+        findings,
+        unowned,
+        reissued,
+    }
 }
