@@ -1198,6 +1198,45 @@ extra existed. The extras so far:
   than the step: the GC judges expiry by its own clock, as a renewal does,
   and leases already assume bounded skew.
 
+**All extras together, on k3s** (`CELLD_SIM_EXTRAS=all`, at `d0297af`):
+200,000 seeds of each bucket configuration and 150,000 of each fleet one,
+700,000 in all, 276,289,627 acknowledged writes. An enforced property
+failed in 32 seeds, three kinds of them:
+
+- **The documented lost-record repair breaks more than one-writer.** All 22
+  liveness failures and the bucket posture's two mass losses (seeds 46464
+  and 190916, 126 and 138 acknowledged writes) are seeds where the repair
+  wrote a record below the lost one and a process ran a cell at an epoch
+  that an earlier process had run (**repair-reused-epoch**). In bucket
+  seed 21136 every start of `do:c4` from the reused epoch on fails
+  (`alarm and wake installation disagree` in `wake_record::initialize`):
+  each restored database holds the alarm installation of the process that
+  ran that epoch before the record was lost, and 170 epochs later no node
+  serves the cell. In bucket seed 46464 the writes n2 acknowledged at
+  epoch 3, the first epoch after the repair, are gone once n2 runs epoch 4
+  a second time. How the earlier process's state comes back is not traced;
+  the local database `LtxRepl::activate` finds at the claimed epoch is the
+  first suspect.
+- **A claim over a lost record from a stale read** (fleet seed 119056,
+  **claim-over-lost-record**, one-writer, epoch-reuse, ack-unowned). n0
+  read `do:c5`'s record at 0.6 s and found none, while the cell was new.
+  Its claim waited 10.6 s behind a capacity read; meanwhile n1 created the
+  cell, shipped LTX, and its record was deleted at 9.3 s. n0's
+  `CasOwner { guard: Absent }` then succeeded, and n0 and n1 both ran epoch
+  1. The shell's lost-record check happens at the owner read, not at the
+  claim.
+- **A declared loss of an alarm handler's write** (six fleet seeds). The
+  fork check called a fork declared only when the declaring node had
+  acknowledged a client write to the cell; an alarm write is never
+  acknowledged to a client. It now counts any answer that node gave on the
+  cell before its loss record, and all six are **declared-fork**.
+
+No alarm, handoff or drain-token property hit. **drain-stalled** hit in 144,
+143, 272 and 278 seeds: in the one traced, every peer was down or cut off
+for most of the stop, and the 25 s stall deadline ended it with an
+adoption in flight. **stop-unsealed** hit in 8 to 9 seeds per
+configuration; none was traced.
+
 What it finds on `main`:
 
 - **Declared losses in the fleet posture** (watched as **declared-loss**

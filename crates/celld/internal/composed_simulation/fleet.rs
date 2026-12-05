@@ -1232,8 +1232,17 @@ fn check(
             }
         }
         // A declared loss takes a tail that earlier reads already showed,
-        // so the reads of that cell disagree from then on.
-        let fork = if acked.iter().any(|(_, _, declared)| *declared) {
+        // so the reads of that cell disagree from then on. The tail may hold
+        // no client's write, only an alarm handler's that a read showed, so
+        // any answer the declaring node gave before its record counts.
+        let shown_by_declared = ops.iter().any(|op| {
+            let node = op.served.as_ref().map(|(node, _)| node.as_str());
+            op.cell == cell
+                && op.result.is_ok()
+                && (declared.iter())
+                    .any(|(leader, at_ms)| Some(leader.as_str()) == node && op.end_ms < *at_ms)
+        });
+        let fork = if shown_by_declared {
             "declared-fork"
         } else {
             "fork"
