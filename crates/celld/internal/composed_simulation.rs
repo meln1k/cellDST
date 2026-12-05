@@ -17,6 +17,9 @@ mod fleet;
 #[path = "composed_simulation/props.rs"]
 mod props;
 
+#[path = "composed_simulation/peers.rs"]
+mod peers;
+
 use crate::actor::{Actor, ActorIdentity, AdmissionLimits, Message};
 use crate::asyncrt::{self, sim::Domain, sim::Simulation};
 use std::sync::{Arc, Mutex};
@@ -211,6 +214,16 @@ fn a_seed_replays_the_same_run_in_process() {
     );
     assert_eq!(first, fleet::run(5, None).trace);
     assert_ne!(first, fleet::run(6, None).trace);
+
+    // The fleet posture adds the node log: leader lanes, follower stores
+    // and recovery, with epoch GC deleting behind them.
+    let options = storage::NodeOptions {
+        posture: storage::Posture::Fleet,
+        epoch_gc: true,
+    };
+    let first = fleet::run_in(5, None, options).trace;
+    assert_eq!(first, fleet::run_in(5, None, options).trace);
+    assert_ne!(first, fleet::run_in(6, None, options).trace);
 }
 
 /// The child half of `a_seed_replays_across_processes`: write the run of

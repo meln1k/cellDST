@@ -60,18 +60,33 @@ fn ltx_epoch(rest: &str) -> Option<u64> {
     epoch.parse().ok()
 }
 
+/// What [`check`] found.
+pub(super) struct Judged {
+    pub(super) findings: Vec<Finding>,
+    /// The index of each answer that left while the record did not name
+    /// its node at its epoch.
+    pub(super) unowned: BTreeSet<usize>,
+}
+
 /// Judge one run: every change the bucket applied, every runtime each
 /// process started, and every answer a client had.
 pub(super) fn check(
     changes: &[(Mutation, Option<Bytes>)],
     processes: &[(String, Runtimes)],
     answers: &[Answer],
-) -> Vec<Finding> {
+) -> Judged {
+    let mut unowned = BTreeSet::new();
     let mut findings: Vec<Finding> = Vec::new();
     let mut records: BTreeMap<String, Vec<Record>> = BTreeMap::new();
     // Each (cell, node, epoch) a record ever named, with when it first did.
     let mut claims: BTreeMap<(String, String, u64), i64> = BTreeMap::new();
-    let mut leases: BTreeMap<String, (String, u64)> = BTreeMap::new();
+    // Each (leader, recoverer): a node that claimed the recovery of a
+    // leader's log, which uploads the leader's tail under the leader's
+    // epochs.
+    let mut recoverers: BTreeSet<(String, String)> = BTreeSet::new();
+    // Each node's lease as last written: generation, expiry, and the whole
+    // record without its folded log.
+    let mut leases: BTreeMap<String, (String, u64, serde_json::Value)> = BTreeMap::new();
 
     for (change, body) in changes {
         if let Some((cell, rest)) = cell_key(&change.path) {
@@ -134,10 +149,35 @@ pub(super) fn check(
                 // A claim writes the record before any LTX, and the epoch
                 // in the key is the fence: a node only ever writes under an
                 // epoch the record named it at.
-                let claimed = claims
+                let own = claims
                     .get(&(cell.to_string(), change.domain.clone(), epoch))
                     .is_some_and(|at_ms| *at_ms <= change.at_ms);
-                if !claimed {
+                let recovered = || {
+                    claims.keys().any(|(claimed, leader, at)| {
+                        claimed == cell
+                            && *at == epoch
+                            && recoverers.contains(&(leader.clone(), change.domain.clone()))
+                    })
+                };
+                if body.is_none() {
+                    // Epoch GC keeps the owner's epoch and the one before.
+                    let newest = claims
+                        .iter()
+                        .filter(|((claimed, node, _), at_ms)| {
+                            claimed == cell && *node == change.domain && **at_ms <= change.at_ms
+                        })
+                        .map(|((_, _, epoch), _)| *epoch)
+                        .max();
+                    if newest.is_none_or(|newest| epoch + 1 >= newest) {
+                        findings.push((
+                            "gc-kept-epoch",
+                            format!(
+                                "{} deleted {} at {} while its newest epoch was {newest:?}",
+                                change.domain, change.path, change.at_ms
+                            ),
+                        ));
+                    }
+                } else if !own && !recovered() {
                     findings.push((
                         "ltx-without-claim",
                         format!(
@@ -155,16 +195,7 @@ pub(super) fn check(
             let Some(body) = body else {
                 continue;
             };
-            if change.domain != node {
-                findings.push((
-                    "lease-foreign-writer",
-                    format!(
-                        "{} wrote {} at {}",
-                        change.domain, change.path, change.at_ms
-                    ),
-                ));
-            }
-            let Ok(wire) = serde_json::from_slice::<serde_json::Value>(body) else {
+            let Ok(mut wire) = serde_json::from_slice::<serde_json::Value>(body) else {
                 findings.push((
                     "lease-unreadable",
                     format!("{} wrote an unreadable {}", change.domain, change.path),
@@ -176,7 +207,27 @@ pub(super) fn check(
                 .unwrap_or_default()
                 .to_string();
             let expires_ms = wire["expires_ms"].as_u64().unwrap_or_default();
-            if let Some((last_generation, last_expires_ms)) = leases.get(node) {
+            if wire["log"]["state"] == "recovering" {
+                if let Some(claimant) = wire["log"]["claimant"].as_str() {
+                    recoverers.insert((node.to_string(), claimant.to_string()));
+                }
+            }
+            if let Some(record) = wire.as_object_mut() {
+                record.remove("log");
+            }
+            // Another node writes a lease only to recover its folded log:
+            // everything else in the record stays as its owner left it.
+            let kept = leases.get(node).is_some_and(|(_, _, last)| *last == wire);
+            if change.domain != node && !kept {
+                findings.push((
+                    "lease-foreign-writer",
+                    format!(
+                        "{} changed more than the log of {} at {}",
+                        change.domain, change.path, change.at_ms
+                    ),
+                ));
+            }
+            if let Some((last_generation, last_expires_ms, _)) = leases.get(node) {
                 if *last_generation == generation && expires_ms < *last_expires_ms {
                     findings.push((
                         "lease-expiry-regress",
@@ -188,7 +239,7 @@ pub(super) fn check(
                     ));
                 }
             }
-            leases.insert(node.to_string(), (generation, expires_ms));
+            leases.insert(node.to_string(), (generation, expires_ms, wire));
         }
     }
 
@@ -219,7 +270,7 @@ pub(super) fn check(
     // while the record names the node at the epoch that ran the handler. A
     // clean read takes no such proof; an unowned one is the stale read of
     // docs/testing.md, watched here.
-    for answer in answers {
+    for (index, answer) in answers.iter().enumerate() {
         let history = records.get(&answer.cell).map_or(&[][..], Vec::as_slice);
         let owned = history.iter().enumerate().any(|(index, record)| {
             record.node == answer.node
@@ -230,6 +281,7 @@ pub(super) fn check(
                     .is_none_or(|next| next.at_ms >= answer.start_ms)
         });
         if !owned {
+            unowned.insert(index);
             let kind = if answer.write {
                 "ack-unowned"
             } else {
@@ -244,5 +296,5 @@ pub(super) fn check(
             ));
         }
     }
-    findings
+    Judged { findings, unowned }
 }

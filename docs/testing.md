@@ -1003,6 +1003,76 @@ debug profile on every change to `crates/logic` or `crates/sim`, and judges
 swarm seeds 0..10000 against the known failures in both modes
 (`crates/sim/sweep.sh`).
 
+### The system simulator: the shell itself
+
+[`crates/celld/internal`](../crates/celld/internal) and
+[`crates/celld/conformance`](../crates/celld/conformance) run the real shell
+on simulated I/O. A build with `--cfg celld_internal_tests` replaces
+`crate::asyncrt` with a seeded single-thread executor on virtual time, and
+gives each node a simulated disk (`SimDisk`, under both SQLite's VFS and the
+replicator's filesystem) and all nodes one simulated bucket (`SimStore`).
+Each node runs production's `Actor::run`, with its two timer queues on the
+virtual clock, the real `BucketOwnership`, `LtxRepl`, `NodeLogManager` and
+`FollowerStore`, and SQLite. The node log's peer traffic goes through
+`LogTransport` to the peer's follower store, on the peer's own domain.
+
+A fleet run (`internal/composed_simulation/fleet.rs`) is three nodes, six
+cells and eight clients for 40 s under faults, then 30 s healed: process
+crash, power loss, an empty disk, pause, bucket partition, wall-clock step,
+and failed, lost and slow store requests. A supervisor restarts a node that
+fences. Nodes run in the bucket or the fleet posture, with or without epoch
+GC.
+
+The checks on what clients saw: **lost-write**, **fork**, **one-writer** and
+**liveness**, as the core simulator defines them. The checks on the bucket's
+own history (`props.rs`), from every change the store applied and the bytes
+it left:
+
+- **epoch-reuse** (enforced): within one epoch the owner record changes only
+  by its owner releasing it.
+- **ack-unowned** (enforced): a write is acknowledged only while the record
+  names the node at the epoch that ran the handler.
+- Watched: **epoch-regress**, **owner-record-deleted**,
+  **claim-for-another**, **ltx-without-claim** (LTX under an epoch only from
+  the node the record named there, or from a node recovering that node's
+  log), **runtime-without-claim**, **runtime-restarted** (a process starts
+  an epoch once, unless it takes an eviction back), **read-unowned**,
+  **lease-foreign-writer** (a peer changes only the folded log of a lease),
+  **lease-expiry-regress**, **gc-kept-epoch** and **log-degraded-at-end**.
+
+Three planted bugs prove the enforced checks: `EarlyAck` (lost-write),
+`BlindCas` (one-writer, epoch-reuse) and `UnverifiedAck` (ack-unowned).
+
+What it finds on `main`:
+
+- **Declared losses in the fleet posture** (watched as **declared-loss**
+  and **declared-fork**). An acknowledged write is gone and the shell wrote
+  `log/<session>.e<epoch>.loss.json`. Every traced seed has the same shape:
+  the owner's process dies while the write is only in its node log, and
+  every follower's disk is emptied before a recovery reads it. In most of
+  them the owner's own disk still holds the write (its process crashed, or
+  fenced on a bucket partition): recovery reads followers only, and the
+  restarted owner restores the cell from the bucket. A boot recovery waits
+  out the predecessor's lease first, so the window is at least one TTL. An
+  owner cut off from the bucket goes on acknowledging on fleet proofs until
+  its lease runs out, so one emptied follower disk can take every write of
+  those seconds (145 in fleet seed 464). Of 400 seeds, 16 declared a loss
+  (seeds 0..400), 23 (400..800) and 11 (0..400 with epoch GC). No seed lost
+  an acknowledged write without the record.
+- **Stale reads** (**stale-read**, **read-unowned**), the core's known bug,
+  with the real shell: a peer whose wall clock was stepped ahead takes a
+  cell from an owner that still holds its lease, and the owner answers a
+  read without the peer's writes.
+- **lease-expiry-regress** hits only after a backward wall-clock step on the
+  node itself: the next renewal stamps an earlier expiry.
+
+What it does not run: V8, `RuntimeManager` and the isolate pool (a scripted
+host stands in, without alarms, so no wake entries and no waker), peer
+handoff and drains (`AdoptReleased` is never emitted), clean reload, paged
+restore, memory pressure, deploys, the HTTP ingress, peer authentication and
+the ordered log stream. The executor charges no CPU time, so a starved timer
+cannot show. The node assembly in `storage.rs` follows `main.rs` by hand.
+
 ## Live fleets: what simulation cannot see
 
 Simulation cannot see real S3 tail latency, real kernel and filesystem

@@ -48,6 +48,35 @@ A seed is the whole run: the same seed and binary give the same trace hash.
 `--swarm` draws each seed's configuration from the seed. A 100k sweep takes
 about five minutes on 32 cores.
 
+## Running the system DST
+
+The system DST runs the real `celld` shell (`Actor::run`, `LtxRepl`, the node
+log, `BucketOwnership`, SQLite) on a simulated runtime, bucket, disk and peer
+network. It lives in `crates/celld/internal/` and `crates/celld/conformance/`
+and builds only with `--cfg celld_internal_tests`, in its own target
+directory. Run it on every change to `crates/celld` or `crates/ltx`.
+
+```sh
+export RUSTFLAGS='--cfg celld_internal_tests' CARGO_TARGET_DIR=target/internal \
+  CARGO_PROFILE_DEV_DEBUG=0
+cargo test --locked -p celld --lib                 # the suite
+crates/celld/internal/sweep.sh 0 400               # a sweep, bucket posture
+CELLD_SIM_POSTURE=fleet CELLD_SIM_EPOCH_GC=1 \
+  crates/celld/internal/sweep.sh 0 400             # fleet posture, epoch GC on
+crates/celld/internal/sweep.sh 0 24 blind-cas      # with a planted bug
+CELLD_SIM_POSTURE=fleet CELLD_SIM_SEEDS=9..10 CELLD_SIM_TRACE=1 \
+  cargo test --locked -p celld --lib \
+  composed_simulation::fleet::fleet_sweep -- --ignored --nocapture   # replay
+```
+
+A sweep prints `FAIL` per violated enforced property and `WATCH` per hit of a
+watched one, with the seed's faults. The properties are in
+`internal/composed_simulation/fleet.rs` (what clients saw) and `props.rs`
+(the bucket's history). The rules for a new check are the core DST's: it
+starts watched, and is enforced only with a planted bug (`Mutation` in
+`fleet.rs`) that it catches. `docs/testing.md` lists what the harness does
+not run.
+
 ## When a change touches the core
 
 - A new `Effect` or `Event`: the simulated shell (`crates/sim/src/world/`)

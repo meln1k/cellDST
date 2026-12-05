@@ -79,3 +79,10 @@ impl NodeLogManager {
         hold_node_log_pause(&self.maintenance_install_pause).await;
     }
 }
+
+/// The error the signed transport reports for an HTTP error status, for a
+/// transport that answers as the peer's router would without a socket.
+pub(crate) fn peer_http_error_for_world(status: u16) -> anyhow::Error {
+    let status = reqwest::StatusCode::from_u16(status).expect("a valid HTTP status");
+    anyhow::Error::new(PeerHttpError { status })
+}

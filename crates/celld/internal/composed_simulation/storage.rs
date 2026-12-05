@@ -25,6 +25,39 @@ pub(super) struct StorageNode {
     /// stops at once, and a supervisor may start it again.
     pub(super) exited: Arc<Mutex<Option<String>>>,
     pub(super) runtimes: Runtimes,
+    /// Where the node keeps what other nodes' logs replicate to it.
+    pub(super) follower: Arc<crate::node_log::FollowerStore>,
+}
+
+/// The nodes alive now, by name: whom a client or a peer can reach.
+pub(super) type Directory = Arc<Mutex<std::collections::BTreeMap<String, StorageNode>>>;
+
+/// How a node proves a write durable before it acknowledges it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Posture {
+    /// `CELLD_DURABILITY=bucket`: every acknowledgement takes a bucket
+    /// proof.
+    Bucket,
+    /// `CELLD_DURABILITY=fleet`, the default: a follower's fsync is enough
+    /// while the node has an ensemble.
+    Fleet,
+}
+
+/// How a node is configured.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct NodeOptions {
+    pub(super) posture: Posture,
+    /// Epoch GC (`CELLD_LTX_RETENTION_SECS`), with no grace.
+    pub(super) epoch_gc: bool,
+}
+
+impl From<Posture> for NodeOptions {
+    fn from(posture: Posture) -> Self {
+        Self {
+            posture,
+            epoch_gc: false,
+        }
+    }
 }
 
 /// Each runtime a process started, in order.
@@ -41,13 +74,17 @@ pub(super) struct Started {
 }
 
 /// Start node `name` over `store` and `disk`: a scripted cell host on the
-/// real replicator, bucket ownership, and the actor on `Actor::run`.
+/// real replicator, bucket ownership, the node log over its peers in
+/// `directory`, and the actor on `Actor::run`, assembled in `main.rs`'s
+/// order.
 pub(super) fn start_storage_node(
     sim: &Simulation,
     name: &str,
     store: &SimStore,
     disk: &SimDisk,
     history: &History,
+    directory: &Directory,
+    options: NodeOptions,
 ) -> StorageNode {
     let domain = sim.domain_with(
         name,
@@ -63,19 +100,29 @@ pub(super) fn start_storage_node(
     let (store, disk) = (store.clone(), disk.clone());
     let runtimes = Runtimes::default();
     let started = runtimes.clone();
-    let (actor, host) = sim.block_on(&domain, async move {
-        let host = SimCellHost::start(std::path::Path::new("/data"), &store, &disk)
-            .expect("the cell host starts");
+    let nudge = messages.clone();
+    let peers = directory.clone();
+    let (actor, host, manager, follower) = sim.block_on(&domain, async move {
+        let host = SimCellHost::start(
+            std::path::Path::new("/data"),
+            &store,
+            &disk,
+            options.epoch_gc,
+        )
+        .expect("the cell host starts");
         let bucket = crate::conformance_sim_store::bucket(&store, "");
         // The probe key doubles as the lease generation, so each process
         // draws its own, as a restarted node does.
-        let ownership = crate::ownership_store::BucketOwnership::new(
-            bucket.clone(),
-            bucket,
-            node.clone(),
-            crate::machine::random_process_generation(),
-        )
-        .with_lease_ttl_ms(10_000);
+        let generation = crate::machine::random_process_generation();
+        let ownership = Arc::new(
+            crate::ownership_store::BucketOwnership::new(
+                bucket.clone(),
+                bucket.clone(),
+                node.clone(),
+                generation.clone(),
+            )
+            .with_lease_ttl_ms(10_000),
+        );
         let mut actor = Actor::from_environment_with_scripted_host(
             AdmissionLimits {
                 resident: 4,
@@ -87,7 +134,7 @@ pub(super) fn start_storage_node(
             false,
             fence,
             host.clone(),
-            Some(Ownership::Bucket(Arc::new(ownership))),
+            Some(Ownership::Bucket(ownership.clone())),
             reqwest::Client::new(),
             ActorIdentity {
                 node: node.clone(),
@@ -98,7 +145,9 @@ pub(super) fn start_storage_node(
         )
         .await
         .expect("the actor builds");
+        let observed = node.clone();
         actor.observe_core_for_test(Arc::new(move |event, effects| {
+            let node = &observed;
             for effect in effects {
                 if let Effect::StartRuntime { cell, epoch, .. } = effect {
                     started.lock().unwrap().push(Started {
@@ -113,7 +162,31 @@ pub(super) fn start_storage_node(
                 .unwrap()
                 .push(format!("{node}: {event:?} => {effects:?}"));
         }));
-        (actor, host)
+        // The log tier, as `main.rs` installs it in every posture: the
+        // follower store beside the cells, and the manager the actor's
+        // takeover interlock recovers a dead owner's log through.
+        let follower = Arc::new(crate::node_log::FollowerStore::new(
+            std::path::Path::new("/data"),
+            Some(Arc::new(bucket.clone())),
+            &node,
+        ));
+        let own_log = Arc::new(crate::node_log::OwnLog {
+            ownership,
+            nudge: Box::new(move || {
+                let _ = nudge.send(crate::actor::Message::NudgeNodeLease);
+            }),
+            write_lock: tokio::sync::Mutex::new(()),
+        });
+        let manager = Arc::new(crate::node_log::NodeLogManager::new_with_transport(
+            &format!("{node}/{generation}"),
+            Arc::new(bucket),
+            own_log,
+            host.ltx(),
+            Arc::new(super::peers::SimLogTransport { directory: peers }),
+            crate::node_log::eviction_policy_from_env().expect("the default eviction policy"),
+        ));
+        *actor.node_log.lock().unwrap() = Some(manager.clone());
+        (actor, host, manager, follower)
     });
     let app = AppHandle {
         tx: messages,
@@ -129,18 +202,47 @@ pub(super) fn start_storage_node(
         fleet_ready: Arc::default(),
         public_in_flight: Arc::default(),
         drain_pins: actor.drain_pins_for_test(),
-        follower: None,
+        follower: Some(follower.clone()),
         trust_forwarded_headers: false,
         max_request_body_bytes: 1 << 20,
         operation_deadline_ms: 30_000,
     };
     let exited = Arc::new(Mutex::new(None));
     let (process, exit) = (domain.clone(), exited.clone());
+    let background = follower.clone();
     domain
         .spawn(async move {
-            let reason = asyncrt::select! {
-                code = fenced.recv() => format!("halted with code {code:?}"),
-                () = actor.run(inbox) => "its actor stopped".to_string(),
+            // Recovery before install, as at boot: the predecessor's folded
+            // log is in the lease record this process is about to replace.
+            let mut recovered = Ok(());
+            for attempt in 1..=4u32 {
+                recovered = asyncrt::timeout(
+                    std::time::Duration::from_secs(15 * 60),
+                    manager.recover_self(),
+                )
+                .await
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("predecessor recovery timed out")));
+                if recovered.is_ok() || attempt == 4 {
+                    break;
+                }
+                asyncrt::sleep(std::time::Duration::from_millis(10_000).saturating_mul(attempt))
+                    .await;
+            }
+            let reason = match recovered {
+                Err(error) => format!(
+                    "refused to install a lease over an unrecovered predecessor log: {error:#}"
+                ),
+                Ok(()) => {
+                    let mut durability = crate::node_log::DurabilityOwner::new(
+                        manager,
+                        options.posture == Posture::Fleet,
+                    );
+                    durability.start_background(Some(background));
+                    asyncrt::select! {
+                        code = fenced.recv() => format!("halted with code {code:?}"),
+                        () = actor.run(inbox) => "its actor stopped".to_string(),
+                    }
+                }
             };
             // Nothing else on the node runs after this; the fleet reaps it.
             process.set_paused(true);
@@ -152,6 +254,7 @@ pub(super) fn start_storage_node(
         app,
         exited,
         runtimes,
+        follower,
     }
 }
 
@@ -276,7 +379,16 @@ pub(super) fn power_loss_run(seed: u64, successor: &str) -> PowerLossRun {
     });
     let history = History::default();
     let disk = SimDisk::new();
-    let n0 = start_storage_node(&sim, "n0", &store, &disk, &history);
+    let directory = Directory::default();
+    let n0 = start_storage_node(
+        &sim,
+        "n0",
+        &store,
+        &disk,
+        &history,
+        &directory,
+        Posture::Bucket.into(),
+    );
     let acked: Vec<Arc<Mutex<Vec<String>>>> = CELLS.iter().map(|_| Arc::default()).collect();
     for (cell, writes) in CELLS.into_iter().zip(&acked) {
         let (app, writes) = (n0.app.clone(), writes.clone());
@@ -308,7 +420,15 @@ pub(super) fn power_loss_run(seed: u64, successor: &str) -> PowerLossRun {
     } else {
         SimDisk::new()
     };
-    let next = start_storage_node(&sim, successor, &store, &disk, &history);
+    let next = start_storage_node(
+        &sim,
+        successor,
+        &store,
+        &disk,
+        &history,
+        &directory,
+        Posture::Bucket.into(),
+    );
     let cells = CELLS
         .iter()
         .zip(&acked)

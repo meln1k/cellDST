@@ -47,6 +47,7 @@ impl SimCellHost {
         data_dir: &Path,
         store: &crate::conformance_sim_store::SimStore,
         disk: &crate::conformance_sim_store::SimDisk,
+        epoch_gc: bool,
     ) -> anyhow::Result<Self> {
         crate::asyncrt::fs()
             .create_dir_all(data_dir)
@@ -61,6 +62,9 @@ impl SimCellHost {
                 // A paged restore needs a chain far larger than any
                 // scripted cell writes.
                 paged_restore: false,
+                // With no grace, an owner deletes a superseded epoch as
+                // soon as its plan allows, which a short run can reach.
+                epoch_gc_grace_ms: epoch_gc.then_some(0),
                 ..LtxConfig::from_env()
             },
         );
@@ -88,6 +92,11 @@ impl SimCellHost {
         self.inner
             .claim_fleet_proof
             .store(claim, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The node's replicator, which its node log ships and recovers through.
+    pub fn ltx(&self) -> Arc<LtxRepl> {
+        self.inner.ltx.clone()
     }
 
     /// The cells running here now.

@@ -27,7 +27,9 @@
 //! Each `Mutation` plants a bug that one of these must catch.
 
 use super::props;
-use super::storage::{serve, start_storage_node, Runtimes, Served, StorageNode};
+use super::storage::{
+    serve, start_storage_node, Directory, NodeOptions, Posture, Runtimes, Served, StorageNode,
+};
 use super::History;
 use crate::asyncrt::{self, sim::Simulation};
 use crate::conformance_sim_store::{SimDisk, SimStore, StoreFaults};
@@ -83,9 +85,6 @@ pub(super) struct FleetRun {
     pub(super) trace: Vec<String>,
 }
 
-/// The nodes alive now, by name.
-type Directory = Arc<Mutex<BTreeMap<String, StorageNode>>>;
-
 struct Fleet {
     sim: Simulation,
     store: SimStore,
@@ -93,6 +92,7 @@ struct Fleet {
     directory: Directory,
     disks: BTreeMap<&'static str, SimDisk>,
     mutation: Option<Mutation>,
+    options: NodeOptions,
     rng: rand::rngs::StdRng,
     /// The faults still to heal, by when, in the order they were drawn.
     agenda: BTreeMap<(u64, usize), Heal>,
@@ -135,6 +135,8 @@ impl Fleet {
             &self.store,
             &self.disks[name],
             &self.history,
+            &self.directory,
+            self.options,
         );
         let incarnation = self
             .processes
@@ -386,8 +388,15 @@ async fn client(
     }
 }
 
-/// Run the fleet for `seed`, with `mutation` planted, and check it.
+/// Run the fleet for `seed` on bucket proofs, with `mutation` planted, and
+/// check it.
 pub(super) fn run(seed: u64, mutation: Option<Mutation>) -> FleetRun {
+    run_in(seed, mutation, Posture::Bucket.into())
+}
+
+/// Run the fleet for `seed` with nodes configured by `options`, with
+/// `mutation` planted, and check it.
+pub(super) fn run_in(seed: u64, mutation: Option<Mutation>, options: NodeOptions) -> FleetRun {
     let sim = Simulation::new(seed);
     let store = SimStore::new(StoreFaults {
         latency_ms: 5..40,
@@ -407,6 +416,7 @@ pub(super) fn run(seed: u64, mutation: Option<Mutation>) -> FleetRun {
         directory: Directory::default(),
         disks: NODES.iter().map(|name| (*name, SimDisk::new())).collect(),
         mutation,
+        options,
         faults: Vec::new(),
     };
     for name in NODES {
@@ -479,28 +489,77 @@ pub(super) fn run(seed: u64, mutation: Option<Mutation>) -> FleetRun {
     }
 
     let ops = ops.lock().unwrap().clone();
-    violations.extend(check(&ops));
-    violations.extend(one_writer_per_epoch(&fleet.processes));
-    let answers: Vec<props::Answer> = ops
+    let changes = fleet.store.mutations_with_bodies();
+    // `log/<node>/<generation>.e<epoch>.loss.json`, by leader.
+    let declared: Vec<(String, i64)> = changes
         .iter()
-        .filter_map(|op| {
-            let (node, epoch) = op.served.clone()?;
-            Some(props::Answer {
-                cell: op.cell.to_string(),
-                node,
-                epoch,
-                write: op.write.is_some(),
-                start_ms: op.start_ms,
-                end_ms: op.end_ms,
-            })
+        .filter(|(change, _)| change.path.ends_with(".loss.json"))
+        .filter_map(|(change, _)| {
+            let leader = change.path.strip_prefix("log/")?.split('/').next()?;
+            Some((leader.to_string(), change.at_ms))
         })
         .collect();
+    // Each answer with the operation it belongs to.
+    let (answered, answers): (Vec<usize>, Vec<props::Answer>) = ops
+        .iter()
+        .enumerate()
+        .filter_map(|(index, op)| {
+            let (node, epoch) = op.served.clone()?;
+            Some((
+                index,
+                props::Answer {
+                    cell: op.cell.to_string(),
+                    node,
+                    epoch,
+                    write: op.write.is_some(),
+                    start_ms: op.start_ms,
+                    end_ms: op.end_ms,
+                },
+            ))
+        })
+        .unzip();
+    let judged = props::check(&changes, &fleet.processes, &answers);
+    let unowned: BTreeSet<usize> = judged
+        .unowned
+        .iter()
+        .map(|index| answered[*index])
+        .collect();
+    // A stale read is the core's known bug only where a wall clock was
+    // stepped (docs/testing.md); with true clocks it fails the run.
+    let stepped = fleet
+        .faults
+        .iter()
+        .any(|fault| fault.contains("wall clock"));
     let mut watched = Vec::new();
-    for (kind, finding) in props::check(
-        &fleet.store.mutations_with_bodies(),
-        &fleet.processes,
-        &answers,
-    ) {
+    for finding in check(&ops, &declared, &unowned) {
+        if finding.starts_with("declared-") || (stepped && finding.starts_with("stale-read")) {
+            watched.push(finding);
+        } else {
+            violations.push(finding);
+        }
+    }
+    // Once the faults heal, a fleet node's log is open over an ensemble
+    // again; one that is not acknowledges at the bucket's latency.
+    if options.posture == Posture::Fleet {
+        for name in NODES {
+            let lease = fleet.store.object(&format!("nodes/{name}.json"));
+            let log = lease
+                .and_then(|lease| serde_json::from_slice::<serde_json::Value>(&lease).ok())
+                .map(|lease| lease["log"].clone())
+                .unwrap_or_default();
+            let open = log["state"] == "open"
+                && log["ensemble"]
+                    .as_array()
+                    .is_some_and(|members| !members.is_empty());
+            if !open {
+                watched.push(format!(
+                    "log-degraded-at-end: {name}'s log is {log} {HEAL_MS} ms after healing"
+                ));
+            }
+        }
+    }
+    violations.extend(one_writer_per_epoch(&fleet.processes));
+    for (kind, finding) in judged.findings {
         let line = format!("{kind}: {finding}");
         if props::ENFORCED.contains(&kind) {
             violations.push(line);
@@ -511,6 +570,49 @@ pub(super) fn run(seed: u64, mutation: Option<Mutation>) -> FleetRun {
     let mut trace = fleet.faults.clone();
     trace.extend(ops.iter().map(|op| format!("{op:?}")));
     trace.extend(fleet.history.lock().unwrap().iter().cloned());
+    // Every change the bucket applied, with the records that decide
+    // ownership and the node logs in full.
+    for (change, body) in changes {
+        let record = change.path.ends_with("/own.json")
+            || change.path.ends_with(".loss.json")
+            || change.path.starts_with("nodes/");
+        let body = match body {
+            Some(body) if record => {
+                let wire = serde_json::from_slice::<serde_json::Value>(&body).unwrap_or_default();
+                match wire.get("log") {
+                    Some(log) => format!(
+                        " expires_ms {} generation {:.8} log {log}",
+                        wire["expires_ms"],
+                        wire["ownership_index_generation"]
+                            .as_str()
+                            .unwrap_or_default()
+                    ),
+                    None if change.path.starts_with("nodes/") => format!(
+                        " expires_ms {} generation {:.8}",
+                        wire["expires_ms"],
+                        wire["ownership_index_generation"]
+                            .as_str()
+                            .unwrap_or_default()
+                    ),
+                    None => format!(" {wire}"),
+                }
+            }
+            Some(body) => format!(" {} bytes", body.len()),
+            None => String::new(),
+        };
+        trace.push(format!(
+            "bucket @{} {} {} {}{body}{}",
+            change.at_ms - asyncrt::sim::WALL_EPOCH_MS,
+            change.domain,
+            change.op,
+            change.path,
+            if change.answered {
+                ""
+            } else {
+                " (response lost)"
+            }
+        ));
+    }
     FleetRun {
         violations,
         watched,
@@ -547,29 +649,50 @@ fn one_writer_per_epoch(processes: &[(String, Runtimes)]) -> Vec<String> {
         .collect()
 }
 
-/// The lost-write and fork checks over every operation.
-fn check(ops: &[Op]) -> Vec<String> {
+/// The lost-write and fork checks over every operation. `declared` holds
+/// each node whose log a recovery sealed without a complete witness, with
+/// when it wrote the loss record (`log/<session>.e<epoch>.loss.json`): a
+/// write that node acknowledged before then and that is gone is a
+/// **declared-loss**, which the caller watches instead of failing. `unowned`
+/// holds the index of each operation answered by a node the owner record
+/// did not name then: a read among them that lacks an acknowledged write is
+/// a **stale-read**, an old owner's answer, not a loss.
+fn check(ops: &[Op], declared: &[(String, i64)], unowned: &BTreeSet<usize>) -> Vec<String> {
     let mut violations = Vec::new();
     let written: BTreeSet<&str> = ops.iter().filter_map(|op| op.write.as_deref()).collect();
     for cell in CELLS {
-        let acked: Vec<(&str, i64)> = ops
+        let acked: Vec<(&str, i64, bool)> = ops
             .iter()
             .filter(|op| op.cell == cell && op.result.is_ok())
-            .filter_map(|op| Some((op.write.as_deref()?, op.end_ms)))
+            .filter_map(|op| {
+                let node = op.served.as_ref().map(|(node, _)| node.as_str());
+                let declared = declared
+                    .iter()
+                    .any(|(leader, at_ms)| Some(leader.as_str()) == node && op.end_ms < *at_ms);
+                Some((op.write.as_deref()?, op.end_ms, declared))
+            })
             .collect();
-        let reads: Vec<(&Vec<String>, i64)> = ops
+        let reads: Vec<(&Vec<String>, i64, bool)> = ops
             .iter()
-            .filter(|op| op.cell == cell)
-            .filter_map(|op| match &op.result {
-                Ok(Some(log)) => Some((log, op.start_ms)),
+            .enumerate()
+            .filter(|(_, op)| op.cell == cell)
+            .filter_map(|(index, op)| match &op.result {
+                Ok(Some(log)) => Some((log, op.start_ms, unowned.contains(&index))),
                 _ => None,
             })
             .collect();
-        for (log, start_ms) in &reads {
-            for (value, acked_ms) in &acked {
+        for (log, start_ms, stale) in &reads {
+            for (value, acked_ms, declared) in &acked {
                 if acked_ms < start_ms && !log.iter().any(|seen| seen == value) {
+                    let kind = if *stale {
+                        "stale-read"
+                    } else if *declared {
+                        "declared-loss"
+                    } else {
+                        "lost-write"
+                    };
                     violations.push(format!(
-                        "lost-write: {cell} acknowledged {value} at {acked_ms}, \
+                        "{kind}: {cell} acknowledged {value} at {acked_ms}, \
                          a read from {start_ms} lacks it"
                     ));
                 }
@@ -586,12 +709,19 @@ fn check(ops: &[Op]) -> Vec<String> {
                 ));
             }
         }
-        for (i, (a, _)) in reads.iter().enumerate() {
-            for (b, _) in &reads[i + 1..] {
+        // A declared loss takes a tail that earlier reads already showed,
+        // so the reads of that cell disagree from then on.
+        let fork = if acked.iter().any(|(_, _, declared)| *declared) {
+            "declared-fork"
+        } else {
+            "fork"
+        };
+        for (i, (a, _, _)) in reads.iter().enumerate() {
+            for (b, _, _) in &reads[i + 1..] {
                 let shared = a.len().min(b.len());
                 if a[..shared] != b[..shared] {
                     violations.push(format!(
-                        "fork: two reads of {cell} disagree: {a:?} and {b:?}"
+                        "{fork}: two reads of {cell} disagree: {a:?} and {b:?}"
                     ));
                 }
             }
@@ -620,7 +750,19 @@ fn stale_owner_run(
     let store = SimStore::new(StoreFaults::default());
     let history = History::default();
     let (disk0, disk1) = (SimDisk::new(), SimDisk::new());
-    let n0 = start_storage_node(&sim, "n0", &store, &disk0, &history);
+    let directory = Directory::default();
+    let start = |name: &str, disk: &SimDisk| {
+        start_storage_node(
+            &sim,
+            name,
+            &store,
+            disk,
+            &history,
+            &directory,
+            Posture::Bucket.into(),
+        )
+    };
+    let n0 = start("n0", &disk0);
     if mutation == Some(Mutation::UnverifiedAck) {
         let host = n0.app.scripted_activity_host.as_ref();
         host.expect("a storage node has a host")
@@ -658,7 +800,7 @@ fn stale_owner_run(
         })
         .detach();
     sim.run_for(2_000 + seed.wrapping_mul(7_919) % 3_000);
-    let n1 = start_storage_node(&sim, "n1", &store, &disk1, &history);
+    let n1 = start("n1", &disk1);
     n1.domain.step_wall_clock(9_900);
     read_log(&sim, &n1, CELL);
     sim.run_for(5_000);
@@ -674,7 +816,7 @@ fn stale_owner_run(
         .filter(|value| !log.contains(value))
         .cloned()
         .collect();
-    let findings = props::check(
+    let judged = props::check(
         &store.mutations_with_bodies(),
         &[
             ("n0#0".to_string(), n0.runtimes.clone()),
@@ -682,7 +824,7 @@ fn stale_owner_run(
         ],
         &answers.lock().unwrap(),
     );
-    (findings, lost, acked.len())
+    (judged.findings, lost, acked.len())
 }
 
 /// A node whose cell a peer took behind its back acknowledges nothing
@@ -784,9 +926,17 @@ fn fleet_sweep() {
             "unverified-ack" => Mutation::UnverifiedAck,
             other => panic!("no mutation {other}"),
         });
+    let options = NodeOptions {
+        posture: match std::env::var("CELLD_SIM_POSTURE").as_deref() {
+            Ok("fleet") => Posture::Fleet,
+            Ok("bucket") | Err(_) => Posture::Bucket,
+            Ok(other) => panic!("no posture {other}"),
+        },
+        epoch_gc: std::env::var_os("CELLD_SIM_EPOCH_GC").is_some(),
+    };
     let mut failed = Vec::new();
     for seed in from..to {
-        let outcome = run(seed, mutation);
+        let outcome = run_in(seed, mutation, options);
         let exits = outcome
             .faults
             .iter()
@@ -806,10 +956,12 @@ fn fleet_sweep() {
             for violation in &outcome.violations {
                 eprintln!("FAIL seed {seed}: {violation}");
             }
-            eprintln!("faults: {:#?}", outcome.faults);
             failed.push(seed);
         }
         let hit = !outcome.violations.is_empty() || !outcome.watched.is_empty();
+        if hit {
+            eprintln!("faults of seed {seed}: {:#?}", outcome.faults);
+        }
         if hit && std::env::var_os("CELLD_SIM_TRACE").is_some() {
             eprintln!("{}", outcome.trace.join("\n"));
         }
