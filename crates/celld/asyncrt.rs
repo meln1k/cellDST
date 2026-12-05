@@ -340,6 +340,11 @@ pub(crate) fn runtime_services() -> Arc<HostServices> {
     services
 }
 
+/// The timer queue of the Actor's run loop (`actor/production.rs`). It runs on
+/// the host runtime's timer here; a cfg-gated build replaces it with a queue
+/// on that backend's clock, so the same loop runs there.
+pub use tokio_util::time::{delay_queue, DelayQueue};
+
 pub type Sleep = Pin<Box<dyn Future<Output = ()> + Send>>;
 
 pub fn sleep_until(deadline_ms: u64) -> Sleep {

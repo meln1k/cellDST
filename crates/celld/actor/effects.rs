@@ -3,11 +3,11 @@
 //! Effect dispatch keeps ordinary work off the core's lease timer thread.
 
 use super::{CompletedEffect, EffectFuture, Ownership, TimerArm, TimerSlots};
+use crate::asyncrt::{delay_queue, DelayQueue};
 use crate::ownership_store::now_ms;
 use celld_logic::{CasGuard, Event, Failure, LeaseCasOutcome, NodeLeaseRecord, OpId};
 use futures_util::stream::FuturesUnordered;
 use std::future::Future;
-use tokio_util::time::{delay_queue, DelayQueue};
 
 enum EffectJob {
     Spawn(EffectFuture),

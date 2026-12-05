@@ -2,6 +2,7 @@
 
 //! The serial lifecycle executor and its shell-side request drivers.
 
+use crate::asyncrt::{delay_queue, DelayQueue};
 use crate::cell_host::CellHost;
 use crate::js::{HttpResponse, WsBatch};
 use crate::machine::{
@@ -26,7 +27,6 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot, watch, Mutex};
-use tokio_util::time::{delay_queue, DelayQueue};
 
 mod effects;
 mod local_request;
