@@ -1742,6 +1742,73 @@ pub(super) fn op_node_hkdf(
     }
 }
 
+/// scrypt (RFC 7914) for node:crypto, over the `scrypt` crate, which reaches
+/// this build through `pkcs5` like `pbkdf2` does.
+///
+/// `None` is a parameter set OpenSSL refuses, which `node_crypto.js` turns
+/// into Node's `ERR_CRYPTO_INVALID_SCRYPT_PARAMS`: N not a power of two above
+/// 1, r or p zero, B (128·r·p) above `i32::MAX`, N at or above 2^(16r), r·p at
+/// or above 2^30, or a working set — OpenSSL counts 128·r·(N+2) + 128·r·p —
+/// above `maxmem`. The working set is also held to the isolate's V8 heap
+/// limit, whatever `maxmem` says: the buffers live outside the V8 heap, so
+/// without that bound one call could allocate whatever a caller asked for and
+/// take the whole node down on an allocation failure.
+fn scrypt_kdf(
+    password: &[u8],
+    salt: &[u8],
+    n: u32,
+    r: u32,
+    p: u32,
+    maxmem: u64,
+    keylen: usize,
+) -> Option<Vec<u8>> {
+    if n < 2 || !n.is_power_of_two() || r == 0 || p == 0 {
+        return None;
+    }
+    let block = 128 * u128::from(r) * u128::from(p);
+    let working_set = 128 * u128::from(r) * (u128::from(n) + 2) + block;
+    let limit = maxmem.min(super::v8_heap_limit_bytes() as u64);
+    if block > i32::MAX as u128 || working_set > u128::from(limit) {
+        return None;
+    }
+    // `len` only describes a PHC hash string; the output length is `out`'s.
+    let params = scrypt::Params::new(
+        n.trailing_zeros() as u8,
+        r,
+        p,
+        scrypt::Params::RECOMMENDED_LEN,
+    )
+    .ok()?;
+    let mut out = vec![0u8; keylen];
+    if keylen > 0 {
+        scrypt::scrypt(password, salt, &params, &mut out).ok()?;
+    }
+    Some(out)
+}
+
+/// `$$scrypt(password, salt, N, r, p, maxmem, keylen)` -> Uint8Array
+pub(super) fn op_node_scrypt(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    rv: v8::ReturnValue<v8::Value>,
+) {
+    let Some(password) = view_bytes(args.get(0)) else {
+        return;
+    };
+    let Some(salt) = view_bytes(args.get(1)) else {
+        return;
+    };
+    let n = args.get(2).uint32_value(scope).unwrap_or(0);
+    let r = args.get(3).uint32_value(scope).unwrap_or(0);
+    let p = args.get(4).uint32_value(scope).unwrap_or(0);
+    // A JS number up to 2^53; `as` saturates a negative or NaN one to 0.
+    let maxmem = args.get(5).number_value(scope).unwrap_or(0.0) as u64;
+    let keylen = args.get(6).uint32_value(scope).unwrap_or(0) as usize;
+    if let Some(out) = scrypt_kdf(&password, &salt, n, r, p, maxmem, keylen) {
+        webcrypto_return_bytes(scope, rv, &out);
+    }
+}
+
 /// Constant-time equality for equal-length byte views. The JS surfaces own
 /// their distinct argument and length errors; one native primitive owns the
 /// security property both APIs promise.

@@ -8,12 +8,13 @@
 //   src/node/internal/crypto_keys.ts        (KeyObject family; secret keys)
 //   src/node/internal/crypto_pbkdf2.ts
 //   src/node/internal/crypto_hkdf.ts
+//   src/node/internal/crypto_scrypt.ts
 //   src/node/internal/crypto_random.ts
 //   src/node/internal/crypto_util.ts
 //   src/node/internal/validators.ts, internal_errors.ts (subsets)
 //
 // Types are stripped; the C++ `node-internal:crypto` builtin maps onto the
-// $$digest / $$hmacSign / $$pbkdf2 / $$hkdf / $$randomValues /
+// $$digest / $$hmacSign / $$pbkdf2 / $$hkdf / $$scrypt / $$randomValues /
 // $$timingSafeEqual host ops, with hash state buffered on the JS side (digest
 // runs once, at finalization).
 // checkPrime/generatePrime are pure-JS BigInt Miller-Rabin, mirroring
@@ -1134,6 +1135,83 @@
     );
   }
 
+  // ---- scrypt (crypto_scrypt.ts) --------------------------------------------
+  // An alias given beside its option (N and cost, r and blockSize, p and
+  // parallelization) throws Node's ERR_INCOMPATIBLE_OPTION_PAIR, where Workerd
+  // throws ERR_INVALID_ARG_VALUE.
+  const scryptDefaults = { N: 16384, r: 8, p: 1, maxmem: 32 << 20 };
+  function scryptCheck(password, salt, keylen, options) {
+    password = getArrayBufferOrView(password, "password");
+    salt = getArrayBufferOrView(salt, "salt");
+    if (password.byteLength >= kMaxLength)
+      throw ERR_INVALID_ARG_VALUE("password", password, "is too big");
+    if (salt.byteLength >= kMaxLength)
+      throw ERR_INVALID_ARG_VALUE("salt", salt, "is too big");
+    validateInteger(keylen, "keylen", 0, kMaxLength);
+    let { N, r, p, maxmem } = scryptDefaults;
+    if (options && options !== scryptDefaults) {
+      const hasN = options.N !== undefined;
+      if (hasN) { N = options.N; validateUint32(N, "N"); }
+      if (options.cost !== undefined) {
+        if (hasN) throw ERR_INCOMPATIBLE_OPTION_PAIR("N", "cost");
+        N = options.cost;
+        validateUint32(N, "cost");
+      }
+      const hasR = options.r !== undefined;
+      if (hasR) { r = options.r; validateUint32(r, "r"); }
+      if (options.blockSize !== undefined) {
+        if (hasR) throw ERR_INCOMPATIBLE_OPTION_PAIR("r", "blockSize");
+        r = options.blockSize;
+        validateUint32(r, "blockSize");
+      }
+      const hasP = options.p !== undefined;
+      if (hasP) { p = options.p; validateUint32(p, "p"); }
+      if (options.parallelization !== undefined) {
+        if (hasP) throw ERR_INCOMPATIBLE_OPTION_PAIR("p", "parallelization");
+        p = options.parallelization;
+        validateUint32(p, "parallelization");
+      }
+      if (options.maxmem !== undefined) {
+        maxmem = options.maxmem;
+        validateInteger(maxmem, "maxmem", 0);
+      }
+      if (N === 0) N = scryptDefaults.N;
+      if (r === 0) r = scryptDefaults.r;
+      if (p === 0) p = scryptDefaults.p;
+      if (maxmem === 0) maxmem = scryptDefaults.maxmem;
+    }
+    return { password, salt, keylen, N, r, p, maxmem };
+  }
+  // `$$scrypt` returns undefined for parameters OpenSSL refuses: N not a
+  // power of two above 1, r * p at or above 2^30, N at or above 2^(16r), or
+  // a working set above maxmem (or above the isolate's heap limit).
+  function getScrypt({ password, salt, keylen, N, r, p, maxmem }) {
+    const out = $$scrypt(asU8(password), asU8(salt), N, r, p, maxmem, keylen);
+    if (out === undefined) {
+      throw nodeErr(RangeError, "ERR_CRYPTO_INVALID_SCRYPT_PARAMS",
+        "Invalid scrypt params");
+    }
+    return out;
+  }
+  function scrypt(password, salt, keylen, options, callback = scryptDefaults) {
+    if (callback === scryptDefaults) {
+      callback = options;
+      options = scryptDefaults;
+    }
+    const params = scryptCheck(password, salt, keylen, options);
+    validateFunction(callback, "callback");
+    new Promise((resolve, reject) => {
+      try { resolve(getScrypt(params)); } catch (err) { reject(err); }
+    }).then(
+      (val) => callback(null, Buffer.from(val)),
+      (err) => callback(err),
+    );
+  }
+  function scryptSync(password, salt, keylen, options) {
+    return Buffer.from(
+      getScrypt(scryptCheck(password, salt, keylen, options)));
+  }
+
   // ---- hkdf ----------------------------------------------------------------
   function hkdfPrepareKey(key) {
     key = toBuf(key);
@@ -1614,7 +1692,7 @@
     // Hash and Hmac
     Hash, Hmac, createHash, createHmac, getHashes, hash,
     // KDF
-    hkdf, hkdfSync, pbkdf2, pbkdf2Sync,
+    hkdf, hkdfSync, pbkdf2, pbkdf2Sync, scrypt, scryptSync,
     // Keys
     KeyObject, SecretKeyObject, PublicKeyObject, PrivateKeyObject,
     createSecretKey, createPrivateKey, createPublicKey,
@@ -1629,8 +1707,6 @@
     publicDecrypt: notImplemented("publicDecrypt"),
     privateEncrypt: notImplemented("privateEncrypt"),
     privateDecrypt: notImplemented("privateDecrypt"),
-    scrypt: notImplemented("scrypt"),
-    scryptSync: notImplemented("scryptSync"),
     createDiffieHellman: notImplemented("createDiffieHellman"),
     createDiffieHellmanGroup: notImplemented("createDiffieHellmanGroup"),
     getDiffieHellman: notImplemented("getDiffieHellman"),
