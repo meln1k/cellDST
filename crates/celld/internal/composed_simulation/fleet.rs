@@ -912,6 +912,8 @@ fn every_planted_bug_is_caught() {
 /// `CELLD_SIM_SEEDS=0..200 cargo test … fleet_sweep -- --ignored` runs a
 /// sweep, `CELLD_SIM_MUTATION=early-ack` or `blind-cas` plants a bug in
 /// it, and `CELLD_SIM_TRACE=1` prints a failing seed's whole trace.
+/// `CELLD_SIM_BRIEF=1` is for a sweep too large to keep every line; see
+/// [`brief_sweep`].
 #[test]
 #[ignore = "a sweep, run on demand"]
 fn fleet_sweep() {
@@ -934,6 +936,9 @@ fn fleet_sweep() {
         },
         epoch_gc: std::env::var_os("CELLD_SIM_EPOCH_GC").is_some(),
     };
+    if std::env::var_os("CELLD_SIM_BRIEF").is_some() {
+        return brief_sweep(from..to, mutation, options);
+    }
     let mut failed = Vec::new();
     for seed in from..to {
         let outcome = run_in(seed, mutation, options);
@@ -967,4 +972,97 @@ fn fleet_sweep() {
         }
     }
     assert!(failed.is_empty(), "failing seeds: {failed:?}");
+}
+
+/// The kind of a finding: what stands before its first colon.
+fn kind_of(finding: &str) -> &str {
+    finding.split(':').next().unwrap_or(finding)
+}
+
+/// How many findings there are of each kind.
+fn kinds_of(findings: &[String]) -> BTreeMap<&str, usize> {
+    let mut kinds = BTreeMap::new();
+    for finding in findings {
+        *kinds.entry(kind_of(finding)).or_default() += 1;
+    }
+    kinds
+}
+
+/// A sweep that prints one line per seed with a finding, and nothing for a
+/// clean seed:
+///
+/// - `HIT seed N: fail[kind=count …] watch[kind=count …] | first failure`
+/// - `PANIC seed N: message`, for a run that panicked; the sweep goes on.
+/// - `PROGRESS …` every 500 seeds and `DONE …` at the end, with the totals
+///   and, per kind, how many seeds hit it.
+///
+/// It fails nothing, so a shard of a large sweep always completes and the
+/// lines are its result. Replay a seed it names without `CELLD_SIM_BRIEF`.
+fn brief_sweep(seeds: std::ops::Range<u64>, mutation: Option<Mutation>, options: NodeOptions) {
+    let (from, to) = (seeds.start, seeds.end);
+    let (mut ran, mut panics, mut acknowledged, mut reads, mut faults) = (0u64, 0u64, 0, 0, 0);
+    let mut failing: BTreeMap<String, u64> = BTreeMap::new();
+    let mut watching: BTreeMap<String, u64> = BTreeMap::new();
+    let totals = |label: &str,
+                  ran: u64,
+                  panics: u64,
+                  counts: (usize, usize, usize),
+                  failing: &BTreeMap<String, u64>,
+                  watching: &BTreeMap<String, u64>| {
+        eprintln!(
+            "{label} seeds {from}..{to}: ran {ran}, panics {panics}, acknowledged {}, reads {}, \
+             faults {}; fail-seeds {failing:?}; watch-seeds {watching:?}",
+            counts.0, counts.1, counts.2
+        );
+    };
+    for seed in seeds {
+        let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_in(seed, mutation, options)
+        }));
+        ran += 1;
+        match run {
+            Err(panic) => {
+                let message = panic
+                    .downcast_ref::<String>()
+                    .map(String::as_str)
+                    .or_else(|| panic.downcast_ref::<&str>().copied())
+                    .unwrap_or("a panic without a message");
+                panics += 1;
+                eprintln!("PANIC seed {seed}: {message:.400}");
+            }
+            Ok(outcome) => {
+                acknowledged += outcome.acknowledged;
+                reads += outcome.reads;
+                faults += outcome.faults.len();
+                let (fail, watch) = (kinds_of(&outcome.violations), kinds_of(&outcome.watched));
+                for kind in fail.keys() {
+                    *failing.entry(kind.to_string()).or_default() += 1;
+                }
+                for kind in watch.keys() {
+                    *watching.entry(kind.to_string()).or_default() += 1;
+                }
+                if !fail.is_empty() || !watch.is_empty() {
+                    let list = |kinds: &BTreeMap<&str, usize>| {
+                        kinds
+                            .iter()
+                            .map(|(kind, count)| format!("{kind}={count}"))
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    };
+                    let first = outcome.violations.first().map_or("", String::as_str);
+                    eprintln!(
+                        "HIT seed {seed}: fail[{}] watch[{}] | {first:.300}",
+                        list(&fail),
+                        list(&watch)
+                    );
+                }
+            }
+        }
+        if ran % 500 == 0 {
+            let counts = (acknowledged, reads, faults);
+            totals("PROGRESS", ran, panics, counts, &failing, &watching);
+        }
+    }
+    let counts = (acknowledged, reads, faults);
+    totals("DONE", ran, panics, counts, &failing, &watching);
 }
