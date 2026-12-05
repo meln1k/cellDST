@@ -20,18 +20,27 @@ use celld_logic::{
 use super::{ledger, Checker, Hits};
 
 impl Checker {
-    /// The core of process `who` is about to take `event`.
-    pub fn core_asked(&mut self, who: &str, event: &Event) {
+    /// The core of process `who` is about to take `event`. What the event
+    /// itself proves, `core_answered` needs for the same step.
+    pub fn core_asked(&mut self, who: &str, event: &Event) -> Asked {
         // Not `entry`, which would allocate a key at every event.
         if !self.cores.contains_key(who) {
             self.cores.insert(who.to_string(), Core::default());
         }
-        self.cores.get_mut(who).expect("inserted").asked(event);
+        self.cores.get_mut(who).expect("inserted").asked(event)
     }
 
-    /// The core of process `who` took the event `core_asked` was told of:
-    /// it returned `effects`, and now keeps `ledger`.
-    pub fn core_answered(&mut self, t: u64, who: &str, effects: &[Effect], ledger: &Ledger<'_>) {
+    /// The core of process `who` took the event `core_asked` was told of,
+    /// which reported `asked`: it returned `effects`, and now keeps
+    /// `ledger`.
+    pub fn core_answered(
+        &mut self,
+        t: u64,
+        who: &str,
+        asked: Asked,
+        effects: &[Effect],
+        ledger: &Ledger<'_>,
+    ) {
         let core = self.cores.get_mut(who).expect("asked");
         let mut fleet = Fleet {
             claims: &self.claims,
@@ -43,13 +52,22 @@ impl Checker {
             keys: &mut self.watched_keys,
         };
         for effect in effects {
-            core.answered(who, &mut fleet, ledger, effect, &mut hits);
+            core.answered(who, &mut fleet, ledger, asked, effect, &mut hits);
         }
         if effects.iter().any(|e| matches!(e, Effect::Halt { .. })) {
             core.halted(who, &mut hits);
         }
         ledger::judge(who, ledger, &core.requests.offers, &mut hits);
     }
+}
+
+/// What the event a core takes proves, for the effects of the same step.
+#[derive(Clone, Copy, Default)]
+pub struct Asked {
+    /// It is a durability proof, or an ownership read, of the output gate.
+    proving: bool,
+    /// It reports this eviction proof successful.
+    proved: Option<OpId>,
 }
 
 /// One process's core as its shell has seen it: what it was asked and what
@@ -65,9 +83,8 @@ pub(super) struct Core {
 
 impl Core {
     /// Record what `event` asks of the core, and what it reports.
-    fn asked(&mut self, event: &Event) {
-        self.evictions.proved = None;
-        self.outputs.proving = false;
+    fn asked(&mut self, event: &Event) -> Asked {
+        let mut asked = Asked::default();
         match event {
             Event::Request { request, cell }
             | Event::RequestAt { request, cell, .. }
@@ -91,10 +108,10 @@ impl Core {
                 self.outputs.held.insert((*request, channel.as_str()));
             }
             Event::DurableReached { .. } | Event::OwnershipVerified { .. } => {
-                self.outputs.proving = true;
+                asked.proving = true;
             }
             Event::DurabilityChecked { op, result } => {
-                self.evictions.proved = result.is_ok().then_some(*op);
+                asked.proved = result.is_ok().then_some(*op);
             }
             Event::RuntimeStarted { op, result, .. } => {
                 self.runtimes.started(*op, result.is_ok());
@@ -136,6 +153,7 @@ impl Core {
             | Event::ReleaseAll
             | Event::Rebalance { .. } => {}
         }
+        asked
     }
 
     /// Judge one effect against what the core was asked before it, and
@@ -145,6 +163,7 @@ impl Core {
         who: &str,
         fleet: &mut Fleet<'_>,
         ledger: &Ledger<'_>,
+        asked: Asked,
         effect: &Effect,
         hits: &mut Hits<'_>,
     ) {
@@ -186,7 +205,7 @@ impl Core {
                     // arbitrated it, or an ownership read confirmed the
                     // record after the bucket held the write, so a
                     // successor restores what the output reveals.
-                    if !self.outputs.proving {
+                    if !asked.proving {
                         let what = || format!("request {request}'s {channel} output");
                         granted(who, ledger, "output-unauthoritative", what, hits);
                     }
@@ -202,7 +221,8 @@ impl Core {
                 self.outputs.stopped(cell);
                 self.runtimes.stopped(cell);
                 if matches!(cause, StopCause::Evict { .. }) {
-                    self.evictions.stopped(who, cell, *epoch, hits);
+                    self.evictions
+                        .stopped(who, asked.proved, cell, *epoch, hits);
                 }
             }
             Effect::FireAlarm { op, cell, .. } => {
@@ -478,8 +498,6 @@ struct Outputs {
     /// runtime had stopped here when the request was routed.
     runs: BTreeMap<RequestId, (String, u64)>,
     stops: BTreeMap<String, u64>,
-    /// The event being taken is a durability proof of the output gate.
-    proving: bool,
 }
 
 impl Outputs {
@@ -598,8 +616,6 @@ impl Runtimes {
 struct Evictions {
     /// The cell epoch each eviction proof was asked for.
     proofs: BTreeMap<OpId, (String, Epoch)>,
-    /// The eviction proof the event being taken reports as successful.
-    proved: Option<OpId>,
     /// The operator evictions the core admitted and has not finished.
     admitted: BTreeSet<RequestId>,
 }
@@ -608,9 +624,16 @@ impl Evictions {
     /// **An eviction stops only a proven cell.** The stop of a voluntary
     /// eviction comes from the step that took its successful durability
     /// proof, of this cell epoch (`Effect::EnsureDurable`): nothing can
-    /// commit between.
-    fn stopped(&self, who: &str, cell: &str, epoch: Epoch, hits: &mut Hits<'_>) {
-        let proven = (self.proved.and_then(|op| self.proofs.get(&op)))
+    /// commit between. `proved` is the eviction proof that step reported.
+    fn stopped(
+        &self,
+        who: &str,
+        proved: Option<OpId>,
+        cell: &str,
+        epoch: Epoch,
+        hits: &mut Hits<'_>,
+    ) {
+        let proven = (proved.and_then(|op| self.proofs.get(&op)))
             .is_some_and(|(proved, at)| proved == cell && *at == epoch);
         if !proven {
             hits.hit("evicted-unproven", format!("{who} {cell} {epoch}"), || {
@@ -697,8 +720,8 @@ mod tests {
     /// A core's step that leaves `books`: the event it took and the
     /// effects it returned.
     fn step_leaving(checker: &mut Checker, books: &Books, event: Event, effects: &[Effect]) {
-        checker.core_asked(WHO, &event);
-        checker.core_answered(0, WHO, effects, &books.ledger());
+        let asked = checker.core_asked(WHO, &event);
+        checker.core_answered(0, WHO, asked, effects, &books.ledger());
     }
 
     /// A step that leaves the books in order.

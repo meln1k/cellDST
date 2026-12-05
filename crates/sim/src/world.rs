@@ -810,10 +810,10 @@ impl World {
                 _ => None,
             };
             let who = self.who(node);
-            self.checker.core_asked(&who, &event);
+            let asked = self.checker.core_asked(&who, &event);
             let state = &mut self.machines[node].proc_mut().state;
             let effects = on_event(state, event);
-            (self.checker).core_answered(self.t, &who, &effects, &state.ledger());
+            (self.checker).core_answered(self.t, &who, asked, &effects, &state.ledger());
             let confirmed = self.ownership_confirmations(node) > confirmed;
             self.alarm_gates_settled(node, verified.filter(|_| confirmed));
             for (cell, from) in self.cell_names.iter().zip(before) {
