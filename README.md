@@ -1,4 +1,19 @@
-# celld
+# cellDST
+
+> **cellDST is an independent fork of
+> [denoland/celld](https://github.com/denoland/celld).** It is not
+> affiliated with, endorsed by, or supported by Deno Land Inc. or the celld
+> maintainers. "celld" and the celld.dev site, releases, installer, and
+> container images refer to the upstream project, not to this fork. Report
+> problems with this fork at
+> [meln1k/cellDST](https://github.com/meln1k/cellDST/issues), not upstream.
+
+cellDST restores a deterministic-simulation-testing (DST) first approach to
+celld development: `crates/logic` owns every decision as a pure function of
+events, and `crates/sim` drives it under injected faults, seed by seed,
+checking every property on every change. See [testing](docs/testing.md) for
+what the simulator models and checks. The binary, commands, and
+configuration keep the `celld` name.
 
 Self-hosted, distributed **Durable Objects**.
 
@@ -64,7 +79,11 @@ lists each gap in the services above.
 
 ## Install
 
-The installer downloads the `celld` binary (provenance is verifiable with
+The installer and container image below are published by upstream celld and
+do not include this fork's changes. To run cellDST, build it from this
+repository with `cargo build --release -p celld`.
+
+The upstream installer downloads the `celld` binary (provenance is verifiable with
 `gh attestation verify`):
 
 ```sh
@@ -381,23 +400,20 @@ is not necessary.
 
 ## Contributions
 
-Pull requests are disabled. Coding agents make it too easy to send a large,
-low-context change that costs maintainers more time than it saves. Thoughtful
-contributions are welcome; please understand the code, keep the patch focused,
-and respect the review time you are asking for.
+Contributions to cellDST go through
+[meln1k/cellDST](https://github.com/meln1k/cellDST). A change to
+`crates/logic` or `crates/sim` must pass the simulator in both modes; see
+[AGENTS.md](AGENTS.md).
 
-Send a `git format-patch` attachment to [ry@deno.com](mailto:ry@deno.com).
-
-Contributor License Agreement: By emailing a patch, you certify that you have
-the right to submit it and assign to Deno Land Inc. all rights in the patch
-that you can assign. Where a right cannot be assigned, you grant Deno Land
-Inc. a perpetual, irrevocable, worldwide, royalty-free, transferable,
-sublicensable license to use, modify, combine, relicense, redistribute, or
-publish the patch, in whole or in part, with or without attribution.
+Patches for upstream celld go to upstream under its own rules and
+Contributor License Agreement; see
+[denoland/celld](https://github.com/denoland/celld). Do not send patches for
+this fork to the upstream maintainers.
 
 ## License
 
-[Apache-2.0](LICENSE)
+[Apache-2.0](LICENSE). cellDST is a modified version of celld, Copyright
+2026 Deno Land Inc.; see [NOTICE](NOTICE).
 
 See the [limitations](docs/limitations.md) and
 [security](docs/security.md) pages before operating a public fleet.
