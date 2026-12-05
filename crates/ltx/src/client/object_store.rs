@@ -107,6 +107,15 @@ impl TimestampMetadataKey {
             Self::Underscore => METADATA_KEY_TIMESTAMP_UNDERSCORE,
         }
     }
+
+    /// Another metadata name, `name`, in this variant's dialect: a store
+    /// that refuses a hyphen gets underscores instead.
+    pub fn dialect(self, name: &str) -> String {
+        match self {
+            Self::Litestream => name.to_string(),
+            Self::Underscore => name.replace('-', "_"),
+        }
+    }
 }
 
 /// Max keys S3 operates on per batch DELETE. `MaxKeys` (s3/replica_client.go:56).
@@ -155,6 +164,9 @@ pub struct ObjectStoreConfig {
     /// select [`TimestampMetadataKey::Underscore`], because Azure refuses
     /// a hyphen in a metadata name.
     pub timestamp_metadata_key: TimestampMetadataKey,
+    /// One more metadata entry for every LTX object this client writes, as
+    /// `(name, value)`; the host uses it to name the epoch's owner.
+    pub extra_metadata: Option<(String, String)>,
 }
 
 impl ObjectStoreConfig {
@@ -275,6 +287,7 @@ impl ObjectStoreConfig {
             skip_verify,
             part_size,
             timestamp_metadata_key: TimestampMetadataKey::default(),
+            extra_metadata: None,
         })
     }
 
@@ -883,6 +896,12 @@ impl ReplicaClient for ObjectStoreClient {
             Attribute::Metadata(self.config.timestamp_metadata_key.as_str().into()),
             AttributeValue::from(format_rfc3339_nano(header.timestamp)?),
         );
+        if let Some((name, value)) = &self.config.extra_metadata {
+            attributes.insert(
+                Attribute::Metadata(name.clone().into()),
+                AttributeValue::from(value.clone()),
+            );
+        }
         let key = ObjPath::from(self.ltx_key(level, min_txid, max_txid));
 
         // Multipart threshold: < 5 MiB → single PUT; ≥ 5 MiB → multipart with
@@ -968,6 +987,12 @@ impl ReplicaClient for ObjectStoreClient {
             Attribute::Metadata(self.config.timestamp_metadata_key.as_str().into()),
             AttributeValue::from(format_rfc3339_nano(header.timestamp)?),
         );
+        if let Some((name, value)) = &self.config.extra_metadata {
+            attributes.insert(
+                Attribute::Metadata(name.clone().into()),
+                AttributeValue::from(value.clone()),
+            );
+        }
         let store = self.store().await?;
         let key = ObjPath::from(self.ltx_key(level, min_txid, max_txid));
         let mut upload = store

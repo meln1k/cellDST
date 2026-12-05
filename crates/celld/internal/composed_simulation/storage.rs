@@ -174,6 +174,9 @@ pub(super) struct NodeOptions {
     /// A planted bug: an alarm handler consumes its alarm and writes
     /// nothing.
     pub(super) silent_alarm: bool,
+    /// A planted bug: the repair of a lost record releases the cell at the
+    /// newest epoch with LTX, with no gap above it.
+    pub(super) ungapped_repair: bool,
 }
 
 impl From<Posture> for NodeOptions {
@@ -184,6 +187,7 @@ impl From<Posture> for NodeOptions {
             extras: Extras::default(),
             eager_handoff_ack: false,
             silent_alarm: false,
+            ungapped_repair: false,
         }
     }
 }
@@ -308,6 +312,7 @@ pub(super) fn start_storage_node(
             &store,
             &disk,
             options.epoch_gc,
+            &node,
         )
         .expect("the cell host starts");
         let bucket = crate::conformance_sim_store::bucket(&store, "");
@@ -330,7 +335,12 @@ pub(super) fn start_storage_node(
                 node.clone(),
                 generation.clone(),
             )
-            .with_lease_ttl_ms(10_000),
+            .with_lease_ttl_ms(10_000)
+            .with_lost_record_epoch_gap(if options.ungapped_repair {
+                0
+            } else {
+                crate::ownership_store::LOST_RECORD_EPOCH_GAP
+            }),
         );
         let mut actor = Actor::from_environment_with_scripted_host(
             AdmissionLimits {

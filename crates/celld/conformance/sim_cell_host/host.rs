@@ -65,6 +65,7 @@ impl SimCellHost {
         store: &crate::conformance_sim_store::SimStore,
         disk: &crate::conformance_sim_store::SimDisk,
         epoch_gc: bool,
+        node: &str,
     ) -> anyhow::Result<Self> {
         crate::asyncrt::fs()
             .create_dir_all(data_dir)
@@ -84,6 +85,7 @@ impl SimCellHost {
                 epoch_gc_grace_ms: epoch_gc.then_some(0),
                 ..LtxConfig::from_env()
             },
+            node,
         );
         Ok(Self {
             inner: Arc::new(HostInner {

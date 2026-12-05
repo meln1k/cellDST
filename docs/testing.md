@@ -1519,8 +1519,10 @@ it left:
   **actor-panic** (the actor panicked; the node exits and the supervisor
   restarts it, as `main` does when the actor's thread is gone).
 
-Three planted bugs prove the enforced checks: `EarlyAck` (lost-write),
-`BlindCas` (one-writer, epoch-reuse) and `UnverifiedAck` (ack-unowned). Since
+Four planted bugs prove the enforced checks: `EarlyAck` (lost-write),
+`BlindCas` (one-writer, epoch-reuse), `UnverifiedAck` (ack-unowned) and
+`UngappedRepair` (one-writer after the repair of a lost record: the repair
+releases the cell at the newest epoch with LTX, with no gap). Since
 every output gate ends with a fresh owner read, `UnverifiedAck` makes that
 read stale: a node reads each owner record as it last wrote it.
 
@@ -1530,17 +1532,18 @@ from a stream of its own, so a seed without it is the run it was before the
 extra existed. The extras so far:
 
 - **lost-record**: someone outside the fleet deletes the owner record of a
-  cell that has LTX in the bucket, as a lifecycle rule can. Some seconds
-  later an operator repairs it by the procedure of `docs/guarantees.md`:
-  stop each node that served the cell (the graceful stop of the **drain**
-  extra below; a node still starting exits at once), wait until a new
-  process on each has recovered its predecessor's log, and write a released
-  record at the highest epoch that has LTX. Watched: **claim-over-lost-record** (no node
+  cell that has LTX in the bucket, as a lifecycle rule can. celld repairs
+  it itself (`read_owner_for_claim`, `docs/guarantees.md`): after a 10 s
+  refusal, a node writes a record 2^20 epochs above the newest epoch with
+  LTX, naming that epoch's owner from the LTX object's `celld-owner`
+  metadata, and the liveness check needs every cell served again.
+  Watched: **claim-over-lost-record** (no node
   writes a record over a lost one; planted bug `HideLtx`, where the listing
   that tells a lost record from a new cell finds nothing),
   **ack-record-lost** (in the bucket posture nothing is acknowledged while
-  the record is gone), **repair-stalled**, **repair-below-record** and
-  **repair-reused-epoch**.
+  the record is gone) and **repair-below-record** (a repair at or below the
+  lost record's epoch). A process that runs an epoch an earlier one ran is
+  **one-writer**, enforced with or without a repair.
 
   Over seeds 0..1000 of each posture with epoch GC, the record was lost in
   every seed, and the first three never hit. Without the extra, `HideLtx`
@@ -1551,7 +1554,8 @@ extra existed. The extras so far:
   (1,012 failed), and 91 were in the fleet posture, on fleet proofs, as
   `docs/guarantees.md` says.
 
-  **The documented repair can give out an epoch twice.** The record is
+  **The documented operator repair could give out an epoch twice** (fixed;
+  see below). The record is
   written before any LTX, so a cell claimed at epoch N that shipped nothing
   there yet has its highest LTX under an earlier epoch. The repair then
   writes a released record below N (**repair-below-record**: 40 and 30 of
@@ -1566,7 +1570,28 @@ extra existed. The extras so far:
   nothing. Of the 40 bucket-posture seeds, the operator stopped the serving
   node gracefully in 28 (19 of those stops ran to a drained exit), stopped
   a node still starting in 2, and found no node up to stop in 10; with a
-  crash in place of the stop the counts were 41 and 31, and 4 and 2. The tally does not see
+  crash in place of the stop the counts were 41 and 31, and 4 and 2.
+
+  The fix replaces the operator: celld repairs a lost record itself, 2^20
+  epochs above the newest epoch with LTX. Each epoch that ran without
+  shipping is a claim since the cell's last upload, so none comes near the
+  gap, and the repair costs nothing until a record is lost. (A first fix
+  wrote an epoch mark on every activation, one more PUT per claim; it was
+  dropped for that cost.) Over bucket-posture seeds 0..2400 with the extra,
+  13 seeds ran an epoch twice and 99 repaired below the lost record before;
+  with the gapped repair none do either. With the gap removed
+  (`UngappedRepair`, the old documented procedure), 13 seeds fail
+  **one-writer**, 12 of them seeds that ran an epoch twice before. 
+
+  **A released repair lost a fleet-acknowledged write**, fixed by naming
+  the owner. A released record names no node, so the claim after it did not
+  recover the previous owner's node log first, as the operator procedure
+  waited for. Fleet seed 102 with the extra: n0 owns `do:c2` at epoch 1
+  and acknowledges `k5.18` on a fleet proof at 4.0 s, then is partitioned;
+  the record is lost at 10.5 s; n1 repaired it at 30.9 s and claimed epoch
+  1048578 from the bucket, where `k5.18` was not yet; it was in n0's log,
+  which n1 recovered at 40.1 s. Now the repair names n0, n0 claims epoch
+  1048578 itself with its own tail, and the seed passes. The tally does not see
   this extra: the refusal is in the shell (`read_owner_for_claim`), and the
   core gets the failed owner read it already got from store faults.
 
@@ -1692,17 +1717,19 @@ failed in 32 seeds, three kinds of them:
   ran that epoch before the record was lost, and 170 epochs later no node
   serves the cell. In bucket seed 46464 the writes n2 acknowledged at
   epoch 3, the first epoch after the repair, are gone once n2 runs epoch 4
-  a second time. How the earlier process's state comes back is not traced;
-  the local database `LtxRepl::activate` finds at the claimed epoch is the
-  first suspect.
+  a second time. Fixed by celld's own gapped repair (the **lost-record** extra): it
+  releases the cell far above every epoch that ran. At the fix,
+  seed 21136 passes.
 - **A claim over a lost record from a stale read** (fleet seed 119056,
   **claim-over-lost-record**, one-writer, epoch-reuse, ack-unowned). n0
   read `do:c5`'s record at 0.6 s and found none, while the cell was new.
   Its claim waited 10.6 s behind a capacity read; meanwhile n1 created the
   cell, shipped LTX, and its record was deleted at 9.3 s. n0's
   `CasOwner { guard: Absent }` then succeeded, and n0 and n1 both ran epoch
-  1. The shell's lost-record check happens at the owner read, not at the
-  claim.
+  1. The shell's lost-record check happened at the owner read, not at the
+  claim. Fixed: a first claim (`CasGuard::Absent`) lists the cell's LTX
+  again just before its compare-and-swap and is rejected over a lost
+  record (`a_first_claim_does_not_land_over_a_lost_record`).
 - **A declared loss of an alarm handler's write** (six fleet seeds). The
   fork check called a fork declared only when the declaring node had
   acknowledged a client write to the cell; an alarm write is never
@@ -1750,6 +1777,11 @@ What it finds on `main`:
   for do:c3`. n0 keeps its lease, so nothing recovers its log or declares a
   loss; no node serves the cell 600 s after healing, and each attempt
   claims a new epoch (122 by then). n0's own disk is never touched.
+  Since the merge of `main` at `b0df59a` it is far more frequent: fleet
+  posture with epoch GC, seeds 0..400, fails it in 2 seeds at the merge
+  (186 and 300), 3 at `ce9f84c` and 1 with a claim mark tried since, each with
+  `fold session … has no complete follower tail`. Which change of the
+  merged core raised it is not traced.
 
 A sweep of 994,000 seeds of the fleet posture with epoch GC (seeds
 6000..1000000, at `de4b9b9`, validation on; 467,280,876 acknowledged

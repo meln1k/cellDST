@@ -3825,6 +3825,7 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                 settings.endpoint.clone(),
                 settings.region.clone(),
                 storage_credentials.clone(),
+                &node,
             )?);
             // The same two calls a reload makes: there is no boot-only way from
             // a deployment to a serving generation.

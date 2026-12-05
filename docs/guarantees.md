@@ -98,46 +98,40 @@ is a local wake too: it claims each cell's next epoch from the record before it
 reuses the database its predecessor closed, so a peer that took the cell in
 between keeps it, whatever either node's clock says.
 
-The record is `cells/<cell>/own.json`. celld never deletes it, and it must stay
-in the bucket for the life of the cell. A missing record next to LTX under
+The record is `cells/<cell>/own.json`. celld never deletes it, and it should
+stay in the bucket for the life of the cell. A missing record next to LTX under
 `cells/<cell>/ltx/` means that the record was lost, for example to a lifecycle
-rule. celld then refuses to acquire the cell, because a new record at epoch 1
-would start it with an empty database. Each request that must read the record,
-to acquire the cell or to find its owner, fails, and the node writes
-`celld ownership record lost` to stderr. The node then refuses the cell for 10
-seconds without a bucket request, so it writes the line at most once in that
-interval. A node that still serves the cell keeps serving it and keeps writing
-LTX until it stops. That node cannot acknowledge a write that a bucket proof
-covers, because the record no longer names it, so the write fails and the node
-writes `celld output gate` to stderr. With `CELLD_DURABILITY=bucket`, every
-write takes a bucket proof. celld detects the loss only from LTX under
-`cells/<cell>/ltx/`. A new cell can keep its first writes in a node bundle under
-`log/` until the tiering path drains them, so a loss before that drain starts
-the cell empty.
+rule. celld then does not acquire the cell as a new one, because a new record
+at epoch 1 would start it with an empty database. The node that finds the loss
+writes `celld ownership record lost` to stderr and refuses the cell for 10
+seconds without a bucket request. After that, the next request that must read
+the record repairs it, and writes `celld ownership record repaired`. The
+repaired record is 2^20 epochs above the numerically highest `e<epoch>` prefix
+under `cells/<cell>/ltx/`, and is written only if no record exists yet. It
+names the node that owned that epoch: each LTX object names its epoch's owner
+in its `celld-owner` metadata (`celld_owner` on Azure), and the repair reads it
+from one object. No operator step is needed.
 
-To restore the cell, first stop each node that served the cell with SIGTERM, not
-with `POST /shutdown?handoff=preserve`. A preserved restart claims its cells
-again from the record, which still names it, so the node keeps serving the cell. No peer can
-acquire the cell, so its handoff cannot complete: the stop can take the whole
-`CELLD_SHUTDOWN_TOTAL_MS` and log `shutdown_handoff_stalled`.
+The gap is there because a claim writes the record before any LTX: the lost
+record can name an epoch above the newest LTX, which ran without shipping
+anything yet. Each such epoch is a claim made since the cell's last upload, so
+the gap is far above any of them, and no later claim runs an epoch that ran
+before. The repair costs one LIST, one HEAD and one PUT per lost record, and
+nothing on any other claim.
 
-A stopped process can still hold acknowledged writes in its node log, outside
-the per-cell prefixes, so wait until that log is recovered. A new process with
-the same `CELLD_NODE` recovers it during startup, so the log is recovered when
-that process reports healthy. Without the same `CELLD_NODE`, a running node
-with `CELLD_DURABILITY=fleet`, the default, recovers it after the lease of the
-stopped process expires. In that case, wait until `nodes/<node>.json` of the
-stopped process is absent, has no `log` object, or shows `"state": "sealed"` in
-it. A stop that logs `node-log close: sealed epoch` has already sealed its log.
-
-Then write a released record, which names no node, at the newest epoch: the
-numerically highest `e<epoch>` prefix under `cells/<cell>/ltx/`. For a newest
-epoch of 7, the record is `{"node": "", "epoch": 7}`. After the refusal interval
-ends, the next request acquires the cell at the next epoch and restores it from
-the bucket. A released record skips the recovery of the node log of the
-previous owner. A record that is written before these logs are recovered can
-therefore lose acknowledged writes, and a node that still serves the cell
-becomes a second writer.
+The name is there because the owner can hold acknowledged writes that are not
+yet in the cell's prefix, in its node log with `CELLD_DURABILITY=fleet`. The
+cell resolves as any cell owned by that node does. If the node is live, it
+claims the next epoch itself and folds its own undrained tail before it
+restores. If its lease has run out, a peer recovers its node log and then takes
+the cell over. Until then, the node's runtime at its older epoch acknowledges
+nothing more: every output gate ends with a read of the record, which names
+another epoch, so the write fails and the node writes `celld output gate` to
+stderr. LTX written before celld named owners carries no name; the repair then
+writes a released record, which names no node, and a write that was only in a
+node log can be lost. A new cell can keep its first writes in a node bundle
+under `log/` until the tiering path drains them, so a loss before that drain,
+with no LTX yet, starts the cell empty.
 
 ### The epoch prefix
 

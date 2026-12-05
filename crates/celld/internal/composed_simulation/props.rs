@@ -75,10 +75,6 @@ pub(super) struct Judged {
     /// The index of each answer that left while the record did not name
     /// its node at its epoch.
     pub(super) unowned: BTreeSet<usize>,
-    /// Each `(cell, repaired, lost)`: the repair of a lost record wrote
-    /// epoch `repaired` where the lost record held `lost`, so the claims
-    /// after it take the epochs above `repaired` up to `lost` again.
-    pub(super) reissued: Vec<(String, u64, u64)>,
 }
 
 /// Judge one run: every change the bucket applied, every runtime each
@@ -91,7 +87,6 @@ pub(super) fn check(
     bucket_proofs: bool,
 ) -> Judged {
     let mut unowned = BTreeSet::new();
-    let mut reissued = Vec::new();
     let mut findings: Vec<Finding> = Vec::new();
     let mut records: BTreeMap<String, Vec<Record>> = BTreeMap::new();
     // Each (cell, node, epoch) a record ever named, with when it first did.
@@ -143,20 +138,25 @@ pub(super) fn check(
                     epoch: wire["epoch"].as_u64().unwrap_or_default(),
                 };
                 let history = records.entry(cell.to_string()).or_default();
-                if record.writer == OUTSIDE {
-                    // The repair of a lost record (docs/guarantees.md): a
-                    // released record at the newest epoch that holds LTX.
-                    // A record lost at a later epoch, which never shipped,
-                    // gives that epoch to the next claim a second time.
-                    if let Some(last) = history.last().filter(|last| record.epoch < last.epoch) {
-                        reissued.push((cell.to_string(), record.epoch, last.epoch));
+                // The repair of a lost record (`read_owner_for_claim`): a
+                // node writes a record, naming the epoch's owner or none,
+                // while the loss is open. The only claim that can land on a
+                // missing record is a first one, at epoch 1 for its writer,
+                // so every other record then is the repair. It must land
+                // above every epoch the lost record could have given out;
+                // one below gives a later claim an epoch that may have run,
+                // which **one-writer** judges.
+                let open_loss = (losses.get_mut(cell))
+                    .and_then(|losses| losses.last_mut())
+                    .filter(|loss| loss.written_ms.is_none());
+                let first_claim = record.epoch == 1 && record.node == record.writer;
+                if let Some(loss) = open_loss.filter(|_| !first_claim) {
+                    loss.written_ms = Some(record.at_ms);
+                    if let Some(last) = history.last().filter(|last| record.epoch <= last.epoch) {
                         findings.push((
                             "repair-below-record",
                             format!("{cell}: {record:?} repairs the loss of {last:?}"),
                         ));
-                    }
-                    if let Some(loss) = losses.get_mut(cell).and_then(|losses| losses.last_mut()) {
-                        loss.written_ms.get_or_insert(record.at_ms);
                     }
                     history.push(record);
                     continue;
@@ -402,7 +402,6 @@ pub(super) fn check(
     Judged {
         findings,
         unowned,
-        reissued,
     }
 }
 

@@ -87,7 +87,7 @@ fn fleet_proof_survives_recovery_and_a_delayed_append_cannot_cross_the_seal() {
             });
             let ltx = Arc::new(LtxRepl::start(
                 &root.path().join("successor"), crate::bucket::StorageBackend::Local,
-                bucket_path.display().to_string(), String::new(), None, "test".into(), None,
+                bucket_path.display().to_string(), String::new(), None, "test".into(), None, "next",
             ).unwrap());
             let tasks = ltx.take_task_owner();
             let manager = NodeLogManager::new_with_log_transport(

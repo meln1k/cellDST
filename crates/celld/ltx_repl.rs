@@ -1133,6 +1133,11 @@ pub struct EpochBelowBase {
     pub bytes: u64,
 }
 
+/// The metadata name under which each LTX object names the node that owned
+/// its epoch. The repair of a lost owner record reads it back
+/// (`BucketOwnership::repair_lost_record`).
+pub(crate) const OWNER_METADATA: &str = "celld-owner";
+
 fn retired_mark_key(prefix: &str, cell: &str) -> celld_ltx::object_store::path::Path {
     celld_ltx::object_store::path::Path::from(format!("{prefix}cells/{cell}/ltx/retired.json"))
 }
@@ -1238,6 +1243,10 @@ pub async fn scan_epochs(
 }
 
 pub struct LtxRepl {
+    /// This node's name, which each LTX object names as its epoch's owner
+    /// ([`OWNER_METADATA`]). `None` writes no owner, as in a test that
+    /// builds a replicator without a node.
+    node: Option<String>,
     /// Local root: cell dbs live at `watch/<cell>/ltx/e<epoch>/db.sqlite`.
     watch: PathBuf,
     /// The object-metadata name for an LTX header timestamp. Azure refuses
@@ -1392,6 +1401,7 @@ impl LtxRepl {
             flush_ms,
             None,
             LtxConfig::from_env(),
+            None,
         )
     }
 
@@ -1405,6 +1415,7 @@ impl LtxRepl {
         flush_ms: u64,
         vfs: &str,
         config: LtxConfig,
+        node: &str,
     ) -> Self {
         Self::start_with_store_and_optional_vfs(
             watch,
@@ -1413,6 +1424,7 @@ impl LtxRepl {
             flush_ms,
             Some(vfs.to_string()),
             config,
+            Some(node.to_string()),
         )
     }
 
@@ -1424,6 +1436,7 @@ impl LtxRepl {
         flush_ms: u64,
         vfs_name: Option<String>,
         config: LtxConfig,
+        node: Option<String>,
     ) -> Self {
         Self::assemble(
             watch,
@@ -1440,6 +1453,7 @@ impl LtxRepl {
             vfs_name,
             DEFAULT_DURABILITY_TIMEOUT_SECS * 1_000,
             config,
+            node,
         )
     }
 
@@ -1470,9 +1484,11 @@ impl LtxRepl {
             None,
             DEFAULT_DURABILITY_TIMEOUT_SECS * 1_000,
             LtxConfig::from_env(),
+            None,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn start(
         watch: &Path,
         backend: crate::bucket::StorageBackend,
@@ -1481,6 +1497,7 @@ impl LtxRepl {
         endpoint: Option<String>,
         region: String,
         credentials: Option<StorageCredentials>,
+        node: &str,
     ) -> anyhow::Result<Self> {
         let compaction = compaction_config_from_env()?;
         // Everything downstream of the store is backend-agnostic already,
@@ -1534,6 +1551,7 @@ impl LtxRepl {
             None,
             durability_timeout_ms,
             LtxConfig::from_env(),
+            Some(node.to_string()),
         ))
     }
 
@@ -1554,6 +1572,7 @@ impl LtxRepl {
         vfs_name: Option<String>,
         durability_timeout_ms: u64,
         config: LtxConfig,
+        node: Option<String>,
     ) -> Self {
         let cells: Arc<Mutex<BTreeMap<(String, u64), CellHandle>>> = Arc::default();
         let dirty = Arc::new(Notify::new());
@@ -1598,6 +1617,7 @@ impl LtxRepl {
         let compaction_queue =
             compaction.map(|config| start_compaction_loop(config, tasks.clone()));
         Self {
+            node,
             watch: watch.to_path_buf(),
             timestamp_metadata_key,
             bucket,
@@ -2152,15 +2172,17 @@ impl LtxRepl {
 
     /// Recovery's primitive: PUT one gathered L0 segment to the exact key
     /// the dead leader's own upload would have used. Idempotent by key.
+    /// `owner` is the leader, whose epoch it is.
     pub async fn upload_raw_l0(
         &self,
         cell: &str,
         epoch: u64,
+        owner: &str,
         min_txid: u64,
         max_txid: u64,
         bytes: &[u8],
     ) -> anyhow::Result<()> {
-        self.client_for(cell, epoch)
+        self.client_owned_by(cell, epoch, Some(owner))
             .write_ltx_file(0, TXID(min_txid), TXID(max_txid), bytes)
             .await
             .map_err(|error| {
@@ -2236,6 +2258,12 @@ impl LtxRepl {
     /// prefix. `cells/<cell>/ltx/e<epoch>` matches [`Self::db_path`]'s remote
     /// twin so the same coordinates address local and replica state.
     fn client_for(&self, cell: &str, epoch: u64) -> ObjectStoreClient {
+        self.client_owned_by(cell, epoch, self.node.as_deref())
+    }
+
+    /// [`Self::client_for`], whose writes name `owner` as the epoch's owner
+    /// instead of this node: a recovery uploads a dead leader's tail.
+    fn client_owned_by(&self, cell: &str, epoch: u64, owner: Option<&str>) -> ObjectStoreClient {
         let mut config = node_config(
             &self.bucket,
             self.endpoint.as_deref(),
@@ -2244,6 +2272,8 @@ impl LtxRepl {
         );
         config.path = format!("{}cells/{cell}/ltx/e{epoch}", self.prefix);
         config.timestamp_metadata_key = self.timestamp_metadata_key;
+        let name = self.timestamp_metadata_key.dialect(OWNER_METADATA);
+        config.extra_metadata = owner.map(|owner| (name, owner.to_string()));
         ObjectStoreClient::with_store(config, self.store.clone())
     }
 
@@ -5504,6 +5534,7 @@ fn node_config(
         skip_verify: false,
         part_size: 0,
         timestamp_metadata_key: TimestampMetadataKey::default(),
+        extra_metadata: None,
     }
 }
 

@@ -10,7 +10,7 @@ use crate::machine::{
     random_process_generation, DEFAULT_MAX_OUTBOUND_WEBSOCKETS,
     DEFAULT_OWNER_LOG_RECOVERY_ATTEMPTS, DEFAULT_OWNER_LOG_RECOVERY_BACKOFF_MS,
 };
-use crate::ownership_store::{now_ms, BucketOwnership, LeaseCasError};
+use crate::ownership_store::{now_ms, BucketOwnership, ClaimRead, LeaseCasError};
 use crate::peer_auth::{self, PeerAuth};
 use crate::runtime::RuntimeManager;
 use anyhow::Context as _;
@@ -221,52 +221,18 @@ impl Ownership {
         &self,
         cell: &str,
     ) -> Result<Option<OwnerRecord>, Failure> {
-        // Memory ownership runs without replication, so it never has LTX.
-        let Self::Bucket(bucket) = self else {
-            return self.read_owner(cell).await;
-        };
-        if bucket.lost_record_held(cell, crate::asyncrt::mono_ms()) {
-            return Err(Failure::Definite);
-        }
-        let record = self.read_owner(cell).await?;
-        if record.is_some()
-            || !bucket
-                .ltx_exists(cell)
+        match self {
+            // Memory ownership runs without replication, so it never has LTX.
+            Self::Memory(_) => self.read_owner(cell).await,
+            Self::Bucket(bucket) => match bucket
+                .read_owner_for_claim(cell)
                 .await
                 .map_err(ownership_read_failed)?
-        {
-            return Ok(record);
+            {
+                ClaimRead::Record(record) => Ok(record),
+                ClaimRead::Refused => Err(Failure::Definite),
+            },
         }
-        // A claim writes the record before any LTX, and celld never deletes
-        // the record, so LTX proves that a record existed before the listing.
-        // A first claim on another node can still write it after the first
-        // read. Only a read after the listing that finds no record proves a
-        // loss; without it, this node fails a request that it can forward and
-        // reports a record that exists.
-        if let Some(record) = self.read_owner(cell).await? {
-            return Ok(Some(record));
-        }
-        // A missing record tells the core that the cell was never owned, so
-        // the core claims epoch one as a fresh cell and the activation
-        // restores nothing. celld never deletes `own.json`, but a bucket
-        // lifecycle rule, a manual cleanup, or a partial bucket copy can. The
-        // cell would then serve an empty database beside its acknowledged
-        // chain and ship over `e1/`, and a node that asks while the owner
-        // still serves would become a second writer. Failing the read writes
-        // nothing: each claim fails until an operator restores the record and
-        // the hold ends.
-        // A refusal in `LtxRepl::activate_with` comes too late, because the
-        // claim has already written a record at epoch one. Each later wake
-        // then advances one epoch, and a wake without a takeover can reuse a
-        // stale local eviction snapshot, which skips the used-epoch check.
-        eprintln!(
-            "celld ownership record lost: cells/{cell}/own.json is missing, but the bucket \
-             holds LTX under cells/{cell}/ltx/; refusing to claim {cell} as a new cell for \
-             {} s. See the ownership record repair in docs/guarantees.md.",
-            crate::ownership_store::LOST_RECORD_RECHECK_MS / 1_000
-        );
-        bucket.hold_lost_record(cell, crate::asyncrt::mono_ms());
-        Err(Failure::Definite)
     }
 
     async fn read_node_lease(&self, owner: &str) -> Result<Option<NodeLeaseRecord>, Failure> {

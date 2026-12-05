@@ -574,11 +574,17 @@ pub(crate) fn log_to_wire(
     }
 }
 
+/// A session id, `<node>/<generation>`, as its node and generation; a bare
+/// node name has an empty generation.
+fn split_session(session: &str) -> (&str, &str) {
+    session.split_once('/').unwrap_or((session, ""))
+}
+
 pub(crate) async fn read_record(
     bucket: &Bucket,
     session: &str,
 ) -> anyhow::Result<Option<FoldedRead>> {
-    let (node, generation) = session.split_once('/').unwrap_or((session, ""));
+    let (node, generation) = split_session(session);
     let Some((bytes, token)) = bucket.get(&lease_key(node)).await? else {
         return Ok(None);
     };
@@ -611,7 +617,7 @@ pub(crate) async fn write_dead_record(
     may_have_fleet_acks: bool,
     token: &str,
 ) -> anyhow::Result<Option<String>> {
-    let (node, _) = session.split_once('/').unwrap_or((session, ""));
+    let (node, _) = split_session(session);
     let mut wire = prior.clone();
     wire.log = Some(log_to_wire(record, may_have_fleet_acks));
     let body = serde_json::to_vec(&wire)?;
@@ -4783,8 +4789,14 @@ impl NodeLogManager {
                 !rows.is_empty()
             });
         }
+        // The node whose epochs these are: the dead leader in a recovery,
+        // this node when it folds its own tail.
+        let leader = claim
+            .as_ref()
+            .map_or(self.node.as_str(), |(dead, _, _)| split_session(dead).0);
         let uploads = groups.into_iter().map(|((cell, cell_epoch), rows)| {
             let ltx = self.ltx.clone();
+            let owner = leader.to_string();
             async move {
                 let through = rows.last().expect("a gathered cell has at least one row").0;
                 let watermark = ltx.covered_txid(&cell, cell_epoch, through).await;
@@ -4814,7 +4826,7 @@ impl NodeLogManager {
                     let mut attempt = 0_u32;
                     loop {
                         match ltx
-                            .upload_raw_l0(&cell, cell_epoch, min_txid, max_txid, &bytes)
+                            .upload_raw_l0(&cell, cell_epoch, &owner, min_txid, max_txid, &bytes)
                             .await
                         {
                             Ok(()) => break,

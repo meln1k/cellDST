@@ -35,6 +35,7 @@ impl Replication {
         endpoint: Option<String>,
         region: String,
         credentials: Option<StorageCredentials>,
+        node: &str,
     ) -> anyhow::Result<Self> {
         Ok(Self {
             ltx: Arc::new(LtxRepl::start(
@@ -45,6 +46,7 @@ impl Replication {
                 endpoint,
                 region,
                 credentials,
+                node,
             )?),
         })
     }

@@ -27,8 +27,7 @@
 //! Each `Mutation` plants a bug that one of these must catch.
 //!
 //! An extra (`Extras`) adds to what a run generates. With `lost-record`,
-//! someone outside the fleet deletes an owner record and an operator
-//! repairs it. With `drain`, an operator stops nodes gracefully, and each
+//! someone outside the fleet deletes an owner record, and celld repairs it. With `drain`, an operator stops nodes gracefully, and each
 //! hands its cells to its peers before it exits (`Roller`).
 
 use super::coverage::{self, Coverage, SharedTally};
@@ -84,6 +83,9 @@ pub(super) enum Mutation {
     EagerHandoffAck,
     /// An alarm handler consumes its alarm and writes nothing.
     SilentAlarm,
+    /// The repair of a lost record releases the cell at the newest epoch
+    /// with LTX, so a later claim can run an epoch that ran before.
+    UngappedRepair,
 }
 
 /// One operation as its client saw it, timed on the simulation's clock.
@@ -157,34 +159,14 @@ struct Roller {
 }
 
 /// The lost-record extra: someone outside the fleet deletes a cell's owner
-/// record, as a lifecycle rule or a cleanup can, and an operator repairs it
-/// by the procedure of `docs/guarantees.md`. It draws from a stream of its
-/// own, so the run's faults are the ones the seed draws without it.
+/// record, as a lifecycle rule or a cleanup can. celld repairs it itself
+/// (`read_owner_for_claim`); nobody else writes the record again. It draws
+/// from a stream of its own, so the run's faults are the ones the seed
+/// draws without it.
 struct Operator {
     rng: rand::rngs::StdRng,
-    stage: Repair,
-}
-
-/// How far the loss and its repair have come.
-enum Repair {
-    /// The record is still there. It goes at this time.
-    Pending { lose_at: u64 },
-    /// The record is gone, and the operator has not noticed. `owner` is the
-    /// node it named.
-    Lost {
-        cell: &'static str,
-        owner: Option<&'static str>,
-        notice_at: u64,
-    },
-    /// The operator stopped the nodes that served the cell, and waits for
-    /// each to exit and for a new process on it to recover its
-    /// predecessor's node log.
-    Stopped {
-        cell: &'static str,
-        nodes: Vec<&'static str>,
-    },
-    /// Over: the released record was written at this time, or none was.
-    Done { repaired_at: Option<u64> },
+    /// When the record goes, until it has.
+    lose_at: Option<u64>,
 }
 
 fn record_key(cell: &str) -> String {
@@ -295,9 +277,8 @@ impl Fleet {
                 // A stop is an extra's doing, so its restart draws from
                 // the extra's stream.
                 let stopped = reason.starts_with(STOPPED);
-                let after = match (&mut self.roller, &mut self.operator) {
-                    (Some(roller), _) if stopped => roller.rng.gen_range(500..3_000),
-                    (None, Some(operator)) if stopped => operator.rng.gen_range(500..3_000),
+                let after = match &mut self.roller {
+                    Some(roller) if stopped => roller.rng.gen_range(500..3_000),
                     _ => self.rng.gen_range(500..3_000),
                 };
                 self.note(format!(
@@ -421,183 +402,43 @@ impl Fleet {
 
     /// One step of the lost-record extra.
     fn operate(&mut self) {
-        let Some(mut operator) = self.operator.take() else {
+        let Some(operator) = self.operator.as_mut() else {
             return;
         };
         let now = self.sim.now_ms();
+        let Some(lose_at) = operator.lose_at.filter(|lose_at| now >= *lose_at) else {
+            return;
+        };
+        // Too late for the fleet to meet the loss under faults.
+        if now + 5_000 >= RUN_MS {
+            operator.lose_at = None;
+            self.note("operator: no owner record to lose".into());
+            return;
+        }
+        // Only a record beside LTX: celld tells a lost record from a cell
+        // never claimed by the LTX under the cell's prefix, and a loss
+        // before any LTX starts the cell empty, as documented.
+        let candidates: Vec<&'static str> = CELLS
+            .into_iter()
+            .filter(|cell| {
+                self.store.object(&record_key(cell)).is_some()
+                    && !self.store.keys(&format!("cells/{cell}/ltx/")).is_empty()
+            })
+            .collect();
+        if candidates.is_empty() {
+            operator.lose_at = Some(lose_at + 1_000);
+            return;
+        }
+        let cell = candidates[operator.rng.gen_range(0..candidates.len())];
+        operator.lose_at = None;
+        let key = record_key(cell);
+        let record = self.store.object(&key).expect("a candidate has a record");
         let wall_ms = asyncrt::sim::WALL_EPOCH_MS + now as i64;
-        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
-        operator.stage = match operator.stage {
-            Repair::Pending { lose_at } if now < lose_at => Repair::Pending { lose_at },
-            // Too late for the fleet to meet the loss under faults.
-            Repair::Pending { .. } if now + 5_000 >= RUN_MS => {
-                self.note("operator: no owner record to lose".into());
-                Repair::Done { repaired_at: None }
-            }
-            Repair::Pending { lose_at } => {
-                // Only a record beside LTX: celld tells a lost record from
-                // a cell never claimed by the LTX under the cell's prefix,
-                // and a loss before any LTX starts the cell empty, as
-                // documented.
-                let candidates: Vec<&'static str> = CELLS
-                    .into_iter()
-                    .filter(|cell| {
-                        self.store.object(&record_key(cell)).is_some()
-                            && !self.store.keys(&format!("cells/{cell}/ltx/")).is_empty()
-                    })
-                    .collect();
-                if candidates.is_empty() {
-                    Repair::Pending {
-                        lose_at: lose_at + 1_000,
-                    }
-                } else {
-                    let cell = candidates[operator.rng.gen_range(0..candidates.len())];
-                    let key = record_key(cell);
-                    let record = self.store.object(&key).expect("a candidate has a record");
-                    self.store.outside_delete(&key, wall_ms);
-                    self.note(format!("operator: {key} is lost; it was {}", text(&record)));
-                    let owner = serde_json::from_slice::<serde_json::Value>(&record)
-                        .ok()
-                        .and_then(|record| {
-                            NODES
-                                .into_iter()
-                                .find(|name| Some(*name) == record["node"].as_str())
-                        });
-                    Repair::Lost {
-                        cell,
-                        owner,
-                        notice_at: now + operator.rng.gen_range(3_000..12_000),
-                    }
-                }
-            }
-            Repair::Lost { notice_at, .. } if now < notice_at => operator.stage,
-            Repair::Lost { cell, owner, .. } => {
-                if let Some(record) = self.store.object(&record_key(cell)) {
-                    self.note(format!(
-                        "operator: {} is back before the repair: {}",
-                        record_key(cell),
-                        text(&record)
-                    ));
-                    Repair::Done { repaired_at: None }
-                } else {
-                    // "First stop each node that served the cell", with
-                    // SIGTERM: a node that has booted drains, makes its
-                    // last upload and exits (`graceful_stop`), and one
-                    // still starting exits at once.
-                    let nodes: Vec<&'static str> = NODES
-                        .into_iter()
-                        .filter(|name| {
-                            Some(*name) == owner
-                                || self.node(name).is_some_and(|node| {
-                                    let host = node.app.scripted_activity_host.as_ref();
-                                    host.expect("a storage node has a host")
-                                        .resident_cells()
-                                        .iter()
-                                        .any(|resident| resident == cell)
-                                })
-                        })
-                        .collect();
-                    for name in &nodes {
-                        match self.node(name) {
-                            Some(node) if node.app.is_draining() => {}
-                            Some(node) if node.recovered.load(Ordering::SeqCst) => {
-                                node.app.draining.store(true, Ordering::SeqCst);
-                                node.domain
-                                    .spawn(graceful_stop(node.clone(), name.to_string()))
-                                    .detach();
-                                self.note(format!(
-                                    "operator: stops {name} gracefully, which served {cell}"
-                                ));
-                            }
-                            Some(_) => {
-                                self.kill(name, Death::Crash);
-                                let after = operator.rng.gen_range(500..3_000);
-                                self.note(format!(
-                                    "operator: stops {name}, which served {cell} and is still \
-                                     starting; it restarts in {after} ms"
-                                ));
-                                self.schedule(now + after, Heal::Restart(name));
-                            }
-                            None => {}
-                        }
-                    }
-                    Repair::Stopped { cell, nodes }
-                }
-            }
-            Repair::Stopped { cell, nodes } => {
-                // "A new process with the same CELLD_NODE recovers it
-                // during startup, so the log is recovered when that process
-                // reports healthy."
-                let recovered = nodes.iter().all(|name| {
-                    self.node(name).is_some_and(|node| {
-                        !node.app.is_draining() && node.recovered.load(Ordering::SeqCst)
-                    })
-                });
-                let key = record_key(cell);
-                if !recovered {
-                    Repair::Stopped { cell, nodes }
-                } else if let Some(record) = self.store.object(&key) {
-                    self.note(format!(
-                        "operator: {key} is back before the repair: {}",
-                        text(&record)
-                    ));
-                    Repair::Done { repaired_at: None }
-                } else {
-                    // "Then write a released record, which names no node,
-                    // at the newest epoch: the numerically highest e<epoch>
-                    // prefix under cells/<cell>/ltx/."
-                    let prefix = format!("cells/{cell}/ltx/e");
-                    let newest = (self.store.keys(&prefix).iter())
-                        .filter_map(|key| key.strip_prefix(&prefix)?.split('/').next()?.parse().ok())
-                        .max();
-                    match newest {
-                        Some::<u64>(epoch) => {
-                            let record = format!(r#"{{"node":"","epoch":{epoch}}}"#);
-                            self.store.outside_put(&key, record.into(), wall_ms);
-                            self.note(format!(
-                                "operator: repaired {key}, released at epoch {epoch}"
-                            ));
-                            Repair::Done {
-                                repaired_at: Some(now),
-                            }
-                        }
-                        None => {
-                            self.note(format!("operator: {cell} has no LTX to repair from"));
-                            Repair::Done { repaired_at: None }
-                        }
-                    }
-                }
-            }
-            done @ Repair::Done { .. } => done,
-        };
-        self.operator = Some(operator);
-    }
-
-    /// Give a repair still under way the time to finish, and the fleet the
-    /// time to see it: a node refuses a cell whose record it found lost for
-    /// ten seconds without asking the bucket again. Returns whether the
-    /// repair finished.
-    fn settle_repair(&mut self) -> bool {
-        let stage = |fleet: &Self| match fleet.operator.as_ref().map(|operator| &operator.stage) {
-            None => Some(None),
-            Some(Repair::Done { repaired_at }) => Some(*repaired_at),
-            Some(_) => None,
-        };
-        let give_up = self.sim.now_ms() + 300_000;
-        while stage(self).is_none() && self.sim.now_ms() < give_up {
-            self.advance_to(self.sim.now_ms() + 1_000);
-        }
-        match stage(self) {
-            Some(Some(repaired_at)) => {
-                let seen = repaired_at + 15_000;
-                if self.sim.now_ms() < seen {
-                    self.advance_to(seen);
-                }
-                true
-            }
-            Some(None) => true,
-            None => false,
-        }
+        self.store.outside_delete(&key, wall_ms);
+        self.note(format!(
+            "operator: {key} is lost; it was {}",
+            String::from_utf8_lossy(&record)
+        ));
     }
 
     /// Heal every fault now.
@@ -813,6 +654,7 @@ pub(super) fn run_in(seed: u64, mutation: Option<Mutation>, options: NodeOptions
     let options = NodeOptions {
         eager_handoff_ack: mutation == Some(Mutation::EagerHandoffAck),
         silent_alarm: mutation == Some(Mutation::SilentAlarm),
+        ungapped_repair: mutation == Some(Mutation::UngappedRepair),
         ..options
     };
     let sim = Simulation::new(seed);
@@ -831,7 +673,7 @@ pub(super) fn run_in(seed: u64, mutation: Option<Mutation>, options: NodeOptions
             let lose_at = rng.gen_range(5_000..25_000);
             Operator {
                 rng,
-                stage: Repair::Pending { lose_at },
+                lose_at: Some(lose_at),
             }
         }),
         roller: options.extras.drain.then(|| {
@@ -897,7 +739,6 @@ pub(super) fn run_in(seed: u64, mutation: Option<Mutation>, options: NodeOptions
     fleet.store.set_faults(StoreFaults::default());
     fleet.note("every fault healed".into());
     fleet.advance_to(RUN_MS + heal_ms());
-    let repaired = fleet.settle_repair();
 
     // Liveness: every node serves every cell.
     let mut violations = Vec::new();
@@ -1027,9 +868,6 @@ pub(super) fn run_in(seed: u64, mutation: Option<Mutation>, options: NodeOptions
             }
         }
     }
-    if !repaired {
-        watched.push("repair-stalled: the operator's repair never finished".into());
-    }
     // A panic in the actor is a bug wherever it is; the core's known ones
     // are `State::validate` invariants (docs/testing.md).
     for fault in &fleet.faults {
@@ -1037,13 +875,7 @@ pub(super) fn run_in(seed: u64, mutation: Option<Mutation>, options: NodeOptions
             watched.push(format!("actor-panic: {fault}"));
         }
     }
-    for finding in one_writer_per_epoch(&fleet.processes, &judged.reissued) {
-        if finding.starts_with("one-writer") {
-            violations.push(finding);
-        } else {
-            watched.push(finding);
-        }
-    }
+    violations.extend(one_writer_per_epoch(&fleet.processes));
     for (kind, finding) in judged.findings {
         let line = format!("{kind}: {finding}");
         if props::ENFORCED.contains(&kind) {
@@ -1119,15 +951,10 @@ pub(super) fn run_in(seed: u64, mutation: Option<Mutation>, options: NodeOptions
     }
 }
 
-/// No two processes ever started a runtime for one cell at one epoch.
-/// `reissued` holds each `(cell, repaired, lost)` of `props::Judged`: an
-/// epoch the repair of a lost record gave out a second time is a
-/// **repair-reused-epoch**, the documented repair's doing and not the
-/// fleet's.
-fn one_writer_per_epoch(
-    processes: &[(String, Runtimes)],
-    reissued: &[(String, u64, u64)],
-) -> Vec<String> {
+/// No two processes ever started a runtime for one cell at one epoch. The
+/// repair of a lost record releases the cell far above the newest epoch
+/// with LTX, so it never gives out an epoch twice either.
+fn one_writer_per_epoch(processes: &[(String, Runtimes)]) -> Vec<String> {
     let mut writers: BTreeMap<(String, u64), BTreeSet<&str>> = BTreeMap::new();
     for (process, runtimes) in processes {
         for started in runtimes.lock().unwrap().iter() {
@@ -1141,14 +968,7 @@ fn one_writer_per_epoch(
         .into_iter()
         .filter(|(_, processes)| processes.len() > 1)
         .map(|((cell, epoch), processes)| {
-            let repaired = (reissued.iter())
-                .any(|(of, repaired, lost)| *of == cell && *repaired < epoch && epoch <= *lost);
-            let kind = if repaired {
-                "repair-reused-epoch"
-            } else {
-                "one-writer"
-            };
-            format!("{kind}: {processes:?} all ran {cell} at epoch {epoch}")
+            format!("one-writer: {processes:?} all ran {cell} at epoch {epoch}")
         })
         .collect()
 }
@@ -1534,16 +1354,17 @@ fn every_planted_bug_is_caught() {
 }
 
 /// A cell whose owner record is lost to someone outside the fleet is
-/// refused, not claimed as a new cell, and the repair of
-/// `docs/guarantees.md` brings it back with every acknowledged write. A
-/// node that cannot see the LTX beside the missing record claims over it,
-/// and the check on that sees it.
+/// refused, not claimed as a new cell, and celld's own repair brings it
+/// back with every acknowledged write: liveness needs every cell served
+/// again. A node that cannot see the LTX beside the missing record claims
+/// over it, and the check on that sees it.
 #[test]
 fn a_lost_owner_record_is_refused_until_repaired() {
-    // Not `repair-below-record` and `repair-reused-epoch`: the documented
-    // repair does both when the lost record's epoch never shipped LTX.
-    const LOST_RECORD_KINDS: [&str; 3] =
-        ["claim-over-lost-record", "ack-record-lost", "repair-stalled"];
+    const LOST_RECORD_KINDS: [&str; 3] = [
+        "claim-over-lost-record",
+        "ack-record-lost",
+        "repair-below-record",
+    ];
     let options = NodeOptions {
         extras: Extras {
             lost_record: true,
@@ -1565,8 +1386,8 @@ fn a_lost_owner_record_is_refused_until_repaired() {
         assert!(hits.is_empty(), "seed {seed}: {hits:#?}");
         let noted = |what: &str| outcome.faults.iter().any(|fault| fault.contains(what));
         assert!(
-            noted("is lost; it was") && noted("operator: repaired"),
-            "seed {seed} lost or repaired no record: {:#?}",
+            noted("is lost; it was"),
+            "seed {seed} lost no record: {:#?}",
             outcome.faults
         );
     }
@@ -1575,6 +1396,24 @@ fn a_lost_owner_record_is_refused_until_repaired() {
         (outcome.watched.iter()).any(|hit| kind_of(hit) == "claim-over-lost-record")
     });
     assert!(caught, "HideLtx passed claim-over-lost-record for four seeds");
+    // Without its gap the repair releases the cell at the newest epoch with
+    // LTX, and an epoch that shipped nothing is given out again. Few seeds
+    // reach that; these are from a lost-record sweep with the mutation
+    // (`CELLD_SIM_MUTATION=ungapped-repair`).
+    for seed in [210, 258] {
+        let outcome = run_in(seed, None, options);
+        assert!(
+            outcome.violations.is_empty(),
+            "seed {seed}: {:?}",
+            outcome.violations
+        );
+        let outcome = run_in(seed, Some(Mutation::UngappedRepair), options);
+        assert!(
+            (outcome.violations.iter()).any(|violation| kind_of(violation) == "one-writer"),
+            "seed {seed}: UngappedRepair passed one-writer: {:?}",
+            outcome.violations
+        );
+    }
 }
 
 /// A node stopped gracefully hands its cells to its peers and exits
@@ -1605,7 +1444,7 @@ fn a_draining_node_hands_its_cells_to_its_peers() {
     // A stop that a fault cuts short drains nothing, so the counts are
     // over the seeds together.
     let (mut drained, mut offers, mut adopted) = (0, 0, 0);
-    for seed in 0..3 {
+    for seed in 0..4 {
         let outcome = run_in(seed, None, options);
         assert!(
             outcome.violations.is_empty(),
@@ -1715,6 +1554,7 @@ fn fleet_sweep() {
             "hide-ltx" => Mutation::HideLtx,
             "eager-handoff-ack" => Mutation::EagerHandoffAck,
             "silent-alarm" => Mutation::SilentAlarm,
+            "ungapped-repair" => Mutation::UngappedRepair,
             other => panic!("no mutation {other}"),
         });
     let posture = match std::env::var("CELLD_SIM_POSTURE").as_deref() {
@@ -1730,6 +1570,7 @@ fn fleet_sweep() {
         extras: Extras::parse(&extras, seed),
         eager_handoff_ack: false,
         silent_alarm: false,
+        ungapped_repair: false,
     };
     if std::env::var_os("CELLD_SIM_BRIEF").is_some() {
         return brief_sweep(from..to, mutation, options);
