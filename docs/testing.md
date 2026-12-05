@@ -1048,7 +1048,7 @@ Three planted bugs prove the enforced checks: `EarlyAck` (lost-write),
 A run generates more when `CELLD_SIM_EXTRAS` names an *extra*; `all` turns
 every one on, and `swarm` gives each seed its own subset. An extra draws
 from a stream of its own, so a seed without it is the run it was before the
-extra existed. The one extra so far:
+extra existed. The extras so far:
 
 - **lost-record**: someone outside the fleet deletes the owner record of a
   cell that has LTX in the bucket, as a lifecycle rule can. Some seconds
@@ -1083,6 +1083,80 @@ extra existed. The one extra so far:
   too. No seed lost an acknowledged write that way. The tally does not see
   this extra: the refusal is in the shell (`read_owner_for_claim`), and the
   core gets the failed owner read it already got from store faults.
+
+- **drain**: an operator stops one to three nodes gracefully while the
+  clients run, as a rolling restart does with SIGTERM; half the runs with
+  more than one stop put two of them a moment apart. A stopped node follows
+  the handoff shutdown of `main.rs` on its own domain (`graceful_stop` in
+  `storage.rs`): it closes public admission, claims the fleet's drain token
+  (`drain_token.rs`) while its admitted requests finish, sends the core
+  `ReleaseAll`, and polls the drain status until nothing is left or the
+  stall and process deadlines cut it (the defaults, 25 s and 40 s). Then it
+  releases the token, seals its node log and exits, and its supervisor
+  starts it again. A node still starting exits at once: `main` takes
+  SIGTERM only after boot. The donor's search for a successor, its signed
+  request and its reading of the answer are the shipping ones
+  (`Effect::AdoptReleased`), and so is the peer's acquisition
+  (`accept_handoff`). The request travels through `HandoffTransportForTest`
+  to the peer's domain, where `handoff` in `peers.rs` is `internal_handoff`
+  of `main.rs` by hand, without peer authentication. A client's first hop
+  passes the public gate (`admit_public`), which a draining node has closed;
+  a redirect stands for a peer's forward, which it still serves.
+
+  Watched: **handoff-unclaimed** (the donor takes a successor only once an
+  owner record has named that node at that epoch; planted bug
+  `EagerHandoffAck`, a peer that acknowledges without acquiring),
+  **handoff-epoch** (the successor's epoch is above the released one),
+  **claim-while-draining** (a draining core issues no claim over a record
+  that does not name it), **drain-token-overlap** (no node claims the token
+  while another's claim is live), **drain-stalled** (the stop ended before
+  the core had handed everything off), **stop-unsealed** (a drained node's
+  log sealed before the process deadline), **drain-left-record** and
+  **drain-kept-record** (below).
+
+  Over seeds 0..1000 of each posture, with and without epoch GC, nothing
+  enforced failed, and the first six never hit. The core began a drain in
+  847, 847, 773 and 775 of 1,000 seeds (bucket, bucket with epoch GC, fleet,
+  fleet with epoch GC), and a peer adopted a released cell in 764, 764, 639
+  and 638, 9,753 adoptions in all. With `EagerHandoffAck`,
+  **handoff-unclaimed** hits in 21 of 24 bucket-posture seeds and 17 of 24
+  fleet-posture ones, and without the extra the bug changes nothing. In 200
+  fleet-posture seeds the operator stopped 326 nodes; 34 were still
+  starting, other faults cut 86 stops short, and the 206 that ran to their
+  exit all drained: 102 in under a second, 48 in one to five, 47 in five
+  to fifteen and 9 in longer. Three of them proceeded without the drain
+  token after their 30 s wait: a donor that dies holding it leaves it for
+  its 120 s TTL.
+
+  **A drained node can still be named by owner records**
+  (**drain-left-record**: 49, 50, 40 and 38 of 1,000 seeds). The drain
+  releases the cells its core holds as resident or dormant, and two kinds
+  of record never come into that walk:
+
+  - A cell the core gave up on. A failed proof or ownership check resets
+    the cell to `Inactive`, on purpose, so that the next request reads the
+    record again; the record goes on naming the node, and a draining node
+    refuses the request that would read it (`NodeUnavailable`). 40, 41, 29
+    and 23 seeds. In bucket-posture seed 13, n0 held `do:c2` at epoch 3
+    when the operator stopped it. A bucket partition kept it from the
+    drain token for 5 s and failed the ownership check of a write, and n0
+    reset the cell. The drain then handed three other cells to peers, the
+    core reported itself drained, and n0 exited at 10.976 s with
+    `cells/do:c2/own.json` still `{"epoch":3,"node":"n0"}`. Of the 42 such
+    records in the bucket posture, the last thing the core did with the
+    cell was a reset for at least 32, a restore for 5 and a claim for 1;
+    for 4 a trace does not say which of two processes left it.
+  - A record the node's previous process left, for a cell the new process
+    has not been asked for: its core does not know the cell. 11, 11, 13
+    and 15 seeds.
+
+  Either cell waits for the node to come back or for its lease to run out,
+  which the shutdown does not shorten, and is then taken over as a crashed
+  node's cell is. No seed lost an acknowledged write on the way.
+  **drain-kept-record** (59, 58, 78 and 80 seeds) is the case the core
+  intends: it keeps the record of a dormant cell whose last restore failed
+  (`Cell::keeps_record`, `Probe::DormantKeptUnfolded`), because the node
+  may hold a tail that a peer restoring from the bucket would lose.
 
 What it finds on `main`:
 
@@ -1143,11 +1217,14 @@ every sampled **read-unowned** (60) has a stepped wall clock; every sampled
 wedged one, and `CELLD_SIM_BRIEF=1` prints one line per seed with a finding.
 
 What it does not run: V8, `RuntimeManager` and the isolate pool (a scripted
-host stands in, without alarms, so no wake entries and no waker), peer
-handoff and drains (`AdoptReleased` is never emitted), clean reload, paged
+host stands in, without alarms, so no wake entries and no waker), balancing
+moves (`Rebalance`), the preserve shutdown and clean reload
+(`BeginPreserve`), the readiness gate that reads the drain token, paged
 restore, memory pressure, deploys, the HTTP ingress, peer authentication and
-the ordered log stream. The executor charges no CPU time, so a starved timer
-cannot show. The node assembly in `storage.rs` follows `main.rs` by hand.
+the ordered log stream. Peer handoff and the handoff shutdown run only with
+the **drain** extra. The executor charges no CPU time, so a starved timer
+cannot show. The node assembly and the shutdown loop in `storage.rs`, and
+the handoff router in `peers.rs`, follow `main.rs` by hand.
 
 A sweep measures what it reached (`coverage.rs`): each effect the core gave
 the shell, each event the shell sent, each timer, each code probe and cell
@@ -1179,6 +1256,13 @@ added:
   epoch GC's deletes and `retired.json`, and loss records. The only
   objects written under `log/` are loss records, so no run wrote a
   node-log bundle, and nothing under `log/` or `nodes/` was deleted.
+
+With the **drain** extra, over the same seeds: 23 effects
+(`AdoptReleased`, `CancelCellActivity`), 30 events (`Cancel`,
+`HandoffRequestAt`, `InvalidateRemote`, `ReleaseAll`, `SuccessorAdopted`),
+the phase `adopting`, the probes `AdoptDeadline`,
+`CapacityRefusalRefreshed`, `DormantKeptUnfolded` and `DormantReleased`,
+the peer request `/peer/handoff`, and the drain token in the bucket.
 
 A fleet-posture seed writes a loss record about four times as often as a
 client sees a loss: 170 and 156 of 1,000 seeds wrote one (without and with

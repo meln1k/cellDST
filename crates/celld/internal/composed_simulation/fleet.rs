@@ -25,12 +25,17 @@
 //! - **liveness**: once the faults heal, each node serves each cell.
 //!
 //! Each `Mutation` plants a bug that one of these must catch.
+//!
+//! An extra (`Extras`) adds to what a run generates. With `lost-record`,
+//! someone outside the fleet deletes an owner record and an operator
+//! repairs it. With `drain`, an operator stops nodes gracefully, and each
+//! hands its cells to its peers before it exits (`Roller`).
 
 use super::coverage::{self, Coverage, SharedTally};
 use super::props;
 use super::storage::{
-    serve, start_storage_node, Directory, Extras, NodeOptions, Posture, Runtimes, Served,
-    StorageNode,
+    graceful_stop, serve, start_storage_node, Directory, Extras, Handoffs, NodeOptions, Posture,
+    Runtimes, Served, StorageNode, STOPPED,
 };
 use super::History;
 use crate::asyncrt::{self, sim::Simulation};
@@ -75,6 +80,8 @@ pub(super) enum Mutation {
     /// The listing that tells a lost owner record from a cell never
     /// claimed finds no LTX.
     HideLtx,
+    /// A peer acknowledges a handoff without acquiring the cell.
+    EagerHandoffAck,
 }
 
 /// One operation as its client saw it, timed on the simulation's clock.
@@ -126,6 +133,23 @@ struct Fleet {
     faults: Vec<String>,
     /// The lost-record extra, when the run has it.
     operator: Option<Operator>,
+    /// The drain extra, when the run has it.
+    roller: Option<Roller>,
+    /// What each process did to hand its cells off, beside `processes`.
+    handoffs: Vec<Handoffs>,
+    /// Hits of watched properties found while the run went on.
+    watched: Vec<String>,
+}
+
+/// The drain extra: an operator stops nodes gracefully, as a rolling
+/// restart or a scale-down does with SIGTERM. Each stopped node drains,
+/// hands its cells to its peers and exits (`storage::graceful_stop`), and
+/// its supervisor starts it again. Two stops can overlap, which the
+/// fleet's drain token serializes. It draws from a stream of its own.
+struct Roller {
+    rng: rand::rngs::StdRng,
+    /// When each stop still to come begins, the last first.
+    stops: Vec<u64>,
 }
 
 /// The lost-record extra: someone outside the fleet deletes a cell's owner
@@ -205,6 +229,7 @@ impl Fleet {
         self.processes
             .push((format!("{name}#{incarnation}"), node.runtimes.clone()));
         self.tallies.push(node.coverage.clone());
+        self.handoffs.push(node.handoffs.clone());
         if self.mutation == Some(Mutation::EarlyAck) {
             node.app
                 .scripted_activity_host
@@ -262,8 +287,16 @@ impl Fleet {
                 .filter_map(|name| Some((name, self.node(name)?.exited.lock().unwrap().clone()?)))
                 .collect();
             for (name, reason) in exited {
+                if let Some(node) = self.node(name).filter(|_| reason.starts_with(STOPPED)) {
+                    self.judge_stop(name, &reason, &node);
+                }
                 self.kill(name, Death::Crash);
-                let after = self.rng.gen_range(500..3_000);
+                let after = match &mut self.roller {
+                    Some(roller) if reason.starts_with(STOPPED) => {
+                        roller.rng.gen_range(500..3_000)
+                    }
+                    _ => self.rng.gen_range(500..3_000),
+                };
                 self.note(format!(
                     "{name} exited: {reason}; the supervisor restarts it in {after} ms"
                 ));
@@ -277,6 +310,109 @@ impl Fleet {
                 self.heal(heal);
             }
             self.operate();
+            self.roll();
+        }
+    }
+
+    /// One step of the drain extra: begin each stop that is due.
+    fn roll(&mut self) {
+        let Some(mut roller) = self.roller.take() else {
+            return;
+        };
+        while roller.stops.last().is_some_and(|at| *at <= self.sim.now_ms()) {
+            roller.stops.pop();
+            // Mostly a node that runs cells, which has something to hand
+            // off.
+            let owners: Vec<&'static str> = NODES
+                .into_iter()
+                .filter(|name| {
+                    self.node(name).is_some_and(|node| {
+                        let host = node.app.scripted_activity_host.as_ref();
+                        !host
+                            .expect("a storage node has a host")
+                            .resident_cells()
+                            .is_empty()
+                    })
+                })
+                .collect();
+            let name = if !owners.is_empty() && roller.rng.gen_bool(0.75) {
+                owners[roller.rng.gen_range(0..owners.len())]
+            } else {
+                NODES[roller.rng.gen_range(0..NODES.len())]
+            };
+            match self.node(name) {
+                // `main` takes SIGTERM only once it has recovered its
+                // predecessor's log and installed its lease; before that
+                // the signal ends the process.
+                Some(node) if !node.recovered.load(Ordering::SeqCst) => {
+                    self.kill(name, Death::Crash);
+                    let after = roller.rng.gen_range(500..3_000);
+                    self.note(format!(
+                        "operator: stops {name}, still starting; it exits at once and restarts \
+                         in {after} ms"
+                    ));
+                    self.schedule(self.sim.now_ms() + after, Heal::Restart(name));
+                }
+                Some(node) if !node.app.is_draining() => {
+                    // Now, not when the task first runs: a second stop
+                    // drawn for this instant must find the first.
+                    node.app.draining.store(true, Ordering::SeqCst);
+                    node.domain
+                        .spawn(graceful_stop(node.clone(), name.to_string()))
+                        .detach();
+                    self.note(format!("operator: stops {name} gracefully"));
+                }
+                Some(_) => self.note(format!("operator: {name} is already stopping")),
+                None => self.note(format!("operator: {name} is down, nothing to stop")),
+            }
+        }
+        self.roller = Some(roller);
+    }
+
+    /// What a graceful stop left behind, judged as the node exits.
+    ///
+    /// - **drain-stalled**: the stop ended before the core had handed every
+    ///   cell off.
+    /// - **drain-left-record**: the core reported itself drained while an
+    ///   owner record still named the node, so that cell waits for the node
+    ///   to come back or for its lease to run out. It is a
+    ///   **drain-kept-record** when the core holds the cell dormant and
+    ///   says it kept a record on purpose (`Probe::DormantKeptUnfolded`):
+    ///   the node may hold a tail of that cell that no restore here folded,
+    ///   which a peer adopting a released record would lose.
+    /// - **stop-unsealed**: the drain finished and the node log did not
+    ///   seal within the process deadline.
+    fn judge_stop(&mut self, name: &'static str, reason: &str, node: &StorageNode) {
+        if !reason.contains("drained: true") {
+            self.watched.push(format!("drain-stalled: {name} {reason}"));
+            return;
+        }
+        if reason.contains("sealed: false") {
+            self.watched.push(format!("stop-unsealed: {name} {reason}"));
+        }
+        let kept = {
+            let tally = node.coverage.lock().unwrap();
+            tally.probe(celld_logic::Probe::DormantKeptUnfolded) > 0
+        };
+        let handoffs = node.handoffs.lock().unwrap();
+        for cell in CELLS {
+            let record = (self.store.object(&record_key(cell)))
+                .and_then(|record| serde_json::from_slice::<serde_json::Value>(&record).ok());
+            let Some(record) = record.filter(|record| record["node"] == name) else {
+                continue;
+            };
+            let phase = handoffs.phases.get(cell).map_or("Unknown", String::as_str);
+            let kind = if kept && phase == "Dormant" {
+                "drain-kept-record"
+            } else {
+                "drain-left-record"
+            };
+            self.watched.push(format!(
+                "{kind}: {name} drained and exited at {} while {} was {record}; its core held \
+                 the cell as {phase}",
+                self.sim.now_ms(),
+                record_key(cell)
+            ));
         }
     }
 
@@ -547,16 +683,28 @@ async fn request(
     body: &str,
 ) -> Result<(String, String, u64), String> {
     let mut rng = asyncrt::rng("network");
-    for _ in 0..3 {
+    for hop in 0..3 {
         asyncrt::sleep(Duration::from_millis(rng.gen_range(1..5))).await;
         let Some(target) = directory.lock().unwrap().get(&node).cloned() else {
             return Err(format!("{node} is unreachable"));
         };
         let (app, cell, body) = (target.app.clone(), cell.to_string(), body.to_string());
         // The request runs on the node, so it dies with the node.
-        let served = target
-            .domain
-            .spawn(async move { serve(&app, &cell, method, &body).await });
+        let served = target.domain.spawn(async move {
+            // The node the client picked takes the request on its public
+            // listener, which a draining node has closed. A redirect stands
+            // for that node's forward to the owner, a peer request, and a
+            // draining node keeps serving its peers.
+            let _admitted = match (hop, app.admit_public()) {
+                (0, None) => return Served::Failed("draining".into()),
+                (0, admitted) => admitted,
+                (_, admitted) => {
+                    drop(admitted);
+                    None
+                }
+            };
+            serve(&app, &cell, method, &body).await
+        });
         let served = asyncrt::timeout(Duration::from_secs(10), served).await;
         asyncrt::sleep(Duration::from_millis(rng.gen_range(1..5))).await;
         match served {
@@ -624,6 +772,10 @@ pub(super) fn run(seed: u64, mutation: Option<Mutation>) -> FleetRun {
 /// Run the fleet for `seed` with nodes configured by `options`, with
 /// `mutation` planted, and check it.
 pub(super) fn run_in(seed: u64, mutation: Option<Mutation>, options: NodeOptions) -> FleetRun {
+    let options = NodeOptions {
+        eager_handoff_ack: mutation == Some(Mutation::EagerHandoffAck),
+        ..options
+    };
     let sim = Simulation::new(seed);
     let store = SimStore::new(StoreFaults {
         latency_ms: 5..40,
@@ -642,6 +794,21 @@ pub(super) fn run_in(seed: u64, mutation: Option<Mutation>, options: NodeOptions
                 stage: Repair::Pending { lose_at },
             }
         }),
+        roller: options.extras.drain.then(|| {
+            let mut rng = rand::rngs::StdRng::seed_from_u64(seed ^ 0xd4a1_4e11);
+            // One to three stops while the clients run. Half the runs with
+            // more than one put two of them a moment apart.
+            let mut stops: Vec<u64> = (0..rng.gen_range(1..=3))
+                .map(|_| rng.gen_range(4_000..RUN_MS - 6_000))
+                .collect();
+            if stops.len() > 1 && rng.gen_bool(0.5) {
+                stops[1] = stops[0] + rng.gen_range(0..400);
+            }
+            stops.sort_by(|left, right| right.cmp(left));
+            Roller { rng, stops }
+        }),
+        handoffs: Vec::new(),
+        watched: Vec::new(),
         rng: rand::rngs::StdRng::seed_from_u64(seed ^ 0x5eed_f1ee7),
         agenda: BTreeMap::new(),
         drawn: 0,
@@ -769,7 +936,22 @@ pub(super) fn run_in(seed: u64, mutation: Option<Mutation>, options: NodeOptions
         .faults
         .iter()
         .any(|fault| fault.contains("wall clock"));
-    let mut watched = Vec::new();
+    let mut watched = std::mem::take(&mut fleet.watched);
+    for ((process, _), handoffs) in fleet.processes.iter().zip(&fleet.handoffs) {
+        let handoffs = handoffs.lock().unwrap();
+        // A draining node acquires nothing it does not hold already.
+        for claim in &handoffs.claims_while_draining {
+            watched.push(format!(
+                "claim-while-draining: {process} claimed {claim} after its drain began"
+            ));
+        }
+        for (kind, finding) in props::handoffs(&changes, process, &handoffs.adoptions) {
+            watched.push(format!("{kind}: {finding}"));
+        }
+    }
+    for (kind, finding) in props::drain_token(&changes) {
+        watched.push(format!("{kind}: {finding}"));
+    }
     for finding in check(&ops, &declared, &unowned) {
         if finding.starts_with("declared-") || (stepped && finding.starts_with("stale-read")) {
             watched.push(finding);
@@ -1209,7 +1391,10 @@ fn a_lost_owner_record_is_refused_until_repaired() {
     const LOST_RECORD_KINDS: [&str; 3] =
         ["claim-over-lost-record", "ack-record-lost", "repair-stalled"];
     let options = NodeOptions {
-        extras: Extras { lost_record: true },
+        extras: Extras {
+            lost_record: true,
+            ..Default::default()
+        },
         ..Posture::Bucket.into()
     };
     for seed in 0..3 {
@@ -1238,9 +1423,78 @@ fn a_lost_owner_record_is_refused_until_repaired() {
     assert!(caught, "HideLtx passed claim-over-lost-record for four seeds");
 }
 
+/// A node stopped gracefully hands its cells to its peers and exits
+/// drained: the donor takes a successor only once an owner record names
+/// it, acquires nothing new while it drains, seals its log, and no
+/// acknowledged write is lost on the way. A peer that acknowledges a cell
+/// it never acquired is seen by the check on that.
+#[test]
+fn a_draining_node_hands_its_cells_to_its_peers() {
+    // Not `drain-left-record` and `drain-kept-record`: a drain releases
+    // only the cells its core holds, and keeps a record on purpose after a
+    // failed restore (docs/testing.md).
+    const DRAIN_KINDS: [&str; 6] = [
+        "handoff-unclaimed",
+        "handoff-epoch",
+        "claim-while-draining",
+        "drain-token-overlap",
+        "drain-stalled",
+        "stop-unsealed",
+    ];
+    let options = NodeOptions {
+        extras: Extras {
+            drain: true,
+            ..Default::default()
+        },
+        ..Posture::Bucket.into()
+    };
+    // A stop that a fault cuts short drains nothing, so the counts are
+    // over the seeds together.
+    let (mut drained, mut offers, mut adopted) = (0, 0, 0);
+    for seed in 0..3 {
+        let outcome = run_in(seed, None, options);
+        assert!(
+            outcome.violations.is_empty(),
+            "seed {seed}: {:?}\nfaults: {:#?}",
+            &outcome.violations[..outcome.violations.len().min(5)],
+            outcome.faults
+        );
+        let hits: Vec<&String> = (outcome.watched.iter())
+            .filter(|hit| DRAIN_KINDS.contains(&kind_of(hit)))
+            .collect();
+        assert!(hits.is_empty(), "seed {seed}: {hits:#?}");
+        let noted = |what: &str| {
+            let with = outcome.faults.iter().filter(|fault| fault.contains(what));
+            with.count()
+        };
+        assert!(
+            noted("gracefully") > 0,
+            "seed {seed} stopped no node: {:#?}",
+            outcome.faults
+        );
+        let reached = |class, name: &str| {
+            let times = outcome.coverage.get(&(class, name.to_string()));
+            times.copied().unwrap_or(0)
+        };
+        drained += noted("drained: true");
+        offers += reached("peer-request", "/peer/handoff");
+        adopted += reached("event", "SuccessorAdopted");
+    }
+    assert!(
+        drained >= 2 && offers >= 4 && adopted >= 4,
+        "{drained} nodes drained, peers took {offers} handoff requests and adopted {adopted} cells"
+    );
+    let caught = (0..4).any(|seed| {
+        let outcome = run_in(seed, Some(Mutation::EagerHandoffAck), options);
+        (outcome.watched.iter()).any(|hit| kind_of(hit) == "handoff-unclaimed")
+    });
+    assert!(caught, "EagerHandoffAck passed handoff-unclaimed for four seeds");
+}
+
 /// `CELLD_SIM_SEEDS=0..200 cargo test … fleet_sweep -- --ignored` runs a
 /// sweep, `CELLD_SIM_MUTATION=early-ack` or `blind-cas` plants a bug in
-/// it, and `CELLD_SIM_TRACE=1` prints each seed's whole trace.
+/// it, `CELLD_SIM_EXTRAS=drain` adds an extra, and `CELLD_SIM_TRACE=1`
+/// prints each seed's whole trace.
 /// `CELLD_SIM_BRIEF=1` is for a sweep too large to keep every line; see
 /// [`brief_sweep`]. A sweep ends with a `NEVER` line per class of thing no
 /// seed reached, and `CELLD_SIM_COVERAGE=1` prints every count before them
@@ -1258,6 +1512,7 @@ fn fleet_sweep() {
             "blind-cas" => Mutation::BlindCas,
             "unverified-ack" => Mutation::UnverifiedAck,
             "hide-ltx" => Mutation::HideLtx,
+            "eager-handoff-ack" => Mutation::EagerHandoffAck,
             other => panic!("no mutation {other}"),
         });
     let posture = match std::env::var("CELLD_SIM_POSTURE").as_deref() {
@@ -1271,6 +1526,7 @@ fn fleet_sweep() {
         posture,
         epoch_gc,
         extras: Extras::parse(&extras, seed),
+        eager_handoff_ack: false,
     };
     if std::env::var_os("CELLD_SIM_BRIEF").is_some() {
         return brief_sweep(from..to, mutation, options);

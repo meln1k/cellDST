@@ -91,8 +91,13 @@ const PHASES: &[&str] = &[
     "fenced",
 ];
 
-/// The node-log endpoints a peer's router serves (`peers.rs`).
-const PEER_REQUESTS: &[&str] = &["/peer/log/append", "/peer/log/seal", "/peer/log/tail"];
+/// The endpoints a peer's router serves (`peers.rs`).
+const PEER_REQUESTS: &[&str] = &[
+    "/peer/log/append",
+    "/peer/log/seal",
+    "/peer/log/tail",
+    "/peer/handoff",
+];
 
 /// Every class with a closed list of names, in report order.
 fn closed_classes() -> [(&'static str, Vec<&'static str>); 7] {
@@ -145,7 +150,12 @@ impl Tally {
         self.probes.extend(state.probes().map(|(_, times)| times));
     }
 
-    /// Count one node-log request this process's router took.
+    /// How many times the process's core has taken the branch `probe`.
+    pub(super) fn probe(&self, probe: Probe) -> u64 {
+        self.probes.get(probe as usize).copied().unwrap_or(0)
+    }
+
+    /// Count one peer request this process's router took.
     pub(super) fn peer_request(&mut self, path: &str) {
         let known = PEER_REQUESTS.iter().find(|known| **known == path);
         self.count("peer-request", known.copied().unwrap_or("unknown"));

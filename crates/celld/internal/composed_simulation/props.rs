@@ -14,7 +14,7 @@
 //! ([`ENFORCED`]). The others are watched: a hit prints and fails nothing,
 //! until a sweep has shown what the hits are.
 
-use super::storage::Runtimes;
+use super::storage::{Adoption, Runtimes};
 use crate::conformance_sim_store::{Mutation, OUTSIDE};
 use bytes::Bytes;
 use std::collections::{BTreeMap, BTreeSet};
@@ -377,4 +377,79 @@ pub(super) fn check(
         unowned,
         reissued,
     }
+}
+
+/// The handoffs one donor process completed, against the bucket.
+///
+/// - **handoff-unclaimed**: the donor took a successor for a released cell
+///   when no owner record had ever named that successor at that epoch. The
+///   donor then routes the cell to a node that does not own it.
+/// - **handoff-epoch**: the successor's epoch is not above the released
+///   one.
+pub(super) fn handoffs(
+    changes: &[(Mutation, Option<Bytes>)],
+    process: &str,
+    adoptions: &[Adoption],
+) -> Vec<Finding> {
+    let mut findings = Vec::new();
+    for adoption in adoptions {
+        if adoption.epoch <= adoption.released_epoch {
+            findings.push((
+                "handoff-epoch",
+                format!("{process} took {adoption:?}, not above the released epoch"),
+            ));
+        }
+        let key = format!("cells/{}/own.json", adoption.cell);
+        let claimed = changes.iter().any(|(change, body)| {
+            change.path == key
+                && change.at_ms <= adoption.at_ms
+                && body
+                    .as_ref()
+                    .and_then(|body| serde_json::from_slice::<serde_json::Value>(body).ok())
+                    .is_some_and(|record| {
+                        record["node"] == adoption.successor.as_str()
+                            && record["epoch"] == adoption.epoch
+                    })
+        });
+        if !claimed {
+            findings.push((
+                "handoff-unclaimed",
+                format!("{process} took {adoption:?}, which no owner record ever named"),
+            ));
+        }
+    }
+    findings
+}
+
+/// **drain-token-overlap**: a node claimed the fleet's drain token
+/// (`drain/token.json`) while another node's claim was live, so two donors
+/// drained at once. The token is advisory, and a donor whose clock runs
+/// ahead reads a live claim as expired.
+pub(super) fn drain_token(changes: &[(Mutation, Option<Bytes>)]) -> Vec<Finding> {
+    let mut findings = Vec::new();
+    let mut held: Option<(String, i64)> = None;
+    for (change, body) in changes {
+        if change.path != crate::drain_token::TOKEN_KEY {
+            continue;
+        }
+        let token = body
+            .as_ref()
+            .and_then(|body| serde_json::from_slice::<serde_json::Value>(body).ok())
+            .unwrap_or_default();
+        let node = token["node"].as_str().unwrap_or_default().to_string();
+        let expires_ms = token["expires_ms"].as_i64().unwrap_or_default();
+        if let Some((holder, until)) = &held {
+            if *holder != node && change.at_ms < *until && expires_ms > change.at_ms {
+                findings.push((
+                    "drain-token-overlap",
+                    format!(
+                        "{node} claimed the drain token at {} while {holder} held it until {until}",
+                        change.at_ms
+                    ),
+                ));
+            }
+        }
+        held = Some((node, expires_ms));
+    }
+    findings
 }

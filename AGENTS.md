@@ -64,8 +64,9 @@ crates/celld/internal/sweep.sh 0 400               # a sweep, bucket posture
 CELLD_SIM_POSTURE=fleet CELLD_SIM_EPOCH_GC=1 \
   crates/celld/internal/sweep.sh 0 400             # fleet posture, epoch GC on
 crates/celld/internal/sweep.sh 0 24 blind-cas      # with a planted bug
-CELLD_SIM_EXTRAS=lost-record \
-  crates/celld/internal/sweep.sh 0 400             # with an extra (or all, swarm)
+CELLD_SIM_EXTRAS=drain \
+  crates/celld/internal/sweep.sh 0 400             # with an extra: lost-record,
+                                                   # drain, a list, all or swarm
 CELLD_SIM_POSTURE=fleet CELLD_SIM_SEEDS=9..10 CELLD_SIM_TRACE=1 \
   cargo test --locked -p celld --lib \
   composed_simulation::fleet::fleet_sweep -- --ignored --nocapture   # replay

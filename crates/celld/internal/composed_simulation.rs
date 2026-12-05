@@ -223,7 +223,7 @@ fn a_seed_replays_the_same_run_in_process() {
     let options = storage::NodeOptions {
         posture: storage::Posture::Fleet,
         epoch_gc: true,
-        extras: storage::Extras::default(),
+        ..storage::Posture::Fleet.into()
     };
     let first = fleet::run_in(5, None, options).trace;
     assert_eq!(first, fleet::run_in(5, None, options).trace);

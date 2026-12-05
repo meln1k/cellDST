@@ -11,8 +11,17 @@
 //! store are the shipping ones. Peer authentication, body limits and the
 //! ordered stream (`/peer/log/stream`) are not modelled, so the leader uses
 //! its request-shaped path throughout.
+//!
+//! A draining node's handoff request (`/peer/handoff`) travels the same
+//! way, in place of the donor's HTTP client ([`SimHandoffTransport`]). The
+//! donor's search, its request and its reading of the answer are the
+//! shipping ones, and so is the peer's acquisition (`accept_handoff`). The
+//! peer's router is in `main.rs`, which this crate's tests cannot call, so
+//! [`handoff`] is `internal_handoff` by hand, without its peer
+//! authentication and body limit.
 
 use super::storage::Directory;
+use crate::actor::{AppHandle, HandoffAttempt, HandoffRequest, HandoffResponse};
 use crate::asyncrt;
 use crate::node_log::{FollowerStore, LogTransport};
 use rand::Rng as _;
@@ -82,5 +91,105 @@ impl LogTransport for SimLogTransport {
                 Err(_) => anyhow::bail!("peer {node} died serving {path}"),
             }
         })
+    }
+}
+
+/// The handoff transport of one node: its peers are the nodes in
+/// `directory`.
+pub(super) struct SimHandoffTransport {
+    pub(super) directory: Directory,
+    /// A planted bug: the peer acknowledges a cell it never acquired.
+    pub(super) eager_ack: bool,
+}
+
+/// What the peer's router does with one handoff request: `internal_handoff`
+/// in `main.rs`. Returns the status and the body.
+async fn handoff(app: &AppHandle, body: &[u8], eager_ack: bool) -> (u16, Vec<u8>) {
+    if app.is_draining() {
+        return (503, br#"{"ok":false,"draining":true}"#.to_vec());
+    }
+    let request = match serde_json::from_slice::<HandoffRequest>(body) {
+        Ok(request) if !request.cell.is_empty() && request.released_epoch > 0 => request,
+        _ => return (400, b"invalid handoff request".to_vec()),
+    };
+    let answer = |status, owner: celld_logic::AdoptedCell, published| {
+        let response = HandoffResponse {
+            node: owner.node,
+            addr: owner.addr,
+            epoch: owner.epoch,
+            peer_protocol: owner.peer_protocol,
+            published,
+        };
+        (status, serde_json::to_vec(&response).expect("a handoff response encodes"))
+    };
+    if eager_ack {
+        let owner = celld_logic::AdoptedCell {
+            node: app.peer_auth.source().to_string(),
+            addr: app.advertise.clone(),
+            epoch: request.released_epoch + 1,
+            peer_protocol: crate::peer_auth::PROTOCOL_VERSION,
+        };
+        return answer(200, owner, true);
+    }
+    let mut attempt = app
+        .accept_handoff(request.cell.clone(), request.released_epoch)
+        .await;
+    // "Concurrent traffic commonly leaves this successor with a cached
+    // route to the donor. The signed release says that exact generation is
+    // stale."
+    if let Ok(HandoffAttempt::CurrentOwner(owner)) = &attempt {
+        if owner.epoch <= request.released_epoch {
+            app.invalidate_remote(request.cell.clone(), owner.node.clone(), owner.epoch)
+                .await;
+            attempt = app
+                .accept_handoff(request.cell.clone(), request.released_epoch)
+                .await;
+        }
+    }
+    match attempt {
+        Ok(HandoffAttempt::Accepted(owner)) if owner.epoch > request.released_epoch => {
+            answer(200, owner, true)
+        }
+        Ok(HandoffAttempt::CurrentOwner(owner)) => answer(409, owner, false),
+        Ok(HandoffAttempt::Accepted(_)) | Ok(HandoffAttempt::Refused) | Err(_) => {
+            (503, b"handoff capacity unavailable".to_vec())
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::actor::HandoffTransportForTest for SimHandoffTransport {
+    async fn send(&self, request: reqwest::Request) -> anyhow::Result<reqwest::Response> {
+        // The donor addresses the peer by what its lease advertises,
+        // `<node>:4000`.
+        let node = request.url().host_str().unwrap_or_default().to_string();
+        let body = (request.body().and_then(|body| body.as_bytes()))
+            .unwrap_or_default()
+            .to_vec();
+        let hop = || Duration::from_millis(asyncrt::rng("peer-handoff").gen_range(1..5));
+        asyncrt::sleep(hop()).await;
+        let Some(peer) = self.directory.lock().unwrap().get(&node).cloned() else {
+            anyhow::bail!("peer {node} is unreachable");
+        };
+        peer.coverage.lock().unwrap().peer_request("/peer/handoff");
+        let (app, eager_ack) = (peer.app.clone(), self.eager_ack);
+        // The donor's client bounds the connect and nothing after it, so a
+        // peer that took the request and stopped holds it until the peer
+        // runs again or dies.
+        let served = peer
+            .domain
+            .spawn(async move { handoff(&app, &body, eager_ack).await });
+        let Ok((status, body)) = served.await else {
+            anyhow::bail!("peer {node} died serving /peer/handoff");
+        };
+        asyncrt::sleep(hop()).await;
+        let response = axum::http::Response::builder()
+            .status(status)
+            .header(
+                crate::peer_auth::RESPONSE_VERSION_HEADER,
+                crate::peer_auth::PROTOCOL_VERSION_TEXT,
+            )
+            .body(body)?;
+        Ok(response.into())
     }
 }

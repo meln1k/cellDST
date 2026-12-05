@@ -35,6 +35,116 @@ pub(super) struct StorageNode {
     pub(super) coverage: SharedTally,
     /// Where the node keeps what other nodes' logs replicate to it.
     pub(super) follower: Arc<crate::node_log::FollowerStore>,
+    /// What a graceful stop needs of the process (`graceful_stop`).
+    pub(super) shutdown: Shutdown,
+    /// What the process did to hand its cells off.
+    pub(super) handoffs: Handoffs,
+}
+
+/// The parts of a process that `main.rs` holds through its shutdown.
+#[derive(Clone)]
+pub(super) struct Shutdown {
+    bucket: crate::bucket::Bucket,
+    ownership: Arc<crate::ownership_store::BucketOwnership>,
+    /// The durability stack, once the process has recovered its
+    /// predecessor's log and started it.
+    durability: Arc<Mutex<Option<crate::node_log::DurabilityOwner>>>,
+}
+
+/// What one process did to hand its cells off, as its core saw it.
+#[derive(Default)]
+pub(super) struct HandoffLog {
+    /// Whether the process's drain has begun (`Event::ReleaseAll`).
+    draining: bool,
+    /// Each claim the core issued once draining for a record that did not
+    /// name this node.
+    pub(super) claims_while_draining: Vec<String>,
+    /// The core's phase for each cell it ever read the owner of, as of the
+    /// last event of a draining process.
+    pub(super) phases: std::collections::BTreeMap<String, String>,
+    /// Each released cell the core asked a peer to adopt, by operation.
+    offers: std::collections::BTreeMap<celld_logic::OpId, (String, u64)>,
+    /// Each successor the core took for a released cell.
+    pub(super) adoptions: Vec<Adoption>,
+}
+
+pub(super) type Handoffs = Arc<Mutex<HandoffLog>>;
+
+/// One `Event::SuccessorAdopted` with a successor.
+#[derive(Clone, Debug)]
+pub(super) struct Adoption {
+    pub(super) cell: String,
+    pub(super) released_epoch: u64,
+    pub(super) successor: String,
+    pub(super) epoch: u64,
+    /// When the donor's core took it, on the simulation's wall clock.
+    pub(super) at_ms: i64,
+}
+
+impl HandoffLog {
+    fn observe(
+        &mut self,
+        state: &celld_logic::State,
+        event: &celld_logic::Event,
+        effects: &[Effect],
+    ) {
+        match event {
+            celld_logic::Event::ReleaseAll => self.draining = true,
+            celld_logic::Event::SuccessorAdopted {
+                op,
+                result: Ok(adopted),
+            } => {
+                if let Some((cell, released_epoch)) = self.offers.remove(op) {
+                    self.adoptions.push(Adoption {
+                        cell,
+                        released_epoch,
+                        successor: adopted.node.clone(),
+                        epoch: adopted.epoch,
+                        at_ms: asyncrt::sim::world_wall_ms(),
+                    });
+                }
+            }
+            _ => {}
+        }
+        for effect in effects {
+            match effect {
+                Effect::AdoptReleased {
+                    op,
+                    cell,
+                    released_epoch,
+                    ..
+                } => {
+                    self.offers.insert(*op, (cell.clone(), *released_epoch));
+                }
+                // A claim over its own record is not a takeover and is
+                // guarded by that record's tag.
+                Effect::CasOwner {
+                    cell,
+                    guard,
+                    epoch,
+                    takeover,
+                    ..
+                } if self.draining
+                    && (*takeover || matches!(guard, celld_logic::CasGuard::Absent)) =>
+                {
+                    self.claims_while_draining
+                        .push(format!("{cell} at epoch {epoch} ({guard:?})"));
+                }
+                Effect::ReadOwner { cell, .. } if !self.phases.contains_key(cell) => {
+                    self.phases.insert(cell.clone(), String::new());
+                }
+                _ => {}
+            }
+        }
+        if self.draining {
+            for (cell, phase) in &mut self.phases {
+                let now = state.phase(cell).map(|phase| format!("{phase:?}"));
+                let now = now.as_deref().unwrap_or("Unknown");
+                // The variant's name, without its fields.
+                *phase = now.split([' ', '(', '{']).next().unwrap_or(now).to_string();
+            }
+        }
+    }
 }
 
 /// The nodes alive now, by name: whom a client or a peer can reach.
@@ -58,6 +168,8 @@ pub(super) struct NodeOptions {
     /// Epoch GC (`CELLD_LTX_RETENTION_SECS`), with no grace.
     pub(super) epoch_gc: bool,
     pub(super) extras: Extras,
+    /// A planted bug: a peer acknowledges a handoff it never acquired.
+    pub(super) eager_handoff_ack: bool,
 }
 
 impl From<Posture> for NodeOptions {
@@ -66,6 +178,7 @@ impl From<Posture> for NodeOptions {
             posture,
             epoch_gc: false,
             extras: Extras::default(),
+            eager_handoff_ack: false,
         }
     }
 }
@@ -80,21 +193,25 @@ pub(super) struct Extras {
     /// Someone outside the fleet deletes a cell's owner record, and an
     /// operator repairs it by the procedure of `docs/guarantees.md`.
     pub(super) lost_record: bool,
+    /// An operator stops nodes gracefully, as a rolling restart does: each
+    /// drains and hands its cells to its peers before it exits.
+    pub(super) drain: bool,
 }
 
 impl Extras {
-    const NAMES: [&'static str; 1] = ["lost-record"];
+    const NAMES: [&'static str; 2] = ["lost-record", "drain"];
 
     fn set(&mut self, name: &str) {
         match name {
             "lost-record" => self.lost_record = true,
+            "drain" => self.drain = true,
             other => panic!("no extra {other}; there are {:?}", Self::NAMES),
         }
     }
 
     /// The names of the extras that are on.
     pub(super) fn names(&self) -> Vec<&'static str> {
-        let on = [self.lost_record];
+        let on = [self.lost_record, self.drain];
         (Self::NAMES.into_iter().zip(on))
             .filter_map(|(name, on)| on.then_some(name))
             .collect()
@@ -167,7 +284,16 @@ pub(super) fn start_storage_node(
     let tally = coverage.clone();
     let nudge = messages.clone();
     let peers = directory.clone();
-    let (actor, host, manager, follower) = sim.block_on(&domain, async move {
+    let handoffs = Handoffs::default();
+    let handed = handoffs.clone();
+    // The peer a handoff request reaches is a node in `directory`.
+    domain
+        .services()
+        .set_handoff_transport_for_test(Arc::new(super::peers::SimHandoffTransport {
+            directory: directory.clone(),
+            eager_ack: options.eager_handoff_ack,
+        }));
+    let (actor, host, manager, follower, shutdown) = sim.block_on(&domain, async move {
         let host = SimCellHost::start(
             std::path::Path::new("/data"),
             &store,
@@ -214,6 +340,7 @@ pub(super) fn start_storage_node(
         actor.observe_core_for_test(Arc::new(move |state, event, effects| {
             let node = &observed;
             tally.lock().unwrap().observe(state, event, effects);
+            handed.lock().unwrap().observe(state, event, effects);
             for effect in effects {
                 if let Effect::StartRuntime { cell, epoch, .. } = effect {
                     started.lock().unwrap().push(Started {
@@ -236,6 +363,11 @@ pub(super) fn start_storage_node(
             Some(Arc::new(bucket.clone())),
             &node,
         ));
+        let shutdown = Shutdown {
+            bucket: bucket.clone(),
+            ownership: ownership.clone(),
+            durability: Arc::default(),
+        };
         let own_log = Arc::new(crate::node_log::OwnLog {
             ownership,
             nudge: Box::new(move || {
@@ -252,7 +384,7 @@ pub(super) fn start_storage_node(
             crate::node_log::eviction_policy_from_env().expect("the default eviction policy"),
         ));
         *actor.node_log.lock().unwrap() = Some(manager.clone());
-        (actor, host, manager, follower)
+        (actor, host, manager, follower, shutdown)
     });
     let app = AppHandle {
         tx: messages,
@@ -279,6 +411,7 @@ pub(super) fn start_storage_node(
     let recovered_log = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let log_recovered = recovered_log.clone();
     let background = follower.clone();
+    let stack = shutdown.durability.clone();
     domain
         .spawn(async move {
             // Recovery before install, as at boot: the predecessor's folded
@@ -316,7 +449,9 @@ pub(super) fn start_storage_node(
                         options.posture == Posture::Fleet,
                     );
                     durability.start_background(Some(background));
-                    asyncrt::select! {
+                    // Where a graceful stop finds it.
+                    *stack.lock().unwrap() = Some(durability);
+                    let reason = asyncrt::select! {
                         code = fenced.recv() => format!("halted with code {code:?}"),
                         // A panic ends the actor's thread, and `main` exits
                         // when that thread is gone.
@@ -326,7 +461,9 @@ pub(super) fn start_storage_node(
                                 Err(panic) => format!("{ACTOR_PANICKED}: {}", panic_message(&*panic)),
                             }
                         }
-                    }
+                    };
+                    drop(stack.lock().unwrap().take());
+                    reason
                 }
             };
             // Nothing else on the node runs after this; the fleet reaps it.
@@ -342,7 +479,190 @@ pub(super) fn start_storage_node(
         runtimes,
         coverage,
         follower,
+        shutdown,
+        handoffs,
     }
+}
+
+/// How the exit reason of a node that stopped gracefully begins.
+pub(super) const STOPPED: &str = "stopped gracefully";
+
+/// What a graceful stop came to.
+#[derive(Clone, Debug)]
+pub(super) struct Stop {
+    /// Whether the core reported every cell handed off before the deadline.
+    pub(super) drained: bool,
+    /// Whether the drain reached `ReleaseAll` at all.
+    pub(super) handoff_started: bool,
+    pub(super) handed_off: u64,
+    /// `acquired`, `bypassed` or `lost`: what became of the drain token.
+    pub(super) token: &'static str,
+    /// Whether the node log sealed before the process deadline.
+    pub(super) sealed: bool,
+    /// What the core still held at the end, when it did not drain.
+    pub(super) left: String,
+    pub(super) took_ms: u64,
+}
+
+/// Stop the node as `celld` stops on SIGTERM (`ShutdownMode::Handoff` in
+/// `main.rs`), on the node's own domain: close public admission, claim the
+/// fleet's drain token while the admitted requests finish, tell the core to
+/// release every cell, and poll it until nothing is left or the stall and
+/// process deadlines cut the drain. Then release the token, seal the node
+/// log and exit. The token (`drain_token.rs`), the core's drain and the
+/// durability stack are the shipping ones; this loop is `main.rs`'s by
+/// hand, without its listeners, connections and containers.
+///
+/// A node that fences or loses its actor meanwhile exits on that, as the
+/// shutdown loop of `main.rs` does.
+pub(super) async fn graceful_stop(node: StorageNode, name: String) {
+    use crate::drain_token::{self, Outcome};
+    use std::time::Duration;
+    let timing = crate::env_vars::shutdown_timing().expect("the default shutdown timing");
+    let started = asyncrt::mono_ms();
+    let process_deadline = started + timing.total_ms;
+    // "Reserve at most one second ... for the token CAS."
+    let handoff_deadline = process_deadline - (timing.total_ms / 10).min(1_000);
+    let stall_window = timing.drain_no_progress_ms;
+    let (app, shutdown) = (&node.app, &node.shutdown);
+    app.draining.store(true, std::sync::atomic::Ordering::SeqCst);
+
+    let slot: Arc<Mutex<Option<Outcome>>> = Arc::default();
+    {
+        let (slot, shutdown, name) = (slot.clone(), shutdown.clone(), name.clone());
+        let wait = Duration::from_millis(
+            (timing.drain_token_wait_ms).min(handoff_deadline.saturating_sub(started)),
+        );
+        asyncrt::spawn(async move {
+            let now_ms = crate::ownership_store::now_ms();
+            let mut baseline: Vec<_> = (shutdown.ownership.read_capacity_peers().await)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|peer| peer.expires_ms > now_ms)
+                .map(|peer| celld_logic::drain::RestorationBaseline {
+                    node: peer.node,
+                    restoring: peer.restoring,
+                })
+                .collect();
+            baseline.sort_by(|left, right| left.node.cmp(&right.node));
+            let outcome = drain_token::acquire(&shutdown.bucket, &name, wait, baseline).await;
+            *slot.lock().unwrap() = Some(outcome);
+        })
+        .detach();
+    }
+    let pre_drain_deadline = (started + stall_window).min(handoff_deadline);
+    let mut admitted = None;
+    let admitted_drained = loop {
+        if admitted.is_none() && app.public_in_flight() == 0 {
+            admitted = Some(true);
+        }
+        let now = asyncrt::mono_ms();
+        match admitted {
+            Some(admitted) if slot.lock().unwrap().is_some() => break admitted,
+            _ if now >= handoff_deadline => break false,
+            None if now >= pre_drain_deadline => admitted = Some(false),
+            _ => {}
+        }
+        asyncrt::sleep(Duration::from_millis(5)).await;
+    };
+    let mut hold = match slot.lock().unwrap().take() {
+        Some(Outcome::Acquired(hold)) => Some(hold),
+        _ => None,
+    };
+    let mut token = if hold.is_some() { "acquired" } else { "bypassed" };
+    if admitted_drained {
+        let _ = app.tx.send(crate::actor::Message::ReleaseAll);
+    }
+
+    let mut stall_deadline = (asyncrt::mono_ms() + stall_window).min(handoff_deadline);
+    let (mut handed_off, mut left) = (0, String::new());
+    let drained = admitted_drained
+        && loop {
+            let status = asyncrt::timeout_at(
+                handoff_deadline,
+                asyncrt::timeout(Duration::from_millis(50), app.drain_status()),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok);
+            if let Some(status) = status.filter(|status| status.handed_off > handed_off) {
+                handed_off = status.handed_off;
+                stall_deadline = (asyncrt::mono_ms() + stall_window).min(handoff_deadline);
+            }
+            if let Some(held) = hold.as_mut() {
+                if drain_token::renew_due(held, crate::ownership_store::now_ms()) {
+                    let renewed = asyncrt::timeout_at(
+                        handoff_deadline,
+                        drain_token::renew(&shutdown.bucket, &name, held),
+                    );
+                    match renewed.await {
+                        Err(_) => break false,
+                        Ok(true) => {}
+                        Ok(false) => {
+                            hold = None;
+                            token = "lost";
+                        }
+                    }
+                }
+            }
+            if let Some(status) = status {
+                left = format!(
+                    "occupied {} activating {} quiescing {} evicting {} releasing {} adopting {}",
+                    status.occupied,
+                    status.activating,
+                    status.quiescing,
+                    status.evicting,
+                    status.releasing,
+                    status.adopting
+                );
+                if status.occupied == 0
+                    && status.activating == 0
+                    && status.quiescing == 0
+                    && status.evicting == 0
+                    && status.releasing == 0
+                    && status.adopting == 0
+                {
+                    break true;
+                }
+            }
+            let now = asyncrt::mono_ms();
+            if now >= stall_deadline {
+                break false;
+            }
+            asyncrt::sleep(Duration::from_millis(50.min(stall_deadline - now))).await;
+        };
+    // "Release the token whether or not the drain completed."
+    if let Some(hold) = hold.take() {
+        let released = drain_token::release(&shutdown.bucket, &name, hold);
+        let _ = asyncrt::timeout_at(process_deadline, released).await;
+    }
+    let remaining = || Duration::from_millis(process_deadline.saturating_sub(asyncrt::mono_ms()));
+    let durability = shutdown.durability.lock().unwrap().take();
+    let mut sealed = false;
+    if let Some(mut owner) = durability {
+        if remaining().is_zero() {
+            owner.stop_local_now();
+        } else {
+            sealed = owner.quiesce_and_seal_within(remaining()).await;
+        }
+        if remaining().is_zero() {
+            owner.stop_local_now();
+        } else {
+            let _ = owner.shutdown_local_within(remaining()).await;
+        }
+    }
+    let stop = Stop {
+        drained,
+        handoff_started: admitted_drained,
+        handed_off,
+        token,
+        sealed,
+        left,
+        took_ms: asyncrt::mono_ms() - started,
+    };
+    // `exit_flushed(0)`: nothing else on the node runs after this.
+    node.domain.set_paused(true);
+    *node.exited.lock().unwrap() = Some(format!("{STOPPED}: {stop:?}"));
 }
 
 /// How the exit reason of a node whose actor panicked begins.
