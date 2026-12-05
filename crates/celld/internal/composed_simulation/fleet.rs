@@ -1805,6 +1805,8 @@ fn kinds_of(findings: &[String]) -> BTreeMap<&str, usize> {
 ///
 /// - `HIT seed N: fail[kind=count …] watch[kind=count …] | first failure`
 /// - `PANIC seed N: message`, for a run that panicked; the sweep goes on.
+/// - `HASH seed N: trace H extras[…]`, for every seed that ran, with
+///   `CELLD_SIM_HASHES=1`: a baseline to compare a later binary against.
 /// - `PROGRESS …` every 500 seeds and `DONE …` at the end, with the totals
 ///   and, per kind, how many seeds hit it.
 ///
@@ -1832,6 +1834,7 @@ fn brief_sweep(
             counts.0, counts.1, counts.2
         );
     };
+    let hashes = std::env::var_os("CELLD_SIM_HASHES").is_some();
     for seed in seeds {
         let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             run_in(seed, mutation, options(seed))
@@ -1848,6 +1851,13 @@ fn brief_sweep(
                 eprintln!("PANIC seed {seed}: {message:.400}");
             }
             Ok(outcome) => {
+                if hashes {
+                    eprintln!(
+                        "HASH seed {seed}: trace {:016x} extras[{}]",
+                        trace_hash(&outcome.trace),
+                        options(seed).extras.names().join(" ")
+                    );
+                }
                 swept.add(&outcome.coverage);
                 acknowledged += outcome.acknowledged;
                 reads += outcome.reads;
