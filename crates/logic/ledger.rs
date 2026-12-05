@@ -39,9 +39,23 @@ pub struct Ledger<'a> {
     /// one too; it is not listed.
     pub barriers: Vec<LedgerBarrier<'a>>,
     /// The requests with an output behind an open barrier, whoever opened
-    /// it.
+    /// it, sorted (`Ledger::gated`).
     pub gated: Vec<RequestId>,
+    /// Every cell the core knows, sorted by id (`Ledger::cell`).
     pub cells: Vec<LedgerCell<'a>>,
+}
+
+impl<'a> Ledger<'a> {
+    /// The cell `id`, if the core knows it.
+    pub fn cell(&self, id: &str) -> Option<&LedgerCell<'a>> {
+        let i = self.cells.binary_search_by(|cell| cell.id.cmp(id)).ok()?;
+        Some(&self.cells[i])
+    }
+
+    /// Whether an output of `request` waits behind an open barrier.
+    pub fn gated(&self, request: RequestId) -> bool {
+        self.gated.binary_search(&request).is_ok()
+    }
 }
 
 /// One open output-gate barrier (`Ledger::barriers`).
@@ -81,7 +95,7 @@ impl State {
                 epoch: barrier.epoch,
             })
             .collect();
-        let gated = (self.barriers.values())
+        let mut gated: Vec<RequestId> = (self.barriers.values())
             .flat_map(|barrier| {
                 let opener = match &barrier.owner {
                     GateOwner::Output(held) => Some(held),
@@ -91,6 +105,8 @@ impl State {
             })
             .map(|held| held.request)
             .collect();
+        gated.sort_unstable();
+        // `cells` is a `BTreeMap`, so these come sorted by id.
         let cells = (self.cells.iter())
             .map(|(id, cell)| LedgerCell {
                 id,

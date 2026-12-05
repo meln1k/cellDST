@@ -38,9 +38,7 @@ pub(super) fn judge(
 
 /// The phase the core holds `cell` in, if it knows the cell.
 pub(super) fn phase<'a>(ledger: &Ledger<'a>, cell: &str) -> Option<&'a Phase> {
-    (ledger.cells.iter())
-        .find(|c| c.id == cell)
-        .map(|c| c.phase)
+    ledger.cell(cell).map(|c| c.phase)
 }
 
 /// **A permit follows its eviction.** Every path that ends an eviction
@@ -83,7 +81,7 @@ fn gates(who: &str, ledger: &Ledger<'_>, hits: &mut Hits<'_>) {
     // (`activity_finished`); otherwise nothing ever unpins its cell.
     for request in ledger.gate_pinned {
         let active = ledger.active_requests.contains_key(request);
-        let gated = ledger.gated.contains(request);
+        let gated = ledger.gated(*request);
         if !active || !gated {
             hits.hit("gate-pin-orphaned", format!("{who} {request}"), || {
                 format!(
