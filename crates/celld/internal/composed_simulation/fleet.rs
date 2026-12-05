@@ -44,11 +44,15 @@ const CELLS: [&str; 6] = ["do:c0", "do:c1", "do:c2", "do:c3", "do:c4", "do:c5"];
 const CLIENTS: usize = 8;
 /// Virtual time with clients and faults, then with neither.
 const RUN_MS: u64 = 40_000;
-const HEAL_MS: u64 = 30_000;
+/// Twice the shell's longest wait: a boot whose third recovery attempt
+/// failed backs off three lease TTLs (30 s here), and a stale recovery
+/// claim and the log's maintenance tick are 30 s too. With 30 s healed, 42
+/// of 669,220 seeds failed liveness on a node still in that backoff.
+const HEAL_MS: u64 = 60_000;
 
 /// How long the fleet runs healed before the liveness check.
-/// `CELLD_SIM_HEAL_MS` lengthens it, to tell a node that is slow to come
-/// back from one that never does.
+/// `CELLD_SIM_HEAL_MS` changes it, to tell a node that is slow to come back
+/// from one that never does.
 fn heal_ms() -> u64 {
     std::env::var("CELLD_SIM_HEAL_MS")
         .ok()

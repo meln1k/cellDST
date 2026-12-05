@@ -1017,7 +1017,7 @@ virtual clock, the real `BucketOwnership`, `LtxRepl`, `NodeLogManager` and
 `LogTransport` to the peer's follower store, on the peer's own domain.
 
 A fleet run (`internal/composed_simulation/fleet.rs`) is three nodes, six
-cells and eight clients for 40 s under faults, then 30 s healed: process
+cells and eight clients for 40 s under faults, then 60 s healed: process
 crash, power loss, an empty disk, pause, bucket partition, wall-clock step,
 and failed, lost and slow store requests. A supervisor restarts a node that
 fences. Nodes run in the bucket or the fleet posture, with or without epoch
@@ -1068,6 +1068,36 @@ What it finds on `main`:
   read without the peer's writes.
 - **lease-expiry-regress** hits only after a backward wall-clock step on the
   node itself: the next renewal stamps an earlier expiry.
+- **The core's `State::validate` panics, through the real shell**
+  (**actor-panic**): `confirming cell … left the owner read in Fenced` and
+  `indexed cell op N has no owning slot`, both listed above.
+- **A degraded log waits forever on a tail**, the core's known bug, with the
+  real shell (**liveness**; fleet posture with epoch GC, seed 771399 at
+  `de4b9b9`). n0 leads a log whose only follower is n1. n0 resets `do:c3`
+  after a bucket partition while n1 is paused, and the restore waits for
+  n1's tail. n1's disk is emptied, and from then on every restore of
+  `do:c3` on n0 fails with `fold session n0/… has no complete follower tail
+  for do:c3`. n0 keeps its lease, so nothing recovers its log or declares a
+  loss; no node serves the cell 600 s after healing, and each attempt
+  claims a new epoch (122 by then). n0's own disk is never touched.
+
+A sweep of 669,220 seeds of the fleet posture with epoch GC (seeds
+6000..595460 and parts of 595460..881720, at `de4b9b9`, validation on; 314,571,458
+acknowledged writes, 147,587,583 reads) broke no enforced property but
+**liveness**, in 109 seeds. In 66 the actor had panicked on one of the two
+invariants above; the harness then left the node running without an actor,
+and now exits it as `main` does. In 42 a booting node was still in its
+recovery ladder: the third attempt failed just before the faults healed,
+and the ladder sleeps three lease TTLs, 30 s here, before the fourth. All
+42 serve every cell with 60 s healed, which is the window now. The last is
+seed 771399. Watched: **lease-expiry-regress** in 6.4% of seeds,
+**declared-loss** in 3.1%, **declared-fork** in 1.0%, **read-unowned** in
+0.3% and **stale-read** in 0.1%; no other watched property hit. Every
+sampled declared loss (100) has an emptied disk, which one run in ten has;
+every sampled **read-unowned** (60) has a stepped wall clock; every sampled
+**lease-expiry-regress** (80) is on a node whose own clock stepped back.
+`CELLD_SIM_HEAL_MS` sets the healed window, to tell a slow node from a
+wedged one, and `CELLD_SIM_BRIEF=1` prints one line per seed with a finding.
 
 What it does not run: V8, `RuntimeManager` and the isolate pool (a scripted
 host stands in, without alarms, so no wake entries and no waker), peer
