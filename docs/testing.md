@@ -1780,8 +1780,27 @@ What it finds on `main`:
   Since the merge of `main` at `b0df59a` it is far more frequent: fleet
   posture with epoch GC, seeds 0..400, fails it in 2 seeds at the merge
   (186 and 300), 3 at `ce9f84c` and 1 with a claim mark tried since, each with
-  `fold session … has no complete follower tail`. Which change of the
-  merged core raised it is not traced.
+  `fold session … has no complete follower tail`. The rise is `af34c28`
+  ("prove output ownership freshly"): over fleet seeds 0..20000 with epoch
+  GC, `2db03a4` (before the merge) fails none, the merge without `3916aa9`
+  fails 109 and `0e54c87` fails 111, all `RestoreFailed`. The other merged
+  commits that touch `crates/logic` only add the ledger behind a feature,
+  and the shell parts of `af34c28` change no recovery path, so the cause is
+  the core's output gate. It reads ownership after every proof, fleet
+  proofs included, and a failed read (a bucket partition, or any store
+  fault) resets the cell. Over fleet seeds 3000..3015 with epoch GC the
+  core asked for 2,266 ownership reads and reset 30 times before
+  `af34c28`, and 8,729 and 115 after; every reset followed a failed read.
+  A resident cell needs no restore, and a reset one restores at a new
+  epoch from the bucket and the follower's tail. In four of five traced
+  seeds (808, 1519, 1837, 2559) the stuck cell's first reset followed a
+  fleet-proven write whose read failed, and its follower's disk was lost
+  before the next restore. Seed 808: n2 is partitioned at 8.19 s, the read
+  after a fleet proof fails at 8.42 s and resets `do:c2`, n1, the only
+  follower, is wiped at 11.96 s, and every restore from the claim at 16.65
+  s on fails. The fifth (1329) is the takeover shape: n0 recovers n1's log
+  and the restore fails on n0's own session. `af34c28` does not add the
+  bug; it makes the restore that hits it about four times as common.
 
 A sweep of 994,000 seeds of the fleet posture with epoch GC (seeds
 6000..1000000, at `de4b9b9`, validation on; 467,280,876 acknowledged
@@ -1804,6 +1823,40 @@ every sampled **read-unowned** (60) has a stepped wall clock; every sampled
 **lease-expiry-regress** (80) is on a node whose own clock stepped back.
 `CELLD_SIM_HEAL_MS` sets the healed window, to tell a slow node from a
 wedged one, and `CELLD_SIM_BRIEF=1` prints one line per seed with a finding.
+
+A sweep of 1,000,000 seeds at `4163136` ran 250,000 seeds (0..250000) in
+each of the four configurations, bucket and fleet posture with and without
+epoch GC, with every extra (`CELLD_SIM_EXTRAS=swarm`), validation on. No
+run panicked. `CELLD_SIM_HASHES=1` printed every seed's trace hash; that
+baseline is kept outside the repository. Enforced failures:
+
+- **liveness**: 1,007 fleet seeds and 1,030 fleet seeds with GC. All but two
+  are a node whose restore fails on `no complete follower tail` (the follower
+  tail bug above, about 0.4% of fleet seeds now). Seed 184216 (fleet, GC)
+  is slow: it serves with 600 s healed. Seed 22878 (bucket, GC) is a core
+  bug. At 40.4 s n0's `QueuedActivation` deadline for `do:c0` expires
+  while the cell waits for capacity with an alarm wake. `expire_queued`
+  refuses the requests but keeps the cell in `WaitingCapacity`, because the
+  wake still needs it, and leaves no deadline armed. A request that joins
+  a `WaitingCapacity` cell takes the `_ => {}` arm of `request_authorized`,
+  so it arms no deadline and sheds nothing. The cell is admitted only when
+  `pump_capacity` runs on another activity's finish. Requests at 640 s and
+  650 s waited until an unrelated request on `do:c1` ended at 660.5 s. With
+  less traffic they would wait forever.
+- **epoch-reuse**: seed 61443 (bucket, with and without GC), and seed
+  177479 (fleet, GC), which also breaks **one-writer**. A first claim's CAS
+  lands at epoch 1 after the lost-record operator deleted the record while
+  the claim was in flight, after the LTX re-list of `ce9f84c`. In 177479 the
+  record was deleted 35 ms after it was written. Since `0e54c87` the
+  operator deletes only a record that has stood 10 s, as a lifecycle rule
+  or cleanup would, and both seeds pass. With the lost-record extra and
+  epoch GC, bucket seeds 0..4000 then fail nothing, and fleet seeds 0..2000
+  fail only **liveness**, in 11 seeds of counterexample 4.
+
+Watched: **declared-loss** in about 1,230 seeds per fleet configuration,
+**lease-expiry-regress** in about 17,600, the drain extra's
+**drain-left**/**drain-kept** in about 8,500, and **lease-tombstoned-live**
+in about 2,000 bucket seeds.
 
 What it does not run: V8, `RuntimeManager` and the isolate pool (a scripted
 host stands in; it runs alarms, the wake entries and the waker only with
