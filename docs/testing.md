@@ -1038,7 +1038,9 @@ it left:
   log), **runtime-without-claim**, **runtime-restarted** (a process starts
   an epoch once, unless it takes an eviction back), **read-unowned**,
   **lease-foreign-writer** (a peer changes only the folded log of a lease),
-  **lease-expiry-regress**, **gc-kept-epoch** and **log-degraded-at-end**.
+  **lease-expiry-regress**, **gc-kept-epoch**, **log-degraded-at-end** and
+  **actor-panic** (the actor panicked; the node exits and the supervisor
+  restarts it, as `main` does when the actor's thread is gone).
 
 Three planted bugs prove the enforced checks: `EarlyAck` (lost-write),
 `BlindCas` (one-writer, epoch-reuse) and `UnverifiedAck` (ack-unowned).

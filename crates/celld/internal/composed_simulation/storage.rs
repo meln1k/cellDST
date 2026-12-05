@@ -11,6 +11,7 @@ use crate::conformance_sim_store::{SimDisk, SimStore, StoreFaults};
 use crate::engine_api::{RequestBody, RuntimeFetch};
 use anyhow::Context as _;
 use celld_logic::{Effect, Route};
+use futures_util::FutureExt as _;
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 
@@ -240,7 +241,14 @@ pub(super) fn start_storage_node(
                     durability.start_background(Some(background));
                     asyncrt::select! {
                         code = fenced.recv() => format!("halted with code {code:?}"),
-                        () = actor.run(inbox) => "its actor stopped".to_string(),
+                        // A panic ends the actor's thread, and `main` exits
+                        // when that thread is gone.
+                        stopped = std::panic::AssertUnwindSafe(actor.run(inbox)).catch_unwind() => {
+                            match stopped {
+                                Ok(()) => "its actor stopped".to_string(),
+                                Err(panic) => format!("{ACTOR_PANICKED}: {}", panic_message(&*panic)),
+                            }
+                        }
                     }
                 }
             };
@@ -256,6 +264,17 @@ pub(super) fn start_storage_node(
         runtimes,
         follower,
     }
+}
+
+/// How the exit reason of a node whose actor panicked begins.
+pub(super) const ACTOR_PANICKED: &str = "its actor panicked";
+
+fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
+    panic
+        .downcast_ref::<&str>()
+        .map(|message| (*message).to_string())
+        .or_else(|| panic.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "no message".into())
 }
 
 /// How a node answered one request.

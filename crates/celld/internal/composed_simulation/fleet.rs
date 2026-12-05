@@ -558,6 +558,13 @@ pub(super) fn run_in(seed: u64, mutation: Option<Mutation>, options: NodeOptions
             }
         }
     }
+    // A panic in the actor is a bug wherever it is; the core's known ones
+    // are `State::validate` invariants (docs/testing.md).
+    for fault in &fleet.faults {
+        if fault.contains(super::storage::ACTOR_PANICKED) {
+            watched.push(format!("actor-panic: {fault}"));
+        }
+    }
     violations.extend(one_writer_per_epoch(&fleet.processes));
     for (kind, finding) in judged.findings {
         let line = format!("{kind}: {finding}");
