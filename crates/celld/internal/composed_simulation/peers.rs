@@ -20,7 +20,7 @@
 //! [`handoff`] is `internal_handoff` by hand, without its peer
 //! authentication and body limit.
 
-use super::storage::Directory;
+use super::storage::DirectoryMap;
 use crate::actor::{AppHandle, HandoffAttempt, HandoffRequest, HandoffResponse};
 use crate::asyncrt;
 use crate::node_log::{FollowerStore, LogTransport};
@@ -32,9 +32,10 @@ use std::time::Duration;
 /// as the production client's timeout bounds it.
 const SILENT_PEER: Duration = Duration::from_secs(15);
 
-/// The log transport of one node: its peers are the nodes in `directory`.
+/// The log transport of one node: its peers are the nodes in `directory`,
+/// held weakly for the reason [`SimHandoffTransport`] gives.
 pub(super) struct SimLogTransport {
-    pub(super) directory: Directory,
+    pub(super) directory: std::sync::Weak<std::sync::Mutex<DirectoryMap>>,
 }
 
 /// What the peer's router does with one log request.
@@ -71,7 +72,9 @@ impl LogTransport for SimLogTransport {
         Box::pin(async move {
             let hop = || Duration::from_millis(asyncrt::rng("peer-network").gen_range(1..5));
             asyncrt::sleep(hop()).await;
-            let Some(peer) = self.directory.lock().unwrap().get(node).cloned() else {
+            let directory = self.directory.upgrade();
+            let peer = directory.and_then(|directory| directory.lock().unwrap().get(node).cloned());
+            let Some(peer) = peer else {
                 anyhow::bail!("peer {node} is unreachable");
             };
             peer.coverage.lock().unwrap().peer_request(path);
@@ -95,9 +98,10 @@ impl LogTransport for SimLogTransport {
 }
 
 /// The handoff transport of one node: its peers are the nodes in
-/// `directory`.
+/// `directory`. The directory holds each node's actor, and the actor holds
+/// this transport, so a strong reference would keep every run's fleet alive.
 pub(super) struct SimHandoffTransport {
-    pub(super) directory: Directory,
+    pub(super) directory: std::sync::Weak<std::sync::Mutex<DirectoryMap>>,
     /// A planted bug: the peer acknowledges a cell it never acquired.
     pub(super) eager_ack: bool,
 }
@@ -168,7 +172,9 @@ impl crate::actor::HandoffTransportForTest for SimHandoffTransport {
             .to_vec();
         let hop = || Duration::from_millis(asyncrt::rng("peer-handoff").gen_range(1..5));
         asyncrt::sleep(hop()).await;
-        let Some(peer) = self.directory.lock().unwrap().get(&node).cloned() else {
+        let directory = self.directory.upgrade();
+        let peer = directory.and_then(|directory| directory.lock().unwrap().get(&node).cloned());
+        let Some(peer) = peer else {
             anyhow::bail!("peer {node} is unreachable");
         };
         peer.coverage.lock().unwrap().peer_request("/peer/handoff");

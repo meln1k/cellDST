@@ -148,7 +148,8 @@ impl HandoffLog {
 }
 
 /// The nodes alive now, by name: whom a client or a peer can reach.
-pub(super) type Directory = Arc<Mutex<std::collections::BTreeMap<String, StorageNode>>>;
+pub(super) type Directory = Arc<Mutex<DirectoryMap>>;
+pub(super) type DirectoryMap = std::collections::BTreeMap<String, StorageNode>;
 
 /// How a node proves a write durable before it acknowledges it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -298,7 +299,7 @@ pub(super) fn start_storage_node(
     domain
         .services()
         .set_handoff_transport_for_test(Arc::new(super::peers::SimHandoffTransport {
-            directory: directory.clone(),
+            directory: Arc::downgrade(directory),
             eager_ack: options.eager_handoff_ack,
         }));
     let (actor, host, manager, follower, shutdown) = sim.block_on(&domain, async move {
@@ -397,7 +398,9 @@ pub(super) fn start_storage_node(
             Arc::new(bucket),
             own_log,
             host.ltx(),
-            Arc::new(super::peers::SimLogTransport { directory: peers }),
+            Arc::new(super::peers::SimLogTransport {
+                directory: Arc::downgrade(&peers),
+            }),
             crate::node_log::eviction_policy_from_env().expect("the default eviction policy"),
         ));
         *actor.node_log.lock().unwrap() = Some(manager.clone());
