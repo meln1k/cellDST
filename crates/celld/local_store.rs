@@ -57,18 +57,33 @@ impl LocalStore {
     pub(crate) fn open(database: impl AsRef<FsPath>) -> object_store::Result<Self> {
         let database = database.as_ref().to_path_buf();
         let store = Self { database };
-        let connection = store.connect()?;
+        let mut connection = store.connect()?;
         connection
             .pragma_update(None, "journal_mode", "WAL")
             .map_err(db_error)?;
-        connection
+        // A listing reads `entries` alone. Bodies live in their own table, so
+        // a list never walks the overflow pages of an object's bytes, and its
+        // cost follows the keys under its prefix rather than the store's size
+        // (denoland/celld#328). A store written before the split kept each
+        // body in `objects`, ahead of the columns a listing reads. The
+        // supervisor and the node open the store together, so the rows move
+        // over under the write lock, in the transaction that creates the
+        // tables, and only once.
+        let transaction = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_error)?;
+        transaction
             .execute_batch(
-                "CREATE TABLE IF NOT EXISTS objects (
+                "CREATE TABLE IF NOT EXISTS entries (
                    key TEXT PRIMARY KEY,
-                   body BLOB NOT NULL,
                    etag INTEGER NOT NULL,
                    modified_ms INTEGER NOT NULL,
+                   size INTEGER NOT NULL,
                    attributes TEXT NOT NULL
+                 );
+                 CREATE TABLE IF NOT EXISTS bodies (
+                   key TEXT PRIMARY KEY,
+                   body BLOB NOT NULL
                  );
                  CREATE TABLE IF NOT EXISTS store_sequence (
                    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -77,6 +92,26 @@ impl LocalStore {
                  INSERT OR IGNORE INTO store_sequence(singleton, next_etag) VALUES (1, 1);",
             )
             .map_err(db_error)?;
+        let legacy = transaction
+            .query_row(
+                "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'objects'",
+                [],
+                |_| Ok(()),
+            )
+            .optional()
+            .map_err(db_error)?
+            .is_some();
+        if legacy {
+            transaction
+                .execute_batch(
+                    "INSERT INTO entries(key, etag, modified_ms, size, attributes)
+                       SELECT key, etag, modified_ms, length(body), attributes FROM objects;
+                     INSERT INTO bodies(key, body) SELECT key, body FROM objects;
+                     DROP TABLE objects;",
+                )
+                .map_err(db_error)?;
+        }
+        transaction.commit().map_err(db_error)?;
         Ok(store)
     }
 
@@ -89,8 +124,8 @@ impl LocalStore {
     fn read(&self, key: &str) -> object_store::Result<StoredObject> {
         self.connect()?
             .query_row(
-                "SELECT key, body, etag, modified_ms, attributes, length(body)
-                 FROM objects WHERE key = ?1",
+                "SELECT key, body, etag, modified_ms, attributes, size
+                 FROM entries JOIN bodies USING (key) WHERE key = ?1",
                 [key],
                 |row| {
                     Ok(StoredObject {
@@ -108,27 +143,38 @@ impl LocalStore {
             .ok_or_else(|| not_found(key))
     }
 
-    fn metadata(&self) -> object_store::Result<Vec<StoredObject>> {
+    /// Visit, in key order, the metadata of every object whose key starts
+    /// with `prefix` and sorts after `after`, until `visit` returns false.
+    /// The scan starts at the prefix and stops at the first key past it, so
+    /// a listing reads only its own range of keys.
+    fn scan(
+        &self,
+        prefix: &str,
+        after: Option<&str>,
+        mut visit: impl FnMut(StoredObject) -> object_store::Result<bool>,
+    ) -> object_store::Result<()> {
         let connection = self.connect()?;
         let mut statement = connection
             .prepare(
-                "SELECT key, CAST(X'' AS BLOB), etag, modified_ms, attributes, length(body)
-                 FROM objects ORDER BY key",
+                "SELECT key, etag, modified_ms, attributes, size FROM entries
+                 WHERE key >= ?1 AND (?2 IS NULL OR key > ?2) ORDER BY key",
             )
             .map_err(db_error)?;
-        let rows = statement
-            .query_map([], |row| {
-                Ok(StoredObject {
-                    key: row.get(0)?,
-                    body: row.get(1)?,
-                    size: row.get(5)?,
-                    etag: row.get(2)?,
-                    modified_ms: row.get(3)?,
-                    attributes: row.get(4)?,
-                })
-            })
-            .map_err(db_error)?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(db_error)
+        let mut rows = statement.query(params![prefix, after]).map_err(db_error)?;
+        while let Some(row) = rows.next().map_err(db_error)? {
+            let object = StoredObject {
+                key: row.get(0).map_err(db_error)?,
+                body: Vec::new(),
+                size: row.get(4).map_err(db_error)?,
+                etag: row.get(1).map_err(db_error)?,
+                modified_ms: row.get(2).map_err(db_error)?,
+                attributes: row.get(3).map_err(db_error)?,
+            };
+            if !object.key.starts_with(prefix) || !visit(object)? {
+                break;
+            }
+        }
+        Ok(())
     }
 
     fn put_sync(
@@ -144,7 +190,7 @@ impl LocalStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(db_error)?;
         let current = transaction
-            .query_row("SELECT etag FROM objects WHERE key = ?1", [&key], |row| {
+            .query_row("SELECT etag FROM entries WHERE key = ?1", [&key], |row| {
                 row.get::<_, i64>(0)
             })
             .optional()
@@ -170,14 +216,15 @@ impl LocalStore {
             .map_err(db_error)?;
         transaction
             .execute(
-                "INSERT INTO objects(key, body, etag, modified_ms, attributes)
-                 VALUES (?1, ?2, ?3, ?4, ?5)
-                 ON CONFLICT(key) DO UPDATE SET
-                   body = excluded.body,
-                   etag = excluded.etag,
-                   modified_ms = excluded.modified_ms,
-                   attributes = excluded.attributes",
-                params![key, body.as_ref(), etag, modified_ms, attributes],
+                "INSERT OR REPLACE INTO entries(key, etag, modified_ms, size, attributes)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![key, etag, modified_ms, body.len() as i64, attributes],
+            )
+            .map_err(db_error)?;
+        transaction
+            .execute(
+                "INSERT OR REPLACE INTO bodies(key, body) VALUES (?1, ?2)",
+                params![key, body.as_ref()],
             )
             .map_err(db_error)?;
         transaction.commit().map_err(db_error)?;
@@ -284,34 +331,35 @@ impl ObjectStore for LocalStore {
         let store = self.clone();
         let key = location.to_string();
         crate::asyncrt::blocking(move || {
-            store
-                .connect()?
-                .execute("DELETE FROM objects WHERE key = ?1", [key])
+            let mut connection = store.connect()?;
+            let transaction = connection.transaction().map_err(db_error)?;
+            transaction
+                .execute("DELETE FROM entries WHERE key = ?1", [&key])
                 .map_err(db_error)?;
-            Ok(())
+            transaction
+                .execute("DELETE FROM bodies WHERE key = ?1", [&key])
+                .map_err(db_error)?;
+            transaction.commit().map_err(db_error)
         })
         .await
         .map_err(db_error)?
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        let prefix = prefix.cloned();
-        let result = self.metadata().and_then(|objects| {
-            objects
-                .into_iter()
-                .map(|object| object_meta(&object))
-                .filter(|meta| {
-                    meta.as_ref().map_or(true, |meta| {
-                        prefix.as_ref().is_none_or(|prefix| {
-                            meta.location
-                                .prefix_match(prefix)
-                                .is_some_and(|mut remainder| remainder.next().is_some())
-                        })
-                    })
-                })
-                .collect::<object_store::Result<Vec<_>>>()
+        let prefix = prefix.cloned().unwrap_or_default();
+        let mut objects = Vec::new();
+        let result = self.scan(&key_prefix(&prefix), None, |object| {
+            let meta = object_meta(&object)?;
+            if meta
+                .location
+                .prefix_match(&prefix)
+                .is_some_and(|mut remainder| remainder.next().is_some())
+            {
+                objects.push(meta);
+            }
+            Ok(true)
         });
-        match result {
+        match result.map(|()| objects) {
             Ok(objects) => stream::iter(objects.into_iter().map(Ok)).boxed(),
             Err(error) => stream::once(async move { Err(error) }).boxed(),
         }
@@ -321,20 +369,21 @@ impl ObjectStore for LocalStore {
         let prefix = prefix.cloned().unwrap_or_default();
         let mut common_prefixes = BTreeSet::new();
         let mut objects = Vec::new();
-        for object in self.metadata()? {
+        self.scan(&key_prefix(&prefix), None, |object| {
             let location = stored_location(&object.key)?;
             let Some(mut remainder) = location.prefix_match(&prefix) else {
-                continue;
+                return Ok(true);
             };
             let Some(child) = remainder.next() else {
-                continue;
+                return Ok(true);
             };
             if remainder.next().is_some() {
                 common_prefixes.insert(prefix.child(child));
             } else {
                 objects.push(object_meta(&object)?);
             }
-        }
+            Ok(true)
+        })?;
         Ok(ListResult {
             common_prefixes: common_prefixes.into_iter().collect(),
             objects,
@@ -372,13 +421,10 @@ impl PaginatedListStore for LocalStore {
         let delimiter = options.delimiter.as_deref();
         let limit = options.max_keys.unwrap_or(usize::MAX);
         let mut entries: Vec<(String, Option<Path>, Option<ObjectMeta>)> = Vec::new();
-        for object in self.metadata()? {
-            let Some(remainder) = object.key.strip_prefix(prefix) else {
-                continue;
-            };
-            if after.is_some_and(|after| object.key.as_str() <= after) {
-                continue;
-            }
+        // One entry past the limit tells that the page is truncated; the
+        // entry before it is complete, so the scan stops there.
+        self.scan(prefix, after, |object| {
+            let remainder = &object.key[prefix.len()..];
             let common = delimiter.and_then(|delimiter| {
                 remainder.find(delimiter).map(|index| {
                     stored_location(&format!("{prefix}{}{}", &remainder[..index], delimiter))
@@ -389,14 +435,15 @@ impl PaginatedListStore for LocalStore {
                 if let Some((last, Some(previous), _)) = entries.last_mut() {
                     if *previous == common {
                         *last = object.key;
-                        continue;
+                        return Ok(true);
                     }
                 }
                 entries.push((object.key, Some(common), None));
             } else {
                 entries.push((object.key.clone(), None, Some(object_meta(&object)?)));
             }
-        }
+            Ok(entries.len() <= limit)
+        })?;
         let truncated = entries.len() > limit;
         entries.truncate(limit);
         let page_token = truncated
@@ -516,6 +563,16 @@ fn decode_attributes(encoded: &str) -> object_store::Result<Attributes> {
     Ok(attributes)
 }
 
+/// The key prefix a [`Path`] prefix lists: its own keys sit under
+/// `prefix/`, and the empty path lists every key.
+fn key_prefix(prefix: &Path) -> String {
+    if prefix.as_ref().is_empty() {
+        String::new()
+    } else {
+        format!("{prefix}{}", object_store::path::DELIMITER)
+    }
+}
+
 /// The [`Path`] a stored key came from. Every key is stored as
 /// `location.to_string()`, which is already percent-encoded, so this parses
 /// that form back. `Path::from` would encode it a second time, and a listed
@@ -560,5 +617,119 @@ fn precondition(path: &str) -> Error {
     Error::Precondition {
         path: path.to_string(),
         source: Box::new(std::io::Error::other("the ETag does not match")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn store() -> (LocalStore, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        (
+            LocalStore::open(dir.path().join("objects.sqlite3")).unwrap(),
+            dir,
+        )
+    }
+
+    fn put(store: &LocalStore, key: &str, body: Vec<u8>) {
+        store
+            .put_sync(key.to_string(), body.into(), PutOptions::default())
+            .unwrap();
+    }
+
+    fn keys(store: &LocalStore, prefix: &str) -> Vec<String> {
+        let prefix = Path::parse(prefix).unwrap();
+        store
+            .list(Some(&prefix))
+            .collect::<Vec<_>>()
+            .now_or_never()
+            .unwrap()
+            .into_iter()
+            .map(|meta| meta.unwrap().location.to_string())
+            .collect()
+    }
+
+    /// Bytes this thread has read through system calls so far.
+    #[cfg(target_os = "linux")]
+    #[allow(clippy::disallowed_methods)] // the kernel's counter, not node storage
+    fn read_bytes() -> u64 {
+        let io = std::fs::read_to_string("/proc/thread-self/io").unwrap();
+        io.lines()
+            .find_map(|line| line.strip_prefix("rchar: "))
+            .unwrap()
+            .parse()
+            .unwrap()
+    }
+
+    // denoland/celld#328: the fleet sample, the orphan-alarm scan and every
+    // R2 list read the whole store, because a listing read past each row's
+    // body. A listing must cost its own keys, not the bytes of other objects.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_listing_does_not_read_object_bodies() {
+        let (store, _dir) = store();
+        for index in 0..32 {
+            put(&store, &format!("assets/f{index}"), vec![7; 1 << 20]);
+        }
+        put(&store, "leases/node-a", b"lease".to_vec());
+        put(&store, "leases/node-b", b"lease".to_vec());
+
+        let before = read_bytes();
+        assert_eq!(keys(&store, "leases"), ["leases/node-a", "leases/node-b"]);
+        assert!(keys(&store, "nothing").is_empty());
+        let page = store
+            .list_paginated(
+                Some(""),
+                PaginatedListOptions {
+                    max_keys: Some(1),
+                    ..PaginatedListOptions::default()
+                },
+            )
+            .now_or_never()
+            .unwrap()
+            .unwrap();
+        let read = read_bytes() - before;
+        assert_eq!(page.result.objects[0].location.as_ref(), "assets/f0");
+        assert_eq!(page.result.objects[0].size, 1 << 20);
+        assert_eq!(page.page_token.as_deref(), Some("assets/f0"));
+        // Three listings over a 32 MiB store: the old scan read it all three
+        // times. The key pages are a few KiB.
+        assert!(read < 1 << 20, "the listings read {read} bytes");
+    }
+
+    #[test]
+    fn a_store_from_before_the_split_keeps_its_objects() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = dir.path().join("objects.sqlite3");
+        Connection::open(&database)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE objects (
+                   key TEXT PRIMARY KEY, body BLOB NOT NULL, etag INTEGER NOT NULL,
+                   modified_ms INTEGER NOT NULL, attributes TEXT NOT NULL);
+                 CREATE TABLE store_sequence (
+                   singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                   next_etag INTEGER NOT NULL);
+                 INSERT INTO store_sequence VALUES (1, 8);
+                 INSERT INTO objects VALUES ('a/b', X'0102', 6, 1000, '[]');
+                 INSERT INTO objects VALUES ('a/bc', X'030405', 7, 2000, '[]');",
+            )
+            .unwrap();
+
+        let store = LocalStore::open(&database).unwrap();
+        // A second open, as the node does after the supervisor, finds nothing
+        // left to move.
+        let store = LocalStore::open(&database).map(|_| store).unwrap();
+        assert_eq!(keys(&store, "a"), ["a/b", "a/bc"]);
+        assert!(keys(&store, "a/b").is_empty());
+        let object = store.read("a/bc").unwrap();
+        assert_eq!(
+            (object.body, object.size, object.etag, object.modified_ms),
+            (vec![3, 4, 5], 3, 7, 2000)
+        );
+        // The ETag sequence carries on from the old store.
+        put(&store, "a/b", vec![9]);
+        assert_eq!(store.read("a/b").unwrap().etag, 8);
     }
 }
