@@ -172,8 +172,9 @@ enum Repair {
         owner: Option<&'static str>,
         notice_at: u64,
     },
-    /// The operator stopped the nodes that served the cell, and waits for a
-    /// new process on each to recover its predecessor's node log.
+    /// The operator stopped the nodes that served the cell, and waits for
+    /// each to exit and for a new process on it to recover its
+    /// predecessor's node log.
     Stopped {
         cell: &'static str,
         nodes: Vec<&'static str>,
@@ -291,10 +292,12 @@ impl Fleet {
                     self.judge_stop(name, &reason, &node);
                 }
                 self.kill(name, Death::Crash);
-                let after = match &mut self.roller {
-                    Some(roller) if reason.starts_with(STOPPED) => {
-                        roller.rng.gen_range(500..3_000)
-                    }
+                // A stop is an extra's doing, so its restart draws from
+                // the extra's stream.
+                let stopped = reason.starts_with(STOPPED);
+                let after = match (&mut self.roller, &mut self.operator) {
+                    (Some(roller), _) if stopped => roller.rng.gen_range(500..3_000),
+                    (None, Some(operator)) if stopped => operator.rng.gen_range(500..3_000),
                     _ => self.rng.gen_range(500..3_000),
                 };
                 self.note(format!(
@@ -477,10 +480,10 @@ impl Fleet {
                     ));
                     Repair::Done { repaired_at: None }
                 } else {
-                    // "First stop each node that served the cell." A crash
-                    // stands in for SIGTERM: the harness has no graceful
-                    // stop, and a crash leaves the node log unsealed, which
-                    // the wait below covers.
+                    // "First stop each node that served the cell", with
+                    // SIGTERM: a node that has booted drains, makes its
+                    // last upload and exits (`graceful_stop`), and one
+                    // still starting exits at once.
                     let nodes: Vec<&'static str> = NODES
                         .into_iter()
                         .filter(|name| {
@@ -495,13 +498,27 @@ impl Fleet {
                         })
                         .collect();
                     for name in &nodes {
-                        if self.kill(name, Death::Crash) {
-                            let after = operator.rng.gen_range(500..3_000);
-                            self.note(format!(
-                                "operator: stops {name}, which served {cell}; it restarts in \
-                                 {after} ms"
-                            ));
-                            self.schedule(now + after, Heal::Restart(name));
+                        match self.node(name) {
+                            Some(node) if node.app.is_draining() => {}
+                            Some(node) if node.recovered.load(Ordering::SeqCst) => {
+                                node.app.draining.store(true, Ordering::SeqCst);
+                                node.domain
+                                    .spawn(graceful_stop(node.clone(), name.to_string()))
+                                    .detach();
+                                self.note(format!(
+                                    "operator: stops {name} gracefully, which served {cell}"
+                                ));
+                            }
+                            Some(_) => {
+                                self.kill(name, Death::Crash);
+                                let after = operator.rng.gen_range(500..3_000);
+                                self.note(format!(
+                                    "operator: stops {name}, which served {cell} and is still \
+                                     starting; it restarts in {after} ms"
+                                ));
+                                self.schedule(now + after, Heal::Restart(name));
+                            }
+                            None => {}
                         }
                     }
                     Repair::Stopped { cell, nodes }
@@ -512,8 +529,9 @@ impl Fleet {
                 // during startup, so the log is recovered when that process
                 // reports healthy."
                 let recovered = nodes.iter().all(|name| {
-                    self.node(name)
-                        .is_some_and(|node| node.recovered.load(Ordering::SeqCst))
+                    self.node(name).is_some_and(|node| {
+                        !node.app.is_draining() && node.recovered.load(Ordering::SeqCst)
+                    })
                 });
                 let key = record_key(cell);
                 if !recovered {

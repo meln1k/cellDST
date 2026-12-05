@@ -1053,10 +1053,10 @@ extra existed. The extras so far:
 - **lost-record**: someone outside the fleet deletes the owner record of a
   cell that has LTX in the bucket, as a lifecycle rule can. Some seconds
   later an operator repairs it by the procedure of `docs/guarantees.md`:
-  stop each node that served the cell (a crash stands in for SIGTERM, since
-  the harness has no graceful stop), wait until a new process on each has
-  recovered its predecessor's log, and write a released record at the
-  highest epoch that has LTX. Watched: **claim-over-lost-record** (no node
+  stop each node that served the cell (the graceful stop of the **drain**
+  extra below; a node still starting exits at once), wait until a new
+  process on each has recovered its predecessor's log, and write a released
+  record at the highest epoch that has LTX. Watched: **claim-over-lost-record** (no node
   writes a record over a lost one; planted bug `HideLtx`, where the listing
   that tells a lost record from a new cell finds nothing),
   **ack-record-lost** (in the bucket posture nothing is acknowledged while
@@ -1066,21 +1066,28 @@ extra existed. The extras so far:
   Over seeds 0..1000 of each posture with epoch GC, the record was lost in
   every seed, and the first three never hit. Without the extra, `HideLtx`
   changes nothing in 24 seeds; with it, **claim-over-lost-record** hits in
-  24 of 24 bucket-posture seeds and 19 of 24 fleet-posture ones. In 48
-  traced seeds, no write to the cell was acknowledged while its record was
-  gone in the bucket posture (1,012 failed), and 91 were in the fleet
-  posture, on fleet proofs, as `docs/guarantees.md` says.
+  24 of 24 bucket-posture seeds and 20 of 24 fleet-posture ones. In 48
+  seeds traced while the repair still crashed its nodes, no write to the
+  cell was acknowledged while its record was gone in the bucket posture
+  (1,012 failed), and 91 were in the fleet posture, on fleet proofs, as
+  `docs/guarantees.md` says.
 
   **The documented repair can give out an epoch twice.** The record is
   written before any LTX, so a cell claimed at epoch N that shipped nothing
   there yet has its highest LTX under an earlier epoch. The repair then
-  writes a released record below N (**repair-below-record**: 41 and 31 of
+  writes a released record below N (**repair-below-record**: 40 and 30 of
   1,000 seeds, bucket and fleet posture), and the next claim takes an epoch
-  that a process already ran. In 4 and 2 of those seeds two processes
+  that a process already ran. In 3 and 1 of those seeds two processes
   started the cell at one epoch (**repair-reused-epoch**, which is
-  **one-writer** broken by the repair); in bucket-posture seed 998, n1 ran
-  `do:c0` at epoch 2, and after the repair n0 claimed epoch 2 and ran it
-  too. No seed lost an acknowledged write that way. The tally does not see
+  **one-writer** broken by the repair); in bucket-posture seed 698, n0 ran
+  `do:c0` at epoch 2 and crashed before a write, and after the repair a
+  later process of n0 claimed epoch 2 and ran it too. No seed lost an
+  acknowledged write that way. Stopping the nodes gracefully does not close
+  the gap: a last upload has nothing to ship for an epoch that wrote
+  nothing. Of the 40 bucket-posture seeds, the operator stopped the serving
+  node gracefully in 28 (19 of those stops ran to a drained exit), stopped
+  a node still starting in 2, and found no node up to stop in 10; with a
+  crash in place of the stop the counts were 41 and 31, and 4 and 2. The tally does not see
   this extra: the refusal is in the shell (`read_owner_for_claim`), and the
   core gets the failed owner read it already got from store faults.
 
