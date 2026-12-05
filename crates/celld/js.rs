@@ -9053,8 +9053,15 @@ fn op_fetch(
     // An absent argument is `false`, so a direct caller gets the uncancellable
     // request it asked for.
     let cancellable = args.get(6).boolean_value(scope);
+    // A stream the request does not own, such as another fetch's response
+    // body or a JavaScript stream the harness bridged, has no owner to move
+    // from. Claim it here, so it streams with the same guard instead of
+    // failing (denoland/celld#324).
     let mut body_guard = match body.as_ref().and_then(RequestBody::stream_id) {
-        Some(stream_id) => match current_context().transfer_body_stream(stream_id) {
+        Some(stream_id) => match current_context()
+            .transfer_body_stream(stream_id)
+            .or_else(|| claim_http_stream(stream_id).map(RequestBodyGuard::transferred))
+        {
             Some(guard) => guard,
             None => return loader_throw(scope, "fetch: the body stream is not owned"),
         },
@@ -9452,7 +9459,16 @@ fn op_response_stream_write(
     // expiry still runs during the wait, so a proof that never lands ends the
     // body with an error rather than releasing the chunk, which is the
     // direction this gate exists to fail in.
-    let gate = egress_gate_request(&event_context(scope), celld_logic::Channel::Response);
+    //
+    // The same pump carries a JavaScript stream that is an outbound `fetch()`
+    // request body (the third argument is true), and its chunks leave through
+    // that fetch, so they take a fetch ticket.
+    let channel = if args.get(2).boolean_value(scope) {
+        celld_logic::Channel::Fetch
+    } else {
+        celld_logic::Channel::Response
+    };
+    let gate = egress_gate_request(&event_context(scope), channel);
     let service = http_stream_service();
     let id = asyncrt::enqueue(async move {
         await_egress_gate(gate).await?;

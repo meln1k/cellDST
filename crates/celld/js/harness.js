@@ -585,12 +585,25 @@ globalThis.console = {
 // async-op shims: outbound fetch + timers, driven by the host event loop.
 // Move one request body through a host subrequest seam. A body that already
 // names a host stream keeps that stream incremental. An ordinary JavaScript
-// stream has no host owner, so it uses the existing byte fallback.
-const __subrequestBody = async (req, absent = false) => {
+// stream has no host owner: with `bridge`, a pump feeds it to a new host
+// stream chunk by chunk, so the receiver's backpressure reaches the producer
+// (denoland/celld#324). The other seams still use the byte fallback.
+const __subrequestBody = async (req, absent = false, bridge = false) => {
   if (absent) return { body: undefined, streamId: undefined };
   if (req._bodyBytes !== null)
     return { body: req._bodyBytes, streamId: undefined };
   const streamId = req.body?.__celldStreamId;
+  if (streamId === undefined && bridge) {
+    // Refuse a locked stream here, as draining it would: the pump takes its
+    // reader later, where a failure could only end the body mid-request.
+    if (req.body.locked)
+      throw new TypeError("This ReadableStream is currently locked to a reader.");
+    req.bodyUsed = true;
+    return {
+      body: new Uint8Array(),
+      streamId: __bridgeResponseStream(req.body, null, true),
+    };
+  }
   if (streamId === undefined) {
     req.bodyUsed = true;
     return { body: await req._consume(), streamId: undefined };
@@ -664,7 +677,14 @@ globalThis.fetch = async (input, init) => {
   // roughly ten times the body in transient allocation, and it corrupted
   // nothing only because the host decoded the same shape back.
   const { body, streamId } = await __subrequestBody(
-    req, ["GET", "HEAD"].includes(req.method));
+    req, ["GET", "HEAD"].includes(req.method), true);
+  // A stream of known length, such as a FixedLengthStream's readable, is
+  // sent with Content-Length, as workerd sends it; any other stream is
+  // chunked.
+  if (streamId !== undefined && req.body._expectedLength !== undefined &&
+      !req.headers.has("content-length") &&
+      !req.headers.has("transfer-encoding"))
+    req.headers.set("content-length", String(req.body._expectedLength));
   // The header list, not the iterator: the iterator sorts, lower-cases and
   // combines, so `Array.from(req.headers)` would send one `X-Trace: a, b`
   // for two appends and put celld's casing on the wire in place of the
@@ -11381,7 +11401,9 @@ __celld.__fs = __fsNamespaceProxy(
   __fsNamespaceNames,
   ["readdirSync", "readlinkSync"],
 );
-const __bridgeResponseStream = (body, requestControllers) => {
+// `fetchBody` marks the stream as an outbound fetch() request body, so each
+// chunk passes the fetch egress gate rather than the response one.
+const __bridgeResponseStream = (body, requestControllers, fetchBody = false) => {
   const streamId = __response_stream_create();
   const pump = (async () => {
     const reader = body.getReader();
@@ -11418,6 +11440,7 @@ const __bridgeResponseStream = (body, requestControllers) => {
           await __response_stream_write(
             streamId,
             bytes.subarray(offset, offset + 64 * 1024),
+            fetchBody,
           );
         }
       }
