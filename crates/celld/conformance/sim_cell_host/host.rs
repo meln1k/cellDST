@@ -6,6 +6,7 @@ use crate::engine_api::{HttpResponse, RuntimeFetch, StopMode};
 use crate::ltx_repl::{LtxConfig, LtxRepl};
 use crate::replication::ActivationOptions;
 use anyhow::{anyhow, Context as _};
+use rusqlite::OptionalExtension as _;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -30,6 +31,25 @@ struct HostInner {
     /// A planted bug: a bucket proof is reported as a fleet proof, which
     /// the core acknowledges without a read of the owner record.
     claim_fleet_proof: std::sync::atomic::AtomicBool,
+    /// Whether cells keep alarms (`set_alarms`).
+    alarms: std::sync::atomic::AtomicBool,
+    /// A planted bug: an alarm handler consumes its alarm and writes nothing.
+    silent_alarm: std::sync::atomic::AtomicBool,
+    /// Each alarm handler this host ran.
+    fired: Mutex<Vec<Fired>>,
+}
+
+/// One alarm handler the host ran.
+#[derive(Clone, Debug)]
+pub struct Fired {
+    pub cell: String,
+    /// The value of the write that armed it.
+    pub token: String,
+    pub at_ms: i64,
+    /// The simulation's wall clock when it ran, which no step moves.
+    pub world_ms: i64,
+    /// The node's own wall clock then, which steps move.
+    pub node_ms: i64,
 }
 
 /// A started cell: its open database, and whether requests may reach it.
@@ -76,6 +96,9 @@ impl SimCellHost {
                 cells: Mutex::new(BTreeMap::new()),
                 ack_before_proof: Default::default(),
                 claim_fleet_proof: Default::default(),
+                alarms: Default::default(),
+                silent_alarm: Default::default(),
+                fired: Default::default(),
             }),
         })
     }
@@ -92,6 +115,34 @@ impl SimCellHost {
         self.inner
             .claim_fleet_proof
             .store(claim, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Give cells alarms. A `PUT` of `<value>@<at_ms>` appends `value` and
+    /// arms the cell's alarm for `at_ms` in one transaction, as
+    /// `storage.setAlarm` writes it, and answers once the arm-time
+    /// wake-entry gate (`wake_entry.rs`) has published its entry. The alarm
+    /// handler appends `<value>!` and consumes the alarm. Off, a host
+    /// behaves as it did before alarms existed, down to the bytes it writes.
+    pub fn set_alarms(&self, on: bool) {
+        self.inner
+            .alarms
+            .store(on, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn alarms(&self) -> bool {
+        self.inner.alarms.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Plant the silent-alarm bug; see `HostInner`.
+    pub fn set_silent_alarm(&self, silent: bool) {
+        self.inner
+            .silent_alarm
+            .store(silent, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Each alarm handler this host ran, in order.
+    pub fn fired(&self) -> Vec<Fired> {
+        self.inner.fired.lock().unwrap().clone()
     }
 
     /// The node's replicator, which its node log ships and recovers through.
@@ -142,20 +193,33 @@ impl SimCellHost {
         _cancel: Option<tokio::sync::oneshot::Receiver<()>>,
     ) -> anyhow::Result<crate::engine_api::HttpResponse> {
         let (connection, epoch) = self.published(&cell)?;
-        let connection = connection.lock().unwrap();
         let RuntimeFetch { method, body, .. } = request;
-        let (body, write_position) = match method.as_str() {
+        if method == "PUT" && self.alarms() {
+            return self.arm(&cell, epoch, &connection, body.bytes()).await;
+        }
+        let connection = connection.lock().unwrap();
+        let (body, write_position, observed_position) = match method.as_str() {
             "POST" => {
                 let value = String::from_utf8_lossy(body.bytes()).into_owned();
                 connection.execute("INSERT INTO sim_log(v) VALUES (?1)", [&value])?;
-                (b"appended".to_vec(), Some(write_position(&connection)?))
+                (b"appended".to_vec(), Some(write_position(&connection)?), None)
             }
             "GET" => {
                 let values: Vec<String> = connection
                     .prepare("SELECT v FROM sim_log ORDER BY rowid")?
                     .query_map([], |row| row.get(0))?
                     .collect::<Result<_, _>>()?;
-                (values.join(",").into_bytes(), None)
+                // An arming `PUT` commits, then waits for its wake entry
+                // before its answer names the write to the output gate. A
+                // read in that window sees the write, so it carries what it
+                // observed, as the engine's read-only ticket does, and trails
+                // that write's proof. Without alarms a write names its
+                // position as it commits, and no such window opens.
+                let observed = match self.alarms() {
+                    true => Some(write_position(&connection)?),
+                    false => None,
+                };
+                (values.join(",").into_bytes(), None, observed)
             }
             other => anyhow::bail!("the scripted cell has no {other} handler"),
         };
@@ -168,8 +232,97 @@ impl SimCellHost {
             headers: vec![(EPOCH_HEADER.to_string(), epoch.to_string())],
             websocket: None,
             write_position,
+            observed_position,
+        })
+    }
+
+    /// The `PUT` handler: append and arm in one transaction, then hold the
+    /// answer until the wake entry that covers the alarm has landed.
+    async fn arm(
+        &self,
+        cell: &str,
+        epoch: u64,
+        connection: &Mutex<rusqlite::Connection>,
+        body: &[u8],
+    ) -> anyhow::Result<HttpResponse> {
+        let body = String::from_utf8_lossy(body).into_owned();
+        let (value, at_ms) = body
+            .rsplit_once('@')
+            .and_then(|(value, at_ms)| Some((value.to_string(), at_ms.parse::<i64>().ok()?)))
+            .ok_or_else(|| anyhow!("a PUT body is <value>@<at_ms>: {body}"))?;
+        let (snapshot, position) = {
+            let mut connection = connection.lock().unwrap();
+            let transaction = connection.transaction()?;
+            transaction.execute("INSERT INTO sim_log(v) VALUES (?1)", [&value])?;
+            transaction.execute(
+                "INSERT INTO _cf_ALARM(scope,at_ms,retry,counted_retry,generation) \
+                 VALUES(?1,?2,0,0,random()) \
+                 ON CONFLICT(scope) DO UPDATE SET \
+                   at_ms=excluded.at_ms, retry=0, counted_retry=0, generation=random()",
+                rusqlite::params![cell, at_ms],
+            )?;
+            transaction.execute("DELETE FROM sim_alarm", [])?;
+            transaction.execute("INSERT INTO sim_alarm(token) VALUES (?1)", [&value])?;
+            transaction.commit()?;
+            let position = write_position(&connection)?;
+            let snapshot = crate::storage::wake_record::snapshot(&connection, cell, position)?;
+            (snapshot, position)
+        };
+        // `setAlarm` resolves on the committed write; the response edge
+        // waits for the wake entry (`spawn_arm_gate` in `js.rs`). A failed
+        // gate fails the answer, but the write stays committed, so the error
+        // carries its position as the engine's does (`fail_in_turn_error`):
+        // the output gate must prove it before a reader reveals it.
+        if let Some(gate) = crate::wake_entry::launch_arm_gate(cell, snapshot) {
+            let failure = match gate.await {
+                Ok(Ok(())) => None,
+                Ok(Err(error)) => Some(anyhow!("{error}")),
+                Err(_) => Some(anyhow!("the wake entry PUT was dropped")),
+            };
+            if let Some(error) = failure {
+                return Err(crate::engine_api::fail_in_turn_error(
+                    error,
+                    (Some(position), None),
+                ));
+            }
+        }
+        Ok(HttpResponse {
+            status: 200,
+            body: b"armed".to_vec(),
+            stream: None,
+            headers: vec![(EPOCH_HEADER.to_string(), epoch.to_string())],
+            websocket: None,
+            write_position: Some(position),
             observed_position: None,
         })
+    }
+
+    /// The cell's alarm as its database holds it, with the identity of the
+    /// installation; none when the cell is not running here.
+    fn snapshot(&self, cell: &str) -> celld_logic::wake::AlarmSnapshot {
+        let none = celld_logic::wake::AlarmSnapshot::without_wake(None);
+        let connection = {
+            let cells = self.inner.cells.lock().unwrap();
+            match cells.get(cell) {
+                Some(resident) => resident.connection.clone(),
+                None => return none,
+            }
+        };
+        let connection = connection.lock().unwrap();
+        write_position(&connection)
+            .and_then(|position| crate::storage::wake_record::snapshot(&connection, cell, position))
+            .unwrap_or(none)
+    }
+
+    /// Whether a wake entry covers `alarm`, as `CellRuntime::alarm_covered`
+    /// decides it.
+    fn covered(&self, cell: &str, alarm: celld_logic::wake::AlarmSnapshot) -> bool {
+        if alarm.at_ms().is_none() {
+            return true;
+        }
+        let services = crate::asyncrt::services();
+        let gate = services.wake_entry().gate.get();
+        gate.is_some_and(|gate| gate.flusher.covered(cell, alarm))
     }
 
     pub(crate) fn local_reload_cells(&self) -> anyhow::Result<Vec<celld_logic::LocalCell>> {
@@ -203,9 +356,28 @@ impl SimCellHost {
             activated.path.display(),
             expected.display()
         );
+        // `RuntimeManager::restored_alarm`: the armed alarm the restored
+        // database holds, read by path before the runtime opens it.
+        let alarm = if self.alarms() {
+            crate::storage::persisted_alarm(
+                &expected.to_string_lossy(),
+                cell,
+                Some(&self.inner.vfs),
+            )
+            .filter(|(at_ms, ..)| *at_ms >= 0)
+            .map(|(at_ms, ..)| celld_logic::RestoredAlarm {
+                at_ms,
+                covered: self.covered(
+                    cell,
+                    celld_logic::wake::AlarmSnapshot::without_wake(Some(at_ms)),
+                ),
+            })
+        } else {
+            None
+        };
         Ok(celld_logic::RestoreOutcome {
             restored: activated.restored,
-            alarm: None,
+            alarm,
         })
     }
 
@@ -224,6 +396,12 @@ impl SimCellHost {
         .with_context(|| format!("open {}", path.display()))?;
         crate::storage::schema(&connection)?;
         connection.execute_batch("CREATE TABLE IF NOT EXISTS sim_log(v TEXT NOT NULL)")?;
+        if self.alarms() {
+            // The writer identity the epoch's alarm installations carry, as
+            // the engine installs it when it opens a cell.
+            crate::storage::wake_record::initialize(&connection, &cell, epoch)?;
+            connection.execute_batch("CREATE TABLE IF NOT EXISTS sim_alarm(token TEXT NOT NULL)")?;
+        }
         let mut cells = self.inner.cells.lock().unwrap();
         anyhow::ensure!(
             !cells.contains_key(&cell),
@@ -322,23 +500,74 @@ impl SimCellHost {
 
     pub(crate) fn with_alarm<T>(
         &self,
-        _cell: &str,
+        cell: &str,
         f: impl FnOnce(celld_logic::wake::AlarmSnapshot, bool) -> T,
     ) -> T {
-        f(celld_logic::wake::AlarmSnapshot::without_wake(None), true)
+        if !self.alarms() {
+            return f(celld_logic::wake::AlarmSnapshot::without_wake(None), true);
+        }
+        let alarm = self.snapshot(cell);
+        f(alarm, self.covered(cell, alarm))
     }
 
     pub(crate) fn observes_activity_alarms(&self) -> bool {
-        false
+        self.alarms()
     }
 
+    /// The alarm handler: it runs if the cell's alarm is due by
+    /// `scheduled_ms` or now, appends `<value>!` for the write that armed
+    /// it, and consumes the alarm, as `finish_alarm_handler` does for a
+    /// handler that succeeded. Returns the alarm that stands after it,
+    /// whether a wake entry covers that, and the position of the write.
     pub(crate) async fn fire_alarm(
         &self,
         _op: celld_logic::OpId,
         cell: String,
-        _scheduled_ms: i64,
+        scheduled_ms: i64,
     ) -> anyhow::Result<(celld_logic::wake::AlarmSnapshot, bool, Option<u64>)> {
-        Err(anyhow!("the scripted host runs no alarms: {cell}"))
+        anyhow::ensure!(self.alarms(), "the scripted host runs no alarms: {cell}");
+        let (connection, _) = self.published(&cell)?;
+        let due_by = scheduled_ms.max(crate::asyncrt::wall_ms());
+        let wrote = {
+            let mut connection = connection.lock().unwrap();
+            let due: Option<(i64, String)> = connection
+                .query_row(
+                    "SELECT a.at_ms, t.token FROM _cf_ALARM a, sim_alarm t \
+                     WHERE a.scope=?1 AND a.at_ms<=?2",
+                    rusqlite::params![cell, due_by],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            match due {
+                None => None,
+                Some((at_ms, token)) => {
+                    let transaction = connection.transaction()?;
+                    if !self
+                        .inner
+                        .silent_alarm
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                    {
+                        transaction
+                            .execute("INSERT INTO sim_log(v) VALUES (?1)", [format!("{token}!")])?;
+                    }
+                    transaction.execute(
+                        "DELETE FROM _cf_ALARM WHERE scope=?1 AND at_ms=?2",
+                        rusqlite::params![cell, at_ms],
+                    )?;
+                    transaction.commit()?;
+                    self.inner.fired.lock().unwrap().push(Fired {
+                        cell: cell.clone(),
+                        token,
+                        at_ms,
+                        world_ms: crate::asyncrt::sim::world_wall_ms(),
+                        node_ms: crate::asyncrt::wall_ms(),
+                    });
+                    Some(write_position(&connection)?)
+                }
+            }
+        };
+        let alarm = self.snapshot(&cell);
+        Ok((alarm, self.covered(&cell, alarm), wrote))
     }
 }
 

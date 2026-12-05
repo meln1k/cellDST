@@ -16,7 +16,10 @@
 // replicator's durability proof, and a stop evicts, rebases, closes or
 // discards the replica exactly as `RuntimeManager::stop_cell` does.
 //
-// The host does not run alarms yet: it reports none, and refuses to fire.
+// With `set_alarms`, a `PUT` arms the cell's alarm through celld's own
+// alarm row, wake identity (`storage/wake_record.rs`) and arm-time
+// wake-entry gate, and the alarm handler appends a marker and consumes it.
+// Without it the host reports no alarm and refuses to fire.
 
 // Only the in-crate tests drive an actor through it.
 #[cfg(test)]
@@ -24,4 +27,4 @@
 mod host;
 
 #[cfg(test)]
-pub use host::{SimCellHost, EPOCH_HEADER};
+pub use host::{Fired, SimCellHost, EPOCH_HEADER};

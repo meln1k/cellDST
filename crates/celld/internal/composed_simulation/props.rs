@@ -280,10 +280,24 @@ pub(super) fn check(
             if let Some(record) = wire.as_object_mut() {
                 record.remove("log");
             }
-            // Another node writes a lease only to recover its folded log:
-            // everything else in the record stays as its owner left it.
+            // Another node writes a lease only to recover its folded log,
+            // or, as dead-node GC, to fence an expired one before it
+            // deletes it: a tombstone, `expires_ms: 0` and nothing else
+            // changed. Everything else stays as its owner left it.
             let kept = leases.get(node).is_some_and(|(_, _, last)| *last == wire);
-            if change.domain != node && !kept {
+            let without_expiry = |record: &serde_json::Value| {
+                let mut record = record.clone();
+                if let Some(record) = record.as_object_mut() {
+                    record.remove("expires_ms");
+                }
+                record
+            };
+            let tombstone = change.domain != node
+                && expires_ms == 0
+                && leases
+                    .get(node)
+                    .is_some_and(|(_, _, last)| without_expiry(last) == without_expiry(&wire));
+            if change.domain != node && !kept && !tombstone {
                 findings.push((
                     "lease-foreign-writer",
                     format!(
@@ -292,8 +306,21 @@ pub(super) fn check(
                     ),
                 ));
             }
+            // **lease-tombstoned-live**: dead-node GC fences only a lease
+            // that has run out.
+            if let Some((_, last_expires_ms, _)) = leases.get(node).filter(|_| tombstone) {
+                if change.at_ms < *last_expires_ms as i64 {
+                    findings.push((
+                        "lease-tombstoned-live",
+                        format!(
+                            "{} fenced {} at {}, while it ran to {last_expires_ms}",
+                            change.domain, change.path, change.at_ms
+                        ),
+                    ));
+                }
+            }
             if let Some((last_generation, last_expires_ms, _)) = leases.get(node) {
-                if *last_generation == generation && expires_ms < *last_expires_ms {
+                if *last_generation == generation && expires_ms < *last_expires_ms && !tombstone {
                     findings.push((
                         "lease-expiry-regress",
                         format!(

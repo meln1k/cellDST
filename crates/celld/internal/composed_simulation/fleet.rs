@@ -82,6 +82,8 @@ pub(super) enum Mutation {
     HideLtx,
     /// A peer acknowledges a handoff without acquiring the cell.
     EagerHandoffAck,
+    /// An alarm handler consumes its alarm and writes nothing.
+    SilentAlarm,
 }
 
 /// One operation as its client saw it, timed on the simulation's clock.
@@ -137,6 +139,8 @@ struct Fleet {
     roller: Option<Roller>,
     /// What each process did to hand its cells off, beside `processes`.
     handoffs: Vec<Handoffs>,
+    /// Each process's cell host, beside `processes`, for the alarms it ran.
+    hosts: Vec<crate::conformance_sim_cell_host::SimCellHost>,
     /// Hits of watched properties found while the run went on.
     watched: Vec<String>,
 }
@@ -231,6 +235,9 @@ impl Fleet {
             .push((format!("{name}#{incarnation}"), node.runtimes.clone()));
         self.tallies.push(node.coverage.clone());
         self.handoffs.push(node.handoffs.clone());
+        self.hosts.push(
+            (node.app.scripted_activity_host.clone()).expect("a storage node has a host"),
+        );
         if self.mutation == Some(Mutation::EarlyAck) {
             node.app
                 .scripted_activity_host
@@ -744,14 +751,22 @@ fn log_of(answer: &str) -> Vec<String> {
         .collect()
 }
 
+/// Each alarm a client asked for: the cell, the value of the write that
+/// arms it, and when it is due, on the simulation's wall clock.
+type Arms = Arc<Mutex<Vec<(&'static str, String, i64)>>>;
+
 /// A client: think, pick a cell and a node, append or read, record it.
+/// With `arms`, a fifth of its writes also arm the cell's alarm, for up to
+/// eight seconds later; those draws come from a stream of their own.
 async fn client(
     index: usize,
     directory: Directory,
     ops: Arc<Mutex<Vec<Op>>>,
     stop: Arc<AtomicBool>,
+    arms: Option<Arms>,
 ) {
     let mut rng = asyncrt::rng("client");
+    let mut alarm_rng = arms.as_ref().map(|_| asyncrt::rng("client-alarm"));
     let mut writes = 0;
     while !stop.load(Ordering::SeqCst) {
         asyncrt::sleep(Duration::from_millis(rng.gen_range(20..200))).await;
@@ -762,9 +777,21 @@ async fn client(
             format!("k{index}.{writes}")
         });
         let start_ms = asyncrt::sim::world_wall_ms();
-        let method = if write.is_some() { "POST" } else { "GET" };
-        let body = write.as_deref().unwrap_or_default();
-        let answered = request(&directory, node, cell, method, body).await;
+        let arm_at = match (&write, &mut alarm_rng) {
+            (Some(_), Some(alarm_rng)) => alarm_rng
+                .gen_bool(0.2)
+                .then(|| start_ms + alarm_rng.gen_range(500..8_000)),
+            _ => None,
+        };
+        let (method, body) = match (&write, arm_at) {
+            (Some(value), Some(at_ms)) => ("PUT", format!("{value}@{at_ms}")),
+            (Some(value), None) => ("POST", value.clone()),
+            (None, _) => ("GET", String::new()),
+        };
+        if let (Some(arms), Some(value), Some(at_ms)) = (&arms, &write, arm_at) {
+            arms.lock().unwrap().push((cell, value.clone(), at_ms));
+        }
+        let answered = request(&directory, node, cell, method, &body).await;
         let served = answered
             .as_ref()
             .ok()
@@ -792,6 +819,7 @@ pub(super) fn run(seed: u64, mutation: Option<Mutation>) -> FleetRun {
 pub(super) fn run_in(seed: u64, mutation: Option<Mutation>, options: NodeOptions) -> FleetRun {
     let options = NodeOptions {
         eager_handoff_ack: mutation == Some(Mutation::EagerHandoffAck),
+        silent_alarm: mutation == Some(Mutation::SilentAlarm),
         ..options
     };
     let sim = Simulation::new(seed);
@@ -826,6 +854,7 @@ pub(super) fn run_in(seed: u64, mutation: Option<Mutation>, options: NodeOptions
             Roller { rng, stops }
         }),
         handoffs: Vec::new(),
+        hosts: Vec::new(),
         watched: Vec::new(),
         rng: rand::rngs::StdRng::seed_from_u64(seed ^ 0x5eed_f1ee7),
         agenda: BTreeMap::new(),
@@ -847,6 +876,7 @@ pub(super) fn run_in(seed: u64, mutation: Option<Mutation>, options: NodeOptions
 
     let ops = Arc::new(Mutex::new(Vec::new()));
     let stop = Arc::new(AtomicBool::new(false));
+    let arms = options.extras.alarms.then(Arms::default);
     for index in 0..CLIENTS {
         sim.domain(&format!("client{index}"))
             .spawn(client(
@@ -854,6 +884,7 @@ pub(super) fn run_in(seed: u64, mutation: Option<Mutation>, options: NodeOptions
                 fleet.directory.clone(),
                 ops.clone(),
                 stop.clone(),
+                arms.clone(),
             ))
             .detach();
     }
@@ -970,7 +1001,11 @@ pub(super) fn run_in(seed: u64, mutation: Option<Mutation>, options: NodeOptions
     for (kind, finding) in props::drain_token(&changes) {
         watched.push(format!("{kind}: {finding}"));
     }
-    for finding in check(&ops, &declared, &unowned) {
+    let arms = arms.map(|arms| arms.lock().unwrap().clone()).unwrap_or_default();
+    let marks: BTreeSet<String> = arms.iter().map(|(_, value, _)| format!("{value}!")).collect();
+    let fired: Vec<_> = fleet.hosts.iter().flat_map(|host| host.fired()).collect();
+    watched.extend(alarm_checks(&ops, &arms, &fired));
+    for finding in check(&ops, &declared, &unowned, &marks) {
         if finding.starts_with("declared-") || (stepped && finding.starts_with("stale-read")) {
             watched.push(finding);
         } else {
@@ -1132,9 +1167,20 @@ fn one_writer_per_epoch(
 /// holds the index of each operation answered by a node the owner record
 /// did not name then: a read among them that lacks an acknowledged write is
 /// a **stale-read**, an old owner's answer, not a loss.
-fn check(ops: &[Op], declared: &[(String, i64)], unowned: &BTreeSet<usize>) -> Vec<String> {
+///
+/// `marks` holds the `<value>!` an alarm handler appends for each write that
+/// armed an alarm: a read may hold one, and may hold it twice, since an
+/// alarm fires at least once.
+fn check(
+    ops: &[Op],
+    declared: &[(String, i64)],
+    unowned: &BTreeSet<usize>,
+    marks: &BTreeSet<String>,
+) -> Vec<String> {
     let mut violations = Vec::new();
-    let written: BTreeSet<&str> = ops.iter().filter_map(|op| op.write.as_deref()).collect();
+    let written: BTreeSet<&str> = (ops.iter().filter_map(|op| op.write.as_deref()))
+        .chain(marks.iter().map(String::as_str))
+        .collect();
     for cell in CELLS {
         let acked: Vec<(&str, i64, bool)> = ops
             .iter()
@@ -1172,8 +1218,9 @@ fn check(ops: &[Op], declared: &[(String, i64)], unowned: &BTreeSet<usize>) -> V
                     ));
                 }
             }
-            let distinct: BTreeSet<&String> = log.iter().collect();
-            if distinct.len() != log.len() {
+            let writes: Vec<&String> = log.iter().filter(|value| !marks.contains(*value)).collect();
+            let distinct: BTreeSet<&String> = writes.iter().copied().collect();
+            if distinct.len() != writes.len() {
                 violations.push(format!(
                     "fork: a read of {cell} holds a value twice: {log:?}"
                 ));
@@ -1205,6 +1252,96 @@ fn check(ops: &[Op], declared: &[(String, i64)], unowned: &BTreeSet<usize>) -> V
     violations.sort();
     violations.dedup();
     violations
+}
+
+/// How long after its due time an alarm may still be waiting when the
+/// final reads begin: a waker tick, a node lease and a restore, with room.
+const ALARM_SLACK_MS: i64 = 30_000;
+
+/// The alarm checks, all watched:
+///
+/// - **alarm-lost**: the last alarm a cell's final read shows armed came
+///   due well before that read, and the read holds no firing after it.
+/// - **alarm-early**: a handler ran before its alarm's time by its node's
+///   own wall clock.
+/// - **alarm-refired**: a read holds one alarm's firing twice, which the
+///   at-least-once contract allows.
+/// - **alarm-unarmed**: a read holds a firing without the write that armed
+///   it before it.
+fn alarm_checks(
+    ops: &[Op],
+    arms: &[(&'static str, String, i64)],
+    fired: &[crate::conformance_sim_cell_host::Fired],
+) -> Vec<String> {
+    let mut findings = Vec::new();
+    if arms.is_empty() {
+        return findings;
+    }
+    let due: BTreeMap<&str, i64> = arms
+        .iter()
+        .map(|(_, value, at_ms)| (value.as_str(), *at_ms))
+        .collect();
+    // A node fires by its own wall clock, which a step moves; early by the
+    // simulation's clock alone is that skew.
+    for fire in fired {
+        if fire.node_ms < fire.at_ms {
+            findings.push(format!(
+                "alarm-early: {} ran the alarm of {} at {}, {} ms before its time by its \
+                 node's own clock",
+                fire.cell,
+                fire.token,
+                fire.world_ms,
+                fire.at_ms - fire.node_ms
+            ));
+        }
+    }
+    for cell in CELLS {
+        let reads: Vec<(&Vec<String>, i64)> = ops
+            .iter()
+            .filter(|op| op.cell == cell)
+            .filter_map(|op| match &op.result {
+                Ok(Some(log)) => Some((log, op.start_ms)),
+                _ => None,
+            })
+            .collect();
+        for (log, _) in &reads {
+            let mut seen = BTreeSet::new();
+            for (index, value) in log.iter().enumerate() {
+                let Some(armed) = value.strip_suffix('!') else {
+                    continue;
+                };
+                if !seen.insert(value) {
+                    findings.push(format!("alarm-refired: a read of {cell} holds {value} twice"));
+                }
+                if !log[..index].iter().any(|earlier| earlier == armed) {
+                    findings.push(format!(
+                        "alarm-unarmed: a read of {cell} holds {value} without {armed} before it"
+                    ));
+                }
+            }
+        }
+        // The final read: the one that began last.
+        let Some((log, read_ms)) = reads.iter().max_by_key(|(_, start_ms)| *start_ms) else {
+            continue;
+        };
+        let last = log
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(index, value)| Some((index, value, *due.get(value.as_str())?)));
+        if let Some((index, value, at_ms)) = last {
+            let fired_after = log[index + 1..].iter().any(|later| *later == format!("{value}!"));
+            if at_ms + ALARM_SLACK_MS <= *read_ms && !fired_after {
+                findings.push(format!(
+                    "alarm-lost: {cell}'s alarm armed by {value} was due at {at_ms}, and the \
+                     read from {read_ms} holds no firing of it"
+                ));
+            }
+        }
+    }
+    findings.sort();
+    findings.dedup();
+    findings
 }
 
 /// One stale-owner run: n0 serves a cell to a steady writer and keeps its
@@ -1509,6 +1646,53 @@ fn a_draining_node_hands_its_cells_to_its_peers() {
     assert!(caught, "EagerHandoffAck passed handoff-unclaimed for four seeds");
 }
 
+/// Clients arm cells' alarms through the scripted host, and every node runs
+/// the wake-entry gate and the waker: each armed alarm fires on its owner,
+/// not early and not unarmed, through crashes and store faults, and no
+/// acknowledged write is lost on the way. A handler that consumes its
+/// alarm without running is seen by alarm-lost.
+#[test]
+fn alarms_fire_and_survive_faults() {
+    // Not alarm-refired: an alarm fires at least once.
+    const ALARM_KINDS: [&str; 3] = ["alarm-lost", "alarm-early", "alarm-unarmed"];
+    let options = NodeOptions {
+        extras: Extras {
+            alarms: true,
+            ..Default::default()
+        },
+        ..Posture::Bucket.into()
+    };
+    let mut fired = 0;
+    for seed in 0..3 {
+        let outcome = run_in(seed, None, options);
+        assert!(
+            outcome.violations.is_empty(),
+            "seed {seed}: {:?}\nfaults: {:#?}",
+            &outcome.violations[..outcome.violations.len().min(5)],
+            outcome.faults
+        );
+        let hits: Vec<&String> = (outcome.watched.iter())
+            .filter(|hit| ALARM_KINDS.contains(&kind_of(hit)))
+            .collect();
+        assert!(hits.is_empty(), "seed {seed}: {hits:#?}");
+        let reached = |class, name: &str| {
+            let times = outcome.coverage.get(&(class, name.to_string()));
+            times.copied().unwrap_or(0)
+        };
+        assert!(
+            reached("effect", "ReconcileWakeEntry") > 0,
+            "seed {seed} published no wake entry"
+        );
+        fired += reached("effect", "FireAlarm");
+    }
+    assert!(fired >= 30, "three seeds fired {fired} alarms");
+    let caught = (0..2).any(|seed| {
+        let outcome = run_in(seed, Some(Mutation::SilentAlarm), options);
+        (outcome.watched.iter()).any(|hit| kind_of(hit) == "alarm-lost")
+    });
+    assert!(caught, "SilentAlarm passed alarm-lost for two seeds");
+}
+
 /// `CELLD_SIM_SEEDS=0..200 cargo test … fleet_sweep -- --ignored` runs a
 /// sweep, `CELLD_SIM_MUTATION=early-ack` or `blind-cas` plants a bug in
 /// it, `CELLD_SIM_EXTRAS=drain` adds an extra, and `CELLD_SIM_TRACE=1`
@@ -1531,6 +1715,7 @@ fn fleet_sweep() {
             "unverified-ack" => Mutation::UnverifiedAck,
             "hide-ltx" => Mutation::HideLtx,
             "eager-handoff-ack" => Mutation::EagerHandoffAck,
+            "silent-alarm" => Mutation::SilentAlarm,
             other => panic!("no mutation {other}"),
         });
     let posture = match std::env::var("CELLD_SIM_POSTURE").as_deref() {
@@ -1545,6 +1730,7 @@ fn fleet_sweep() {
         epoch_gc,
         extras: Extras::parse(&extras, seed),
         eager_handoff_ack: false,
+        silent_alarm: false,
     };
     if std::env::var_os("CELLD_SIM_BRIEF").is_some() {
         return brief_sweep(from..to, mutation, options);

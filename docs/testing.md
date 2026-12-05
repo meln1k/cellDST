@@ -1038,7 +1038,8 @@ it left:
   log), **runtime-without-claim**, **runtime-restarted** (a process starts
   an epoch once, unless it takes an eviction back), **read-unowned**,
   **lease-foreign-writer** (a peer changes only the folded log of a lease),
-  **lease-expiry-regress**, **gc-kept-epoch**, **log-degraded-at-end** and
+  **lease-expiry-regress**, **lease-tombstoned-live** (dead-node GC fenced
+  a lease before it ran out), **gc-kept-epoch**, **log-degraded-at-end** and
   **actor-panic** (the actor panicked; the node exits and the supervisor
   restarts it, as `main` does when the actor's thread is gone).
 
@@ -1165,6 +1166,38 @@ extra existed. The extras so far:
   (`Cell::keeps_record`, `Probe::DormantKeptUnfolded`), because the node
   may hold a tail that a peer restoring from the bucket would lose.
 
+- **alarms**: a fifth of the clients' writes arm their cell's alarm for 0.5
+  to 8 s ahead, with a `PUT` the scripted host serves as `setAlarm` does:
+  it appends the value and upserts `_cf_ALARM` in one transaction, then
+  holds the answer on the wake-entry gate (`wake_entry::launch_arm_gate`),
+  whose failure fails the answer with the write's position, as
+  `fail_in_turn_error` does. A read carries the position it observed, so
+  it trails an arm whose answer is still held. Every node installs the
+  gate with its own `WakeFlusher` and, once healthy, runs the waker: the
+  boot due scan, the elected pass and dead-node GC, and `run_periodic`
+  every 5 s. A cell's alarm handler appends `<value>!` and consumes the
+  alarm. Watched: **alarm-lost** (the last alarm the final read of a cell
+  shows armed came due 30 s before that read, and nothing after it fired
+  it; planted bug `SilentAlarm`, a handler that consumes its alarm without
+  running), **alarm-early** (a handler ran before its alarm's time by its
+  node's own clock), **alarm-unarmed** (a firing without the write that
+  armed it before it) and **alarm-refired** (a firing twice, which the
+  at-least-once contract allows).
+
+  Over seeds 0..1000 of each posture, with and without epoch GC, nothing
+  enforced failed and no alarm property hit; 21,114, 21,171, 15,825 and
+  15,809 alarms fired (bucket, bucket with epoch GC, fleet, fleet with
+  epoch GC). With `SilentAlarm`, **alarm-lost** hits in 6 of 6 seeds.
+  The extra reaches `FireAlarm`, `ReconcileWakeEntry`, `AlarmFinished`,
+  `WakeHintAt`, the `CellAlarm` timer, nine or ten alarm probes the base
+  run never takes, and the bucket's wake entries, retired markers, waker
+  lease and dead-node GC. It also reaches the core's documented invariant
+  `cell … is firing an alarm while not resident` (**actor-panic**) in 2, 3,
+  1 and 2 seeds. **lease-tombstoned-live** hits in 19, 16, 4 and 3 seeds,
+  each after a forward wall-clock step on the node that fenced, by no more
+  than the step: the GC judges expiry by its own clock, as a renewal does,
+  and leases already assume bounded skew.
+
 What it finds on `main`:
 
 - **Declared losses in the fleet posture** (watched as **declared-loss**
@@ -1224,7 +1257,9 @@ every sampled **read-unowned** (60) has a stepped wall clock; every sampled
 wedged one, and `CELLD_SIM_BRIEF=1` prints one line per seed with a finding.
 
 What it does not run: V8, `RuntimeManager` and the isolate pool (a scripted
-host stands in, without alarms, so no wake entries and no waker), balancing
+host stands in; it runs alarms, the wake entries and the waker only with
+the **alarms** extra, and a handler that fails, retries or re-arms never),
+balancing
 moves (`Rebalance`), the preserve shutdown and clean reload
 (`BeginPreserve`), the readiness gate that reads the drain token, paged
 restore, memory pressure, deploys, the HTTP ingress, peer authentication and

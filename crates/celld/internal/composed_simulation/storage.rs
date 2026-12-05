@@ -170,6 +170,9 @@ pub(super) struct NodeOptions {
     pub(super) extras: Extras,
     /// A planted bug: a peer acknowledges a handoff it never acquired.
     pub(super) eager_handoff_ack: bool,
+    /// A planted bug: an alarm handler consumes its alarm and writes
+    /// nothing.
+    pub(super) silent_alarm: bool,
 }
 
 impl From<Posture> for NodeOptions {
@@ -179,6 +182,7 @@ impl From<Posture> for NodeOptions {
             epoch_gc: false,
             extras: Extras::default(),
             eager_handoff_ack: false,
+            silent_alarm: false,
         }
     }
 }
@@ -196,22 +200,26 @@ pub(super) struct Extras {
     /// An operator stops nodes gracefully, as a rolling restart does: each
     /// drains and hands its cells to its peers before it exits.
     pub(super) drain: bool,
+    /// Clients arm cells' alarms, and every node runs celld's wake-entry
+    /// gate and waker.
+    pub(super) alarms: bool,
 }
 
 impl Extras {
-    const NAMES: [&'static str; 2] = ["lost-record", "drain"];
+    const NAMES: [&'static str; 3] = ["lost-record", "drain", "alarms"];
 
     fn set(&mut self, name: &str) {
         match name {
             "lost-record" => self.lost_record = true,
             "drain" => self.drain = true,
+            "alarms" => self.alarms = true,
             other => panic!("no extra {other}; there are {:?}", Self::NAMES),
         }
     }
 
     /// The names of the extras that are on.
     pub(super) fn names(&self) -> Vec<&'static str> {
-        let on = [self.lost_record, self.drain];
+        let on = [self.lost_record, self.drain, self.alarms];
         (Self::NAMES.into_iter().zip(on))
             .filter_map(|(name, on)| on.then_some(name))
             .collect()
@@ -302,6 +310,15 @@ pub(super) fn start_storage_node(
         )
         .expect("the cell host starts");
         let bucket = crate::conformance_sim_store::bucket(&store, "");
+        if options.extras.alarms {
+            host.set_alarms(true);
+            host.set_silent_alarm(options.silent_alarm);
+            // `main.rs` installs the arm gate beside the bucket client.
+            crate::wake_entry::set_arm_gate(crate::wake_entry::ArmGate {
+                bucket: bucket.clone(),
+                flusher: Arc::new(crate::wake::WakeFlusher::new()),
+            });
+        }
         // The probe key doubles as the lease generation, so each process
         // draws its own, as a restarted node does.
         let generation = crate::machine::random_process_generation();
@@ -412,6 +429,7 @@ pub(super) fn start_storage_node(
     let log_recovered = recovered_log.clone();
     let background = follower.clone();
     let stack = shutdown.durability.clone();
+    let (waker_app, waker_shutdown, waker_node) = (app.clone(), shutdown.clone(), name.to_string());
     domain
         .spawn(async move {
             // Recovery before install, as at boot: the predecessor's folded
@@ -444,6 +462,9 @@ pub(super) fn start_storage_node(
                 ),
                 Ok(()) => {
                     log_recovered.store(true, std::sync::atomic::Ordering::SeqCst);
+                    if options.extras.alarms {
+                        asyncrt::spawn(waker(waker_app, waker_shutdown, waker_node)).detach();
+                    }
                     let mut durability = crate::node_log::DurabilityOwner::new(
                         manager,
                         options.posture == Posture::Fleet,
@@ -482,6 +503,38 @@ pub(super) fn start_storage_node(
         shutdown,
         handoffs,
     }
+}
+
+/// How often the waker ticks (`CELLD_WAKER_TICK_MS`, a minute by default):
+/// a run lasts 100 s.
+const WAKER_TICK_MS: u64 = 5_000;
+
+/// The wake scans of `main.rs`: once the node is healthy, the boot scan
+/// hints every due entry the elected probe keeps, and then
+/// `wake::run_periodic` runs the due scans, the elected waker with its
+/// dead-node GC, and the wake-entry cleanup for the life of the process.
+async fn waker(app: AppHandle, shutdown: Shutdown, node: String) {
+    while !app.healthy().await {
+        asyncrt::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let boot_ms = crate::ownership_store::now_ms();
+    let live = crate::dead_node_gc::live_nodes(&shutdown.bucket, boot_ms).await;
+    let due = crate::wake::due_scan(&shutdown.bucket, boot_ms as i64).await;
+    for (cell, entry_ms) in crate::wake::elected_due(&shutdown.ownership, &node, &live, due).await {
+        let _ = app.tx.send(crate::actor::Message::WakeHint {
+            cell,
+            entry_ms,
+            scope: celld_logic::WakeHintScope::Fleet,
+        });
+    }
+    crate::wake::run_periodic(
+        shutdown.bucket,
+        shutdown.ownership,
+        node,
+        app.tx,
+        WAKER_TICK_MS,
+    )
+    .await;
 }
 
 /// How the exit reason of a node that stopped gracefully begins.
