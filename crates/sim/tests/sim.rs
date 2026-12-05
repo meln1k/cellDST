@@ -130,44 +130,38 @@ fn crashes_and_pauses_lose_no_acknowledged_write() {
     assert!(retried_recoveries > 0, "no failed log recovery");
 }
 
-/// A swarm seed's configuration without background alarm writes, for a
-/// seed found before they were drawn: they draw from their own streams, so
-/// without them the seed runs exactly as it did when it was found.
-fn before_background_alarms(seed: u64) -> SimConfig {
+/// What `SimConfig::swarm` drew only after a pinned seed was found, oldest
+/// first.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Added {
+    SlowStarts,
+    PublishFailures,
+    ReuseFailures,
+    RecoveryLimits,
+    BackgroundAlarms,
+}
+
+/// A swarm seed's configuration as it was before `added`: without it and
+/// everything added since. Each draws from streams of its own, so without
+/// them the seed runs exactly as it did when it was found. A new draw is a
+/// new last variant, undone here.
+fn swarm_before(seed: u64, added: Added) -> SimConfig {
     let mut config = SimConfig::swarm(seed);
-    config.background_alarms = 0.0;
-    config
-}
-
-/// A swarm seed's configuration with production's log recovery limit too,
-/// for a seed found before the limit was drawn.
-fn before_recovery_limits(seed: u64) -> SimConfig {
-    let mut config = before_background_alarms(seed);
-    config.log_recovery_attempts = 240;
-    config
-}
-
-/// A swarm seed's configuration without `Faults::reuse_failures` either,
-/// for a seed found before that fault.
-fn before_reuse_failures(seed: u64) -> SimConfig {
-    let mut config = before_recovery_limits(seed);
-    config.faults.reuse_failures = 0.0;
-    config
-}
-
-/// A swarm seed's configuration without `Faults::publish_failures` either,
-/// for a seed found before that fault.
-fn before_publish_failures(seed: u64) -> SimConfig {
-    let mut config = before_reuse_failures(seed);
-    config.faults.publish_failures = 0.0;
-    config
-}
-
-/// A swarm seed's configuration without `Faults::slow_starts` either, for
-/// a seed found before that fault.
-fn before_slow_starts(seed: u64) -> SimConfig {
-    let mut config = before_publish_failures(seed);
-    config.faults.slow_starts = 0.0;
+    if added <= Added::SlowStarts {
+        config.faults.slow_starts = 0.0;
+    }
+    if added <= Added::PublishFailures {
+        config.faults.publish_failures = 0.0;
+    }
+    if added <= Added::ReuseFailures {
+        config.faults.reuse_failures = 0.0;
+    }
+    if added <= Added::RecoveryLimits {
+        config.log_recovery_attempts = 240;
+    }
+    if added <= Added::BackgroundAlarms {
+        config.background_alarms = 0.0;
+    }
     config
 }
 
@@ -181,7 +175,7 @@ fn a_restore_links_only_the_epoch_a_paged_epoch_continued() {
     // late ownership answer, changed older witnesses' schedules. These
     // witnesses still exercise the source check, not just a restore.
     for seed in [127, 3_197, 4_105] {
-        let outcome = run(seed, &before_slow_starts(seed));
+        let outcome = run(seed, &swarm_before(seed, Added::SlowStarts));
         assert!(outcome.passed(), "seed {seed}: {:?}", outcome.violations);
         assert!(outcome.stats.paged > 0, "seed {seed} paged no restore");
         // The seed still reaches the case: a restore passes the stale epoch
@@ -200,7 +194,7 @@ fn a_drain_keeps_a_cell_whose_claim_here_never_restored() {
     // epoch unrestored: the tail its reset epoch left in this node's log is
     // unfolded. Releasing that record let a peer restore without it.
     let seed = 21_530;
-    let outcome = run(seed, &before_slow_starts(seed));
+    let outcome = run(seed, &swarm_before(seed, Added::SlowStarts));
     assert!(outcome.passed(), "{:?}", outcome.violations);
     let kept = outcome.probes[celld_logic::Probe::DormantKeptUnrestored as usize];
     assert!(kept > 0, "the seed no longer reaches the unrestored claim");
@@ -213,7 +207,7 @@ fn a_failed_alarm_handler_keeps_a_newer_uncovered_alarm_from_eviction() {
     // was evicted with the newer alarm in its database and no wake entry
     // for it.
     let seed = 47;
-    let outcome = run(seed, &before_slow_starts(seed));
+    let outcome = run(seed, &swarm_before(seed, Added::SlowStarts));
     assert!(outcome.passed(), "{:?}", outcome.violations);
     let rearmed = outcome.probes[celld_logic::Probe::AlarmRearmedOverUncovered as usize];
     assert!(
@@ -230,7 +224,7 @@ fn a_failed_start_closes_the_database_its_restore_opened() {
     // was never served) and a restart listed both epochs (84: c2 queued
     // twice).
     for seed in [30, 84] {
-        let outcome = run(seed, &before_slow_starts(seed));
+        let outcome = run(seed, &swarm_before(seed, Added::SlowStarts));
         assert!(outcome.passed(), "{seed}: {:?}", outcome.violations);
         let failed = outcome.probes[celld_logic::Probe::StartFailed as usize];
         assert!(failed > 0, "{seed} no longer fails a start");
@@ -244,7 +238,7 @@ fn a_start_that_outlives_its_deadline_fails_its_callers_and_still_ends() {
     // cannot cancel a start, so the core fails the callers, keeps the
     // operation, and takes the late completion.
     for seed in [10, 51] {
-        let outcome = run(seed, &before_publish_failures(seed));
+        let outcome = run(seed, &swarm_before(seed, Added::PublishFailures));
         assert!(outcome.passed(), "{seed}: {:?}", outcome.violations);
         let timed_out = outcome.probes[celld_logic::Probe::StartTimedOut as usize];
         assert!(timed_out > 0, "{seed} no longer times a start out");
@@ -257,7 +251,7 @@ fn a_failed_publish_stops_the_runtime_it_started() {
     // core fails the callers and stops the runtime with a cleanup stop,
     // which proves and closes its database before the cell parks.
     for seed in [32, 74] {
-        let outcome = run(seed, &before_reuse_failures(seed));
+        let outcome = run(seed, &swarm_before(seed, Added::ReuseFailures));
         assert!(outcome.passed(), "{seed}: {:?}", outcome.violations);
         let failed = outcome.probes[celld_logic::Probe::PublishFailed as usize];
         assert!(failed > 0, "{seed} no longer fails a publish");
@@ -272,7 +266,7 @@ fn alarm_wakes_wait_for_an_inflight_balancing_handoff() {
     // stayed open beside the cell's later epochs.
     {
         let seed = 549;
-        let outcome = run(seed, &before_slow_starts(seed));
+        let outcome = run(seed, &swarm_before(seed, Added::SlowStarts));
         assert!(outcome.passed(), "seed {seed}: {outcome:?}");
         assert!(
             outcome.probes[celld_logic::Probe::WakeDuringHandoff as usize] > 0,
@@ -296,7 +290,7 @@ fn a_resume_that_cannot_reuse_its_database_fails_and_restores_later() {
     // 278: n2, c0 at epoch 2, t=7237). The core fails the resume's callers
     // and settles the resume; the next claim restores from the bucket.
     for seed in [8, 278] {
-        let outcome = run(seed, &before_recovery_limits(seed));
+        let outcome = run(seed, &swarm_before(seed, Added::RecoveryLimits));
         assert!(outcome.passed(), "{seed}: {:?}", outcome.violations);
         let failed = outcome.probes[celld_logic::Probe::ResumeFailed as usize];
         assert!(failed > 0, "{seed} no longer fails a resume");
@@ -310,7 +304,7 @@ fn an_activation_gives_up_after_its_last_failed_log_recovery() {
     // t=15685). The core gives up on the activation and fails its callers,
     // and a later request starts over.
     for seed in [49, 203] {
-        let outcome = run(seed, &before_background_alarms(seed));
+        let outcome = run(seed, &swarm_before(seed, Added::BackgroundAlarms));
         assert!(outcome.passed(), "{seed}: {:?}", outcome.violations);
         let gave_up = outcome.probes[celld_logic::Probe::LogRecoveryGaveUp as usize];
         assert!(gave_up > 0, "{seed} no longer gives up a log recovery");
@@ -341,7 +335,7 @@ fn a_walk_down_recuts_when_an_activating_cell_lands_after_its_cut() {
     // took that for zero yield and held the latch for good, one eviction
     // short of the resume line, so c5 was never served.
     let seed = 19;
-    let outcome = run(seed, &before_slow_starts(seed));
+    let outcome = run(seed, &swarm_before(seed, Added::SlowStarts));
     assert!(outcome.passed(), "{:?}", outcome.violations);
     let recut = outcome.probes[celld_logic::Probe::ShedRecutAfterActivationLanded as usize];
     assert!(
