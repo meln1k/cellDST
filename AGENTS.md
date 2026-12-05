@@ -68,8 +68,9 @@ about five minutes on 32 cores.
 
 - Every property lives in `checks.rs`, or, when it judges one core alone,
   in `checks/contract.rs` (its events and effects) or `checks/ledger.rs`
-  (its bookkeeping, `State::ledger`), or, when it reads the fleet's state
-  at a moment, in `world/judges.rs`.
+  (its bookkeeping, `State::ledger`), or, when it judges a cell's epochs,
+  in `checks/epochs.rs`, or, when it reads the fleet's state at a moment,
+  in `world/judges.rs`.
 - A new property starts as *watched* (`Checker::watch`): it prints but fails
   nothing. Enforce it only once every hit in a 100k sweep traces to the core.
 - An enforced check needs a planted bug (`Mutation` in `crates/sim/src/lib.rs`)
