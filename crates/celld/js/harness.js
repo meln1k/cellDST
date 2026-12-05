@@ -1564,6 +1564,10 @@ class DurableObjectStorage {
     if (!transactionRoot) {
       this._transactionSerial = 0;
       this._transactionTail = Promise.resolve();
+      // The blocks of transactions not yet settled, and a promise that
+      // settles with the last of them.
+      this._transactionBlocks = 0;
+      this._transactionBlockTail = Promise.resolve();
       this._transactionOwner = "";
       this._activeTransaction = null;
       this._activeSyncTransaction = null;
@@ -1930,9 +1934,23 @@ class DurableObjectStorage {
     // outer hold as a nested block, and the outer block waits for nested
     // ones before it releases, so a slot held until the block's end would
     // wait on itself.
+    //
+    // A transaction asks for the gate only once the block of the one ahead
+    // of it has settled. A release does not hand the gate to the block
+    // queued for it, so a block that asks while that one is being woken
+    // gets the gate first. A transaction that got it that way would hold
+    // the gate while it waits for its slot, and the transaction ahead of it
+    // would wait for the gate: both until the block's limit reset the
+    // object (denoland/celld#325). Waiting for the block, and not only for
+    // the slot, also keeps this transaction off the hold of the one ahead,
+    // whose caller would otherwise wait for this transaction as well.
     const previous = root._transactionTail;
     let release;
     root._transactionTail = new Promise((resolve) => { release = resolve; });
+    const previousBlock = root._transactionBlocks > 0 ? root._transactionBlockTail : null;
+    root._transactionBlocks++;
+    let blockSettled;
+    root._transactionBlockTail = new Promise((resolve) => { blockSettled = resolve; });
     let control = null;
     let started = false;
     let abandoned = null;
@@ -1977,6 +1995,12 @@ class DurableObjectStorage {
     };
     let outcome;
     try {
+      if (previousBlock !== null) {
+        await previousBlock;
+        if (root._state._aborted) {
+          throw new Error("the Durable Object was reset before the transaction started");
+        }
+      }
       outcome = await root._state.blockConcurrencyWhile(guarded);
     } catch (error) {
       // The block itself failed: its limit ended the callback while it still
@@ -2004,6 +2028,9 @@ class DurableObjectStorage {
       }
       if (!started) release();
       throw error;
+    } finally {
+      root._transactionBlocks--;
+      blockSettled();
     }
     if ("error" in outcome) throw outcome.error;
     return outcome.value;
