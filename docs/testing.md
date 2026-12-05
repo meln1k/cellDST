@@ -1049,10 +1049,11 @@ What it finds on `main`:
   and **declared-fork**). An acknowledged write is gone and the shell wrote
   `log/<session>.e<epoch>.loss.json`. Every traced seed has the same shape:
   the owner's process dies while the write is only in its node log, and
-  every follower's disk is emptied before a recovery reads it. In most of
-  them the owner's own disk still holds the write (its process crashed, or
-  fenced on a bucket partition): recovery reads followers only, and the
-  restarted owner restores the cell from the bucket. A boot recovery waits
+  every follower's disk is emptied before a recovery reads it. In 11 of
+  the 16 seeds traced, the owner's own disk was never emptied, and in 6 of
+  those its process only crashed or fenced, so the disk kept the write:
+  recovery reads followers only, and the restarted owner restores the cell
+  from the bucket. A boot recovery waits
   out the predecessor's lease first, so the window is at least one TTL. An
   owner cut off from the bucket goes on acknowledging on fleet proofs until
   its lease runs out, so one emptied follower disk can take every write of
