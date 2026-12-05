@@ -46,6 +46,16 @@ const CLIENTS: usize = 8;
 const RUN_MS: u64 = 40_000;
 const HEAL_MS: u64 = 30_000;
 
+/// How long the fleet runs healed before the liveness check.
+/// `CELLD_SIM_HEAL_MS` lengthens it, to tell a node that is slow to come
+/// back from one that never does.
+fn heal_ms() -> u64 {
+    std::env::var("CELLD_SIM_HEAL_MS")
+        .ok()
+        .and_then(|ms| ms.parse().ok())
+        .unwrap_or(HEAL_MS)
+}
+
 /// A planted bug the checks must catch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Mutation {
@@ -449,7 +459,7 @@ pub(super) fn run_in(seed: u64, mutation: Option<Mutation>, options: NodeOptions
     fleet.heal_all();
     fleet.store.set_faults(StoreFaults::default());
     fleet.note("every fault healed".into());
-    fleet.advance_to(RUN_MS + HEAL_MS);
+    fleet.advance_to(RUN_MS + heal_ms());
 
     // Liveness: every node serves every cell.
     let mut violations = Vec::new();
@@ -553,7 +563,8 @@ pub(super) fn run_in(seed: u64, mutation: Option<Mutation>, options: NodeOptions
                     .is_some_and(|members| !members.is_empty());
             if !open {
                 watched.push(format!(
-                    "log-degraded-at-end: {name}'s log is {log} {HEAL_MS} ms after healing"
+                    "log-degraded-at-end: {name}'s log is {log} {} ms after healing",
+                    heal_ms()
                 ));
             }
         }
