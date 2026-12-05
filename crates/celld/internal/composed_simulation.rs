@@ -20,6 +20,9 @@ mod props;
 #[path = "composed_simulation/peers.rs"]
 mod peers;
 
+#[path = "composed_simulation/coverage.rs"]
+mod coverage;
+
 use crate::actor::{Actor, ActorIdentity, AdmissionLimits, Message};
 use crate::asyncrt::{self, sim::Domain, sim::Simulation};
 use std::sync::{Arc, Mutex};
@@ -63,7 +66,7 @@ fn start_node(
         )
         .await
         .expect("the actor builds");
-        actor.observe_core_for_test(Arc::new(move |event, effects| {
+        actor.observe_core_for_test(Arc::new(move |_, event, effects| {
             history
                 .lock()
                 .unwrap()

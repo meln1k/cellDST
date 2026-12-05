@@ -65,6 +65,7 @@ impl LogTransport for SimLogTransport {
             let Some(peer) = self.directory.lock().unwrap().get(node).cloned() else {
                 anyhow::bail!("peer {node} is unreachable");
             };
+            peer.coverage.lock().unwrap().peer_request(path);
             let (follower, route_path) = (peer.follower.clone(), path.to_string());
             let served = peer
                 .domain

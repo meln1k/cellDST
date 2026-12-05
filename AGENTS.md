@@ -73,7 +73,12 @@ A sweep prints `FAIL` per violated enforced property and `WATCH` per hit of a
 watched one, with the seed's faults. `CELLD_SIM_BRIEF=1` prints one line per
 seed with a finding, for sweeps too large to keep. Replay a **liveness**
 failure with `CELLD_SIM_HEAL_MS=600000`: a node that then serves was slow,
-one that does not is wedged. The properties are in
+one that does not is wedged. A sweep ends with a `NEVER` line per class of
+what no seed reached: core effects, events, timers, probes and phases, and
+peer requests (`internal/composed_simulation/coverage.rs`).
+`CELLD_SIM_COVERAGE=1` prints every count. A property over an effect, a
+phase or a probe on a `NEVER` line passes without testing anything: extend
+what the fleet generates first, and check that a sweep reaches it. The properties are in
 `internal/composed_simulation/fleet.rs` (what clients saw) and `props.rs`
 (the bucket's history). The rules for a new check are the core DST's: it
 starts watched, and is enforced only with a planted bug (`Mutation` in

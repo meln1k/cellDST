@@ -4,7 +4,10 @@
 #   crates/celld/internal/sweep.sh 0 200 [mutation]
 #
 # Prints one line per failing seed (FAIL) and per watched hit (WATCH), then
-# the totals. Replay one seed with its whole trace:
+# the totals, then per class what no seed reached (NEVER; see
+# composed_simulation/coverage.rs). CELLD_SIM_COVERAGE=1 prints every count
+# first, as COVER<tab>class<tab>name<tab>seeds<tab>times. Replay one seed
+# with its whole trace:
 #
 #   CELLD_SIM_SEEDS=N..N+1 CELLD_SIM_TRACE=1 cargo test -p celld --lib \
 #     composed_simulation::fleet::fleet_sweep -- --ignored --nocapture
@@ -21,7 +24,7 @@ for job in $(seq 0 $((jobs - 1))); do
   lo=$((from + job * step)) hi=$((from + (job + 1) * step))
   ((hi > to)) && hi=$to
   ((lo >= hi)) && continue
-  env CELLD_SIM_SEEDS="$lo..$hi" ${mutation:+CELLD_SIM_MUTATION=$mutation} \
+  env CELLD_SIM_SEEDS="$lo..$hi" CELLD_SIM_COVERAGE=1 ${mutation:+CELLD_SIM_MUTATION=$mutation} \
     "$binary" --ignored --exact composed_simulation::fleet::fleet_sweep --nocapture \
     >"$out/$job.txt" 2>&1 &
 done
@@ -30,5 +33,13 @@ cat "$out"/*.txt | grep -E '^(FAIL|WATCH) ' | sort -t' ' -k3n || true
 echo "seeds: $(cat "$out"/*.txt | grep -c '^seed ')," \
   "failing: $(cat "$out"/*.txt | grep '^FAIL ' | awk '{print $3}' | sort -u | wc -l)," \
   "watched kinds: $(cat "$out"/*.txt | grep '^WATCH ' | awk '{print $4}' | sort | uniq -c | tr '\n' ' ')"
+# Each shard counts its own seeds, so the shards' counts add up.
+cat "$out"/*.txt | awk -F'\t' -v OFS='\t' '
+  $1 == "COVER" { key = $2 OFS $3; seeds[key] += $4; times[key] += $5 }
+  END { for (key in seeds) print "COVER", key, seeds[key], times[key] }' | sort >"$out/cover"
+[[ -n ${CELLD_SIM_COVERAGE:-} ]] && cat "$out/cover"
+awk -F'\t' '
+  $2 != "bucket" { never[$2] = never[$2] ($4 == 0 ? " " $3 : "") }
+  END { for (class in never) print "NEVER " class ":" never[class] }' "$out/cover" | sort
 cat "$out"/*.txt >"${SWEEP_LOG:-/dev/null}"
 rm -rf "$out"

@@ -1106,6 +1106,41 @@ restore, memory pressure, deploys, the HTTP ingress, peer authentication and
 the ordered log stream. The executor charges no CPU time, so a starved timer
 cannot show. The node assembly in `storage.rs` follows `main.rs` by hand.
 
+A sweep measures what it reached (`coverage.rs`): each effect the core gave
+the shell, each event the shell sent, each timer, each code probe and cell
+phase of the core, each node-log request between peers, and each kind of
+change to the bucket. It ends with what no seed reached. Over seeds
+0..1000 of each posture, with and without epoch GC, when the tally was
+added:
+
+- **Effects:** 21 of 29. Never: `AdoptReleased`, `CancelCellActivity`,
+  `CloseWebSocket`, `CompleteWorker`, `EvictionAdmission`,
+  `EvictionFinished`, `FireAlarm`, `ReconcileWakeEntry`.
+- **Events:** 25 of 48. Never: `AlarmFinished`, `BeginPreserve`, `Cancel`,
+  `CapacityRequestAt`, `Evict`, `EvictRequested`, `GateRequestAt`,
+  `GenerationChanged`, `HandoffRequestAt`, `InvalidateRemote`, `NodeFenced`,
+  `Output`, `Rebalance`, `ReleaseAll`, `Request`, `RuntimeStopFailed`,
+  `SuccessorAdopted`, `WakeHint`, `WakeHintAt`, `WebSocketClosed`,
+  `WebSocketOpened`, `WebSocketRequestAt`, `WorkerRequest`.
+- **Probes:** 18 of 66: `AlarmObservationDuringReset`,
+  `CapacityPeersExhausted`, `CapacityShedNoCandidate`,
+  `DormantConfirmedUnrestored`, `EvictionRefused`, `EvictionReleasedOwner`,
+  `EvictionTurnedAround`, `GateOwnershipRefused`, `GateProofFailed`,
+  `GateProvenByBucket`, `GateProvenByFleet`, `GateRefusedUnauthoritative`
+  (one seed in 4,000), `InitialLeaseFailed`, `LogRecoveryDeadline`,
+  `LogRecoveryFailed`, `NodeFenced`, `RestoreFailed`, `StopFailedRestarts`.
+- **Phases:** 19 of 21. Never: `adopting`, `swapping`.
+- **Timers:** all but `CellAlarm`.
+- **Peer requests:** append, seal and tail, in every fleet-posture seed.
+- **The bucket:** owner records, LTX, node leases, the capacity sample,
+  epoch GC's deletes and `retired.json`, and loss records. The only
+  objects written under `log/` are loss records, so no run wrote a
+  node-log bundle, and nothing under `log/` or `nodes/` was deleted.
+
+A fleet-posture seed writes a loss record about four times as often as a
+client sees a loss: 170 and 156 of 1,000 seeds wrote one (without and with
+epoch GC), and 46 and 35 had a **declared-loss**.
+
 ## Live fleets: what simulation cannot see
 
 Simulation cannot see real S3 tail latency, real kernel and filesystem

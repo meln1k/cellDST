@@ -3,6 +3,7 @@
 //! Nodes that own their cells through the bucket and keep them on a disk,
 //! and the power-loss test that reads them back.
 
+use super::coverage::SharedTally;
 use super::History;
 use crate::actor::{Actor, ActorIdentity, AdmissionLimits, AppHandle, Ownership};
 use crate::asyncrt::{self, sim::Domain, sim::DomainOptions, sim::Simulation};
@@ -26,6 +27,8 @@ pub(super) struct StorageNode {
     /// stops at once, and a supervisor may start it again.
     pub(super) exited: Arc<Mutex<Option<String>>>,
     pub(super) runtimes: Runtimes,
+    /// What this process reached (`coverage.rs`).
+    pub(super) coverage: SharedTally,
     /// Where the node keeps what other nodes' logs replicate to it.
     pub(super) follower: Arc<crate::node_log::FollowerStore>,
 }
@@ -101,6 +104,8 @@ pub(super) fn start_storage_node(
     let (store, disk) = (store.clone(), disk.clone());
     let runtimes = Runtimes::default();
     let started = runtimes.clone();
+    let coverage = SharedTally::default();
+    let tally = coverage.clone();
     let nudge = messages.clone();
     let peers = directory.clone();
     let (actor, host, manager, follower) = sim.block_on(&domain, async move {
@@ -147,8 +152,9 @@ pub(super) fn start_storage_node(
         .await
         .expect("the actor builds");
         let observed = node.clone();
-        actor.observe_core_for_test(Arc::new(move |event, effects| {
+        actor.observe_core_for_test(Arc::new(move |state, event, effects| {
             let node = &observed;
+            tally.lock().unwrap().observe(state, event, effects);
             for effect in effects {
                 if let Effect::StartRuntime { cell, epoch, .. } = effect {
                     started.lock().unwrap().push(Started {
@@ -271,6 +277,7 @@ pub(super) fn start_storage_node(
         app,
         exited,
         runtimes,
+        coverage,
         follower,
     }
 }

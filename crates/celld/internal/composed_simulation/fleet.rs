@@ -26,6 +26,7 @@
 //!
 //! Each `Mutation` plants a bug that one of these must catch.
 
+use super::coverage::{self, Coverage, SharedTally};
 use super::props;
 use super::storage::{
     serve, start_storage_node, Directory, NodeOptions, Posture, Runtimes, Served, StorageNode,
@@ -97,6 +98,8 @@ pub(super) struct FleetRun {
     pub(super) faults: Vec<String>,
     /// Every fault, operation and core event, for a replay.
     pub(super) trace: Vec<String>,
+    /// What the run reached (`coverage.rs`).
+    pub(super) coverage: Coverage,
 }
 
 struct Fleet {
@@ -114,6 +117,8 @@ struct Fleet {
     /// Every process started, by node and incarnation, with the runtimes
     /// it started.
     processes: Vec<(String, Runtimes)>,
+    /// What each process started reached.
+    tallies: Vec<SharedTally>,
     faults: Vec<String>,
 }
 
@@ -159,6 +164,7 @@ impl Fleet {
             .count();
         self.processes
             .push((format!("{name}#{incarnation}"), node.runtimes.clone()));
+        self.tallies.push(node.coverage.clone());
         if self.mutation == Some(Mutation::EarlyAck) {
             node.app
                 .scripted_activity_host
@@ -424,6 +430,7 @@ pub(super) fn run_in(seed: u64, mutation: Option<Mutation>, options: NodeOptions
         agenda: BTreeMap::new(),
         drawn: 0,
         processes: Vec::new(),
+        tallies: Vec::new(),
         sim: sim.clone(),
         store,
         history: History::default(),
@@ -589,6 +596,10 @@ pub(super) fn run_in(seed: u64, mutation: Option<Mutation>, options: NodeOptions
             watched.push(line);
         }
     }
+    let coverage = coverage::of_run(
+        &fleet.tallies,
+        (changes.iter()).map(|(change, _)| (change.op, change.path.as_str())),
+    );
     let mut trace = fleet.faults.clone();
     trace.extend(ops.iter().map(|op| format!("{op:?}")));
     trace.extend(fleet.history.lock().unwrap().iter().cloned());
@@ -648,6 +659,7 @@ pub(super) fn run_in(seed: u64, mutation: Option<Mutation>, options: NodeOptions
             .count(),
         faults: fleet.faults,
         trace,
+        coverage,
     }
 }
 
@@ -908,6 +920,18 @@ fn a_fleet_under_faults_keeps_every_acknowledged_write() {
             outcome.reads,
             outcome.faults
         );
+        // The tally sees the core, the state and the bucket.
+        for reached in [
+            ("effect", "StartRuntime"),
+            ("event", "OwnerCasCompleted"),
+            ("timer-fired", "NodeLeaseRenew"),
+            ("probe", "GateProvenByBucket"),
+            ("phase", "resident"),
+            ("bucket", "put cells/do:c#/own.json"),
+        ] {
+            let times = outcome.coverage.get(&(reached.0, reached.1.to_string()));
+            assert!(times.is_some(), "seed {seed} never counted {reached:?}");
+        }
     }
 }
 
@@ -935,7 +959,9 @@ fn every_planted_bug_is_caught() {
 /// sweep, `CELLD_SIM_MUTATION=early-ack` or `blind-cas` plants a bug in
 /// it, and `CELLD_SIM_TRACE=1` prints a failing seed's whole trace.
 /// `CELLD_SIM_BRIEF=1` is for a sweep too large to keep every line; see
-/// [`brief_sweep`].
+/// [`brief_sweep`]. A sweep ends with a `NEVER` line per class of thing no
+/// seed reached, and `CELLD_SIM_COVERAGE=1` prints every count before them
+/// (`coverage.rs`).
 #[test]
 #[ignore = "a sweep, run on demand"]
 fn fleet_sweep() {
@@ -962,8 +988,10 @@ fn fleet_sweep() {
         return brief_sweep(from..to, mutation, options);
     }
     let mut failed = Vec::new();
+    let mut swept = coverage::Swept::default();
     for seed in from..to {
         let outcome = run_in(seed, mutation, options);
+        swept.add(&outcome.coverage);
         let exits = outcome
             .faults
             .iter()
@@ -994,6 +1022,9 @@ fn fleet_sweep() {
         if hit && std::env::var_os("CELLD_SIM_TRACE").is_some() {
             eprintln!("{}", outcome.trace.join("\n"));
         }
+    }
+    for line in swept.report(std::env::var_os("CELLD_SIM_COVERAGE").is_some()) {
+        eprintln!("{line}");
     }
     assert!(failed.is_empty(), "failing seeds: {failed:?}");
 }
@@ -1037,6 +1068,7 @@ fn brief_sweep(seeds: std::ops::Range<u64>, mutation: Option<Mutation>, options:
     let (mut ran, mut panics, mut acknowledged, mut reads, mut faults) = (0u64, 0u64, 0, 0, 0);
     let mut failing: BTreeMap<String, u64> = BTreeMap::new();
     let mut watching: BTreeMap<String, u64> = BTreeMap::new();
+    let mut swept = coverage::Swept::default();
     let totals = |label: &str,
                   ran: u64,
                   panics: u64,
@@ -1065,6 +1097,7 @@ fn brief_sweep(seeds: std::ops::Range<u64>, mutation: Option<Mutation>, options:
                 eprintln!("PANIC seed {seed}: {message:.400}");
             }
             Ok(outcome) => {
+                swept.add(&outcome.coverage);
                 acknowledged += outcome.acknowledged;
                 reads += outcome.reads;
                 faults += outcome.faults.len();
@@ -1096,6 +1129,9 @@ fn brief_sweep(seeds: std::ops::Range<u64>, mutation: Option<Mutation>, options:
             let counts = (acknowledged, reads, faults);
             totals("PROGRESS", ran, panics, counts, &failing, &watching);
         }
+    }
+    for line in swept.report(std::env::var_os("CELLD_SIM_COVERAGE").is_some()) {
+        eprintln!("{line}");
     }
     let counts = (acknowledged, reads, faults);
     totals("DONE", ran, panics, counts, &failing, &watching);

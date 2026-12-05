@@ -3,8 +3,8 @@
 // Test observers for the actor, included into `actor.rs`.
 //
 // `ActorState` is the core's `State` with an optional observer: every
-// event the actor applies, and the effects it produced, go to the observer
-// after the core takes them. `HandoffTransportForTest` replaces the peer
+// event the actor applies, the effects it produced and the state it left
+// go to the observer after the core takes them. `HandoffTransportForTest` replaces the peer
 // HTTP client for handoff requests, so a test can answer as the peer would
 // without a socket.
 
@@ -14,8 +14,9 @@ pub(crate) struct ActorState {
     observer: Option<CoreObserver>,
 }
 
-/// Receives each applied event and the effects the core returned for it.
-pub(crate) type CoreObserver = Arc<dyn Fn(&Event, &[Effect]) + Send + Sync>;
+/// Receives the state after each applied event, the event, and the effects
+/// the core returned for it.
+pub(crate) type CoreObserver = Arc<dyn Fn(&State, &Event, &[Effect]) + Send + Sync>;
 
 impl From<State> for ActorState {
     fn from(state: State) -> Self {
@@ -53,7 +54,7 @@ fn apply_core_event(state: &mut ActorState, event: Event) -> Vec<Effect> {
     };
     let observed = event.clone();
     let effects = on_event(&mut state.state, event);
-    observer(&observed, &effects);
+    observer(&state.state, &observed, &effects);
     effects
 }
 
