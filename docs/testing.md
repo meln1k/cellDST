@@ -1520,7 +1520,9 @@ it left:
   restarts it, as `main` does when the actor's thread is gone).
 
 Three planted bugs prove the enforced checks: `EarlyAck` (lost-write),
-`BlindCas` (one-writer, epoch-reuse) and `UnverifiedAck` (ack-unowned).
+`BlindCas` (one-writer, epoch-reuse) and `UnverifiedAck` (ack-unowned). Since
+every output gate ends with a fresh owner read, `UnverifiedAck` makes that
+read stale: a node reads each owner record as it last wrote it.
 
 A run generates more when `CELLD_SIM_EXTRAS` names an *extra*; `all` turns
 every one on, and `swarm` gives each seed its own subset. An extra draws

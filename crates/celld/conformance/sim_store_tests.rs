@@ -84,6 +84,9 @@ struct StoreState {
     partitioned: BTreeSet<String>,
     blind_writes: bool,
     hide_ltx: bool,
+    /// With `stale_owner_reads`, the owner record each domain last wrote,
+    /// by path.
+    stale_owner_reads: Option<BTreeMap<(String, Path), Object>>,
     mutations: Vec<Mutation>,
     /// The bytes each mutation left at its path, beside `mutations`; `None`
     /// for a delete. Kept apart from `Mutation` because the bytes of a
@@ -170,6 +173,14 @@ impl SimStore {
     /// see everything.
     pub fn set_hide_ltx(&self, hide: bool) {
         self.inner.lock().unwrap().hide_ltx = hide;
+    }
+
+    /// A planted bug: a node reads an owner record (`own.json`) as it last
+    /// wrote it, as a cache of its own writes that nothing invalidates
+    /// would. Its conditional writes still meet the real record, so only
+    /// what it reads goes stale.
+    pub fn set_stale_owner_reads(&self, stale: bool) {
+        self.inner.lock().unwrap().stale_owner_reads = stale.then(BTreeMap::new);
     }
 
     /// Delete `key` as someone outside every node does: an operator, or a
@@ -416,7 +427,16 @@ impl ObjectStore for SimStore {
         let data = Bytes::from(payload);
         self.request(
             "put",
-            Box::new(move |state, stamp| state.put_opts(&location, data, opts, stamp)),
+            Box::new(move |state, stamp| {
+                let put = state.put_opts(&location, data, opts, stamp)?;
+                if location.filename() == Some("own.json") {
+                    let written = state.objects.get(&location).cloned();
+                    if let (Some(cache), Some(written)) = (&mut state.stale_owner_reads, written) {
+                        cache.insert((stamp.domain.clone(), location.clone()), written);
+                    }
+                }
+                Ok(put)
+            }),
         )
         .await
     }
@@ -442,8 +462,13 @@ impl ObjectStore for SimStore {
         let location = location.clone();
         self.request(
             "get",
-            Box::new(move |state, _| {
-                let object = state.get(&location)?;
+            Box::new(move |state, stamp| {
+                let cached = (state.stale_owner_reads.as_ref())
+                    .and_then(|cache| cache.get(&(stamp.domain.clone(), location.clone())));
+                let object = match cached {
+                    Some(object) => object,
+                    None => state.get(&location)?,
+                };
                 let meta = object.meta(&location);
                 options.check_preconditions(&meta)?;
                 let range = match &options.range {

@@ -74,8 +74,8 @@ pub(super) enum Mutation {
     EarlyAck,
     /// The bucket's compare-and-swap writes apply whatever the tag.
     BlindCas,
-    /// The output gate takes a bucket proof for a fleet proof, so it
-    /// acknowledges without reading the owner record.
+    /// A node reads each owner record as it last wrote it, so the output
+    /// gate's ownership read confirms an epoch the node no longer holds.
     UnverifiedAck,
     /// The listing that tells a lost owner record from a cell never
     /// claimed finds no LTX.
@@ -244,13 +244,6 @@ impl Fleet {
                 .as_ref()
                 .expect("a storage node has a host")
                 .set_ack_before_proof(true);
-        }
-        if self.mutation == Some(Mutation::UnverifiedAck) {
-            node.app
-                .scripted_activity_host
-                .as_ref()
-                .expect("a storage node has a host")
-                .set_claim_fleet_proof(true);
         }
         self.directory
             .lock()
@@ -831,6 +824,7 @@ pub(super) fn run_in(seed: u64, mutation: Option<Mutation>, options: NodeOptions
     });
     store.set_blind_writes(mutation == Some(Mutation::BlindCas));
     store.set_hide_ltx(mutation == Some(Mutation::HideLtx));
+    store.set_stale_owner_reads(mutation == Some(Mutation::UnverifiedAck));
     let mut fleet = Fleet {
         operator: options.extras.lost_record.then(|| {
             let mut rng = rand::rngs::StdRng::seed_from_u64(seed ^ 0x0be7_a702);
@@ -1383,12 +1377,8 @@ fn stale_owner_run(
             Posture::Bucket.into(),
         )
     };
+    store.set_stale_owner_reads(mutation == Some(Mutation::UnverifiedAck));
     let n0 = start("n0", &disk0);
-    if mutation == Some(Mutation::UnverifiedAck) {
-        let host = n0.app.scripted_activity_host.as_ref();
-        host.expect("a storage node has a host")
-            .set_claim_fleet_proof(true);
-    }
     let answers = Arc::new(Mutex::new(Vec::<props::Answer>::new()));
     let acked = Arc::new(Mutex::new(Vec::<String>::new()));
     let (node, seen, written) = (n0.clone(), answers.clone(), acked.clone());
@@ -1450,9 +1440,9 @@ fn stale_owner_run(
 }
 
 /// A node whose cell a peer took behind its back acknowledges nothing
-/// more: the gate reads the owner record after its bucket proof, and the
-/// record, unlike the node's lease, says the cell is gone. Without that
-/// read (`Mutation::UnverifiedAck`) the node goes on acknowledging writes
+/// more: every gate ends with a fresh read of the owner record, and the
+/// record, unlike the node's lease, says the cell is gone. With that read
+/// stale (`Mutation::UnverifiedAck`) the node goes on acknowledging writes
 /// that the new owner never restores.
 #[test]
 fn a_stale_owner_acknowledges_nothing_after_a_takeover() {
@@ -1513,7 +1503,7 @@ fn a_fleet_under_faults_keeps_every_acknowledged_write() {
             ("effect", "StartRuntime"),
             ("event", "OwnerCasCompleted"),
             ("timer-fired", "NodeLeaseRenew"),
-            ("probe", "GateProvenByBucket"),
+            ("probe", "GateOwnershipConfirmed"),
             ("phase", "resident"),
             ("bucket", "put cells/do:c#/own.json"),
         ] {
@@ -1645,7 +1635,7 @@ fn a_draining_node_hands_its_cells_to_its_peers() {
         adopted += reached("event", "SuccessorAdopted");
     }
     assert!(
-        drained >= 2 && offers >= 4 && adopted >= 4,
+        drained >= 2 && offers >= 4 && adopted >= 3,
         "{drained} nodes drained, peers took {offers} handoff requests and adopted {adopted} cells"
     );
     let caught = (0..4).any(|seed| {

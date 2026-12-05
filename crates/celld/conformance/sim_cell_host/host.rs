@@ -28,9 +28,6 @@ struct HostInner {
     /// A planted bug: the output gate starts the durability proof and
     /// releases the answer without waiting for it.
     ack_before_proof: std::sync::atomic::AtomicBool,
-    /// A planted bug: a bucket proof is reported as a fleet proof, which
-    /// the core acknowledges without a read of the owner record.
-    claim_fleet_proof: std::sync::atomic::AtomicBool,
     /// Whether cells keep alarms (`set_alarms`).
     alarms: std::sync::atomic::AtomicBool,
     /// A planted bug: an alarm handler consumes its alarm and writes nothing.
@@ -95,7 +92,6 @@ impl SimCellHost {
                 ltx: Arc::new(ltx),
                 cells: Mutex::new(BTreeMap::new()),
                 ack_before_proof: Default::default(),
-                claim_fleet_proof: Default::default(),
                 alarms: Default::default(),
                 silent_alarm: Default::default(),
                 fired: Default::default(),
@@ -108,13 +104,6 @@ impl SimCellHost {
         self.inner
             .ack_before_proof
             .store(early, std::sync::atomic::Ordering::SeqCst);
-    }
-
-    /// Plant the unverified-acknowledgement bug; see `HostInner`.
-    pub fn set_claim_fleet_proof(&self, claim: bool) {
-        self.inner
-            .claim_fleet_proof
-            .store(claim, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Give cells alarms. A `PUT` of `<value>@<at_ms>` appends `value` and
@@ -462,15 +451,7 @@ impl SimCellHost {
             .detach();
             return Ok((position, celld_logic::ProofSource::Bucket));
         }
-        let (durable, source) = self.inner.ltx.await_durable(cell, epoch, position).await?;
-        if self
-            .inner
-            .claim_fleet_proof
-            .load(std::sync::atomic::Ordering::SeqCst)
-        {
-            return Ok((durable, celld_logic::ProofSource::Fleet));
-        }
-        Ok((durable, source))
+        self.inner.ltx.await_durable(cell, epoch, position).await
     }
 
     pub(crate) async fn stop_cell(
