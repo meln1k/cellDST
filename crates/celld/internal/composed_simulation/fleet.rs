@@ -970,11 +970,13 @@ fn fleet_sweep() {
             .filter(|fault| fault.contains("exited"))
             .count();
         eprintln!(
-            "seed {seed}: {} violations, {} acknowledged writes, {} reads, {} faults, {exits} exits",
+            "seed {seed}: {} violations, {} acknowledged writes, {} reads, {} faults, {exits} exits, \
+             trace {:016x}",
             outcome.violations.len(),
             outcome.acknowledged,
             outcome.reads,
             outcome.faults.len(),
+            trace_hash(&outcome.trace),
         );
         for hit in &outcome.watched {
             eprintln!("WATCH seed {seed}: {hit}");
@@ -994,6 +996,16 @@ fn fleet_sweep() {
         }
     }
     assert!(failed.is_empty(), "failing seeds: {failed:?}");
+}
+
+/// A hash of a run's whole trace. The same seed, options and binary give
+/// the same hash, so a change to the harness that must not change a run
+/// keeps it.
+fn trace_hash(trace: &[String]) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut hasher = std::hash::DefaultHasher::new();
+    trace.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// The kind of a finding: what stands before its first colon.
