@@ -442,10 +442,10 @@ fires in 2,380 seeds against 1,622: a restore that reads no alarm keeps the
 armed one the core held from an earlier epoch here (`RestoreKeepsArmedAlarm`),
 and fires it on a database a handler elsewhere already consumed it from
 (swarm 133: c2 at epoch 9 on n0, consumed at epoch 7 on n3). The suite runs
-swarms 9 and 50.
+swarms 144 and 235.
 
-They also find a new kind, outside the seeds `known-failures.txt` lists: in
-22 of 100,000 seeds (23 with validation compiled out) the core evicts a cell
+They also find a new kind, a known core bug `known-failures.txt` now lists
+(swarms 3706 and 9156): in 22 of 100,000 seeds (23 with validation compiled out) the core evicts a cell
 whose database holds an alarm no wake entry covers (**uncovered-alarm**). An
 eviction proves the position it asked for, and a background write can land
 after it, before the proof's answer. Its report and the answer are not
