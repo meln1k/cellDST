@@ -456,12 +456,15 @@ and the report arrives just after `StopRuntime`). The core then takes the
 alarm in `Cleaning`, writes its wake entry, but does not abandon the stop as
 it does for a request. Swarm 12786 does the same with c2 on n0 at t=31728.
 
-Three probes stay untaken, and no schedule should take them.
-`GateProofShort` needs a proof shorter than the position asked for, and
-production's `LtxRepl::await_durable` answers with that position.
-`AlarmTimerDroppedFenced` needs an armed alarm on a fenced cell, and fencing
-clears every cell's alarm before the timer can look. `OwnerReleaseWhileBusy`
-was taken in 15 seeds before the handoff wake fix below, and in none since.
+Three probes no schedule could take are gone. `GateProofShort` needed a
+proof shorter than the position asked for, and production's
+`LtxRepl::await_durable` answers with that position; the gate still compares
+the two, as `DurableReached` reports the position proved.
+`AlarmTimerDroppedFenced` needed an armed alarm on a fenced cell, and a
+fenced node is not authoritative, so its alarm timers return first, and
+fencing clears every cell's alarm anyway; its arm went with it.
+`OwnerReleaseWhileBusy` was taken in 15 seeds before the handoff wake fix
+below and in none since; the check it marked stays.
 
 Each check has a planted bug (`Mutation` in `crates/sim/src/lib.rs`) in the
 simulated shell or bucket. A test requires every check to catch its bug, so a
@@ -1400,7 +1403,8 @@ reported its cancellation. Neither lost data in the nightly sweep.
 
 Now every alarm wake waits behind the same handoff reservation as a
 request (probe `WakeDuringHandoff`). A late release never restarts a
-lifecycle already in progress (probe `OwnerReleaseWhileBusy`), and a failed
+lifecycle already in progress (probe `OwnerReleaseWhileBusy`, since
+removed), and a failed
 release or adoption preserves alarm-only demand even when no client is
 waiting. The probe-only commit preserved all 2,200 reference runs in each
 mode. Both regression seeds now complete without violations or a dormant

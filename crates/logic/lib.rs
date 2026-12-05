@@ -3396,12 +3396,6 @@ impl State {
                 self.cancel_eviction(id, &mut cell, epoch, EvictCancellation::Alarm, effects);
                 epoch
             }
-            Phase::Fenced => {
-                self.probe(Probe::AlarmTimerDroppedFenced);
-                cell.alarm = None;
-                self.cells.insert(id.to_string(), cell);
-                return;
-            }
             // A draining node has released this cell, or is about to.
             // Re-admitting it here would pull it back for one more
             // ownership CAS and release, and repeat that on every timer
@@ -5115,14 +5109,13 @@ impl State {
             // A balancing move that did not reach adoption is over. The
             // requests it parked take the ordinary path: a wake if the
             // record still names this node, an owner read if it does not.
-            if std::mem::take(&mut cell.handoff) && (!cell.requests.is_empty() || cell.alarm_wake) {
-                if matches!(cell.phase, Phase::Dormant { .. } | Phase::Inactive) {
-                    self.admit_or_queue_activation(&id, &mut cell, effects);
-                } else {
-                    // A late release belongs to its old epoch, not to a
-                    // restore or stop already in flight for a newer one.
-                    self.probe(Probe::OwnerReleaseWhileBusy);
-                }
+            // A late release belongs to its old epoch, not to a restore or
+            // stop already in flight for a newer one.
+            if std::mem::take(&mut cell.handoff)
+                && (!cell.requests.is_empty() || cell.alarm_wake)
+                && matches!(cell.phase, Phase::Dormant { .. } | Phase::Inactive)
+            {
+                self.admit_or_queue_activation(&id, &mut cell, effects);
             }
         }
         self.cells.insert(id, cell);

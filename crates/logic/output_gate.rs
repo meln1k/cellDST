@@ -333,10 +333,12 @@ impl State {
             effects.push(Effect::VerifyOwnership { op, cell, epoch });
             return;
         }
-        self.probe(match result {
-            Err(_) => Probe::GateProofFailed,
-            Ok(_) => Probe::GateProofShort,
-        });
+        // A proof shorter than the position leaves the write unproven. The
+        // replicator answers with the position it was asked for, but the
+        // event carries the position it proved, and that is what counts.
+        if result.is_err() {
+            self.probe(Probe::GateProofFailed);
+        }
         self.settle_gate(op, proven, effects);
     }
 

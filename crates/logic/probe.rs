@@ -46,8 +46,6 @@ probes! {
     GateProvenByFleet,
     /// An ownership read confirmed this gate's exact node and epoch.
     GateOwnershipConfirmed,
-    /// A proof covered less than the position it was asked to prove.
-    GateProofShort,
     /// A proof failed outright.
     GateProofFailed,
     /// An ownership read refused a gate.
@@ -92,8 +90,6 @@ probes! {
     AlarmTimerWokeCell,
     /// An alarm timer on a quiescing cell of a draining node was put off.
     AlarmTimerDeferredForDrain,
-    /// An alarm timer on a fenced cell was dropped.
-    AlarmTimerDroppedFenced,
     /// An alarm timer on a cell a draining node gave up was dropped.
     AlarmTimerDroppedDraining,
     /// An alarm timer fired while the cell was between phases, and retried.
@@ -193,9 +189,6 @@ probes! {
     DormantConfirmedUnrestored,
     /// An owner record release outlived its deadline.
     ReleaseDeadline,
-    /// A balancing release finished with demand parked, after the cell had
-    /// already left dormancy for another lifecycle operation.
-    OwnerReleaseWhileBusy,
     /// An alarm timer or wake hint reached a dormant cell reserved for a
     /// balancing handoff, while its owner-record release was in flight.
     WakeDuringHandoff,
