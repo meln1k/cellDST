@@ -12,7 +12,3 @@ description = "Deterministic simulation of the celld coordination core"
 # on its seed.
 [dependencies]
 celld-logic.workspace = true
-
-[lints.rust.unexpected_cfgs]
-level = "warn"
-check-cfg = ["cfg(celld_internal_tests)"]
