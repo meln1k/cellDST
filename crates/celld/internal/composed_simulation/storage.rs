@@ -956,3 +956,41 @@ fn an_acknowledged_write_survives_a_power_loss() {
         "only {acknowledged} writes were acknowledged"
     );
 }
+
+/// A first claim does not land over a lost owner record. The core claims
+/// from an owner read that found neither a record nor LTX, and it may act
+/// on that read long after it; by then another node may have claimed the
+/// cell, shipped LTX, and lost the record (counterexample 8 of the shell
+/// catalogue, fleet seed 119056 before the fresh output gate). The claim
+/// must be refused and leave the record missing.
+#[test]
+fn a_first_claim_does_not_land_over_a_lost_record() {
+    let sim = Simulation::new(0);
+    let store = SimStore::new(StoreFaults::default());
+    let domain = sim.domain("n0");
+    let (outcome, record) = sim.block_on(&domain, {
+        let store = store.clone();
+        async move {
+            let bucket = crate::conformance_sim_store::bucket(&store, "");
+            let ownership = Ownership::Bucket(Arc::new(
+                crate::ownership_store::BucketOwnership::new(
+                    bucket.clone(),
+                    bucket.clone(),
+                    "n0".into(),
+                    "generation".into(),
+                ),
+            ));
+            // What another node's epoch left once its record was lost.
+            bucket
+                .put("cells/do:c0/ltx/e1/0000/0000000000000001-0000000000000001.ltx", b"ltx".to_vec())
+                .await
+                .expect("the LTX lands");
+            let outcome = ownership
+                .cas_owner("do:c0", celld_logic::CasGuard::Absent, 1)
+                .await;
+            (outcome, bucket.get("cells/do:c0/own.json").await.expect("a read"))
+        }
+    });
+    assert_eq!(outcome, Ok(celld_logic::CasOutcome::Rejected));
+    assert!(record.is_none(), "the claim wrote a record over a lost one");
+}

@@ -312,7 +312,7 @@ impl Ownership {
         }
     }
 
-    async fn cas_owner(
+    pub(crate) async fn cas_owner(
         &self,
         cell: &str,
         guard: CasGuard,
@@ -347,13 +347,35 @@ impl Ownership {
                     CasOutcome::Rejected
                 })
             }
-            Self::Bucket(bucket) => bucket.cas_owner(cell, guard, epoch).await.map_err(|error| {
-                // Any transport or 5xx failure may have happened after the
-                // store committed. The core reconciles by reading the owner
-                // again.
-                eprintln!("celld ownership CAS ambiguous: {error:#}");
-                Failure::Ambiguous
-            }),
+            Self::Bucket(bucket) => {
+                // A first claim rests on an owner read that found no record
+                // and no LTX, but the core can act on that read long after
+                // it: meanwhile another node can claim the cell, ship LTX,
+                // and lose the record. Check again here, so that the claim
+                // never lands over a lost record; a rejection makes the core
+                // read the record again, and that read refuses the claim.
+                if matches!(guard, CasGuard::Absent) {
+                    let shipped = bucket.ltx_exists(cell).await.map_err(|error| {
+                        eprintln!("celld ownership claim check failed: {error:#}");
+                        Failure::Definite
+                    })?;
+                    if shipped {
+                        eprintln!(
+                            "celld ownership record lost: cells/{cell}/own.json is missing at \
+                             claim time, but the bucket holds LTX under cells/{cell}/ltx/; \
+                             refusing to claim {cell} as a new cell"
+                        );
+                        return Ok(CasOutcome::Rejected);
+                    }
+                }
+                bucket.cas_owner(cell, guard, epoch).await.map_err(|error| {
+                    // Any transport or 5xx failure may have happened after the
+                    // store committed. The core reconciles by reading the owner
+                    // again.
+                    eprintln!("celld ownership CAS ambiguous: {error:#}");
+                    Failure::Ambiguous
+                })
+            }
         }
     }
 
