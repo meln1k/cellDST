@@ -503,12 +503,8 @@ pub struct World {
     recovery_rng: Rng,
     /// Which alarm handlers call a third party.
     call_rng: Rng,
-    /// Which swap restarts fail.
-    start_rng: Rng,
-    cold_start_rng: Rng,
-    slow_start_rng: Rng,
-    publish_rng: Rng,
-    reuse_rng: Rng,
+    /// Which starts, publishes and reuses fail or are slow.
+    chances: faults::Chances,
     background_rng: Rng,
     checker: Checker,
     stats: Stats,
@@ -547,11 +543,7 @@ impl World {
         let page_rng = master.fork();
         let recovery_rng = master.fork();
         let call_rng = master.fork();
-        let start_rng = master.fork();
-        let cold_start_rng = master.fork();
-        let slow_start_rng = master.fork();
-        let publish_rng = master.fork();
-        let reuse_rng = master.fork();
+        let chances = faults::Chances::new(&config.faults, &mut master);
         let background_rng = master.fork();
         let skew = config.faults.max_skew_ms;
         let machines = (0..config.nodes)
@@ -587,11 +579,7 @@ impl World {
             page_rng,
             recovery_rng,
             call_rng,
-            start_rng,
-            cold_start_rng,
-            slow_start_rng,
-            publish_rng,
-            reuse_rng,
+            chances,
             background_rng,
             checker: Checker::default(),
             stats: Stats::default(),

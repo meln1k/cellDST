@@ -355,11 +355,8 @@ impl World {
         } else if let Some((key, content)) = self.take_snapshot(node, &cell, &spec) {
             // A reuse may fail (`Faults::reuse_failures`), from a stream of
             // its own: the rename or the open fails, and the file stays.
-            let faults = &self.config.faults;
-            if self.t < self.config.chaos_ms
-                && faults.reuse_failures > 0.0
-                && self.reuse_rng.chance(faults.reuse_failures)
-            {
+            let chaos = self.in_chaos();
+            if self.chances.reuse.fires(chaos) {
                 self.machines[node].disk.evicted.insert(key, content);
                 let delay = self.net_rng.range(1, 5);
                 let event = Event::RestoreCompleted {

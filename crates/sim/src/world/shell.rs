@@ -208,18 +208,10 @@ impl World {
                 // start may fail too (`Faults::cold_start_failures`), each
                 // from its own stream so neither moves the other's draws.
                 let swap = p.swapped.remove(&key);
-                let chaos = self.t < self.config.chaos_ms;
+                let chaos = self.in_chaos();
                 let start_fails = match swap {
-                    true => {
-                        chaos
-                            && self.config.faults.start_failures > 0.0
-                            && (self.start_rng).chance(self.config.faults.start_failures)
-                    }
-                    false => {
-                        chaos
-                            && self.config.faults.cold_start_failures > 0.0
-                            && (self.cold_start_rng).chance(self.config.faults.cold_start_failures)
-                    }
+                    true => self.chances.start.fires(chaos),
+                    false => self.chances.cold_start.fires(chaos),
                 };
                 let result = match self.machines[node].proc().replicas.contains_key(&key) {
                     true if !start_fails => Ok(()),
@@ -233,12 +225,9 @@ impl World {
                 // stream of its own again: the shell reports it, started or
                 // failed, only once it ends, which may be after the core's
                 // deadline for it.
-                let faults = &self.config.faults;
-                if chaos
-                    && faults.slow_starts > 0.0
-                    && self.slow_start_rng.chance(faults.slow_starts)
-                {
-                    delay += self.slow_start_rng.range(1, faults.max_slow_start_ms);
+                if self.chances.slow_start.fires(chaos) {
+                    let max = self.config.faults.max_slow_start_ms;
+                    delay += self.chances.slow_start.rng.range(1, max);
                     self.disturbed_until(self.t + delay);
                 }
                 let event = Event::RuntimeStarted {
@@ -253,11 +242,8 @@ impl World {
                 // A publish may fail (`Faults::publish_failures`), from a
                 // stream of its own: the registry takes nothing, and the
                 // started runtime stays up until the core stops it.
-                let faults = &self.config.faults;
-                let fails = self.t < self.config.chaos_ms
-                    && faults.publish_failures > 0.0
-                    && self.publish_rng.chance(faults.publish_failures);
-                let result = match fails {
+                let chaos = self.in_chaos();
+                let result = match self.chances.publish.fires(chaos) {
                     true => Err(Failure::Definite),
                     false => Ok(()),
                 };

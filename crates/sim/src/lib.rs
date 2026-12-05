@@ -540,64 +540,50 @@ impl SimConfig {
         let r = &mut rng;
         let ttl_ms = *r.pick(&[2_000, 3_000, 5_000, 10_000]).unwrap();
         let mut faults = Faults::draw(r, ttl_ms);
-        // Drawn from a stream of their own, so that every other draw of a
-        // seed stays what it was before slow followers were modelled.
-        let mut gray = Rng::new(seed ^ 0x4752_4159_0000_0000);
-        if gray.chance(0.5) {
+        // Each of these is drawn from a stream of its own (`drawn`), so that
+        // every other draw of a seed stays what it was before it was added.
+        // Slow followers:
+        if let Some(mut gray) = drawn(seed, 0x4752_4159_0000_0000) {
             faults.gray_followers = gray.range(1, 6) as f64;
             faults.max_gray_ms = gray.range(2_000, 15_000);
             faults.gray_latency_ms = gray.range(30, 3_000);
         }
-        // Memory surges, likewise.
-        let mut surging = Rng::new(seed ^ 0x5355_5247_0000_0000);
-        if surging.chance(0.5) {
+        // Memory surges.
+        if let Some(mut surging) = drawn(seed, 0x5355_5247_0000_0000) {
             faults.surges = *surging.pick(&[3.0, 10.0]).unwrap();
             faults.max_surge_mb = *surging.pick(&[100, 400]).unwrap();
         }
-        // Failed swap restarts, likewise.
-        let mut starting = Rng::new(seed ^ 0x5354_4152_5400_0000);
-        if starting.chance(0.5) {
+        // Failed swap restarts.
+        if let Some(mut starting) = drawn(seed, 0x5354_4152_5400_0000) {
             faults.start_failures = *starting.pick(&[0.1, 0.5]).unwrap();
         }
-        // Failed starts of any other kind, likewise.
-        let mut cold = Rng::new(seed ^ 0x434f_4c44_5354_0000);
-        if cold.chance(0.5) {
+        // Failed starts of any other kind.
+        if let Some(mut cold) = drawn(seed, 0x434f_4c44_5354_0000) {
             faults.cold_start_failures = *cold.pick(&[0.05, 0.2]).unwrap();
         }
-        // Slow starts, likewise.
-        let mut slow = Rng::new(seed ^ 0x534c_4f57_0000_0000);
-        if slow.chance(0.5) {
+        // Slow starts.
+        if let Some(mut slow) = drawn(seed, 0x534c_4f57_0000_0000) {
             faults.slow_starts = *slow.pick(&[0.02, 0.1]).unwrap();
             faults.max_slow_start_ms = *slow.pick(&[20_000, 30_000]).unwrap();
         }
-        // Failed publishes, likewise.
-        let mut publishing = Rng::new(seed ^ 0x5055_424c_0000_0000);
-        if publishing.chance(0.5) {
+        // Failed publishes.
+        if let Some(mut publishing) = drawn(seed, 0x5055_424c_0000_0000) {
             faults.publish_failures = *publishing.pick(&[0.02, 0.1]).unwrap();
         }
-        // Failed reuses of a local database, likewise.
-        let mut reusing = Rng::new(seed ^ 0x5245_5553_4500_0000);
-        if reusing.chance(0.5) {
+        // Failed reuses of a local database.
+        if let Some(mut reusing) = drawn(seed, 0x5245_5553_4500_0000) {
             faults.reuse_failures = *reusing.pick(&[0.1, 0.5]).unwrap();
         }
-        // A low recovery limit, likewise: an operator's setting.
-        let mut recovering = Rng::new(seed ^ 0x5245_434f_5600_0000);
-        let log_recovery_attempts = match recovering.chance(0.5) {
-            true => *recovering.pick(&[1, 3]).unwrap(),
-            false => 240,
-        };
-        // Background alarm writes, likewise.
-        let mut background = Rng::new(seed ^ 0x4241_434b_0000_0000);
-        let background_alarms = match background.chance(0.5) {
-            true => *background.pick(&[0.05, 0.2]).unwrap(),
-            false => 0.0,
-        };
-        // Paging, likewise.
-        let mut paging = Rng::new(seed ^ 0x5041_4745_0000_0000);
-        let paged = match paging.chance(0.5) {
-            true => *paging.pick(&[0.3, 1.0]).unwrap(),
-            false => 0.0,
-        };
+        // A low log recovery limit: an operator's setting.
+        let log_recovery_attempts = drawn(seed, 0x5245_434f_5600_0000)
+            .map_or(240, |mut recovering| *recovering.pick(&[1, 3]).unwrap());
+        // Background alarm writes.
+        let background_alarms = drawn(seed, 0x4241_434b_0000_0000).map_or(0.0, |mut background| {
+            *background.pick(&[0.05, 0.2]).unwrap()
+        });
+        // Paging.
+        let paged = drawn(seed, 0x5041_4745_0000_0000)
+            .map_or(0.0, |mut paging| *paging.pick(&[0.3, 1.0]).unwrap());
         Self {
             nodes: r.range(2, 5) as usize,
             cells: r.range(2, 10) as usize,
@@ -629,6 +615,14 @@ impl SimConfig {
             ..Self::crashing(0.0)
         }
     }
+}
+
+/// A draw of `SimConfig::swarm` added after the rest: from a stream of its
+/// own, keyed by `salt`, so adding it moves no other draw of a seed. Half
+/// the seeds turn it on, and draw its settings from the stream returned.
+fn drawn(seed: u64, salt: u64) -> Option<Rng> {
+    let mut rng = Rng::new(seed ^ salt);
+    rng.chance(0.5).then_some(rng)
 }
 
 impl Faults {
