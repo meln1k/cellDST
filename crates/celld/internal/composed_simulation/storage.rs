@@ -210,6 +210,7 @@ pub(super) fn start_storage_node(
     };
     let exited = Arc::new(Mutex::new(None));
     let (process, exit) = (domain.clone(), exited.clone());
+    let node_name = name.to_string();
     let background = follower.clone();
     domain
         .spawn(async move {
@@ -225,6 +226,14 @@ pub(super) fn start_storage_node(
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("predecessor recovery timed out")));
                 if recovered.is_ok() || attempt == 4 {
                     break;
+                }
+                // `main` prints this line on every failed attempt; a trace
+                // needs it to explain a slow boot.
+                if let (Err(error), true) = (&recovered, std::env::var_os("CELLD_SIM_TRACE").is_some()) {
+                    eprintln!(
+                        "@{} {node_name}: celld predecessor recovery attempt {attempt} failed: {error:#}",
+                        asyncrt::sim::world_wall_ms() - asyncrt::sim::WALL_EPOCH_MS
+                    );
                 }
                 asyncrt::sleep(std::time::Duration::from_millis(10_000).saturating_mul(attempt))
                     .await;
