@@ -302,6 +302,9 @@ struct Process {
     /// When the last upload on this process landed, on its monotonic clock:
     /// production's `node_proof_ms`.
     node_proof_ms: u64,
+    /// Successful reads retained only by `ReuseOwnershipProof`. A process
+    /// restart drops the cache, just as it drops every other shell handle.
+    ownership_proofs: BTreeSet<(String, Epoch)>,
     /// The runtime registry: cells this process serves, at which epoch.
     published: BTreeMap<String, Epoch>,
     /// What each request id this process minted stands for.
@@ -351,6 +354,7 @@ impl Process {
             swapped: BTreeSet::new(),
             tails: BTreeMap::new(),
             node_proof_ms: 0,
+            ownership_proofs: BTreeSet::new(),
             published: BTreeMap::new(),
             pending: BTreeMap::new(),
             shutdown: None,
@@ -499,9 +503,9 @@ pub struct World {
     recovery_rng: Rng,
     /// Which alarm handlers call a third party.
     call_rng: Rng,
-    /// Which swap restarts fail.
-    start_rng: Rng,
-    cold_start_rng: Rng,
+    /// Which starts, publishes and reuses fail or are slow.
+    chances: faults::Chances,
+    background_rng: Rng,
     checker: Checker,
     stats: Stats,
     hash: Fnv,
@@ -539,8 +543,8 @@ impl World {
         let page_rng = master.fork();
         let recovery_rng = master.fork();
         let call_rng = master.fork();
-        let start_rng = master.fork();
-        let cold_start_rng = master.fork();
+        let chances = faults::Chances::new(&config.faults, &mut master);
+        let background_rng = master.fork();
         let skew = config.faults.max_skew_ms;
         let machines = (0..config.nodes)
             .map(|index| Machine::new(index, fault_rng.range(0, 2 * skew) as i64 - skew as i64))
@@ -575,8 +579,8 @@ impl World {
             page_rng,
             recovery_rng,
             call_rng,
-            start_rng,
-            cold_start_rng,
+            chances,
+            background_rng,
             checker: Checker::default(),
             stats: Stats::default(),
             coverage: Coverage::new(),
@@ -643,15 +647,16 @@ impl World {
     }
 
     fn mono(&self, node: usize) -> u64 {
-        self.machines[node].proc().mono_base + mono_ms(self.config.mutation, self.t)
+        self.machines[node].proc().mono_base + mono_ms(self.config.faults.slow_mono_clock, self.t)
     }
 
     /// How long the agenda takes for a process's monotonic clock to move
     /// by `mono_ms`.
     fn agenda_ms(&self, mono_ms: u64) -> u64 {
-        match self.config.mutation {
-            Some(Mutation::SlowMonoClock) => 4 * mono_ms,
-            _ => mono_ms,
+        if self.config.faults.slow_mono_clock {
+            4 * mono_ms
+        } else {
+            mono_ms
         }
     }
 
@@ -799,7 +804,18 @@ impl World {
             self.alarm_event_taken(node, &event);
             self.stats.events += 1;
             let before = self.phases(node);
-            let effects = on_event(&mut self.machines[node].proc_mut().state, event);
+            let confirmed = self.ownership_confirmations(node);
+            let verified = match &event {
+                Event::OwnershipVerified { op, .. } => Some(*op),
+                _ => None,
+            };
+            let who = self.who(node);
+            let asked = self.checker.core_asked(&who, &event);
+            let state = &mut self.machines[node].proc_mut().state;
+            let effects = on_event(state, event);
+            (self.checker).core_answered(self.t, &who, asked, &effects, &state.ledger());
+            let confirmed = self.ownership_confirmations(node) > confirmed;
+            self.alarm_gates_settled(node, verified.filter(|_| confirmed));
             for (cell, from) in self.cell_names.iter().zip(before) {
                 let to = coverage::name(self.machines[node].proc().state.phase(cell));
                 if from != to {
@@ -826,6 +842,13 @@ impl World {
         }
         // After the halt: a process that exits closes every socket it held.
         self.judge_stopped(node);
+    }
+
+    /// How many ownership reads the core on `node` has confirmed.
+    fn ownership_confirmations(&self, node: usize) -> u64 {
+        (self.machines[node].proc().state.probes())
+            .find(|(probe, _)| *probe == Probe::GateOwnershipConfirmed)
+            .map_or(0, |(_, times)| times)
     }
 
     /// Every cell's phase on the process on `node`.
@@ -917,7 +940,7 @@ fn core_config(config: &SimConfig) -> Config {
         peer_protocol: PEER_PROTOCOL,
         operation_deadline_ms: Some(OPERATION_DEADLINE_MS),
         owner_log_recovery_backoff_ms: 1_000,
-        owner_log_recovery_attempts: 240,
+        owner_log_recovery_attempts: config.log_recovery_attempts,
         // Production keeps a cell resident for an alarm due within the hour
         // (`CELLD_ALARM_RESIDENT_MS`). One second lets most alarms here be
         // evicted behind a wake entry, so a scan must find them.
@@ -929,10 +952,11 @@ fn core_config(config: &SimConfig) -> Config {
 
 /// How far every process's monotonic clock has run by simulated time `t`,
 /// before its own base and any suspend.
-fn mono_ms(mutation: Option<Mutation>, t: Time) -> u64 {
-    match mutation {
-        Some(Mutation::SlowMonoClock) => t / 4,
-        _ => t,
+fn mono_ms(slow: bool, t: Time) -> u64 {
+    if slow {
+        t / 4
+    } else {
+        t
     }
 }
 

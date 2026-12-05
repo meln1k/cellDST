@@ -6993,5 +6993,8 @@ impl NodeLogManager {
     }
 }
 
+#[cfg(all(test, not(celld_internal_tests)))]
+mod tests;
+
 #[cfg(all(test, celld_internal_tests))]
 include!(env!("CELLD_INTERNAL_NODE_LOG_OBSERVERS"));

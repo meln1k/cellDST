@@ -688,11 +688,9 @@ pub enum Event {
     /// a replicator that proves less than it was asked to cannot force an early
     /// ack. `Err` failed the proof outright.
     ///
-    /// `source` says which mechanism proved it, because the two carry different
-    /// acknowledgement fences. A fleet proof is already arbitrated: a takeover
-    /// seals a follower before restoring, so a stale owner's next ack-all fails
-    /// closed. A bucket proof needs ownership verification before anything
-    /// is revealed.
+    /// `source` says which mechanism proved recoverability. Neither mechanism
+    /// proves current cell ownership: a fresh ownership read follows both
+    /// before any output covered by this gate is revealed.
     DurableReached {
         op: OpId,
         result: Result<u64, Failure>,
@@ -700,9 +698,16 @@ pub enum Event {
     },
     /// The ownership record still names this node at this epoch
     /// (`Ok`), or does not, or could not be read.
+    ///
+    /// `now_mono_ms` is the instant the core acts on the answer, not when the
+    /// read completed: a pause between the two is exactly what the core must
+    /// see before it releases on this answer. A shell sets it with
+    /// [`Event::stamp_delivery`]. It advances the core clock like any stamped
+    /// event, and an `Ok` acted on after the node lease lapsed fences the node.
     OwnershipVerified {
         op: OpId,
         result: Result<(), Failure>,
+        now_mono_ms: u64,
     },
     WebSocketOpened {
         cell: CellId,
@@ -890,6 +895,21 @@ pub enum Event {
     Rebalance {
         cells: usize,
     },
+}
+
+impl Event {
+    /// Stamp the instant the core acts on an event whose answer can go stale
+    /// between completing and being acted on. A shell calls this as it hands
+    /// each completed effect to the core. Only an ownership answer is judged
+    /// at that instant; every other event keeps the instant it was built at.
+    pub fn stamp_delivery(&mut self, now_mono_ms: u64) {
+        if let Event::OwnershipVerified {
+            now_mono_ms: at, ..
+        } = self
+        {
+            *at = now_mono_ms;
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1183,10 +1203,10 @@ pub enum Effect {
         epoch: Epoch,
         position: u64,
     },
-    /// For bucket-proof acknowledgements, read `own.json` and answer whether it
-    /// still names this node at this epoch. The core holds the gated write
-    /// until `Event::OwnershipVerified` returns. Fleet-proof acks never
-    /// emit this — the ensemble seal is their fence.
+    /// Read `own.json` consistently and answer whether it still names this
+    /// exact node and epoch. The core holds the gate's immutable output samples
+    /// until `Event::OwnershipVerified` returns. No sample arriving after this
+    /// effect was issued may reuse its result, even if completion is delayed.
     VerifyOwnership {
         op: OpId,
         cell: CellId,

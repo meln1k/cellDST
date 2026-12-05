@@ -396,6 +396,7 @@ pub(super) fn op_ws_upgrade(
         pull_tx
     });
     let (tx, rx) = tokio::sync::oneshot::channel();
+    let origin = storage::cell_lifetime(&cell);
     let sent = outbound_ws_tx().is_some_and(|sender| {
         sender
             .send(OutboundWsReq {
@@ -408,6 +409,7 @@ pub(super) fn op_ws_upgrade(
                 want_response: true,
                 target: None,
                 facet,
+                origin,
                 reply: tx,
             })
             .is_ok()
@@ -517,6 +519,7 @@ pub(super) fn op_ws_connect(
         pull_tx
     });
     let (tx, rx) = tokio::sync::oneshot::channel();
+    let origin = storage::cell_lifetime(&cell);
     let sent = outbound_ws_tx().is_some_and(|sender| {
         sender
             .send(OutboundWsReq {
@@ -529,6 +532,7 @@ pub(super) fn op_ws_connect(
                 want_response: false,
                 target: None,
                 facet,
+                origin,
                 reply: tx,
             })
             .is_ok()
@@ -605,6 +609,7 @@ pub(super) fn op_ws_bind_target(
                 target: Some(target),
                 // `scope` names the target, which keeps its own route.
                 facet: None,
+                origin: None,
                 reply: tx,
             })
             .is_ok()

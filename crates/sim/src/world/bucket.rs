@@ -318,6 +318,7 @@ impl World {
             StoreReq::Verify { op, .. } => core(Event::OwnershipVerified {
                 op: *op,
                 result: Err(failure),
+                now_mono_ms: 0,
             }),
             StoreReq::Upload { cell, epoch, .. } => Work::Replica(ReplicaWork::UploadFailed {
                 cell: cell.clone(),
@@ -459,10 +460,20 @@ impl World {
                     .is_some_and(|r| r.node.as_ref() == Some(&name) && r.epoch == epoch);
                 if ours {
                     self.checker.ownership_read(self.t, &sender, &cell, epoch);
+                    if self.config.mutation == Some(Mutation::ReuseOwnershipProof)
+                        && answer_ms.is_some()
+                    {
+                        let machine = &mut self.machines[node];
+                        if let Some(process) = machine.proc.as_mut().filter(|_| machine.inc == inc)
+                        {
+                            process.ownership_proofs.insert((cell.clone(), epoch));
+                        }
+                    }
                 }
                 core(Event::OwnershipVerified {
                     op,
                     result: if ours { Ok(()) } else { Err(Failure::Definite) },
+                    now_mono_ms: 0,
                 })
             }
             StoreReq::Upload {

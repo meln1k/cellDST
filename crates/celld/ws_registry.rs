@@ -36,6 +36,10 @@ pub struct OutboundWsReq {
     /// op derives it from the running event, so the socket routes through
     /// the facet's root and never names the facet as a cell.
     pub facet: Option<FacetSocket>,
+    /// Captured in the initiating isolate, before the connector can wait on
+    /// the network. Required for network-dialed cell sockets, not Worker
+    /// sockets or already-upgraded local pipes.
+    pub origin: Option<crate::storage::RuntimeLife>,
     pub reply: tokio::sync::oneshot::Sender<Result<OutboundWsOpen>>,
 }
 

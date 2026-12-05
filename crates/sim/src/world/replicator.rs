@@ -111,28 +111,28 @@ pub(super) struct Replica {
     filling: bool,
 }
 
-/// A durability proof someone is waiting on.
-enum Waiter {
-    /// The output gate's proof for one response (`AwaitDurable`). Its
-    /// ticket is the position.
-    Gate { op: OpId, wait: ProofWait },
-    /// An eviction's proof that everything so far is durable
-    /// (`EnsureDurable`).
-    Evict { op: OpId, position: u64 },
+/// A durability proof someone is waiting on. Production waits for an
+/// eviction's proof as for an output gate's (`wait_for_durability_ticket`),
+/// so both move their deadline the same way; only the answer differs.
+struct Waiter {
+    op: OpId,
+    /// Its ticket is the position to prove.
+    wait: ProofWait,
+    asker: Asker,
+}
+
+/// Who waits on a proof, and so which event answers it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Asker {
+    /// The output gate, for one response (`AwaitDurable`).
+    Gate,
+    /// An eviction, for every write committed so far (`EnsureDurable`).
+    Evict,
 }
 
 impl Waiter {
-    fn op(&self) -> OpId {
-        match self {
-            Waiter::Gate { op, .. } | Waiter::Evict { op, .. } => *op,
-        }
-    }
-
     fn position(&self) -> u64 {
-        match self {
-            Waiter::Gate { wait, .. } => wait.ticket,
-            Waiter::Evict { position, .. } => *position,
-        }
+        self.wait.ticket
     }
 
     /// The event that answers this proof.
@@ -142,9 +142,10 @@ impl Waiter {
 
     /// The event that answers this proof, proved by `source`.
     fn answer_from(&self, result: Result<u64, Failure>, source: ProofSource) -> Event {
-        match *self {
-            Waiter::Gate { op, .. } => Event::DurableReached { op, result, source },
-            Waiter::Evict { op, .. } => Event::DurabilityChecked {
+        let op = self.op;
+        match self.asker {
+            Asker::Gate => Event::DurableReached { op, result, source },
+            Asker::Evict => Event::DurabilityChecked {
                 op,
                 result: result.map(|_| ()),
             },
@@ -348,9 +349,22 @@ impl World {
             let delay = self.net_rng.range(1, 5);
             let event = self.restore_completed(node, op, &cell, spec.epoch, false);
             self.deliver(node, delay, event);
-        } else if let Some(content) = self.take_snapshot(node, &cell, &spec) {
+        } else if let Some(key) = self.snapshot(node, &cell, &spec) {
+            // A reuse may fail (`Faults::reuse_failures`), from a stream of
+            // its own: the rename or the open fails, and the file stays.
+            let chaos = self.in_chaos();
+            if self.chances.reuse.fires(chaos) {
+                let delay = self.net_rng.range(1, 5);
+                let event = Event::RestoreCompleted {
+                    op,
+                    result: Err(Failure::Definite),
+                };
+                return self.deliver(node, delay, event);
+            }
             // The snapshot an eviction here left is the previous epoch's
             // database: renamed into place, with no bucket read and no fold.
+            let content = self.machines[node].disk.evicted.remove(&key);
+            let content = content.expect("the snapshot found above");
             self.stats.reused += 1;
             self.store.reused(&cell, spec.epoch, content.len());
             self.open_replica(node, cell.clone(), spec.epoch, content);
@@ -370,16 +384,11 @@ impl World {
         }
     }
 
-    /// The eviction snapshot a restore may open instead of reading the
-    /// bucket, taken off the disk: the previous epoch's, unless the cell was
-    /// taken over (`previous_epoch_reusable`).
-    fn take_snapshot(
-        &mut self,
-        node: usize,
-        cell: &str,
-        spec: &RestoreSpec,
-    ) -> Option<Vec<WriteId>> {
-        let evicted = &mut self.machines[node].disk.evicted;
+    /// The eviction snapshot on the disk a restore may open instead of
+    /// reading the bucket: the previous epoch's, unless the cell was taken
+    /// over (`previous_epoch_reusable`).
+    fn snapshot(&self, node: usize, cell: &str, spec: &RestoreSpec) -> Option<(String, Epoch)> {
+        let evicted = &self.machines[node].disk.evicted;
         let key = if self.config.mutation == Some(Mutation::StaleSnapshot) {
             // The planted bug takes the newest snapshot of any earlier
             // epoch, even after a takeover.
@@ -390,7 +399,7 @@ impl World {
         } else {
             return None;
         };
-        evicted.remove(&key)
+        evicted.contains_key(&key).then_some(key)
     }
 
     /// The bucket answered a restore. Open the database it describes.
@@ -546,12 +555,7 @@ impl World {
         epoch: Epoch,
         position: u64,
     ) {
-        let wait = ProofWait {
-            started_ms: self.mono(node),
-            ticket: position,
-            budget_ms: PROOF_BUDGET_MS,
-        };
-        let waiter = Waiter::Gate { op, wait };
+        let waiter = self.waiter(node, op, position, Asker::Gate);
         if self.config.mutation == Some(Mutation::AckBeforeUpload) {
             return self.deliver(node, 1, waiter.answer(Ok(position)));
         }
@@ -566,11 +570,22 @@ impl World {
             .replicas
             .get(&(cell.to_string(), epoch))
             .map_or(0, |replica| replica.content.len() as u64);
-        self.wait_for_upload(node, cell, epoch, Waiter::Evict { op, position });
+        let waiter = self.waiter(node, op, position, Asker::Evict);
+        self.wait_for_upload(node, cell, epoch, waiter);
+    }
+
+    /// A proof of `position` asked for now, with one budget.
+    fn waiter(&self, node: usize, op: OpId, position: u64, asker: Asker) -> Waiter {
+        let wait = ProofWait {
+            started_ms: self.mono(node),
+            ticket: position,
+            budget_ms: PROOF_BUDGET_MS,
+        };
+        Waiter { op, wait, asker }
     }
 
     fn wait_for_upload(&mut self, node: usize, cell: &str, epoch: Epoch, waiter: Waiter) {
-        let evict = matches!(waiter, Waiter::Evict { .. });
+        let evict = waiter.asker == Asker::Evict;
         let kick = self.upload_due(node, Upload::Wait { evict });
         let Some(replica) = self.machines[node]
             .proc_mut()
@@ -581,14 +596,14 @@ impl World {
             let event = waiter.answer(Err(Failure::Ambiguous));
             return self.deliver(node, 1, event);
         };
-        let op = waiter.op();
+        let op = waiter.op;
         replica.waiters.push(waiter);
         let deadline = Work::Replica(ReplicaWork::ProofDeadline {
             cell: cell.to_string(),
             epoch,
             op,
         });
-        // A gate's deadline only ever moves later, so its first wake is at
+        // A proof's deadline only ever moves later, so its first wake is at
         // the earliest it can be: one budget from now.
         let key = self.work(node, PROOF_BUDGET_MS, deadline);
         self.replica_mut(node, cell, epoch)
@@ -617,30 +632,29 @@ impl World {
         let Some(replica) = p.replicas.get_mut(&(cell.clone(), epoch)) else {
             return;
         };
-        let event = if let Some(i) = replica.waiters.iter().position(|w| w.op() == op) {
+        let event = if let Some(i) = replica.waiters.iter().position(|w| w.op == op) {
             replica.deadlines.remove(&op);
-            if let Waiter::Gate { wait, .. } = &replica.waiters[i] {
-                // As production does on every wake: recompute, and fail only
-                // a deadline still in the past.
-                let progress = ProofProgress {
-                    node_proof_ms,
-                    capture_seq: replica.capture_len,
-                    capture_started_ms: replica.capture_started_ms,
-                };
-                let deadline = proof_deadline(wait, &progress);
-                if mono < deadline {
-                    let work = Work::Replica(ReplicaWork::ProofDeadline {
-                        cell: cell.clone(),
-                        epoch,
-                        op,
-                    });
-                    let delay = self.agenda_ms(deadline - mono);
-                    let key = self.work(node, delay, work);
-                    self.replica_mut(node, &cell, epoch)
-                        .deadlines
-                        .insert(op, key);
-                    return;
-                }
+            let wait = &replica.waiters[i].wait;
+            // As production does on every wake: recompute, and fail only
+            // a deadline still in the past.
+            let progress = ProofProgress {
+                node_proof_ms,
+                capture_seq: replica.capture_len,
+                capture_started_ms: replica.capture_started_ms,
+            };
+            let deadline = proof_deadline(wait, &progress);
+            if mono < deadline {
+                let work = Work::Replica(ReplicaWork::ProofDeadline {
+                    cell: cell.clone(),
+                    epoch,
+                    op,
+                });
+                let delay = self.agenda_ms(deadline - mono);
+                let key = self.work(node, delay, work);
+                self.replica_mut(node, &cell, epoch)
+                    .deadlines
+                    .insert(op, key);
+                return;
             }
             replica.waiters.remove(i).answer(Err(Failure::Ambiguous))
         } else {
@@ -860,8 +874,8 @@ impl World {
         let mut settled = Vec::new();
         let mut fleet_proved = false;
         replica.waiters.retain(|waiter| {
-            // Either proof releases it; the fleet's is preferred, as it
-            // spares the ownership read (`wait_for_durability_ticket`).
+            // Either source satisfies durability; the output gate follows
+            // both with ownership verification (`wait_for_durability_ticket`).
             let answer = if waiter.position() <= fleet {
                 fleet_proved = true;
                 waiter.answer_from(Ok(fleet), ProofSource::Fleet)
@@ -871,7 +885,7 @@ impl World {
                 return true;
             };
             answers.push(answer);
-            settled.extend(replica.deadlines.remove(&waiter.op()));
+            settled.extend(replica.deadlines.remove(&waiter.op));
             false
         });
         if fleet_proved {

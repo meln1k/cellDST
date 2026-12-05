@@ -11,7 +11,7 @@
 //!
 //! V8 is not part of the simulation. A cell is a scripted handler that may
 //! commit one write, runs for a while, and answers through the output gate.
-//! The properties the run is checked against are in `checks.rs`.
+//! The properties the run is checked against are in `checks.rs` and `checks/`.
 
 mod checks;
 pub mod coverage;
@@ -72,6 +72,14 @@ pub struct SimConfig {
     pub sticky_eviction: bool,
     /// Give back a cell nobody has used for this long.
     pub idle_evict_ms: Option<u64>,
+    /// Failed log recoveries in a row after which a cell's activation gives
+    /// up (`CELLD_OWNER_LOG_RECOVERY_ATTEMPTS`, 240 by default: four minutes
+    /// at one second apart, longer than a run).
+    pub log_recovery_attempts: u32,
+    /// Chance that a finished request leaves a background task behind
+    /// that sets or clears its cell's alarm up to 3 s later, outside any
+    /// activity.
+    pub background_alarms: f64,
     /// The fleet posture (`CELLD_DURABILITY=fleet`): each process ships its
     /// writes to followers on other machines and acknowledges once they all
     /// hold them, and flushes to the bucket only every couple of seconds.
@@ -169,10 +177,9 @@ pub enum Mutation {
     /// An owner write keeps the epoch the record already had. Caught by
     /// `epoch-reused`.
     StaleEpoch,
-    /// Each process's monotonic clock runs at a quarter speed, so its core
-    /// believes in its node lease long after peers think it expired. Caught
-    /// by `stale-read`.
-    SlowMonoClock,
+    /// The shell reuses a successful ownership read for later outputs in
+    /// that cell epoch, even after a peer took over. Caught by `stale-read`.
+    ReuseOwnershipProof,
     /// A WebSocket the core asks to close is reported closed but stays
     /// open. Caught by `evicted-pinned` when a drain then evicts its cell.
     PhantomSocketClose,
@@ -199,9 +206,9 @@ pub enum Mutation {
     /// takeover restores a bucket that lacks the dead owner's fleet-acked
     /// writes. Caught by `lost-write`.
     SkipLogRecovery,
-    /// A follower accepts appends after recovery sealed it, so a stale
-    /// owner can still prove writes through the fleet. Caught by
-    /// `late-ack`.
+    /// A follower accepts appends after recovery sealed it. Fresh output
+    /// ownership checks can prevent a late ack, but the follower contract
+    /// itself must still be checked. Caught by `append-after-seal`.
     FollowerIgnoresSeal,
     /// A peer answers a handoff offer that it accepted the moment the offer
     /// arrives, at the next epoch, without claiming the cell. Caught by
@@ -290,7 +297,7 @@ impl Mutation {
         Mutation::RejectClaims,
         Mutation::TornRestore,
         Mutation::StaleEpoch,
-        Mutation::SlowMonoClock,
+        Mutation::ReuseOwnershipProof,
         Mutation::StaleRegistry,
         Mutation::PhantomSocketClose,
         Mutation::LostWakeEntry,
@@ -368,6 +375,10 @@ pub struct Faults {
     /// Each node's wall clock is off by a fixed amount, up to this either
     /// way.
     pub max_skew_ms: u64,
+    /// Monotonic time and timers run at quarter speed. This is a clock
+    /// fault, not a broken shell contract: fresh ownership reads must keep
+    /// output safe even while the local lease belief outlives a takeover.
+    pub slow_mono_clock: bool,
     /// Chance per bucket call: it fails and did not apply; its request was
     /// lost; or it applied and its response was lost.
     pub store_definite: f64,
@@ -399,6 +410,23 @@ pub struct Faults {
     /// open. Production's `start_cell` then returns with the restored
     /// database still open, and so does the shell. Only in the chaos window.
     pub cold_start_failures: f64,
+    /// Chance that a runtime start is slow: it succeeds or fails only after
+    /// up to `max_slow_start_ms` more, as code that takes long to load.
+    /// Past the core's operation deadline the start has timed out and still
+    /// runs: the shell cannot cancel it. Only in the chaos window.
+    pub slow_starts: f64,
+    pub max_slow_start_ms: u64,
+    /// Chance that publishing a started runtime fails, and publishes
+    /// nothing. Production's publish fails when its registry holds no
+    /// started runtime of that epoch (`publish_cell`); nothing simulated
+    /// empties the registry, so the shell fails the publish outright. Only
+    /// in the chaos window.
+    pub publish_failures: f64,
+    /// Chance that a restore which reuses a database left on this node's
+    /// disk (an eviction snapshot, or a clean reload's resumed file) fails:
+    /// production's `restore_cell` renames and opens that file, and either
+    /// can fail. The file stays where it was. Only in the chaos window.
+    pub reuse_failures: f64,
 }
 
 impl SimConfig {
@@ -434,6 +462,8 @@ impl SimConfig {
             max_activations: 4,
             sticky_eviction: false,
             idle_evict_ms: None,
+            log_recovery_attempts: 240,
+            background_alarms: 0.0,
             fleet: false,
             cells_per_heap: 32,
             memory: None,
@@ -510,36 +540,50 @@ impl SimConfig {
         let r = &mut rng;
         let ttl_ms = *r.pick(&[2_000, 3_000, 5_000, 10_000]).unwrap();
         let mut faults = Faults::draw(r, ttl_ms);
-        // Drawn from a stream of their own, so that every other draw of a
-        // seed stays what it was before slow followers were modelled.
-        let mut gray = Rng::new(seed ^ 0x4752_4159_0000_0000);
-        if gray.chance(0.5) {
+        // Each of these is drawn from a stream of its own (`drawn`), so that
+        // every other draw of a seed stays what it was before it was added.
+        // Slow followers:
+        if let Some(mut gray) = drawn(seed, 0x4752_4159_0000_0000) {
             faults.gray_followers = gray.range(1, 6) as f64;
             faults.max_gray_ms = gray.range(2_000, 15_000);
             faults.gray_latency_ms = gray.range(30, 3_000);
         }
-        // Memory surges, likewise.
-        let mut surging = Rng::new(seed ^ 0x5355_5247_0000_0000);
-        if surging.chance(0.5) {
+        // Memory surges.
+        if let Some(mut surging) = drawn(seed, 0x5355_5247_0000_0000) {
             faults.surges = *surging.pick(&[3.0, 10.0]).unwrap();
             faults.max_surge_mb = *surging.pick(&[100, 400]).unwrap();
         }
-        // Failed swap restarts, likewise.
-        let mut starting = Rng::new(seed ^ 0x5354_4152_5400_0000);
-        if starting.chance(0.5) {
+        // Failed swap restarts.
+        if let Some(mut starting) = drawn(seed, 0x5354_4152_5400_0000) {
             faults.start_failures = *starting.pick(&[0.1, 0.5]).unwrap();
         }
-        // Failed starts of any other kind, likewise.
-        let mut cold = Rng::new(seed ^ 0x434f_4c44_5354_0000);
-        if cold.chance(0.5) {
+        // Failed starts of any other kind.
+        if let Some(mut cold) = drawn(seed, 0x434f_4c44_5354_0000) {
             faults.cold_start_failures = *cold.pick(&[0.05, 0.2]).unwrap();
         }
-        // Paging, likewise.
-        let mut paging = Rng::new(seed ^ 0x5041_4745_0000_0000);
-        let paged = match paging.chance(0.5) {
-            true => *paging.pick(&[0.3, 1.0]).unwrap(),
-            false => 0.0,
-        };
+        // Slow starts.
+        if let Some(mut slow) = drawn(seed, 0x534c_4f57_0000_0000) {
+            faults.slow_starts = *slow.pick(&[0.02, 0.1]).unwrap();
+            faults.max_slow_start_ms = *slow.pick(&[20_000, 30_000]).unwrap();
+        }
+        // Failed publishes.
+        if let Some(mut publishing) = drawn(seed, 0x5055_424c_0000_0000) {
+            faults.publish_failures = *publishing.pick(&[0.02, 0.1]).unwrap();
+        }
+        // Failed reuses of a local database.
+        if let Some(mut reusing) = drawn(seed, 0x5245_5553_4500_0000) {
+            faults.reuse_failures = *reusing.pick(&[0.1, 0.5]).unwrap();
+        }
+        // A low log recovery limit: an operator's setting.
+        let log_recovery_attempts = drawn(seed, 0x5245_434f_5600_0000)
+            .map_or(240, |mut recovering| *recovering.pick(&[1, 3]).unwrap());
+        // Background alarm writes.
+        let background_alarms = drawn(seed, 0x4241_434b_0000_0000).map_or(0.0, |mut background| {
+            *background.pick(&[0.05, 0.2]).unwrap()
+        });
+        // Paging.
+        let paged = drawn(seed, 0x5041_4745_0000_0000)
+            .map_or(0.0, |mut paging| *paging.pick(&[0.3, 1.0]).unwrap());
         Self {
             nodes: r.range(2, 5) as usize,
             cells: r.range(2, 10) as usize,
@@ -551,6 +595,8 @@ impl SimConfig {
             max_activations: r.range(1, 4) as usize,
             sticky_eviction: r.chance(0.5),
             idle_evict_ms: r.chance(0.3).then(|| r.range(500, 5_000)),
+            log_recovery_attempts,
+            background_alarms,
             // Drawn last, so the draws above keep the shapes they had.
             cancel_probability: *r.pick(&[0.0, 0.02, 0.1]).unwrap(),
             // A quarter of the seeds: see `chaos`.
@@ -569,6 +615,14 @@ impl SimConfig {
             ..Self::crashing(0.0)
         }
     }
+}
+
+/// A draw of `SimConfig::swarm` added after the rest: from a stream of its
+/// own, keyed by `salt`, so adding it moves no other draw of a seed. Half
+/// the seeds turn it on, and draw its settings from the stream returned.
+fn drawn(seed: u64, salt: u64) -> Option<Rng> {
+    let mut rng = Rng::new(seed ^ salt);
+    rng.chance(0.5).then_some(rng)
 }
 
 impl Faults {
@@ -596,6 +650,8 @@ impl Faults {
             clock_steps: maybe(r, 1, 4),
             max_clock_step_ms: r.range(100, 3_000),
             max_skew_ms: *r.pick(&[0, 50, 300]).unwrap(),
+            // Keep the existing swarm configurations and random draws.
+            slow_mono_clock: false,
             store_definite: either(r, 0.02),
             store_lost_request: either(r, 0.02),
             store_lost_response: either(r, 0.03),
@@ -608,6 +664,10 @@ impl Faults {
             max_surge_mb: 0,
             start_failures: 0.0,
             cold_start_failures: 0.0,
+            slow_starts: 0.0,
+            max_slow_start_ms: 0,
+            publish_failures: 0.0,
+            reuse_failures: 0.0,
         }
     }
 }
@@ -688,6 +748,8 @@ pub struct Stats {
     /// Planned replacements, and databases a replacement resumed in place.
     pub preserves: u64,
     pub resumed: u64,
+    /// Alarm writes background tasks made.
+    pub background_alarms: u64,
     /// WebSockets handlers opened.
     pub sockets: u64,
     /// New application generations nodes adopted.

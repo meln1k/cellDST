@@ -208,18 +208,10 @@ impl World {
                 // start may fail too (`Faults::cold_start_failures`), each
                 // from its own stream so neither moves the other's draws.
                 let swap = p.swapped.remove(&key);
-                let chaos = self.t < self.config.chaos_ms;
+                let chaos = self.in_chaos();
                 let start_fails = match swap {
-                    true => {
-                        chaos
-                            && self.config.faults.start_failures > 0.0
-                            && (self.start_rng).chance(self.config.faults.start_failures)
-                    }
-                    false => {
-                        chaos
-                            && self.config.faults.cold_start_failures > 0.0
-                            && (self.cold_start_rng).chance(self.config.faults.cold_start_failures)
-                    }
+                    true => self.chances.start.fires(chaos),
+                    false => self.chances.cold_start.fires(chaos),
                 };
                 let result = match self.machines[node].proc().replicas.contains_key(&key) {
                     true if !start_fails => Ok(()),
@@ -228,7 +220,16 @@ impl World {
                 // The generation and the heap the runtime was placed on.
                 let generation = self.machines[node].proc().generation;
                 let isolate = result.is_ok().then(|| self.place_cell(node, &cell));
-                let delay = self.net_rng.range(1, 10);
+                let mut delay = self.net_rng.range(1, 10);
+                // A start may also be slow (`Faults::slow_starts`), from a
+                // stream of its own again: the shell reports it, started or
+                // failed, only once it ends, which may be after the core's
+                // deadline for it.
+                if self.chances.slow_start.fires(chaos) {
+                    let max = self.config.faults.max_slow_start_ms;
+                    delay += self.chances.slow_start.rng.range(1, max);
+                    self.disturbed_until(self.t + delay);
+                }
                 let event = Event::RuntimeStarted {
                     op,
                     isolate,
@@ -238,13 +239,21 @@ impl World {
                 self.deliver(node, delay, event);
             }
             Effect::Publish { op, cell, epoch } => {
+                // A publish may fail (`Faults::publish_failures`), from a
+                // stream of its own: the registry takes nothing, and the
+                // started runtime stays up until the core stops it.
+                let chaos = self.in_chaos();
+                let result = match self.chances.publish.fires(chaos) {
+                    true => Err(Failure::Definite),
+                    false => Ok(()),
+                };
                 // Production inserts into its registry inside the same step.
-                if self.config.mutation != Some(Mutation::SkipPublish) {
+                if result.is_ok() && self.config.mutation != Some(Mutation::SkipPublish) {
                     let p = self.machines[node].proc_mut();
                     p.watch.touched.insert(cell.clone(), self.t);
                     p.published.insert(cell, epoch);
                 }
-                immediate.push_back(Event::Published { op, result: Ok(()) });
+                immediate.push_back(Event::Published { op, result });
             }
             Effect::Complete { request, result } => {
                 match self.machines[node].proc().pending.get(&request) {
@@ -313,7 +322,24 @@ impl World {
             Effect::VerifyOwnership { op, .. }
                 if self.config.mutation == Some(Mutation::BlindVerify) =>
             {
-                immediate.push_back(Event::OwnershipVerified { op, result: Ok(()) });
+                immediate.push_back(Event::OwnershipVerified {
+                    op,
+                    result: Ok(()),
+                    now_mono_ms: 0,
+                });
+            }
+            Effect::VerifyOwnership { op, cell, epoch }
+                if self.config.mutation == Some(Mutation::ReuseOwnershipProof)
+                    && self.machines[node]
+                        .proc()
+                        .ownership_proofs
+                        .contains(&(cell.clone(), epoch)) =>
+            {
+                immediate.push_back(Event::OwnershipVerified {
+                    op,
+                    result: Ok(()),
+                    now_mono_ms: 0,
+                });
             }
             Effect::VerifyOwnership { op, cell, epoch } => {
                 self.store_call(node, StoreReq::Verify { op, cell, epoch })
@@ -413,6 +439,7 @@ pub(super) fn stamp(event: &mut Event, wall: u64, mono: u64) {
         | Event::GateRequestAt { now_mono_ms, .. }
         | Event::GenerationChanged { now_mono_ms, .. }
         | Event::WakeHintAt { now_mono_ms, .. } => *now_mono_ms = mono,
+        Event::OwnershipVerified { .. } => event.stamp_delivery(mono),
         Event::OwnerRead { now_ms, .. } | Event::NodeLeaseRead { now_ms, .. } => *now_ms = wall,
         // Stamped where it is built: the core judges a capacity sample at
         // the instant the bucket took it, not when the answer arrives.
@@ -427,7 +454,6 @@ pub(super) fn stamp(event: &mut Event, wall: u64, mono: u64) {
         | Event::ActivityFinished { .. }
         | Event::Output { .. }
         | Event::DurableReached { .. }
-        | Event::OwnershipVerified { .. }
         | Event::WebSocketOpened { .. }
         | Event::WebSocketClosed { .. }
         | Event::WakeHint { .. }

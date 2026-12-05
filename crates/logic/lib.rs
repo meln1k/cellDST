@@ -22,6 +22,8 @@ pub mod gate;
 pub mod http;
 pub mod isolate;
 pub mod kv;
+#[cfg(feature = "ledger")]
+mod ledger;
 pub mod log_evict;
 pub mod log_tier;
 mod output_gate;
@@ -38,6 +40,8 @@ pub mod sweep;
 pub mod wake;
 
 mod types;
+#[cfg(feature = "ledger")]
+pub use ledger::{Ledger, LedgerBarrier, LedgerCell};
 pub use probe::Probe;
 pub use types::*;
 
@@ -370,7 +374,21 @@ enum GateOwner {
     },
 }
 
-/// One local write held open by the output gate.
+/// Where a gate stands. Only durability-pending gates accept later samples:
+/// once the ownership GET is issued, it cannot cover a sample taken after
+/// that read began. One deadline, armed when the gate opens, bounds every
+/// phase it passes through.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GatePhase {
+    /// A write's commit at `position` waits for its durability proof.
+    AwaitingDurability { position: u64 },
+    /// The durability proof covered `position`; the ownership read decides.
+    VerifyingWrite { position: u64 },
+    /// A sample that reveals no unproven write needs only the ownership read.
+    VerifyingSample,
+}
+
+/// One output sample (or alarm commit) awaiting durability and ownership.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Barrier {
     /// What opened it. An output's `channel` is returned verbatim in the
@@ -378,7 +396,7 @@ struct Barrier {
     owner: GateOwner,
     cell: CellId,
     epoch: Epoch,
-    position: u64,
+    phase: GatePhase,
     /// Read-only outputs that finished after this write committed but before
     /// its durability proof completed. They reveal the same state, so they
     /// share the write's verdict -- one proof, one verdict, however many
@@ -983,6 +1001,11 @@ impl State {
             }
             _ => false,
         }
+    }
+
+    /// Whether output gate `op` is still open.
+    pub fn gate_open(&self, op: OpId) -> bool {
+        self.barriers.contains_key(&op)
     }
 
     /// Whether the owned-cell count describes every record this node holds.
@@ -2862,10 +2885,9 @@ impl State {
                 // discover whichever peer acquired it.
                 | Effect::ReleaseOwner { op, .. }
                 | Effect::AdoptReleased { op, .. }
-                // A held write response: a swallowed durability proof must not
-                // hang a client forever.
-                | Effect::AwaitDurable { op, .. }
                 | Effect::FireAlarm { op, .. } => Some(*op),
+                // An output gate arms its own deadline when it opens
+                // (`open_gate`), one for every phase it passes through.
                 _ => None,
             })
             .collect();
@@ -2897,9 +2919,7 @@ impl State {
         // durable, so the client must not be told it succeeded.
         if self.barriers.contains_key(&op) {
             self.probe(Probe::GateDeadline);
-            // Source is irrelevant on a failed proof; Bucket is the
-            // conservative label.
-            self.durable_reached(op, Err(Failure::Ambiguous), ProofSource::Bucket, effects);
+            self.settle_gate(op, false, effects);
             return;
         }
         // A peek, not a take: each arm below re-enters the op's own
@@ -3376,12 +3396,6 @@ impl State {
                 self.cancel_eviction(id, &mut cell, epoch, EvictCancellation::Alarm, effects);
                 epoch
             }
-            Phase::Fenced => {
-                self.probe(Probe::AlarmTimerDroppedFenced);
-                cell.alarm = None;
-                self.cells.insert(id.to_string(), cell);
-                return;
-            }
             // A draining node has released this cell, or is about to.
             // Re-admitting it here would pull it back for one more
             // ownership CAS and release, and repeat that on every timer
@@ -3491,27 +3505,13 @@ impl State {
                 self.cells.get(&fired).map(|cell| &cell.phase),
                 Some(Phase::Resident { epoch: current }) if *current == epoch
             ) {
-                let gate = self.op();
-                self.barriers.insert(
-                    gate,
-                    Barrier {
-                        owner: GateOwner::Alarm {
-                            alarm: op,
-                            snapshot,
-                            covered,
-                        },
-                        cell: fired.clone(),
-                        epoch,
-                        position,
-                        followers: Vec::new(),
-                    },
-                );
-                effects.push(Effect::AwaitDurable {
-                    op: gate,
-                    cell: fired,
-                    epoch,
-                    position,
-                });
+                let owner = GateOwner::Alarm {
+                    alarm: op,
+                    snapshot,
+                    covered,
+                };
+                let phase = GatePhase::AwaitingDurability { position };
+                self.open_gate(owner, fired, epoch, phase, effects);
                 return;
             }
             // The cell no longer runs the epoch this write belongs to, so the
@@ -3908,31 +3908,32 @@ impl State {
             return;
         };
         cell.requests.remove(&request);
-        // A clean-generation resume is node demand, not caller demand. If a
-        // joined caller cancels, keep that resume queued so readiness can
-        // still observe its terminal outcome.
-        if cell.requests.is_empty()
-            && !cell.alarm_wake
-            && !cell.resume_demand
-            && cell.phase == Phase::WaitingActivation
-        {
-            set_phase(&mut self.occupied, cell, Phase::Inactive);
-            self.activation_waiters.retain(|queued| queued != &id);
-        } else if cell.requests.is_empty()
-            && !cell.alarm_wake
-            && !cell.resume_demand
-            && cell.phase == Phase::WaitingCapacity
-        {
-            let activation = cell.waiting_for.take();
-            set_phase(
-                &mut self.occupied,
-                cell,
-                match activation {
-                    Some(Activation::Restore(spec)) => Phase::Dormant { epoch: spec.epoch },
-                    _ => Phase::Inactive,
-                },
-            );
-            self.capacity_waiters.retain(|queued| queued != &id);
+        // Alarm wakes, confirmations and clean-generation resumes are node
+        // demand, not caller demand. A joined caller's cancellation must not
+        // retire their queued work or placement refusals.
+        if cell.requests.is_empty() && !cell.alarm_wake && !cell.resume_demand && !cell.confirming {
+            match cell.phase {
+                Phase::WaitingActivation => {
+                    set_phase(&mut self.occupied, cell, Phase::Inactive);
+                    self.activation_waiters.retain(|queued| queued != &id);
+                }
+                Phase::WaitingCapacity => {
+                    let activation = cell.waiting_for.take();
+                    set_phase(
+                        &mut self.occupied,
+                        cell,
+                        match activation {
+                            Some(Activation::Restore(spec)) => Phase::Dormant { epoch: spec.epoch },
+                            _ => Phase::Inactive,
+                        },
+                    );
+                    self.capacity_waiters.retain(|queued| queued != &id);
+                }
+                _ => {}
+            }
+            // A later request starts a new traversal, even if cold work is
+            // still in flight.
+            cell.capacity_refusals.clear();
         }
     }
 
@@ -5108,14 +5109,13 @@ impl State {
             // A balancing move that did not reach adoption is over. The
             // requests it parked take the ordinary path: a wake if the
             // record still names this node, an owner read if it does not.
-            if std::mem::take(&mut cell.handoff) && (!cell.requests.is_empty() || cell.alarm_wake) {
-                if matches!(cell.phase, Phase::Dormant { .. } | Phase::Inactive) {
-                    self.admit_or_queue_activation(&id, &mut cell, effects);
-                } else {
-                    // A late release belongs to its old epoch, not to a
-                    // restore or stop already in flight for a newer one.
-                    self.probe(Probe::OwnerReleaseWhileBusy);
-                }
+            // A late release belongs to its old epoch, not to a restore or
+            // stop already in flight for a newer one.
+            if std::mem::take(&mut cell.handoff)
+                && (!cell.requests.is_empty() || cell.alarm_wake)
+                && matches!(cell.phase, Phase::Dormant { .. } | Phase::Inactive)
+            {
+                self.admit_or_queue_activation(&id, &mut cell, effects);
             }
         }
         self.cells.insert(id, cell);
@@ -6191,6 +6191,8 @@ impl State {
                 None => Phase::Inactive,
             },
         );
+        // Unlike an alarm/confirmation wait above, this placement ended.
+        queued.capacity_refusals.clear();
         // A saved restore has no caller that can retire its resume demand.
         // Leaving that demand indexed after this terminal timeout keeps the
         // complete node unready with no operation or timer that can clear it.
@@ -6607,6 +6609,34 @@ impl State {
                 });
             }
         }
+        // A handler can still be running, without having reported a commit
+        // to the gate yet. Retire that firing before leaving residency too:
+        // its late completion belongs to the discarded runtime, while the
+        // durable wake entry must remain for the next activation.
+        if let Some(AlarmState::Firing { op, .. }) =
+            self.cells.get(id).and_then(|cell| cell.alarm.as_ref())
+        {
+            let op = *op;
+            self.alarm_finished(
+                op,
+                (id.to_string(), epoch),
+                self.now_ms,
+                self.now_mono_ms,
+                Err(Failure::Ambiguous),
+                effects,
+            );
+        }
+        // Stopping a runtime does not close host-owned sockets. Close every
+        // kind, including hibernatable sockets: none may survive a reset into
+        // a restored database that can disagree with what they observed.
+        if let Some(cell) = self.cells.get_mut(id) {
+            for (websocket, _) in std::mem::take(&mut cell.websockets) {
+                effects.push(Effect::CloseWebSocket {
+                    cell: id.to_string(),
+                    websocket,
+                });
+            }
+        }
         // Requests already running against this runtime lose it here, exactly
         // as a fence does. Leaving them in `active_requests` would leave the
         // core believing a stopped cell is still serving, which its own
@@ -6671,7 +6701,18 @@ impl State {
         kind: WebSocketKind,
         effects: &mut Vec<Effect>,
     ) {
-        if self.fenced {
+        // Registration can race a reset's stop. The transport exists in the
+        // shell already, so a late open must be closed, not merely forgotten.
+        if self.fenced
+            || !matches!(
+                self.cells.get(id).map(|cell| &cell.phase),
+                Some(Phase::Resident { .. } | Phase::EnsuringDurability { .. })
+            )
+        {
+            effects.push(Effect::CloseWebSocket {
+                cell: id.to_string(),
+                websocket,
+            });
             return;
         }
         // A quiescing cell is leaving this node, and a socket accepted now
@@ -6914,6 +6955,7 @@ fn event_mono_ms(event: &Event) -> Option<u64> {
         | Event::HandoffRequestAt { now_mono_ms, .. }
         | Event::WebSocketRequestAt { now_mono_ms, .. }
         | Event::GateRequestAt { now_mono_ms, .. }
+        | Event::OwnershipVerified { now_mono_ms, .. }
         | Event::OutputAt { now_mono_ms, .. }
         | Event::WakeHintAt { now_mono_ms, .. }
         | Event::TimerFired { now_mono_ms, .. }
@@ -7024,7 +7066,7 @@ pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
         Event::DurableReached { op, result, source } => {
             state.durable_reached(op, result, source, &mut effects)
         }
-        Event::OwnershipVerified { op, result } => {
+        Event::OwnershipVerified { op, result, .. } => {
             state.ownership_verified(op, result, &mut effects)
         }
         Event::WebSocketOpened {

@@ -10,6 +10,55 @@
 //! Slow follower disks and memory surges have streams of their own.
 
 use super::{mono_ms, Item, World};
+use crate::{Faults, Rng};
+
+/// A fault drawn per call (`Faults::start_failures` and the like): its rate,
+/// and a stream of its own, so drawing it moves no other decision of a run.
+pub(super) struct Chance {
+    rate: f64,
+    pub(super) rng: Rng,
+}
+
+impl Chance {
+    fn new(rate: f64, master: &mut Rng) -> Self {
+        let rng = master.fork();
+        Self { rate, rng }
+    }
+
+    /// Whether the fault strikes this call. Only in the chaos window; a
+    /// rate of zero draws nothing.
+    pub(super) fn fires(&mut self, chaos: bool) -> bool {
+        chaos && self.rng.chance(self.rate)
+    }
+}
+
+/// Every per-call fault of a run.
+pub(super) struct Chances {
+    /// The second half of a swap fails to start.
+    pub(super) start: Chance,
+    /// Any other start fails.
+    pub(super) cold_start: Chance,
+    /// A start is slow.
+    pub(super) slow_start: Chance,
+    /// A publish fails.
+    pub(super) publish: Chance,
+    /// Reusing a database on this node's disk fails.
+    pub(super) reuse: Chance,
+}
+
+impl Chances {
+    /// Each fault forks its stream from `master` in this order, which a
+    /// new one must keep: it goes last.
+    pub(super) fn new(faults: &Faults, master: &mut Rng) -> Self {
+        Self {
+            start: Chance::new(faults.start_failures, master),
+            cold_start: Chance::new(faults.cold_start_failures, master),
+            slow_start: Chance::new(faults.slow_starts, master),
+            publish: Chance::new(faults.publish_failures, master),
+            reuse: Chance::new(faults.reuse_failures, master),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Fault {
@@ -30,6 +79,11 @@ pub(super) enum Partition {
 }
 
 impl World {
+    /// Whether faults still strike: only until `chaos_ms`.
+    pub(super) fn in_chaos(&self) -> bool {
+        self.t < self.config.chaos_ms
+    }
+
     pub(super) fn start_faults(&mut self) {
         for fault in [
             Fault::Crash,
@@ -192,7 +246,7 @@ impl World {
     }
 
     pub(super) fn resume(&mut self, node: usize, inc: u64) {
-        let (t, mutation) = (self.t, self.config.mutation);
+        let (t, slow) = (self.t, self.config.faults.slow_mono_clock);
         let m = &mut self.machines[node];
         let Some(p) = m.proc.as_mut().filter(|_| m.inc == inc) else {
             return;
@@ -200,7 +254,7 @@ impl World {
         p.paused_until = None;
         if let Some(at) = p.suspended_at.take() {
             // The monotonic clock did not count the time it was suspended.
-            p.mono_base -= mono_ms(mutation, t) - mono_ms(mutation, at);
+            p.mono_base -= mono_ms(slow, t) - mono_ms(slow, at);
         }
         self.note(|| format!("resume n{node}#{inc}"));
     }

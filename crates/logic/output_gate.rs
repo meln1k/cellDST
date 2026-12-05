@@ -4,18 +4,17 @@
 //!
 //! # The rule
 //!
-//! Nothing that reveals a cell's state may leave this process while that cell
-//! has a write it cannot prove durable. A client told about a write that a
-//! crash then discards has been told something false, and no later message can
-//! retract a side effect that has already left.
+//! Nothing that reveals a cell's state may leave this process without proving
+//! both durability and ownership for that output sample. A client told about a
+//! write that a crash then discards has been told something false, and no later
+//! message can retract a side effect that has already left.
 //!
 //! # The implementation contract
 //!
 //! [`Channel`] enumerates every route that can reveal a cell's state. The shell
 //! holds each effect and sends an [`Event::OutputAt`] with its route and the
-//! release-time monotonic instant. This module
-//! applies one durability rule to every route and returns the same route in an
-//! [`Effect::Release`].
+//! sample-time monotonic instant. This module applies one durability/ownership
+//! rule to every route and returns the same route in an [`Effect::Release`].
 //!
 //! Each part of that contract has one implementation counterpart:
 //!
@@ -77,8 +76,8 @@ impl State {
     ///
     /// - `channel` names the route. This function stores it but does not branch
     ///   on it, so every channel uses one rule.
-    /// - no barrier means that no unproven write remains for this output to
-    ///   reveal, so the core emits [`Effect::Release`] with `Ok`.
+    /// - even when no unproven write remains, a fresh ownership read must
+    ///   cover this sample. A node lease is not proof of cell ownership.
     ///
     /// A write opens its own barrier and waits for a proof that covers its
     /// position. A read-only output that observed a committed write no
@@ -116,12 +115,9 @@ impl State {
         // it sampled at. A reset between the sample and the pin discarded that
         // epoch's unproven writes, and the pin then activated the next epoch:
         // a proof there covers nothing the ticket asks about, so the ticket
-        // fails rather than acknowledge a discarded write. A request whose
-        // cell is not resident at all fails here too, rather than by the
-        // branch below: the write branch refuses that case itself, but the
-        // read-only branch releases an active request whatever its cell's
-        // phase, and a sampled epoch is a claim this check must settle
-        // instead of leaving it to the reset's request cleanup.
+        // fails rather than acknowledge a discarded write. Both reads and
+        // writes require residency; a sampled epoch also prevents proving
+        // the old sample against a newly resident epoch.
         if let Some(sampled) = epoch {
             if self
                 .resident_cell(request)
@@ -140,6 +136,7 @@ impl State {
             (Some(position), _) => self.open_write_barrier(held, position, effects),
             (None, Some(observed)) => match self.resident_cell(request) {
                 Some((cell, epoch)) if self.proven_covers(&cell, epoch, observed) => {
+                    self.probe(Probe::GateReadUsesProven);
                     self.trail_open_barrier(held, effects)
                 }
                 Some((cell, epoch)) => self.hold_observed(held, cell, epoch, observed, effects),
@@ -181,7 +178,10 @@ impl State {
     ) {
         self.probe(Probe::GateReadHeldOnObserved);
         if let Some((_, barrier)) = self.barriers.iter_mut().rev().find(|(_, barrier)| {
-            barrier.cell == cell && barrier.epoch == epoch && barrier.position >= observed
+            barrier.cell == cell
+                && barrier.epoch == epoch
+                && matches!(barrier.phase,
+                    GatePhase::AwaitingDurability { position } if position >= observed)
         }) {
             barrier.followers.push(held);
             return;
@@ -190,7 +190,7 @@ impl State {
     }
 
     /// Record a verified proof, so a later read-only output that observed no
-    /// more than `position` at this epoch releases without a proof of its own.
+    /// more than `position` at this epoch needs only a fresh ownership proof.
     fn note_proven(&mut self, cell: &CellId, epoch: Epoch, position: u64) {
         let Some(record) = self.cells.get_mut(cell) else {
             return;
@@ -216,23 +216,51 @@ impl State {
             });
             return;
         };
+        let phase = GatePhase::AwaitingDurability { position };
+        self.open_gate(GateOwner::Output(held), cell, epoch, phase, effects);
+    }
+
+    /// Open a gate in its first phase: register its barrier, start the proof
+    /// that phase waits on, and arm the one deadline that bounds the gate
+    /// through every later phase. A gate opens only here.
+    pub(crate) fn open_gate(
+        &mut self,
+        owner: GateOwner,
+        cell: CellId,
+        epoch: Epoch,
+        phase: GatePhase,
+        effects: &mut Vec<Effect>,
+    ) {
         let op = self.op();
         self.barriers.insert(
             op,
             Barrier {
-                owner: GateOwner::Output(held),
+                owner,
                 cell: cell.clone(),
                 epoch,
-                position,
+                phase,
                 followers: Vec::new(),
             },
         );
-        effects.push(Effect::AwaitDurable {
-            op,
-            cell,
-            epoch,
-            position,
+        effects.push(match phase {
+            GatePhase::AwaitingDurability { position } => Effect::AwaitDurable {
+                op,
+                cell,
+                epoch,
+                position,
+            },
+            GatePhase::VerifyingWrite { .. } | GatePhase::VerifyingSample => {
+                Effect::VerifyOwnership { op, cell, epoch }
+            }
         });
+        // A held output must not hang its client forever on a swallowed
+        // proof or ownership read.
+        if let Some(deadline_ms) = self.config.operation_deadline_ms {
+            effects.push(Effect::ScheduleTimer {
+                timer: Timer::OperationDeadline { op },
+                at_mono_ms: self.now_mono_ms.saturating_add(deadline_ms),
+            });
+        }
     }
 
     /// The cell a live local request runs against, and the epoch it is
@@ -247,13 +275,12 @@ impl State {
         })
     }
 
-    /// Hold a read-only output behind the newest barrier open on its cell.
-    ///
-    /// Residency is not required here, unlike a write: a read on a cell that
-    /// has left `Resident` has no barrier to find and no write of its own to
-    /// prove, so it releases rather than fails.
+    /// Join a pending durability proof, whose subsequent ownership GET will
+    /// cover this sample too. An already-issued GET cannot cover a later
+    /// sample: even a delayed successful response predates that sample.
+    /// Without a joinable barrier, open an ownership-only gate for this output.
     fn trail_open_barrier(&mut self, held: Held, effects: &mut Vec<Effect>) {
-        let Some(cell) = self.active_requests.get(&held.request).cloned() else {
+        let Some((cell, epoch)) = self.resident_cell(held.request) else {
             effects.push(Effect::Release {
                 request: held.request,
                 channel: held.channel,
@@ -261,19 +288,16 @@ impl State {
             });
             return;
         };
-        if let Some((_, barrier)) = self
-            .barriers
-            .iter_mut()
-            .rev()
-            .find(|(_, barrier)| barrier.cell == cell)
-        {
+        if let Some((_, barrier)) = self.barriers.iter_mut().rev().find(|(_, barrier)| {
+            barrier.cell == cell
+                && barrier.epoch == epoch
+                && matches!(barrier.phase, GatePhase::AwaitingDurability { .. })
+        }) {
             barrier.followers.push(held);
         } else {
-            effects.push(Effect::Release {
-                request: held.request,
-                channel: held.channel,
-                result: Ok(()),
-            });
+            self.probe(Probe::GateReadNoBarrier);
+            let phase = GatePhase::VerifyingSample;
+            self.open_gate(GateOwner::Output(held), cell, epoch, phase, effects);
         }
     }
 
@@ -290,31 +314,36 @@ impl State {
         source: ProofSource,
         effects: &mut Vec<Effect>,
     ) {
-        let Some(gate) = self.barriers.get(&op) else {
+        let Some(gate) = self.barriers.get_mut(&op) else {
             return;
         };
-        let proven = matches!(result, Ok(durable) if durable >= gate.position);
-        // A bucket proof reveals nothing until an ownership read confirms the
-        // record still names this node at this epoch: "durable in `e<epoch>/`" is not
-        // durable if the prefix was orphaned, and the bucket cannot refuse a
-        // stale writer. A fleet proof needs no read — the ensemble
-        // arbitrated it: a takeover seals a member before restoring, so a
-        // stale owner's ack-all fails closed.
-        if proven && source == ProofSource::Bucket {
+        let GatePhase::AwaitingDurability { position } = gate.phase else {
+            return;
+        };
+        let proven = matches!(result, Ok(durable) if durable >= position);
+        // Durability alone does not establish current cell ownership. Even a
+        // fleet proof can precede this sample's takeover, so both mechanisms
+        // must be followed by an exact owner read before releasing it.
+        if proven {
+            gate.phase = GatePhase::VerifyingWrite { position };
             let (cell, epoch) = (gate.cell.clone(), gate.epoch);
+            if source == ProofSource::Fleet {
+                self.probe(Probe::GateProvenByFleet);
+            }
             effects.push(Effect::VerifyOwnership { op, cell, epoch });
             return;
         }
-        self.probe(match result {
-            Err(_) => Probe::GateProofFailed,
-            Ok(_) if !proven => Probe::GateProofShort,
-            Ok(_) => Probe::GateProvenByFleet,
-        });
+        // A proof shorter than the position leaves the write unproven. The
+        // replicator answers with the position it was asked for, but the
+        // event carries the position it proved, and that is what counts.
+        if result.is_err() {
+            self.probe(Probe::GateProofFailed);
+        }
         self.settle_gate(op, proven, effects);
     }
 
-    /// Ownership verification for a bucket-proof gate. A record that no longer
-    /// names this node at this epoch fails the write exactly like an unproven
+    /// Ownership verification for this gate's samples. A record that no longer
+    /// names this node at this epoch fails them exactly like an unproven
     /// durability result: refuse and reset, never acknowledge into an
     /// orphaned lineage.
     pub(crate) fn ownership_verified(
@@ -323,11 +352,29 @@ impl State {
         result: Result<(), Failure>,
         effects: &mut Vec<Effect>,
     ) {
-        if !self.barriers.contains_key(&op) {
+        if !self.barriers.get(&op).is_some_and(|gate| {
+            matches!(
+                gate.phase,
+                GatePhase::VerifyingWrite { .. } | GatePhase::VerifyingSample
+            )
+        }) {
+            return;
+        }
+        // The read proved ownership when the store answered, not now. If this
+        // process stalled after that answer until its node lease lapsed, a
+        // successor may have taken the cell over meanwhile -- and, with every
+        // follower gone, declared this fleet-proven write lost before it was
+        // ever acknowledged. The event's instant has already advanced the
+        // clock, so the lease is judged where the answer is acted on, and a
+        // lapsed one fences the node as its fence timer would: the fence
+        // refuses this gate and every other one.
+        if !self.node_authoritative() {
+            self.probe(Probe::GateOwnershipAfterLease);
+            self.fence_node(HaltReason::NodeLeaseExpired, effects);
             return;
         }
         self.probe(match result {
-            Ok(()) => Probe::GateProvenByBucket,
+            Ok(()) => Probe::GateOwnershipConfirmed,
             Err(_) => Probe::GateOwnershipRefused,
         });
         self.settle_gate(op, result.is_ok(), effects);
@@ -351,12 +398,14 @@ impl State {
         });
     }
 
-    fn settle_gate(&mut self, op: OpId, proven: bool, effects: &mut Vec<Effect>) {
+    pub(crate) fn settle_gate(&mut self, op: OpId, proven: bool, effects: &mut Vec<Effect>) {
         let Some(gate) = self.barriers.remove(&op) else {
             return;
         };
         let result = if proven {
-            self.note_proven(&gate.cell, gate.epoch, gate.position);
+            if let GatePhase::VerifyingWrite { position } = gate.phase {
+                self.note_proven(&gate.cell, gate.epoch, position);
+            }
             Ok(())
         } else {
             Err(RequestError::DurabilityUnproven)

@@ -82,6 +82,16 @@ impl World {
             let who = self.who(node);
             (self.checker).released_with_tail(self.t, &who, cell, &tails);
         }
+        // Watched: nor a database of the cell open. A preserving process
+        // is exempt, as for `judge_dormant`.
+        let p = self.machines[node].proc();
+        let open = (p.replicas.keys())
+            .find(|(c, _)| c == cell)
+            .map(|(_, e)| *e);
+        if let Some(open) = open.filter(|_| !self.preserving(node)) {
+            let who = self.who(node);
+            self.checker.released_open(self.t, &who, cell, open);
+        }
     }
 
     /// Watched: a cell the core holds dormant has no database open here.

@@ -195,6 +195,20 @@ pub fn set_host_handle(handle: tokio::runtime::Handle) {
     );
 }
 
+#[cfg(all(test, not(celld_internal_tests)))]
+pub(crate) fn test_runtime() -> &'static tokio::runtime::Runtime {
+    static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    RUNTIME.get_or_init(|| {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        set_host_handle(runtime.handle().clone());
+        runtime
+    })
+}
+
 /// Return the Tokio handle for the V8 arm.
 pub fn op_handle() -> tokio::runtime::Handle {
     current_domain().owner.handle.clone()

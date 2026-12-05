@@ -38,16 +38,21 @@ probes! {
     GateRefusedEpochMoved,
     /// A read that observed an unproven write waits for a proof of it.
     GateReadHeldOnObserved,
-    /// A fleet proof released a gate with no ownership read.
+    /// A read reuses a durability proof from the current residency.
+    GateReadUsesProven,
+    /// A read finds no open durability barrier on its cell.
+    GateReadNoBarrier,
+    /// A fleet durability proof advances a gate to ownership verification.
     GateProvenByFleet,
-    /// A bucket proof was confirmed by an ownership read.
-    GateProvenByBucket,
-    /// A proof covered less than the position it was asked to prove.
-    GateProofShort,
+    /// An ownership read confirmed this gate's exact node and epoch.
+    GateOwnershipConfirmed,
     /// A proof failed outright.
     GateProofFailed,
-    /// An ownership read refused a bucket proof.
+    /// An ownership read refused a gate.
     GateOwnershipRefused,
+    /// An ownership read confirmed a gate, but reached the core after this
+    /// node's lease had lapsed.
+    GateOwnershipAfterLease,
     /// A gate outlived the operation deadline.
     GateDeadline,
 
@@ -85,8 +90,6 @@ probes! {
     AlarmTimerWokeCell,
     /// An alarm timer on a quiescing cell of a draining node was put off.
     AlarmTimerDeferredForDrain,
-    /// An alarm timer on a fenced cell was dropped.
-    AlarmTimerDroppedFenced,
     /// An alarm timer on a cell a draining node gave up was dropped.
     AlarmTimerDroppedDraining,
     /// An alarm timer fired while the cell was between phases, and retried.
@@ -186,9 +189,6 @@ probes! {
     DormantConfirmedUnrestored,
     /// An owner record release outlived its deadline.
     ReleaseDeadline,
-    /// A balancing release finished with demand parked, after the cell had
-    /// already left dormancy for another lifecycle operation.
-    OwnerReleaseWhileBusy,
     /// An alarm timer or wake hint reached a dormant cell reserved for a
     /// balancing handoff, while its owner-record release was in flight.
     WakeDuringHandoff,

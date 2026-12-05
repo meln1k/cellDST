@@ -130,12 +130,38 @@ fn crashes_and_pauses_lose_no_acknowledged_write() {
     assert!(retried_recoveries > 0, "no failed log recovery");
 }
 
-/// A swarm seed's configuration without `Faults::cold_start_failures`,
-/// for a seed found before that fault: it draws from its own streams, so
-/// without it the seed runs exactly as it did when it was found.
-fn before_cold_start_failures(seed: u64) -> SimConfig {
+/// What `SimConfig::swarm` drew only after a pinned seed was found, oldest
+/// first.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Added {
+    SlowStarts,
+    PublishFailures,
+    ReuseFailures,
+    RecoveryLimits,
+    BackgroundAlarms,
+}
+
+/// A swarm seed's configuration as it was before `added`: without it and
+/// everything added since. Each draws from streams of its own, so without
+/// them the seed runs exactly as it did when it was found. A new draw is a
+/// new last variant, undone here.
+fn swarm_before(seed: u64, added: Added) -> SimConfig {
     let mut config = SimConfig::swarm(seed);
-    config.faults.cold_start_failures = 0.0;
+    if added <= Added::SlowStarts {
+        config.faults.slow_starts = 0.0;
+    }
+    if added <= Added::PublishFailures {
+        config.faults.publish_failures = 0.0;
+    }
+    if added <= Added::ReuseFailures {
+        config.faults.reuse_failures = 0.0;
+    }
+    if added <= Added::RecoveryLimits {
+        config.log_recovery_attempts = 240;
+    }
+    if added <= Added::BackgroundAlarms {
+        config.background_alarms = 0.0;
+    }
     config
 }
 
@@ -145,8 +171,11 @@ fn a_restore_links_only_the_epoch_a_paged_epoch_continued() {
     // ends exactly at a paged epoch's cut, in an epoch that was empty when
     // the paged epoch restored. A restore that linked it on the cut alone
     // opened writes no database ever held in that order (swarm 240955).
-    for seed in [240_955, 1_744_217, 2_889_492] {
-        let outcome = run(seed, &before_cold_start_failures(seed));
+    // Fresh output ownership reads, and then the core clock advancing on a
+    // late ownership answer, changed older witnesses' schedules. These
+    // witnesses still exercise the source check, not just a restore.
+    for seed in [127, 3_197, 4_105] {
+        let outcome = run(seed, &swarm_before(seed, Added::SlowStarts));
         assert!(outcome.passed(), "seed {seed}: {:?}", outcome.violations);
         assert!(outcome.stats.paged > 0, "seed {seed} paged no restore");
         // The seed still reaches the case: a restore passes the stale epoch
@@ -164,8 +193,8 @@ fn a_drain_keeps_a_cell_whose_claim_here_never_restored() {
     // applied, with no demand left, so the cell parks dormant at the claimed
     // epoch unrestored: the tail its reset epoch left in this node's log is
     // unfolded. Releasing that record let a peer restore without it.
-    let seed = 138_032;
-    let outcome = run(seed, &before_cold_start_failures(seed));
+    let seed = 21_530;
+    let outcome = run(seed, &swarm_before(seed, Added::SlowStarts));
     assert!(outcome.passed(), "{:?}", outcome.violations);
     let kept = outcome.probes[celld_logic::Probe::DormantKeptUnrestored as usize];
     assert!(kept > 0, "the seed no longer reaches the unrestored claim");
@@ -177,8 +206,8 @@ fn a_failed_alarm_handler_keeps_a_newer_uncovered_alarm_from_eviction() {
     // later. The deadline re-arms the fired alarm; marked covered, the cell
     // was evicted with the newer alarm in its database and no wake entry
     // for it.
-    let seed = 7_053_222;
-    let outcome = run(seed, &SimConfig::swarm(seed));
+    let seed = 47;
+    let outcome = run(seed, &swarm_before(seed, Added::SlowStarts));
     assert!(outcome.passed(), "{:?}", outcome.violations);
     let rearmed = outcome.probes[celld_logic::Probe::AlarmRearmedOverUncovered as usize];
     assert!(
@@ -195,10 +224,37 @@ fn a_failed_start_closes_the_database_its_restore_opened() {
     // was never served) and a restart listed both epochs (84: c2 queued
     // twice).
     for seed in [30, 84] {
-        let outcome = run(seed, &SimConfig::swarm(seed));
+        let outcome = run(seed, &swarm_before(seed, Added::SlowStarts));
         assert!(outcome.passed(), "{seed}: {:?}", outcome.violations);
         let failed = outcome.probes[celld_logic::Probe::StartFailed as usize];
         assert!(failed > 0, "{seed} no longer fails a start");
+    }
+}
+
+#[test]
+fn a_start_that_outlives_its_deadline_fails_its_callers_and_still_ends() {
+    // A slow start passes the core's 15 s operation deadline (10: n1 starts
+    // c5 at t=634 and reports it at t=18902; 51: c1 on n1, 19 s). The shell
+    // cannot cancel a start, so the core fails the callers, keeps the
+    // operation, and takes the late completion.
+    for seed in [10, 51] {
+        let outcome = run(seed, &swarm_before(seed, Added::PublishFailures));
+        assert!(outcome.passed(), "{seed}: {:?}", outcome.violations);
+        let timed_out = outcome.probes[celld_logic::Probe::StartTimedOut as usize];
+        assert!(timed_out > 0, "{seed} no longer times a start out");
+    }
+}
+
+#[test]
+fn a_failed_publish_stops_the_runtime_it_started() {
+    // A started runtime fails to publish (32: c2 on n1 at t=355; 74). The
+    // core fails the callers and stops the runtime with a cleanup stop,
+    // which proves and closes its database before the cell parks.
+    for seed in [32, 74] {
+        let outcome = run(seed, &swarm_before(seed, Added::ReuseFailures));
+        assert!(outcome.passed(), "{seed}: {:?}", outcome.violations);
+        let failed = outcome.probes[celld_logic::Probe::PublishFailed as usize];
+        assert!(failed > 0, "{seed} no longer fails a publish");
     }
 }
 
@@ -208,8 +264,9 @@ fn alarm_wakes_wait_for_an_inflight_balancing_handoff() {
     // reply then replaced Restoring (477773) or Cleaning (4839226) with
     // ReadingOwner, so the real completion was dropped and its database
     // stayed open beside the cell's later epochs.
-    for seed in [477_773, 4_839_226] {
-        let outcome = run(seed, &SimConfig::swarm(seed));
+    {
+        let seed = 549;
+        let outcome = run(seed, &swarm_before(seed, Added::SlowStarts));
         assert!(outcome.passed(), "seed {seed}: {outcome:?}");
         assert!(
             outcome.probes[celld_logic::Probe::WakeDuringHandoff as usize] > 0,
@@ -227,13 +284,58 @@ fn alarm_wakes_wait_for_an_inflight_balancing_handoff() {
 }
 
 #[test]
+fn a_resume_that_cannot_reuse_its_database_fails_and_restores_later() {
+    // After a clean reload a node claims a cell to resume its database in
+    // place, and reusing the file fails (8: n0, c3 at epoch 3, t=12548;
+    // 278: n2, c0 at epoch 2, t=7237). The core fails the resume's callers
+    // and settles the resume; the next claim restores from the bucket.
+    for seed in [8, 278] {
+        let outcome = run(seed, &swarm_before(seed, Added::RecoveryLimits));
+        assert!(outcome.passed(), "{seed}: {:?}", outcome.violations);
+        let failed = outcome.probes[celld_logic::Probe::ResumeFailed as usize];
+        assert!(failed > 0, "{seed} no longer fails a resume");
+    }
+}
+
+#[test]
+fn an_activation_gives_up_after_its_last_failed_log_recovery() {
+    // With a low recovery limit, a dead owner's log recoveries fail as
+    // often as the limit allows (107: once, n0 recovering n3's c1 at
+    // t=14003). The core gives up on the activation and fails its callers,
+    // and a later request starts over.
+    for seed in [107, 346] {
+        let outcome = run(seed, &SimConfig::swarm(seed));
+        assert!(outcome.passed(), "{seed}: {:?}", outcome.violations);
+        let gave_up = outcome.probes[celld_logic::Probe::LogRecoveryGaveUp as usize];
+        assert!(gave_up > 0, "{seed} no longer gives up a log recovery");
+    }
+}
+
+#[test]
+fn a_background_alarm_write_cancels_an_eviction_proof() {
+    // A request's handler leaves a background task that re-arms the alarm
+    // after the request ended, while the cell's eviction proves it durable
+    // (144, 235). The alarm is not covered, so the core cancels the
+    // eviction and keeps the cell.
+    for seed in [144, 235] {
+        let outcome = run(seed, &SimConfig::swarm(seed));
+        assert!(outcome.passed(), "{seed}: {:?}", outcome.violations);
+        let cancelled = outcome.probes[celld_logic::Probe::AlarmCancelledEviction as usize];
+        assert!(
+            cancelled > 0,
+            "{seed} no longer cancels an eviction for an alarm"
+        );
+    }
+}
+
+#[test]
 fn a_walk_down_recuts_when_an_activating_cell_lands_after_its_cut() {
     // n0 latches on memory with c3's claim in flight. The cut evicts c5,
     // c3's memory lands, and the next sample reads flat. The futility stop
     // took that for zero yield and held the latch for good, one eviction
     // short of the resume line, so c5 was never served.
     let seed = 19;
-    let outcome = run(seed, &SimConfig::swarm(seed));
+    let outcome = run(seed, &swarm_before(seed, Added::SlowStarts));
     assert!(outcome.passed(), "{:?}", outcome.violations);
     let recut = outcome.probes[celld_logic::Probe::ShedRecutAfterActivationLanded as usize];
     assert!(
@@ -308,14 +410,9 @@ fn a_swarm_seed_replays_its_configuration_and_its_run() {
     assert!(shapes.len() > 10, "swarm barely varies: {shapes:?}");
 }
 
-/// The crashing fleet, whose processes also pause past their leases: an
-/// owner that wakes up not knowing it lost its cells. Of its first 300
-/// seeds, two read stale after a suspend (192 and 236), and two stop on the
-/// known `is firing an alarm while not resident` (9 and 224): a paused owner
-/// wakes, fires a stale alarm, and its ownership read fails while the
-/// handler's re-arm waits on its arm gate.
-/// It opens no WebSockets: a pause can reset a cell, and a reset of a cell
-/// holding one trips a known core invariant.
+/// The crashing fleet, whose processes also pause past their leases:
+/// fresh ownership reads must refuse outputs from a superseded owner,
+/// and reset must retire any in-flight alarm.
 fn crashing_and_pausing() -> SimConfig {
     let base = SimConfig::crashing(6.0);
     SimConfig {
@@ -385,21 +482,14 @@ impl Judge {
 ///   against `max_releases` on top of a full batch.
 /// - A node that loses its lease while a cell's handoff is in flight, and
 ///   then gets a request for that cell, fences the cell inside the pipeline.
-/// - A reset (a failed proof or ownership read) of a cell holding a regular
-///   or outbound WebSocket moves it to `Cleaning` with the transport still
-///   counted.
-/// - An ownership read that fails while the cell's alarm handler runs
-///   leaves the alarm firing on a cell that is no longer resident.
 /// - A startup scan that finds two live epochs of one cell on disk counts
 ///   both as occupied, and can queue the cell for activation twice.
-const KNOWN_CORE_PANICS: [&str; 9] = [
+const KNOWN_CORE_PANICS: [&str; 7] = [
     "has no owning slot",
     "left the owner read in Fenced",
     "left the owner read in Inactive",
     "exceeds release ceiling",
     "is outside the pipeline in Fenced",
-    "has a live transport while not resident",
-    "is firing an alarm while not resident",
     "disagrees with the walk",
     "is queued twice",
 ];
@@ -407,22 +497,13 @@ const KNOWN_CORE_PANICS: [&str; 9] = [
 /// The properties the core's known bugs break (`docs/testing.md`). The
 /// known failures may break these and no other.
 ///
-/// - `stale-read`: a clean read trusts the node's belief in its lease,
-///   which faulty clocks (a skew, a step, a suspend) break; or a restore
-///   lost an acknowledged write, and reads miss it.
-/// - `lost-write` and `late-ack`, in the fleet posture: after a clock fault.
 /// - `liveness` and `alarm-not-fired`: a node whose memory walk-down wedged
 ///   refuses every new cell, or a degraded log cannot fold a retained tail.
-/// - `evicted-pinned`, with validation compiled out: the core evicts a cell
-///   whose live transport `State::validate` would have caught.
-const KNOWN_CORE_KINDS: [&str; 6] = [
-    "stale-read",
-    "lost-write",
-    "late-ack",
-    "liveness",
-    "alarm-not-fired",
-    "evicted-pinned",
-];
+/// - `uncovered-alarm`: a background alarm write reported after an
+///   eviction's proof answered, which does not abandon the eviction's stop.
+///
+/// Safety failures repaired by this campaign must never be listed again.
+const KNOWN_CORE_KINDS: [&str; 3] = ["liveness", "alarm-not-fired", "uncovered-alarm"];
 
 /// The configuration a list line names.
 fn config_named(name: &str, seed: u64) -> SimConfig {
@@ -450,23 +531,9 @@ fn the_known_failures_are_known_core_bugs() {
             .is_none_or(|panic| KNOWN_CORE_PANICS.iter().any(|bug| panic.contains(bug)));
         let kinds_known = (failure.kinds.iter()).all(|k| KNOWN_CORE_KINDS.contains(&k.as_str()));
         assert!(panic_known && kinds_known, "{seed} {name}: {failure:?}");
-        let config = config_named(name, seed);
-        let faults = &config.faults;
-        let faulty_clocks = faults.max_skew_ms > 0
-            || faults.clock_steps > 0.0
-            || (faults.pauses > 0.0 && faults.suspend_probability > 0.0);
-        let clean_reloads = config.operator.deploys > 0.0 || config.operator.preserves > 0.0;
-        for kind in &failure.kinds {
-            let possible = match kind.as_str() {
-                "stale-read" => {
-                    faulty_clocks || clean_reloads || failure.kinds.contains("lost-write")
-                }
-                "lost-write" | "late-ack" => config.fleet,
-                "evicted-pinned" => !cfg!(debug_assertions),
-                _ => true,
-            };
-            assert!(possible, "{seed} {name}: {kind} cannot be a known bug here");
-        }
+        // Also reject a list entry naming a configuration the suite does
+        // not know. The remaining kinds can happen in every configuration.
+        config_named(name, seed);
     }
 }
 
@@ -592,13 +659,13 @@ fn every_planted_bug_is_caught_by_its_check() {
             Mutation::RejectClaims => &["liveness"],
             Mutation::TornRestore => &["torn-restore"],
             Mutation::StaleEpoch => &["epoch-reused"],
-            Mutation::SlowMonoClock => &["stale-read"],
+            Mutation::ReuseOwnershipProof => &["stale-read"],
             Mutation::StaleRegistry => &["evicted-but-serving"],
             Mutation::PhantomSocketClose => &["evicted-pinned"],
             Mutation::LostWakeEntry => &["uncovered-alarm", "crash-uncovered-alarm"],
             Mutation::AlarmsUnreported => &["alarm-not-fired"],
             Mutation::SkipLogRecovery => &["lost-write"],
-            Mutation::FollowerIgnoresSeal => &["late-ack"],
+            Mutation::FollowerIgnoresSeal => &["append-after-seal"],
             Mutation::ErrorsBypassGate => &["read-before-durable"],
             Mutation::FollowerCorrupts => &["unverified-ack", "fleet-proof-unbacked"],
             Mutation::AcceptUnclaimed => &["unclaimed-handoff"],
@@ -638,6 +705,16 @@ fn every_planted_bug_is_caught_by_its_check() {
                     ..SimConfig::calm().operator
                 },
                 ..SimConfig::calm()
+            },
+            // A slow clock is a supported fault, not itself a broken
+            // contract. Caching ownership across output samples is the
+            // planted bug; the same slow-clock run must pass unplanted.
+            Mutation::ReuseOwnershipProof => SimConfig {
+                faults: Faults {
+                    slow_mono_clock: true,
+                    ..crashing_and_pausing().faults
+                },
+                ..crashing_and_pausing()
             },
             // Only the fleet posture has a log to recover or seal.
             Mutation::SkipLogRecovery

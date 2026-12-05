@@ -82,6 +82,9 @@ pub struct Cells {
 struct OpenCell {
     connection: Connection,
     epoch: u64,
+    /// Only this opening owns the strong reference. Pending outbound work
+    /// carries a weak reference and cannot keep a discarded runtime alive.
+    lifetime: Arc<()>,
     replicated_wake: bool,
     backing: StorageBacking,
     /// The committed-write position the first event of this activation
@@ -875,6 +878,7 @@ fn finish_open(
             OpenCell {
                 connection: c,
                 epoch,
+                lifetime: Arc::new(()),
                 replicated_wake,
                 backing,
                 published_position: None,
@@ -932,6 +936,36 @@ fn with_mut<T>(scope: &str, f: impl FnOnce(&mut Connection) -> T) -> Option<T> {
 /// Return the epoch installed with the active cell database.
 pub(crate) fn activation_epoch(scope: &str) -> Option<u64> {
     dbs(|d| d.borrow().get(scope).map(|cell| cell.epoch))
+}
+
+/// One opening of a cell's database: the runtime that work it started, such
+/// as an outbound WebSocket dial, belongs to. It does not keep that runtime
+/// alive. Only the installed opening holds the strong reference, so a reset,
+/// a stop or a reopening at the same epoch ends this life for good.
+#[derive(Clone, Debug)]
+pub struct RuntimeLife(std::sync::Weak<()>);
+
+impl RuntimeLife {
+    /// Whether the runtime this life names has not been discarded yet.
+    /// Usable on any thread.
+    pub fn is_live(&self) -> bool {
+        self.0.strong_count() != 0
+    }
+
+    /// Whether it is the runtime installed for `scope` on this isolate's
+    /// turn: [`Self::is_live`], and not another isolate's opening.
+    pub(crate) fn is_installed(&self, scope: &str) -> bool {
+        cell_lifetime(scope).is_some_and(|current| current.0.ptr_eq(&self.0))
+    }
+}
+
+/// The exact installed runtime, including reopenings at the same epoch.
+pub(crate) fn cell_lifetime(scope: &str) -> Option<RuntimeLife> {
+    dbs(|d| {
+        d.borrow()
+            .get(scope)
+            .map(|cell| RuntimeLife(Arc::downgrade(&cell.lifetime)))
+    })
 }
 
 /// The identity a facet of `scope` inherits, including the root cell's gate

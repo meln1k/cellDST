@@ -706,7 +706,7 @@ impl World {
                     // The write sets or clears the alarm, and the runtime's
                     // alarm observer reports the change. Setting it opens
                     // the arm gate.
-                    let gate = alarms::Waiter::Request(request);
+                    let gate = Some(alarms::Waiter::Request(request));
                     let (alarm, gated) =
                         self.alarm_written(node, &cell, epoch, committed.0, ahead_ms, gate);
                     if gated {

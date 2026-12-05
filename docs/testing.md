@@ -158,7 +158,13 @@ Half of the swarm seeds run the fleet posture (`CELLD_DURABILITY=fleet`,
 
 - Each process leads a log with up to two followers on other machines.
   Each commit ships to them, and once both have confirmed it, the output gate
-  releases the response with no read of the owner record. Every 2 s the
+  checks the exact cell owner before releasing the response. Clean and
+  already-proven outputs also need a fresh owner read after their sample;
+  samples arriving after a read was issued cannot share its result. A failed
+  or missing owner read refuses output, including during a bucket outage.
+  This output-authority candidate is not yet accepted: the broader seeded
+  comparisons, fleet recovery and production delayed-egress gates remain open.
+  Every 2 s the
   bundle loop puts one bundle per session in the bucket, holding every open
   database with writes past what the bucket covers. A bundle counts for the
   gate only if the record is still open at its log epoch when it lands;
@@ -246,7 +252,15 @@ A runtime can fail to start during the faults: a swap's restart in half the
 swarm seeds (the new generation's code does not load), and any other start
 in another half (the code does not load, or the database does not open).
 As production's `start_cell` does, a failed start leaves the database its
-restore opened, or the swap left, open.
+restore opened, or the swap left, open. In half the swarm seeds a start can
+also be slow (`Faults::slow_starts`): it reports, started or failed, only
+after up to 20 or 30 s more, as code that takes long to load. The core gives
+a start 15 s; past that it fails the callers and keeps the operation, since
+no shell can cancel a start. In another half a publish can fail
+(`Faults::publish_failures`) and publish nothing. Production's fails when
+its registry holds no started runtime of that epoch (`publish_cell`);
+nothing simulated empties the registry, so the shell fails the publish
+outright.
 
 A seed fixes the whole run. With `--swarm`, the seed also draws the run's
 configuration: the fleet size, the cell count, the lease lifetime, the
@@ -325,15 +339,132 @@ seeds took each. Before a fix is judged by the seeds that stop failing, the
 probes on the branch it changes show whether any seed reaches it at all.
 When they were added, 43 of the 51 probes were taken in 100,000 swarm
 seeds, and 8 never were.
-`PublishFailed` cannot be: the simulated `Publish` always succeeds, while
-production's can fail. `LogRecoveryGaveUp` needs 240 failed recoveries a
+`PublishFailed` could not be: the simulated `Publish` always succeeded,
+while production's can fail. `LogRecoveryGaveUp` needs 240 failed recoveries a
 second apart, longer than a run. The other six (`StartTimedOut`,
 `EvictionDeadline`, `GateProofShort`, `ResumeFailed`,
-`AlarmTimerDroppedFenced`, `AlarmCancelledEviction`) are branches no
-simulated schedule reaches yet. A fix to any of them needs a schedule that
-takes it first. Some are taken rarely: a swap stop on a draining node (the
+`AlarmTimerDroppedFenced`, `AlarmCancelledEviction`) were branches no
+simulated schedule reached. A fix to any of them needs a schedule that
+takes it first. The faults below now reach `PublishFailed`,
+`LogRecoveryGaveUp`, `StartTimedOut`, `EvictionDeadline`, `ResumeFailed` and
+`AlarmCancelledEviction`. Some are taken rarely: a swap stop on a draining node (the
 lost-write fix below) in 4 seeds, a dormant cell released with sockets
 parked on it in 3.
+
+Slow starts reach `StartTimedOut`: in 100,000 swarm seeds, 9,142 time a start
+out (9,650 with validation compiled out). The fault changed only seeds that
+drew it: of 250 reference seeds in each mode, the 127 without it kept their
+trace hash, and 52 of the 123 with it changed. No failure kind is new: 9,818
+seeds fail in a debug build against 10,105 before, and 781 against 805 with
+validation compiled out. In `known-failures.txt` 314 lines changed (22),
+every one a seed that drew the fault, each to another known failure (traced:
+swarms 7662 and 9605 fail liveness on a cell whose restore fails 113 and 117
+times, as swarms 1000 and 2062 did before the fault, 134 and 321 times). No
+watched property fired that had not: with a timed-out start reached,
+**runtime-duplicated** and **stranded-request** stay silent. One fires far
+more often. A slow start widens the window between a start and its publish,
+and **local-route-unauthoritative** went from 0 seeds to 43 (1 to 46): the
+`published` bug below (swarm 5140: n2 started c2 at t=11297, was paused from
+t=15551 to t=24068, past its lease, then took the late `RuntimeStarted`,
+published, and routed 17 waiting requests to itself at the instant it
+resumed, before it halted on `NodeLeaseExpired`). The suite runs swarms 10
+and 51.
+
+Failed publishes reach `PublishFailed`: in 100,000 swarm seeds, 21,114 fail a
+publish (21,368 with validation compiled out). The core fails the callers
+with `PublishFailed` and stops the started runtime with a cleanup stop (swarm
+32: c2 on n1 at t=355). The fault changed only seeds that drew it: of the 250
+reference seeds, the 128 without it kept the trace hash they had with slow
+starts, and 40 of the 122 with it changed. No failure kind is new, and no
+watched property fired that had not: 9,729 seeds fail in a debug build
+against 9,818, and 775 against 781 with validation compiled out. In
+`known-failures.txt` 297 lines changed (25), every one a seed that drew the
+fault, each to another known failure (traced: swarms 5792 and 6453 fail one
+publish early and fail liveness on another cell, whose restore fails 51 and
+133 times on its owner until the probe's deadline). The suite runs swarms 32
+and 74.
+
+Eviction proofs reach `EvictionDeadline`. Production waits for an eviction's
+proof as for an output gate's (`wait_for_durability_ticket`): its deadline
+moves with the node's other proofs and the cell's capture, up to six budgets.
+The simulator gave it a fixed 10 s budget, so the core's 15 s operation
+deadline never won. With the moving deadline, 19 of 100,000 swarm seeds take
+the branch (20 with validation compiled out). Of 250 reference seeds, three
+changed their trace hash in each mode, each at an eviction proof that now
+outlives its old budget (swarm 225: n0's proof of op 463 answers `Ok` at
+t=19432 where it timed out at t=18570). No line of `known-failures.txt`
+changed. Of 100,000 seeds in a debug build, four fail that did not and five
+pass that failed, each on a known kind; with validation compiled out nothing
+changed.
+
+Failed reuses reach `ResumeFailed`. Production's `restore_cell` renames and
+opens a database left on its node's disk, an eviction snapshot or a clean
+reload's resumed file, and either step can fail. The simulated reuse always
+succeeded, so no resume failed. `Faults::reuse_failures` fails a reuse from a
+stream of its own, and the file stays where it was. In 100,000 swarm seeds,
+1,372 fail a resume (1,396 with validation compiled out), and seeds that fail a restore
+rise from 13,480 to 26,969. Of 250 reference seeds, the 135 without the
+fault kept their trace hash, and 33 of the 115 with it changed. No failure
+kind is new: 9,739 seeds fail in a debug build against 9,728, and 758 against
+775 with validation compiled out. In `known-failures.txt` 209 lines changed,
+every one a seed that drew the fault, each to another known failure (traced:
+swarms 174 and 247 first diverge at a failed reuse of c2 at t=1258 and of c5
+at t=12242, then reach the known alarm-firing and release-ceiling
+invariants). One watched property fires more often: a resume that fails
+leaves its cell dormant on a kept record, and **stranded-on-kept-record**
+went from 466 seeds to 654 (551 to 771). The suite runs swarms 8 and 278.
+
+A low recovery limit reaches `LogRecoveryGaveUp`. Production reads the limit
+on failed log recoveries in a row from `CELLD_OWNER_LOG_RECOVERY_ATTEMPTS`,
+240 by default, four minutes at one second apart and longer than a run. Half
+the swarm seeds now draw a limit of 1 or 3, from a stream of their own, and
+557 of 100,000 give up an activation (587 with validation compiled out). Of
+250 reference seeds, the 125 at 240 kept their trace hash, and 3 of the 125
+with a low limit changed. No line of `known-failures.txt` changed, and no
+failure kind is new. The suite runs swarms 49 and 203.
+
+Background alarm writes reach `AlarmCancelledEviction`. A handler can leave a
+background task, a timer or `waitUntil` work, that sets or clears its cell's
+alarm after the request ended, outside any activity, and production's alarm
+reporter tells the core at once, uncovered. The simulator wrote alarms only
+inside handlers, which report before their activity ends, so no alarm changed
+while an eviction proved its cell durable. Half the swarm seeds now draw
+`SimConfig::background_alarms`, from streams of their own: in 100,000, 1,399
+cancel an eviction for an alarm (1,567 with validation compiled out). Of 150
+reference seeds in each mode, the 81 without background writes kept their
+trace hash and all 69 with them changed. In `known-failures.txt` 885 lines
+changed, every one a seed that drew background writes, each to another known
+failure (traced: swarms 15 and 19 first diverge at a background write, c8 on
+n0 at t=1644 and c5 on n1 at t=1368). 10,754 seeds fail in a debug build
+against 9,748, mostly on the known alarm-firing invariant (3,619 seeds against
+2,551), and 736 against 757 with validation compiled out. **alarm-not-due**
+fires in 2,380 seeds against 1,622: a restore that reads no alarm keeps the
+armed one the core held from an earlier epoch here (`RestoreKeepsArmedAlarm`),
+and fires it on a database a handler elsewhere already consumed it from
+(swarm 133: c2 at epoch 9 on n0, consumed at epoch 7 on n3). The suite runs
+swarms 144 and 235.
+
+They also find a new kind, a known core bug `known-failures.txt` now lists
+(swarms 3706 and 9156): in 22 of 100,000 seeds (23 with validation compiled out) the core evicts a cell
+whose database holds an alarm no wake entry covers (**uncovered-alarm**). An
+eviction proves the position it asked for, and a background write can land
+after it, before the proof's answer. Its report and the answer are not
+ordered, in production as here, and when the answer comes first the core
+stops the runtime for eviction with an alarm it has not heard of (swarm
+14255: n2 asks to prove c0 at t=27365, a write sets its alarm at position 69,
+and the report arrives just after `StopRuntime`). The core then takes the
+alarm in `Cleaning`, writes its wake entry, but does not abandon the stop as
+it does for a request. Swarm 12786 does the same with c2 on n0 at t=31728.
+
+Three probes no schedule could take are gone. `GateProofShort` needed a
+proof shorter than the position asked for, and production's
+`LtxRepl::await_durable` answers with that position; the gate still compares
+the two, as `DurableReached` reports the position proved.
+`AlarmTimerDroppedFenced` needed an armed alarm on a fenced cell, and a
+fenced node is not authoritative, so its alarm timers return first, and
+fencing clears every cell's alarm anyway; its arm went with it.
+`OwnerReleaseWhileBusy` was taken in 15 seeds before the handoff wake fix
+below and in none since; the check it marked stays.
 
 Each check has a planted bug (`Mutation` in `crates/sim/src/lib.rs`) in the
 simulated shell or bucket. A test requires every check to catch its bug, so a
@@ -389,6 +520,8 @@ core, not to the simulator or to the property itself.
   not hold, neither in a prefix nor in a bundle a recovery can still drain.
 - **fleet-proof-unbacked**: a fleet proof covered writes that a follower of
   the log's newest ensemble never fsynced.
+- **append-after-seal**: a follower accepted an append to a durably sealed
+  log session, even if the output authority check later refused its reply.
 - **credit-before-activation**: a recovery or a fold read a log record as
   having no fleet acks at a log epoch at which the fleet proved writes.
 - **bundle-deleted-uncovered**: bundle GC deleted a bundle holding an
@@ -427,6 +560,91 @@ core, not to the simulator or to the property itself.
   entry write fails (production reports `Ok` either way), so while its
   owner lives only an entry that landed and was then removed counts.
 
+- **superseded-read**: a response answered a request from an epoch that a
+  later epoch's claim had superseded before the request was sent.
+  **stale-read** needs an acknowledged write in between; this needs none.
+- **epoch-skipped**: an applied claim did not take the epoch after the
+  cell's newest.
+- **released-open**: the core released a cell's owner record while its
+  process still had a database of the cell open. A preserving process is
+  exempt, as for **dormant-replica-open**.
+
+The next properties judge the core alone, at every step of every process:
+`Checker::core_asked` takes the event before the core does, and
+`Checker::core_answered` takes the effects and the bookkeeping the step
+left. The first group reads only the events a core takes and the effects it
+returns, the contract any shell relies on (`checks/contract.rs`):
+
+- **answered-twice** and **answer-unasked**: the core routed a request a
+  second time, or one no shell sent it.
+- **release-unheld**: the core released an output no shell held for it.
+- **ack-after-stop**: the core released an output as proven after it had
+  stopped the runtime that produced it, or for a request it never routed
+  locally.
+- **route-unclaimed**: the core routed a request to a node at an epoch that
+  no claim of that node installed. Epoch zero, a capacity placement, names
+  no owner.
+- **evicted-unproven**: the core stopped a runtime for an eviction outside
+  the step that took the successful durability proof of that cell epoch.
+- **runtime-duplicated**: the core started a cell's runtime while the one
+  it last started on that process had neither stopped nor failed to start.
+- **epoch-restored-twice**: the core restored a cell epoch that some
+  process had already restored.
+- **stale-op**: an effect carried an operation id its core had already
+  issued, or named one it never issued.
+- **eviction-unadmitted**: the core finished an operator's eviction it had
+  not admitted as pending, or finished one twice.
+- **fence-incomplete**: the step that halted a node left a request unrouted
+  or an output held.
+- **alarm-overlap**: the core fired a cell's alarm while the handler it
+  last fired there had neither finished nor been cancelled, with its
+  runtime still up.
+
+The second group reads the core's bookkeeping beside its phases
+(`checks/ledger.rs`). `State::ledger` projects it, and is compiled only with
+`celld-logic`'s `ledger` feature, which `celld-sim` alone enables.
+`State::validate` asserts none of these, and they are judged in both modes:
+
+- **permit-leaked** and **eviction-unpermitted**: a cell held an eviction
+  permit outside an eviction, or an eviction ran without one.
+- **gate-pin-orphaned**: a request stayed pinned for the output gate with no
+  output of its behind a barrier.
+- **barrier-off-epoch**: an output waited behind a barrier whose cell was
+  not resident at the barrier's epoch.
+- **capacity-mark-leaked** and **ownership-mark-leaked**: the core still
+  marked a request as a capacity or an ownership-only handoff after the
+  request was routed or cancelled. A handoff offer is exempt until its
+  cancellation: the checker follows offers itself, from `HandoffRequestAt`
+  to `Cancel`.
+- An unrouted request sat on a cell at rest, in a phase that no operation,
+  queue or handoff ends. Each way to be at rest is a kind:
+  **stranded-on-resident**, a resident cell that is not quiescing, on a
+  node that is not draining; **stranded-on-kept-record**, a dormant cell
+  on a draining node that keeps its record, where a draining node hands
+  every other dormant record and every resident cell to a successor; and
+  **stranded-request**, a cell with nothing under way at all: inactive,
+  remote, a start that timed out, or dormant with no release in flight on
+  a node that is not draining.
+- **quiescing-unowned**: a cell quiesced with no drain and no swap.
+- **activation-parked-stale**: a cell kept a parked activation outside the
+  capacity queue.
+
+The third group reads an effect against the bookkeeping its step left
+(`checks/contract.rs`):
+
+- **local-route-unauthoritative**, **worker-route-unauthoritative**,
+  **alarm-unauthoritative** and **output-unauthoritative**: the core routed
+  a request locally, gave a Worker a resident cell, fired an alarm or
+  released an output as good while `node_authoritative` was false. An
+  output that a durability proof releases in the step that takes the proof
+  is exempt: the fleet arbitrated the proof, or an ownership read confirmed
+  the record after the bucket held the write, so a successor restores what
+  the output reveals.
+- **claim-while-draining**: a draining core claimed a cell that another
+  node owned or that nobody owned.
+- **wake-reconciled-unowned**: the core reconciled the wake entry of a cell
+  it held without a runtime.
+
 **deploy-stuck**, **idle-not-evicted**, **memory-not-relieved**,
 **reopen-stuck**, **ready-stuck**, **zombie-process** and **unresolved**
 judge only once the fleet is quiet, 15 s after the faults end, so that a
@@ -436,7 +654,9 @@ bucket call lost just before the end has timed out. The others judge at the mome
 **credit-before-activation**, **bundle-deleted-uncovered**,
 **unrestorable**, **donors-overlap**, **ready-stuck**, **zombie-process**,
 **unresolved** and **rearm-undiscoverable** have never fired on the
-current simulator, and **alarm-undiscoverable** fires only after a known
+current simulator (**bundle-deleted-uncovered** not until the
+1,000,000-seed sweep below), and **alarm-undiscoverable** fires only after
+a known
 bug lost the write behind it, so each has a planted bug that the test suite
 requires it to catch, as it does for an enforced check. The sweep below is
 the evidence that the others can fire, except **deploy-stuck**, which has
@@ -504,6 +724,90 @@ never fired, so nothing yet shows that it can. In 100,000 swarm seeds:
   stopped on that invariant at or before the hit in 43, and on another
   invariant first in 2.
 
+The properties that judge the core alone have no planted bug. A `Mutation`
+changes the simulated shell, and no shell makes a core break its own
+contract, so unit tests in `checks/contract.rs` and `checks/ledger.rs` feed
+each of them a broken step or a broken ledger instead. They have been swept
+over 1,000,000 swarm seeds in each mode. **epoch-skipped**,
+**released-open**, **answered-twice**, **answer-unasked**,
+**release-unheld**, **ack-after-stop**, **route-unclaimed**,
+**evicted-unproven**, **runtime-duplicated**, **epoch-restored-twice**,
+**stale-op**, **eviction-unadmitted**, **fence-incomplete**,
+**wake-reconciled-unowned**, **permit-leaked**, **eviction-unpermitted**,
+**gate-pin-orphaned**, **barrier-off-epoch**, **quiescing-unowned**,
+**activation-parked-stale** and **claim-while-draining** never fired. That
+sweep ran before the mark, grant and stranded kinds were split: it judged
+each of those three families as one kind, and a sweep prints a seed's first
+hit of a kind. The counts below are its lines by their shape, so a seed's hit
+of one shape can hide a later hit of another. Five families fired, and every
+hit traced is the core's:
+
+- 163,638 seeds (172,652 with validation compiled out) leaked a capacity mark
+  (**capacity-mark-leaked**). `State::request` marks a capacity request
+  before it routes it, and only `complete_request` and `cancel` drop the
+  mark. The arms that answer at once push `Effect::Complete` themselves: a
+  node without authority, a cached remote route, a fenced cell, a start that
+  timed out, and an inactive cell on a draining node. Production sends no
+  cancellation for a request it has answered (`request_path` disarms its
+  guard), so `capacity_requests` grows by one id for each such request until
+  the process exits. Request ids are not reused, so the leak costs memory and
+  decides nothing. No line was an ownership mark (**ownership-mark-leaked**):
+  `accept_handoff` always cancels (swarm 11: n1 answered capacity request 69
+  with a cached route at t=897 and kept its mark).
+- 25,628 seeds (26,529) granted work without a live node lease, nearly all of
+  them a resident cell to a Worker (**worker-route-unauthoritative**).
+  `worker_request` does not ask `node_authoritative`, as `request` and
+  `gate_request` do (swarm 19: n1 resumed from a pause at t=30287 with its
+  lease expired, refused every request with `NodeUnavailable`, and gave
+  Worker request 669 a route on c5). Production no longer sends
+  `WorkerRequest`: `worker_route` in `crates/celld/actor.rs` is dead code. In
+  at least 27 seeds (31) the grant was a local route
+  (**local-route-unauthoritative**): `published` routes the requests that
+  waited for a cold start without asking, so a node that takes `Published`
+  after its lease lapsed and before its fence timer fires routes them to
+  itself (swarm 217112: n2 resumed from a 1.9 s pause at t=15213, 36 ms after
+  its 2 s lease ran out, took `RuntimeStarted` and `Published` for c7 and
+  routed request 551 locally, while it refused every new request with
+  `NodeUnavailable`). The output gate asks again, so such a request runs and
+  its output is refused. No line was an alarm or an unproven output
+  (**alarm-unauthoritative**, **output-unauthoritative**). A local route
+  after a Worker route in the same seed was not printed, so it is not
+  counted.
+- 4,543 seeds (5,457) parked a request on a cell at rest. In 4,509 of them
+  (5,421) a draining node parked it on a dormant cell whose record it keeps
+  (**stranded-on-kept-record**, `Cell::keeps_record`). A draining node queues
+  no activation, and `pump_release` never releases a kept record, so nothing
+  ends the wait, while an inactive cell in the same place is refused at once
+  with `NodeUnavailable`. In five seeds traced the request ended only when
+  the process exited (swarm 981: n1, draining since t=20354, parked request
+  2854 on c2 at t=26849 and exited at t=37454). The other 34 seeds (36) are a
+  rescue (**stranded-on-resident**). In swarm 13965 a generation swap
+  quiesced c3 on n1 at t=11091 and 20 requests parked behind it. The cell's
+  eviction began at t=21823, and at t=22140 a new request rescued it
+  (`request_authorized`, the `EnsuringDurability` arm). The rescue routed
+  that request, returned the cell to `Resident` and left the 20 parked, until
+  a later generation change evicted and restarted the cell at t=25152. A
+  Worker route rescues an eviction the same way (`worker_request`), in 7 of
+  the 36 hits (9 of 38). No line was a cell with nothing under way at all
+  (**stranded-request**).
+- 531 seeds (558) ran two alarm handlers on one cell (**alarm-overlap**),
+  each after the first handler passed its deadline.
+  The handler's deadline re-arms the alarm as a failed handler does, but
+  cancels nothing, so the next alarm fires while the timed-out handler
+  still runs (swarm 1285: c2's handler, fired on n3 at t=18695, passed its
+  15 s deadline at t=33695; a newer alarm fired at t=33722, and the first
+  handler finished at t=33723).
+- 5,396 seeds (5,921) answered a request from a superseded epoch
+  (**superseded-read**), every one in a run with skewed, stepped or
+  suspended clocks: the stale reads below, without the acknowledged write
+  that **stale-read** needs.
+
+That sweep ran as a Job on 250 shards of 8,000 seeds. Every failure in it
+is one of the known kinds below. **bundle-deleted-uncovered** fired in it,
+in 4 seeds (5): swarm 522594, 777926, 840562, 926628 and, with validation
+compiled out, 601346. None of them fails, each run also declared a loss,
+and none is traced yet.
+
 The simulator does not yet model V8, or, in the fleet log, the
 incapable-peer quarantine, hedged retransmission of a slow append,
 recruitment at startup, and the epoch opener's forced compaction
@@ -512,7 +816,178 @@ memory has no allocator slack, cgroup or containers, no noise between
 samples, and returns a cell's whole share when the cell goes, and its heap's
 the moment the heap is empty.
 
-The core on `main` fails some seeds.
+### Combined authority, reset and refusal acceptance (2026-11-29)
+
+The candidate is based on `acd151b7d3d5a3467209f1978dac2ba9fc017e2d`,
+not a claim that the remote branch contains these fixes. Each immutable
+output now needs a fresh exact-node/epoch ownership read after its sample
+and required durability proofs; later samples cannot reuse that authority.
+Reset closes sockets and retires a firing alarm. A placement traversal
+retains refusals until its demand ends. Production outbound handshakes
+also carry the initiating storage opening's identity, including across a
+same-epoch replacement. A delayed immutable response that overlaps a
+takeover remains legal; this is not physical exclusion of old handlers or
+destination-side fencing of arbitrary network effects.
+
+All seed execution was in bounded nonroot Kubernetes Jobs in `tasks`.
+The final 100,000-seed sweep in each mode reproduced the previous combined
+run's 200 chunk logs byte-for-byte: **3,957 validated / 645 unvalidated**
+failed seeds, versus the pinned parent's **10,105 / 805**. Counts alone
+are not acceptance. The simulator-only acceptance changes also preserve
+4,400 reference trace hashes (200 calm and 2,000 swarm seeds per mode).
+
+Before reconciling `known-failures.txt`, all 1,280 changed swarm records in
+its 10,000-seed range were replayed against parent and candidate:
+
+- 939 now pass.
+- 109 still fail because repeated folds find no complete follower for
+  every failed cell. Fold remains deferred, not excused as a fixed bug.
+- 45 overwrite an unanswered older `ReleaseOwner` slot during a newer
+  epoch's rebalance stop, leaving an indexed operation orphaned.
+- 133 exceed the release ceiling during drain.
+- 17 retain a handoff flag after fencing its pipeline.
+- 37 retain a confirmation index after preserve or lease fencing.
+
+The five invariant mechanisms were independently reproduced by identical
+public-event sequences on the unmodified parent and candidate, not
+classified by matching panic text alone. The additional suite witnesses
+are chaos 10 and true-clocks 3 (overlapping releases), and true-clocks 8
+(drain ceiling). The exact list now contains 379 validated / 58
+unvalidated swarm failures plus those three validated suite failures.
+Its guard no longer permits stale-read, lost-write, late-ack,
+evicted-pinned or the two repaired reset invariants to be listed.
+
+The broader unvalidated sweep has 641 seeds with repeated incomplete-
+follower fold witnesses. The other four, 20828/59753/62753/69691, stall
+on the pre-existing memory cut that counts a stopping cell after its
+bytes have disappeared. Trace-only probes preserve their hashes. These
+are availability failures, not new safety failures. Validated runs may
+stop before a later violation, so absence of a safety kind is bounded
+evidence, not a proof for every future execution.
+
+All 38 planted bugs have passing unplanted controls again. A slow
+monotonic clock is now a supported fault in both sides of the ownership
+mutation test; `ReuseOwnershipProof` plants the actual broken contract.
+`FollowerIgnoresSeal` is caught directly by the new watched
+**append-after-seal** property, since fresh ownership reads may suppress
+the old late-ack symptom. Existing consistency checks are unchanged.
+Branch witnesses still assert that their target probes are reached.
+
+The retained production regression uses real member lanes, two disk
+followers, tail codecs, recovery/CAS and SQLite restore, with only network
+scheduling replaced. It recovers the acknowledged first transaction,
+includes the second transaction if acknowledged before sealing, and
+refuses its fleet proof when the append arrives after sealing and both
+followers restart. It starts with an already-active log; it does not test
+first activation, live sockets or a real object-store outage.
+
+#### One deadline per output gate (2026-11-30)
+
+A gate is now in one explicit phase: `AwaitingDurability { position }`,
+`VerifyingWrite { position }` once the proof covered it, or
+`VerifyingSample` for an output that reveals no unproven write. Before,
+the phase was an optional position plus a `verifying` flag. A gate opens
+only in `open_gate`, which registers the barrier, starts its first proof
+and arms its one operation deadline. A durability proof that moves a write
+to its owner read no longer arms a second deadline for the same op. That
+second deadline tripped the Actor's "an operation deadline displaced
+another" assertion, and without the assertion it silently extended the
+deadline. A deadline settles the gate unproven in whatever phase it is.
+The Actor regression
+`write_output_keeps_one_deadline_through_ownership_verification` failed
+before the fix and passes after it.
+
+The fix changes seeded schedules from the first removed duplicate timer
+onward. The 100,000-seed sweep went from 3,957 / 645 to **3,944 / 626**
+failed seeds. In 0..10000, 39 validated and 4 unvalidated records changed.
+Each was replayed with and without the duplicate deadline, and every pair
+first diverges at that removed timer:
+
+- 18 records now pass: 805 in both modes, and 2338, 2607, 4349, 4421,
+  4428, 5837, 6493, 6752, 6998, 7174, 7243, 7416, 8110, 8324, 9043, 9092
+  validated.
+- 17 validated seeds exceed the release ceiling: 15 newly, and 1561 and
+  7479 now with 3 handoffs instead of 4. Each panics on a node already
+  draining after `ReleaseAll`.
+- 851 orphans an indexed op (overlapping releases), and 5920 retains a
+  confirmation index.
+- 828, 2555 and 6757 fail liveness in both modes behind 224 to 725
+  "finds no complete follower" fold attempts. Fold stays parked.
+
+Outside the listed range, 67900 (both modes) is the memory-cut wedge
+above: n1's cut still counts 4 cells at 738,197,504 bytes, occupancy drops
+to 3 with the sample flat, the futile-stop latch holds and c7 waits for
+capacity until its probe deadline. 98789 (validated) is the drain
+ceiling: while nominating c5, `pump_release` cancels c5's held outputs,
+the finished activity runs `shed_one`, which evicts c8 outside the batch
+count, and the stale resident list then also marks c8 quiescing. c8 is
+counted twice, giving 3 handoffs against 2. Both paths exist on the
+pinned parent. The exact list now has 380 validated / 58 unvalidated
+swarm failures.
+
+#### An ownership answer after a lapsed lease refuses (2026-12-04)
+
+A 1,000,000-seed sweep found swarm **660217** failing late-ack, lost-write
+and stale-read in both modes. Fleet is on, there are 2 nodes and the lease
+is 5 s. At t=13610, n1 holds c1 at epoch 4. Write 278 gets a fleet proof,
+and the gate issues its owner read. n1 then pauses for 11.4 s. Meanwhile n0
+restarts with its disk wiped, recovers n1's log with every follower gone
+and declares a loss. Write 278 was never acknowledged, so the loss does
+not forgive it, and n0 restores c1 at epoch 5 without it. On resume, n1
+handles the owner read's `Ok`, which the store answered before the pause,
+and acknowledged 278 before fencing itself 6 s past its lease. Every later
+epoch then serves c1 without the write. The pre-fix build fails the same way.
+
+`Event::OwnershipVerified` now carries `now_mono_ms`, stamped by the actor
+in `Actor::drive` and by the simulator at delivery, and it advances the core
+clock like every other stamped event. So `node_authoritative` and the fence
+timer judge the lease on one clock. An `Ok` acted on at or past the lease's
+end fences the node, as its fence timer would have (probe
+`GateOwnershipAfterLease`). The fence refuses every open gate with
+`NodeFenced`. An earlier candidate judged the lapse on a second clock and
+refused only this gate with `DurabilityUnproven`, leaving the node serving
+on a lease it no longer held until the timer fired. The public-event
+regression is
+`ownership_answer_delivered_after_the_node_lease_lapsed_refuses_the_write`:
+4,999 ms acknowledges, and 5,001 and 16,000 refuse with `NodeFenced` and
+halt. It fails with the check disabled.
+
+The simulator's alarm oracle no longer predicts `settle_gate`. It records
+a covering proof's source before the core takes the event, and afterwards
+counts a handler commit proven only when the core closed that gate while
+confirming its ownership read (`GateOwnershipConfirmed`). A refused late
+answer, a deadline, a reset or a fence closes it unproven.
+
+Advancing the clock moves every later deadline and clock-judged choice on
+that node by a few milliseconds. In 0..10000, 65 records changed: 57
+validated and 8 unvalidated. Each paired replay against the second-clock
+candidate is identical up to its first divergence. 123 first diverge at a
+deadline armed later on a node that had already taken an
+`OwnershipVerified` stamped ahead of its clock. 838 diverges at an
+eviction victim and 6462 at a cached remote lease judged expired, both
+read from the same clock. No new failure kind appears, and the list stays
+at 379 validated / 58 unvalidated. Paged-restore witness 1685 still pages
+but no longer passes an epoch by its marker's source; 127, the lowest seed
+in 0..20000 that does and passes in both modes, replaces it beside 3197
+and 4105. The 100,000-seed sweep went from 3,936
+/ 625 to 3,967 / 620 failed seeds, with no new kind. The extra validated
+failures are mostly the drain ceiling (2,287 to 2,309).
+
+The fresh GET adds a store round trip to uncovered outputs and a fail-
+closed store dependency, including each stream chunk. Adversarial seeds
+87/7350 measured successful GET means of 120.0/40.8 ms and p95 of
+200/69 ms, with refused calls including 15-second deadlines. These are
+simulator call latencies, not production request percentiles or outage
+probabilities; production latency, throughput and cost remain unmeasured.
+
+### Historical pinned-main failures
+
+The following descriptions and sweep counts record the baseline and
+earlier simulator development. The acceptance section above describes
+which mechanisms remain in the candidate; the exact list is authoritative
+for its current bounded failure contract.
+
+The core at the pinned `main` revision fails some seeds.
 
 - **Stale reads.** A clean read is released without a read of the owner
   record, so it is only as fresh as its node's belief that it still owns the
@@ -928,7 +1403,8 @@ reported its cancellation. Neither lost data in the nightly sweep.
 
 Now every alarm wake waits behind the same handoff reservation as a
 request (probe `WakeDuringHandoff`). A late release never restarts a
-lifecycle already in progress (probe `OwnerReleaseWhileBusy`), and a failed
+lifecycle already in progress (probe `OwnerReleaseWhileBusy`, since
+removed), and a failed
 release or adoption preserves alarm-only demand even when no client is
 waiting. The probe-only commit preserved all 2,200 reference runs in each
 mode. Both regression seeds now complete without violations or a dormant
@@ -1387,9 +1863,11 @@ faults, zero status faults, and zero lost messages.
 - **The epoch fence holds under contention.** Five hundred concurrent
   claimants made 5,500 attempts on the same cells: one writer for each epoch,
   zero violations.
-- **A warm resident request is local.** A request to a resident cell does zero
-  bucket operations and returns in p50 ~1.1 ms and p99 ~7 ms (a fixed-host
-  measurement). Only a cold activation touches object storage.
+- **Historical warm-request baseline, before output-bound ownership reads.**
+  A request to a resident cell did zero bucket operations and returned in
+  p50 ~1.1 ms and p99 ~7 ms (a fixed-host measurement). These numbers do not
+  describe the output-authority candidate: it adds a fresh owner GET even
+  for clean reads. Its production latency and throughput remain unmeasured.
 - **A durable write waits for a durability proof.** A single node proves each
   write through the bucket, so one storage round trip is the minimum. A fleet
   of two or more nodes can instead prove a write when each follower holds it

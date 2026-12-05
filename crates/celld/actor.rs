@@ -555,7 +555,7 @@ pub enum Message {
     WebSocketOpened {
         cell: String,
         websocket: u64,
-        kind: WebSocketKind,
+        opening: WebSocketOpening,
         reply: oneshot::Sender<bool>,
     },
     WebSocketClosed {
@@ -1280,6 +1280,27 @@ pub type CachePruneFuture = Pin<
 >;
 
 /// One ready item selected for the serial Actor.
+/// How a cell's WebSocket came to be: accepted from a client by a handler
+/// that is still running, or dialed by the cell's own runtime, which may have
+/// been discarded while the handshake ran.
+#[derive(Clone, Debug)]
+pub enum WebSocketOpening {
+    Inbound { hibernatable: bool },
+    Outbound(crate::storage::RuntimeLife),
+}
+
+impl WebSocketOpening {
+    fn kind(&self) -> WebSocketKind {
+        match self {
+            Self::Inbound { hibernatable: true } => WebSocketKind::Hibernatable,
+            Self::Inbound {
+                hibernatable: false,
+            } => WebSocketKind::Regular,
+            Self::Outbound(_) => WebSocketKind::Outbound,
+        }
+    }
+}
+
 pub enum ActorInput {
     Message(Message),
     Completed(CompletedEffect),
@@ -1703,14 +1724,14 @@ impl AppHandle {
         &self,
         cell: String,
         websocket: u64,
-        kind: WebSocketKind,
+        opening: WebSocketOpening,
     ) -> anyhow::Result<()> {
         let (reply, receive) = oneshot::channel();
         self.tx
             .send(Message::WebSocketOpened {
                 cell,
                 websocket,
-                kind,
+                opening,
                 reply,
             })
             .map_err(|_| anyhow::anyhow!("core stopped before WebSocket opened"))?;
@@ -1719,7 +1740,7 @@ impl AppHandle {
             .context("core stopped while opening WebSocket")?;
         anyhow::ensure!(
             held,
-            "outbound WebSocket refused: the cell is leaving this node, or a cell \
+            "WebSocket refused: its runtime stopped, the cell is leaving this node, or a cell \
              may hold at most {} and a node may pin at most {}% of its residency \
              ceiling",
             self.max_outbound_websockets,
@@ -2740,7 +2761,11 @@ impl Actor {
                 if let Some(timing) = completed.timing {
                     self.record_effect_timing(timing);
                 }
-                self.drive(completed.event, out);
+                // A completion can wait in the mailbox, or the process can
+                // stall, after its work finished.
+                let mut event = completed.event;
+                event.stamp_delivery(crate::asyncrt::mono_ms());
+                self.drive(event, out);
                 if let Some(cell) = route_cell {
                     self.observe_capacity_wait(&cell);
                 }
@@ -2979,14 +3004,24 @@ impl Actor {
             Message::WebSocketOpened {
                 cell,
                 websocket,
-                kind,
+                opening,
                 reply,
             } => {
+                // The handshake may predate reset and a replacement runtime.
+                // Checking the current phase alone would lend that runtime to
+                // the old dial.
+                if let WebSocketOpening::Outbound(life) = &opening {
+                    if !life.is_live() {
+                        crate::js::ws_close(websocket, 1012, "initiating runtime stopped");
+                        let _ = reply.send(false);
+                        return;
+                    }
+                }
                 self.drive(
                     Event::WebSocketOpened {
                         cell: cell.clone(),
                         websocket,
-                        kind,
+                        kind: opening.kind(),
                     },
                     out,
                 );
@@ -2994,12 +3029,10 @@ impl Actor {
                 // than acknowledging an open and closing the socket a moment
                 // later: an application that hit a ceiling deserves to be
                 // told which one, not left watching a socket disappear.
-                // Only an outbound socket can be declined, and only for a
-                // cell the core knows: an inbound transport is never refused,
-                // and reporting one as refused fails opens that succeeded.
-                let refused = kind == WebSocketKind::Outbound
-                    && !self.state.holds_websocket(&cell, websocket);
-                let _ = reply.send(!refused);
+                // An inbound upgrade can also arrive after a reset discarded
+                // its runtime. Its caller must reject that accepted socket
+                // instead of attaching a transport to the discarded actor.
+                let _ = reply.send(self.state.holds_websocket(&cell, websocket));
             }
             Message::WebSocketClosed { cell, websocket } => {
                 self.drive(Event::WebSocketClosed { cell, websocket }, out);
@@ -3883,9 +3916,9 @@ impl Actor {
                     out.spawn_scoped(async move {
                         // The replicator reports the position it actually
                         // proved durable and which mechanism proved it; the
-                        // core acks only if the position covers this write,
-                        // and decides per source whether ownership
-                        // verification must run first (Effect::VerifyOwnership).
+                        // core requires that it covers this write, then asks
+                        // for fresh ownership verification for either source
+                        // (Effect::VerifyOwnership) before releasing output.
                         let (result, source) =
                             match runtime.await_durable(&cell, epoch, position).await {
                                 Ok((durable, source)) => (Ok(durable), source),
@@ -3908,14 +3941,12 @@ impl Actor {
                 }
             }
             Effect::VerifyOwnership { op, cell, epoch } => {
-                // Verify ownership for bucket-proof acks. Durable in
-                // `e<epoch>/` is not the same as durable: if the cell has been taken over, that
-                // prefix is orphaned — the next owner restores a higher
-                // epoch and this write is gone. A read is enough, and is why
-                // this is one GET rather than a compare-and-swap: if the
-                // record still names us, no takeover linearised before this
-                // read; the LTX went up before it; so any later takeover
-                // restores from a lineage that already contains the write.
+                // Verify the exact cell owner after this gate's samples and
+                // required durability proofs. A node lease and a previously
+                // proven position do not establish current cell ownership.
+                // This GET authorizes only those immutable samples: physical
+                // delivery may follow a concurrent takeover, and any later
+                // sample needs another GET, not this delayed completion.
                 let ownership = self.ownership.clone();
                 let node = self.state.node().to_string();
                 out.spawn_scoped(async move {
@@ -3929,14 +3960,18 @@ impl Actor {
                         Ok(record) => {
                             eprintln!(
                                 "celld output gate: {cell} epoch {epoch} is no longer ours \
-                                 (record: {record:?}); refusing to acknowledge a write in an \
-                                 orphaned epoch"
+                                 (record: {record:?}); refusing output from an orphaned epoch"
                             );
                             Err(Failure::Definite)
                         }
                         Err(failure) => Err(failure),
                     };
-                    CompletedEffect::plain(Event::OwnershipVerified { op, result })
+                    // Restamped when the core takes it (`Event::stamp_delivery`).
+                    CompletedEffect::plain(Event::OwnershipVerified {
+                        op,
+                        result,
+                        now_mono_ms: crate::asyncrt::mono_ms(),
+                    })
                 });
             }
             // The shell's only per-channel code: how the effect was held, and
@@ -4021,6 +4056,11 @@ impl Actor {
                     }
                 } else {
                     let evicting = matches!(cause, StopCause::Evict { .. });
+                    if matches!(cause, StopCause::Reset) {
+                        // A reset also discards hibernation state and facet
+                        // sockets, which are owned by this root runtime.
+                        crate::js::ws_close_scope(&cell, 1011, "durability unproven");
+                    }
                     if matches!(cause, StopCause::Fence) {
                         // A fenced cell's wake entry belongs to whoever takes the
                         // cell over; a retained local belief would collide with
@@ -4191,14 +4231,15 @@ impl Actor {
                 }
             }
             Effect::CloseWebSocket { cell, websocket } => {
-                // The core declined to hold this transport. Drop it and tell
-                // the core it is gone, so the cell is not left believing it
-                // has a socket the node already closed.
+                // Keep a close queued even if the HTTP upgrade has not
+                // attached its output sender yet. Unregistering here loses
+                // that close; the later transport could then live forever.
+                // The transport (or rejected upgrade) unregisters on exit.
                 eprintln!(
-                    "celld refused an outbound WebSocket for {cell}: the cell is \
-                     leaving this node or the node's outbound pin budget is spent"
+                    "celld closed a WebSocket for {cell}: the runtime is unavailable \
+                     or the node's outbound pin budget is spent"
                 );
-                crate::js::ws_unregister(websocket);
+                crate::js::ws_close(websocket, 1012, "service restart");
                 immediate.push_back(Event::WebSocketClosed { cell, websocket });
             }
             Effect::Halt { code, reason } => {

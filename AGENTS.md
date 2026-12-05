@@ -3,8 +3,8 @@
 `crates/logic` owns every decision (`on_event` returns effects);
 `crates/celld` only carries effects out. `crates/sim` is the deterministic
 simulator (DST) that drives `celld_logic::on_event` under faults and checks
-every property in `crates/sim/src/checks.rs`. `docs/testing.md` explains what
-it models, what it checks and which core bugs are known.
+every property in `crates/sim/src/checks.rs` and `checks/`. `docs/testing.md`
+explains what it models, what it checks and which core bugs are known.
 
 ## Running the DST
 
@@ -114,8 +114,11 @@ not run.
 
 ## Adding a check
 
-- Every property lives in `checks.rs`, or, when it reads the fleet's state
-  at a moment, in `world/judges.rs`.
+- Every property lives in `checks.rs`, or, when it judges one core alone,
+  in `checks/contract.rs` (its events and effects) or `checks/ledger.rs`
+  (its bookkeeping, `State::ledger`), or, when it judges a cell's epochs,
+  in `checks/epochs.rs`, or, when it reads the fleet's state at a moment,
+  in `world/judges.rs`.
 - A new property starts as *watched* (`Checker::watch`): it prints but fails
   nothing. Enforce it only once every hit in a 100k sweep traces to the core.
 - An enforced check needs a planted bug (`Mutation` in `crates/sim/src/lib.rs`)

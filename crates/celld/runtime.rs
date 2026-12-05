@@ -1787,12 +1787,14 @@ impl RuntimeManager {
         cell: String,
         ws_id: u64,
         protocol: String,
+        origin: crate::storage::RuntimeLife,
     ) -> anyhow::Result<Option<u64>> {
         let (reply, receive) = tokio::sync::oneshot::channel();
         let job = CellJob::WsOpen {
             scope: cell.clone(),
             ws_id,
             facet_opening: None,
+            origin,
             protocol,
             reply,
         };
@@ -1809,12 +1811,14 @@ impl RuntimeManager {
         facet: &js::FacetSocket,
         ws_id: u64,
         protocol: String,
+        origin: crate::storage::RuntimeLife,
     ) -> anyhow::Result<()> {
         let (reply, receive) = tokio::sync::oneshot::channel();
         let job = CellJob::WsOpen {
             scope: scope.clone(),
             ws_id,
             facet_opening: Some(facet.opening),
+            origin,
             protocol,
             reply,
         };

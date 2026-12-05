@@ -34,7 +34,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use celld_logic::wake::{AlarmSnapshot, AlarmSource, PublicationId, Retirement};
-use celld_logic::{Epoch, Event, Failure, OpId, ProofSource, RequestId, Timer};
+use celld_logic::{Epoch, Event, Failure, OpId, ProofSource, RequestId};
 
 use super::bucket::StoreReq;
 use super::waker::WakerReq;
@@ -43,6 +43,8 @@ use crate::{Mutation, WriteId};
 
 /// How far ahead a handler sets an alarm.
 const ALARM_AHEAD_MS: (u64, u64) = (50, 3_000);
+/// How long after a request a background task of its handler writes.
+const BACKGROUND_LAG_MS: (u64, u64) = (1, 3_000);
 /// How long an alarm handler runs.
 const ALARM_RUN_MS: (u64, u64) = (1, 30);
 /// An alarm that came due this long before the probe's deadline must have
@@ -68,7 +70,9 @@ pub(super) struct ProcAlarms {
     /// Handler commits whose gate has not opened yet, by cell, epoch and
     /// position; and the gates proving them, by the gate's op.
     commits: BTreeMap<(String, Epoch, u64), WriteId>,
-    proving: BTreeMap<OpId, (String, Epoch, u64, WriteId)>,
+    /// The final field records a completed durability proof's source while
+    /// its ownership read is outstanding. Neither source releases by itself.
+    proving: BTreeMap<OpId, (String, Epoch, u64, WriteId, Option<ProofSource>)>,
 }
 
 /// Whose reply an arm gate holds.
@@ -96,6 +100,9 @@ pub(super) enum AlarmWork {
     },
     /// The wake entry write an arm gate waits on failed.
     GateFailed { waiter: Waiter },
+    /// A background task a request's handler left behind (a timer, or
+    /// `waitUntil` work) sets or clears the cell's alarm.
+    Background { cell: String, epoch: Epoch },
 }
 
 impl World {
@@ -119,6 +126,7 @@ impl World {
                 }
             }
             AlarmWork::GateFailed { waiter } => self.arm_gate_settled(node, waiter, false),
+            AlarmWork::Background { cell, epoch } => self.background_alarm(node, cell, epoch),
         }
     }
 
@@ -144,8 +152,8 @@ impl World {
 
     /// Record that `write`, committed at `epoch`, sets the cell's alarm
     /// `ahead_ms` from now (or clears it). Setting it starts its arm gate:
-    /// the wake entry write that `gate` waits on. Returns the cell's alarm,
-    /// and whether `gate` now waits.
+    /// the wake entry write that `gate`, if any, waits on. Returns the
+    /// cell's alarm, and whether a gate now waits.
     pub(super) fn alarm_written(
         &mut self,
         node: usize,
@@ -153,7 +161,7 @@ impl World {
         epoch: Epoch,
         write: WriteId,
         ahead_ms: Option<u64>,
-        gate: Waiter,
+        gate: Option<Waiter>,
     ) -> (AlarmSnapshot, bool) {
         let at_ms = ahead_ms.map(|ahead| (self.wall(node) + ahead) as i64);
         self.alarm_writes.insert(write, at_ms);
@@ -162,10 +170,11 @@ impl World {
         }
         let content = self.seen(node, cell, epoch).expect("an open database");
         let alarm = self.alarm_of(content, epoch);
+        let gated = at_ms.is_some() && gate.is_some();
         if at_ms.is_some() {
-            self.publish_wake(node, cell, alarm, false, Some(gate));
+            self.publish_wake(node, cell, alarm, false, gate);
         }
-        (alarm, at_ms.is_some())
+        (alarm, gated)
     }
 
     /// What the shell tells the core about an alarm: what it is, unless a
@@ -254,6 +263,45 @@ impl World {
             self.drive(node, observed(cell, alarm, covered));
         }
         self.drive(node, Event::ActivityFinished { request });
+        // The handler may leave a background task that writes the alarm
+        // later, outside any activity (`SimConfig::background_alarms`),
+        // from a stream of its own.
+        let chance = self.config.background_alarms;
+        let epoch = self.machines[node].proc().published.get(cell).copied();
+        if let Some(epoch) = epoch.filter(|_| chance > 0.0) {
+            if self.background_rng.chance(chance) {
+                let (lo, hi) = BACKGROUND_LAG_MS;
+                let lag = self.background_rng.range(lo, hi);
+                let cell = cell.to_string();
+                self.work(
+                    node,
+                    lag,
+                    Work::Alarm(AlarmWork::Background { cell, epoch }),
+                );
+            }
+        }
+    }
+
+    /// A background task sets or clears the alarm with one write. Nothing
+    /// gates it, as no response waits on it, and the runtime's alarm
+    /// observer reports the change at once, uncovered (`alarm_reporter`).
+    /// A runtime that stopped, or began to, took its tasks with it.
+    fn background_alarm(&mut self, node: usize, cell: String, epoch: Epoch) {
+        let p = self.machines[node].proc();
+        let live = p.published.get(&cell) == Some(&epoch)
+            && (p.replicas.get(&(cell.clone(), epoch))).is_some_and(|r| r.stop.is_none());
+        if !live {
+            return;
+        }
+        let Some((write, _)) = self.commit_write(node, &cell, epoch) else {
+            return;
+        };
+        let (lo, hi) = ALARM_AHEAD_MS;
+        let ahead = (!self.background_rng.chance(0.2)).then(|| self.background_rng.range(lo, hi));
+        let (alarm, _) = self.alarm_written(node, &cell, epoch, write, ahead, None);
+        let alarm = self.reported(alarm);
+        self.stats.background_alarms += 1;
+        self.deliver(node, 0, observed(&cell, alarm, false));
     }
 
     /// Write the wake entry for an alarm. When `report` is set, tell the
@@ -405,7 +453,7 @@ impl World {
                         .commits
                         .insert((cell.clone(), epoch, position), write);
                     let fired_at = alarms.fired_at.get(&op).copied().unwrap_or(self.t);
-                    let gate = Waiter::Alarm(op);
+                    let gate = Some(Waiter::Alarm(op));
                     let keep = rearm.is_none()
                         && self.config.mutation == Some(Mutation::KeepConsumedAlarm);
                     let (alarm, gated) = if keep {
@@ -460,17 +508,15 @@ impl World {
     ) {
         let alarms = &mut self.machines[node].proc_mut().alarms;
         if let Some(write) = alarms.commits.remove(&(cell.to_string(), epoch, position)) {
-            let gate = (cell.to_string(), epoch, position, write);
+            let gate = (cell.to_string(), epoch, position, write, None);
             alarms.proving.insert(op, gate);
         }
     }
 
-    /// The core is about to take `event`. If it settles a handler
-    /// commit's gate, as `settle_gate` does, tell the oracle whether the
-    /// commit was proven: by the fleet, or by the bucket once the ownership
-    /// read confirms. A deadline fails it. If it reports a handler
-    /// finished, the handler is no longer outstanding; if it reports an
-    /// alarm, note what the core now knows of it.
+    /// The core is about to take `event`. If it reports a handler finished,
+    /// the handler is no longer outstanding; if it reports an alarm, note
+    /// what the core now knows of it. A durability proof that covers a
+    /// handler commit records its source; the verdict waits for the core.
     pub(super) fn alarm_event_taken(&mut self, node: usize, event: &Event) {
         match event {
             Event::AlarmObserved { cell, alarm, .. }
@@ -490,35 +536,43 @@ impl World {
         if let Event::AlarmFinished { op, .. } = event {
             alarms.fired_at.remove(op);
         }
-        let (op, proven, fleet) = match event {
-            Event::DurableReached { op, result, source } => {
-                let Some((_, _, position, _)) = alarms.proving.get(op) else {
-                    return;
-                };
-                match result {
-                    Ok(durable) if durable >= position => match source {
-                        ProofSource::Fleet => (*op, true, true),
-                        // The ownership read decides.
-                        ProofSource::Bucket => return,
-                    },
-                    _ => (*op, false, false),
+        if let Event::DurableReached {
+            op,
+            result: Ok(durable),
+            source,
+        } = event
+        {
+            if let Some((_, _, position, _, proved_by)) = alarms.proving.get_mut(op) {
+                if proved_by.is_none() && durable >= position {
+                    *proved_by = Some(*source);
                 }
             }
-            Event::OwnershipVerified { op, result } => (*op, result.is_ok(), false),
-            Event::TimerFired {
-                timer: Timer::OperationDeadline { op },
-                ..
-            } => (*op, false, false),
-            _ => return,
-        };
-        let alarms = &mut self.machines[node].proc_mut().alarms;
-        let Some((cell, epoch, _, write)) = alarms.proving.remove(&op) else {
-            return;
-        };
-        if proven {
-            self.stats.alarms_proven += 1;
-            let who = self.who(node);
-            (self.checker).handler_commit_proven(&who, &cell, epoch, write, fleet);
+        }
+    }
+
+    /// The core took an event; `confirmed` is the gate whose ownership read
+    /// it confirmed while taking it, if any. Every handler commit whose gate
+    /// the core no longer holds has settled. It settled proven only when it
+    /// is that gate: a deadline, a reset, a fence, or a read the core refused
+    /// closes it unproven. The verdict is the core's, read from its state
+    /// and probes, not predicted here.
+    pub(super) fn alarm_gates_settled(&mut self, node: usize, confirmed: Option<OpId>) {
+        let state = &self.machines[node].proc().state;
+        let settled: Vec<OpId> = (self.machines[node].proc().alarms.proving.keys())
+            .copied()
+            .filter(|op| !state.gate_open(*op))
+            .collect();
+        for op in settled {
+            let alarms = &mut self.machines[node].proc_mut().alarms;
+            let Some((cell, epoch, _, write, source)) = alarms.proving.remove(&op) else {
+                continue;
+            };
+            if confirmed == Some(op) {
+                self.stats.alarms_proven += 1;
+                let who = self.who(node);
+                let fleet = source == Some(ProofSource::Fleet);
+                (self.checker).handler_commit_proven(&who, &cell, epoch, write, fleet);
+            }
         }
     }
 
@@ -546,7 +600,7 @@ impl World {
             .retain(|(c, e, _), _| c != cell || *e != epoch);
         alarms
             .proving
-            .retain(|_, (c, e, _, _)| c != cell || *e != epoch);
+            .retain(|_, (c, e, ..)| c != cell || *e != epoch);
     }
 
     /// A handoff aborted the alarm handler before it ran to the end. One

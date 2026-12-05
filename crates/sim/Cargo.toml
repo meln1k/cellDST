@@ -11,8 +11,4 @@ description = "Deterministic simulation of the celld coordination core"
 # randomness and no hash iteration order can reach it, so a run depends only
 # on its seed.
 [dependencies]
-celld-logic.workspace = true
-
-[lints.rust.unexpected_cfgs]
-level = "warn"
-check-cfg = ["cfg(celld_internal_tests)"]
+celld-logic = { workspace = true, features = ["ledger"] }

@@ -21,6 +21,10 @@ use celld_logic::Epoch;
 use crate::store::Store;
 use crate::WriteId;
 
+mod contract;
+mod epochs;
+mod ledger;
+
 /// One broken property, with when it broke.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Violation {
@@ -39,6 +43,28 @@ pub struct Reveal {
     pub committed: Option<(WriteId, u64)>,
     pub seen: Vec<WriteId>,
     pub sent_at: u64,
+}
+
+/// Where a judge reports its hits on watched properties at one instant.
+struct Hits<'a> {
+    at_ms: u64,
+    watched: &'a mut Vec<Violation>,
+    keys: &'a mut BTreeSet<(&'static str, String)>,
+}
+
+impl Hits<'_> {
+    /// Record a hit, once per kind and `subject`. A judge that runs at
+    /// every step hits the same subject again and again, so the detail is
+    /// written only for the hit that is recorded.
+    fn hit(&mut self, kind: &'static str, subject: String, detail: impl FnOnce() -> String) {
+        if self.keys.insert((kind, subject)) {
+            self.watched.push(Violation {
+                at_ms: self.at_ms,
+                kind,
+                detail: detail(),
+            });
+        }
+    }
 }
 
 #[derive(Default)]
@@ -75,6 +101,12 @@ pub struct Checker {
     lineages: BTreeMap<(String, Epoch), Vec<Vec<WriteId>>>,
     /// The newest epoch the bucket ever recorded for each cell.
     newest_epoch: BTreeMap<String, Epoch>,
+    /// When the bucket first applied a claim of each cell epoch.
+    claimed_at: BTreeMap<(String, Epoch), u64>,
+    /// The process that first restored each cell epoch.
+    restorers: BTreeMap<(String, Epoch), String>,
+    /// Each process's core, as its shell has seen it (`contract.rs`).
+    cores: BTreeMap<String, contract::Core>,
     /// The longest database of each cell epoch the bucket ever held, in
     /// its prefix or in a bundle a recovery can drain, deleted since or
     /// not: what the bucket proved durable.
@@ -132,13 +164,21 @@ impl Checker {
 
     /// Record a hit on a watched property, once per `subject`.
     fn watch(&mut self, at_ms: u64, kind: &'static str, subject: String, detail: String) {
-        if self.watched_keys.insert((kind, subject)) {
-            self.watched.push(Violation {
-                at_ms,
-                kind,
-                detail,
-            });
+        self.hits(at_ms).hit(kind, subject, || detail);
+    }
+
+    fn hits(&mut self, at_ms: u64) -> Hits<'_> {
+        Hits {
+            at_ms,
+            watched: &mut self.watched,
+            keys: &mut self.watched_keys,
         }
+    }
+
+    #[cfg(test)]
+    fn watched_kinds(&self) -> Vec<&'static str> {
+        assert!(self.violations.is_empty(), "these are watched");
+        self.watched.iter().map(|hit| hit.kind).collect()
     }
 
     /// Watched: **donors hand off one at a time.** Two processes began
@@ -304,6 +344,19 @@ impl Checker {
             format!(
                 "{who} released {cell}'s record holding its unfolded tail of epochs {epochs:?}"
             ),
+        );
+    }
+
+    /// Watched: **a released cell is closed.** The core releases a cell's
+    /// owner record only once its runtime has stopped and its database is
+    /// proven and closed, or was never opened: a peer adopts the record at
+    /// once, and restores from the bucket alone.
+    pub fn released_open(&mut self, t: u64, who: &str, cell: &str, open: Epoch) {
+        self.watch(
+            t,
+            "released-open",
+            format!("{who} {cell}"),
+            format!("{who} released {cell}'s record with epoch {open}'s database open"),
         );
     }
 
@@ -580,6 +633,20 @@ impl Checker {
         );
     }
 
+    /// Watched: **sealing is permanent on a follower disk.** Record an
+    /// accepted append, even if fresh ownership checks later prevent any
+    /// client from observing it.
+    pub fn follower_appended(&mut self, t: u64, follower: usize, session: &str, sealed: bool) {
+        if sealed {
+            self.watch(
+                t,
+                "append-after-seal",
+                format!("{follower} {session}"),
+                format!("follower {follower} accepted an append to sealed session {session}"),
+            );
+        }
+    }
+
     /// A follower fsynced a cell epoch's database for leader `who`.
     pub fn follower_fsynced(
         &mut self,
@@ -656,31 +723,6 @@ impl Checker {
             }
         }
         lost.len() as u64
-    }
-
-    /// An owner compare-and-swap applied at the bucket. Recorded when it
-    /// applies, not when the node hears back: a node can lose the response
-    /// to a claim that did take effect.
-    ///
-    /// **The epoch only grows.** Every activation advances it
-    /// (`docs/guarantees.md`), so a claim at an epoch the cell already had
-    /// gives one epoch two lineages, whether or not both ever run.
-    pub fn claim_applied(&mut self, t: u64, cell: &str, epoch: Epoch, node: &str) {
-        self.claims
-            .insert((cell.to_string(), epoch, node.to_string()));
-        let newest = self.newest_epoch.entry(cell.to_string()).or_insert(0);
-        if epoch <= *newest {
-            let newest = *newest;
-            self.violation(
-                t,
-                "epoch-reused",
-                format!(
-                    "{node} claimed {cell} at epoch {epoch}, but it already had epoch {newest}"
-                ),
-            );
-        } else {
-            *newest = epoch;
-        }
     }
 
     /// The bucket now holds `len` writes in this cell epoch's prefix.
@@ -896,6 +938,7 @@ impl Checker {
                 ),
             );
         }
+        self.superseded_read(t, who, cell, epoch, sent_at);
         if let Some((write, position)) = committed {
             let durable_since = self
                 .durable_at

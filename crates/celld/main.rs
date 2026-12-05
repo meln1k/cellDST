@@ -31,7 +31,7 @@ use celld::ownership_store::{now_ms, BucketOwnership};
 use celld::peer_auth::{self, PeerAuth};
 use celld::protocol::DeployPointer;
 use celld::runtime::{Replication, RuntimeFetch, RuntimeManager, RuntimeOptions, ServiceFetch};
-use celld_logic::{RequestError, Route, WebSocketKind};
+use celld_logic::{RequestError, Route};
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use http_body_util::combinators::UnsyncBoxBody;
 use http_body_util::{BodyExt, Full, Limited, StreamBody};
@@ -2112,12 +2112,8 @@ pub(crate) async fn dispatch_forwarded_fetch(
                 Ok(mut worker_response) => {
                     if let Some(HttpResponseWebSocket::Cell(target)) = &worker_response.websocket {
                         let (cell, hibernatable) = celld::js::ws_core_registration(target);
-                        let kind = if hibernatable {
-                            WebSocketKind::Hibernatable
-                        } else {
-                            WebSocketKind::Regular
-                        };
-                        if let Err(error) = app.websocket_opened(cell, target.id, kind).await {
+                        let opening = WebSocketOpening::Inbound { hibernatable };
+                        if let Err(error) = app.websocket_opened(cell, target.id, opening).await {
                             let reason = format!("WebSocket core registration failed: {error:#}");
                             websocket::reject_accepted_websocket(&app, target, &reason).await;
                             return ForwardedFetchOutcome::Reply(peer_response(response(

@@ -1,0 +1,183 @@
+use super::*;
+use crate::ltx_repl::{LtxRepl, Shipper};
+use std::sync::atomic::{AtomicBool, AtomicU64};
+
+/// Only the network scheduler is replaced. Appends, seals, disk restart,
+/// tail codecs, ack-all decisions, recovery and SQLite restore are real.
+struct Transport {
+    followers: Mutex<BTreeMap<String, Arc<FollowerStore>>>,
+    hold: AtomicBool,
+    entered: tokio::sync::Semaphore,
+    release: tokio::sync::Semaphore,
+}
+
+impl LogTransport for Transport {
+    fn post<'a>(
+        &'a self,
+        node: &'a str,
+        _addr: &'a str,
+        path: &'a str,
+        body: Vec<u8>,
+        _deadline: Option<std::time::Duration>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = anyhow::Result<bytes::Bytes>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            let bytes = match path {
+                "/peer/log/append" => {
+                    let request = decode_append(&body)?;
+                    if request.entries.iter().any(|entry| entry.seq > 1)
+                        && self.hold.load(Ordering::SeqCst)
+                    {
+                        self.entered.add_permits(1);
+                        self.release.acquire().await?.forget();
+                    }
+                    let follower = self.followers.lock().unwrap()[node].clone();
+                    serde_json::to_vec(&follower.append(request).await)?
+                }
+                "/peer/log/seal" => {
+                    let follower = self.followers.lock().unwrap()[node].clone();
+                    serde_json::to_vec(&follower.seal(&serde_json::from_slice(&body)?).await?)?
+                }
+                "/peer/log/tail" => {
+                    let follower = self.followers.lock().unwrap()[node].clone();
+                    let request: TailWireReq = serde_json::from_slice(&body)?;
+                    request.encode_response(&follower.tail(&request.request).await?)?
+                }
+                _ => anyhow::bail!("unexpected log route {path}"),
+            };
+            Ok(bytes.into())
+        })
+    }
+}
+
+#[test]
+fn fleet_proof_survives_recovery_and_a_delayed_append_cannot_cross_the_seal() {
+    crate::asyncrt::test_runtime().block_on(async {
+        for append_before_seal in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let bucket_path = root.path().join("bucket.sqlite");
+            let bucket = Arc::new(Bucket::open_dev(&bucket_path).unwrap());
+            bucket.put("nodes/old.json", serde_json::to_vec(&serde_json::json!({
+                "node": "old", "expires_ms": 0, "ownership_index_generation": "g1",
+                "log": { "state": "open", "epoch": 7, "ensemble": ["f1", "f2"],
+                    "tiered": 0, "active": true }
+            })).unwrap()).await.unwrap();
+            let transport = Arc::new(Transport {
+                followers: Mutex::new(BTreeMap::new()),
+                hold: AtomicBool::new(!append_before_seal),
+                entered: tokio::sync::Semaphore::new(0),
+                release: tokio::sync::Semaphore::new(0),
+            });
+            for member in ["f1", "f2"] {
+                bucket.put(&format!("nodes/{member}.json"), serde_json::to_vec(&serde_json::json!({
+                    "node": member, "expires_ms": u64::MAX / 2, "addr": member,
+                    "ownership_index_generation": "follower-generation"
+                })).unwrap()).await.unwrap();
+                transport.followers.lock().unwrap().insert(member.into(), Arc::new(
+                    FollowerStore::new(&root.path().join(member), Some(bucket.clone()), member)
+                ));
+            }
+            let own_log = |node: &str| Arc::new(OwnLog {
+                ownership: Arc::new(crate::ownership_store::BucketOwnership::new(
+                    (*bucket).clone(), (*bucket).clone(), node.into(), String::new(),
+                )),
+                nudge: Box::new(|| {}),
+                write_lock: tokio::sync::Mutex::new(()),
+            });
+            let ltx = Arc::new(LtxRepl::start(
+                &root.path().join("successor"), crate::bucket::StorageBackend::Local,
+                bucket_path.display().to_string(), String::new(), None, "test".into(), None,
+            ).unwrap());
+            let tasks = ltx.take_task_owner();
+            let manager = NodeLogManager::new_with_log_transport(
+                "next/g2", bucket.clone(), own_log("next"), ltx.clone(), transport.clone(),
+                celld_logic::log_evict::EvictionPolicy::default(),
+            );
+            let record = read_record(&bucket, "old/g1").await.unwrap().unwrap().record;
+            let members: Vec<_> = ["f1", "f2"].into_iter().map(|node| Member {
+                node: node.into(), addr: node.into(),
+            }).collect();
+            let mut lanes = Vec::new();
+            let mut workers = Vec::new();
+            for member in &members {
+                let (send, receive) = tokio::sync::mpsc::unbounded_channel();
+                workers.push(crate::asyncrt::spawn(member_lane(
+                    member.clone(), transport.clone(), manager.policy.clone(), manager.health.clone(),
+                    LaneTuning { hedge: HedgeMode::Fixed(0), stream: None, stream_transport: false },
+                    receive, manager.task_stop.clone(),
+                )));
+                lanes.push(send);
+            }
+            // The fixture starts AFTER activation: the real authoritative
+            // record above already carries active=true. It does not replace
+            // the lease writer or claim to test first-activation publication.
+            let shipper = FleetShipper {
+                node: "old/g1".into(), transport: transport.clone(),
+                live_log: Arc::new(LiveLogTransitions::new(own_log("old"))), record,
+                activated: Arc::new(AtomicBool::new(true)), epoch: 7, members, lanes, pipeline: 1,
+                seq: AtomicU64::new(0), degraded: Arc::new(AtomicBool::new(false)),
+                outstanding: Arc::new(AtomicU64::new(0)), policy: manager.policy.clone(), stream: None,
+            };
+            let database = root.path().join("source.sqlite");
+            let connection = rusqlite::Connection::open(&database).unwrap();
+            connection.execute_batch("PRAGMA page_size=4096; CREATE TABLE items(name TEXT PRIMARY KEY, value INTEGER); INSERT INTO items VALUES ('first',17);").unwrap();
+            let entry = |txid| {
+                let image = crate::asyncrt::fs().read(&database).unwrap();
+                let pages: Vec<_> = image.as_chunks::<4096>().0.iter().enumerate()
+                    .map(|(i, page)| (i as u32 + 1, page.to_vec())).collect();
+                let header = celld_ltx::ltx::Header {
+                    version: celld_ltx::ltx::VERSION, flags: celld_ltx::ltx::HEADER_FLAG_NO_CHECKSUM,
+                    page_size: 4096, commit: pages.len() as u32,
+                    min_txid: celld_ltx::TXID(txid), max_txid: celld_ltx::TXID(txid),
+                    ..Default::default()
+                };
+                ShipEntry { cell: "c".into(), epoch: 3, txid,
+                    bytes: celld_ltx::ltx::encode_file(&header, &pages, 0).unwrap() }
+            };
+            assert_eq!(shipper.ship(vec![entry(1)], 0).await.last_seq(), Some(1));
+            assert!(bucket.list("cells/c/ltx/").await.unwrap().is_empty(), "fleet proof must not rely on a bucket copy");
+            connection.execute("INSERT INTO items VALUES ('second',29)", []).unwrap();
+            let pending = shipper.ship(vec![entry(2)], 0);
+            let expected = if append_before_seal {
+                assert_eq!(pending.await.last_seq(), Some(2));
+                manager.recover("old/g1").await.unwrap();
+                vec![("first".to_string(), 17), ("second".to_string(), 29)]
+            } else {
+                transport.entered.acquire_many(2).await.unwrap().forget();
+                manager.recover("old/g1").await.unwrap();
+                // Restart both disks before releasing the old owner's
+                // queued append: a persisted seal, not process memory,
+                // must prevent a second fleet proof.
+                for member in ["f1", "f2"] {
+                    transport.followers.lock().unwrap().insert(member.into(), Arc::new(
+                        FollowerStore::new(&root.path().join(member), Some(bucket.clone()), member)
+                    ));
+                }
+                transport.hold.store(false, Ordering::SeqCst);
+                transport.release.add_permits(2);
+                assert_eq!(pending.await.last_seq(), None);
+                vec![("first".to_string(), 17)]
+            };
+            assert_eq!(read_record(&bucket, "old/g1").await.unwrap().unwrap().record.state, LogState::Sealed);
+            let owner = &manager.ownership;
+            assert_eq!(owner.cas_owner("c", celld_logic::CasGuard::Absent, 4).await.unwrap(), celld_logic::CasOutcome::Applied);
+            let restored = ltx.activate(crate::replication::ActivationOptions {
+                cell: "c", epoch: 4, fresh: false, took_over: true, resume_local: false,
+                prior: Some("old/g1".into()),
+            }).await.unwrap();
+            assert!(restored.restored);
+            assert!(restored.vfs.is_none());
+            let restored = rusqlite::Connection::open(&restored.path).unwrap();
+            let actual: Vec<(String,i64)> = restored.prepare("SELECT name,value FROM items ORDER BY name").unwrap()
+                .query_map([], |row| Ok((row.get(0)?,row.get(1)?))).unwrap().collect::<Result<_,_>>().unwrap();
+            assert_eq!(actual, expected);
+            drop(restored);
+            ltx.release("c", 4).await.unwrap();
+            manager.task_stop.request_stop();
+            for worker in workers { worker.await.unwrap(); }
+            tasks.request_stop();
+            tasks.join().await;
+        }
+    });
+}

@@ -369,6 +369,7 @@ enum OutboundWebSocketSink {
     Cell {
         app: Box<AppHandle>,
         socket: SocketRoute,
+        origin: celld::storage::RuntimeLife,
     },
     Isolate(celld::js::WsPullSender),
 }
@@ -376,7 +377,13 @@ enum OutboundWebSocketSink {
 impl OutboundWebSocketSink {
     async fn open(&self, websocket: u64, protocol: String) -> anyhow::Result<()> {
         match self {
-            Self::Cell { app, socket } => {
+            Self::Cell {
+                app,
+                socket,
+                origin,
+            } => {
+                // Do not route, and so activate, a cell for a dead dial.
+                anyhow::ensure!(origin.is_live(), "outbound WebSocket runtime stopped");
                 let cell = socket.cell();
                 let Routed { request, route } = app
                     .request(cell.to_string())
@@ -387,12 +394,15 @@ impl OutboundWebSocketSink {
                     "outbound WebSocket cell moved off node"
                 );
                 let _activity = app.activity(request, cell.to_string());
-                app.websocket_opened(cell.to_string(), websocket, WebSocketKind::Outbound)
+                let opening = WebSocketOpening::Outbound(origin.clone());
+                app.websocket_opened(cell.to_string(), websocket, opening)
                     .await?;
                 let runtime = app.runtime.as_ref().context("no cell runtime")?;
                 let answer = match socket {
                     SocketRoute::Cell(cell) => {
-                        let answer = runtime.ws_open(cell.clone(), websocket, protocol).await;
+                        let answer = runtime
+                            .ws_open(cell.clone(), websocket, protocol, origin.clone())
+                            .await;
                         gate_lifecycle_write(app, request, cell, &answer).await;
                         answer.map(|_| ())
                     }
@@ -400,7 +410,13 @@ impl OutboundWebSocketSink {
                     // message opens none.
                     SocketRoute::Facet { scope, facet } => {
                         runtime
-                            .facet_ws_open(scope.clone(), facet, websocket, protocol)
+                            .facet_ws_open(
+                                scope.clone(),
+                                facet,
+                                websocket,
+                                protocol,
+                                origin.clone(),
+                            )
                             .await
                     }
                 };
@@ -418,7 +434,9 @@ impl OutboundWebSocketSink {
 
     async fn message(&self, websocket: u64, data: celld::js::WsIn) -> anyhow::Result<()> {
         match self {
-            Self::Cell { app, socket } => dispatch_ws_message(app, socket, websocket, data).await,
+            Self::Cell { app, socket, .. } => {
+                dispatch_ws_message(app, socket, websocket, data).await
+            }
             Self::Isolate(tx) => tx
                 .send(data.into())
                 .await
@@ -434,7 +452,7 @@ impl OutboundWebSocketSink {
         was_clean: bool,
     ) -> anyhow::Result<()> {
         match self {
-            Self::Cell { app, socket } => {
+            Self::Cell { app, socket, .. } => {
                 let result =
                     dispatch_ws_closed(app, socket, websocket, code, reason, was_clean).await;
                 app.websocket_closed(socket.cell().to_string(), websocket);
@@ -568,6 +586,7 @@ pub(crate) async fn outbound_websocket_task(
         want_response,
         target,
         facet,
+        origin,
         reply,
     } = request;
     if let Some(target) = target {
@@ -576,6 +595,7 @@ pub(crate) async fn outbound_websocket_task(
     let sink = match pull {
         Some(pull) => OutboundWebSocketSink::Isolate(pull),
         None => OutboundWebSocketSink::Cell {
+            origin: origin.context("outbound WebSocket has no initiating runtime")?,
             app: Box::new(app),
             socket: match facet {
                 Some(facet) => SocketRoute::Facet { scope, facet },
