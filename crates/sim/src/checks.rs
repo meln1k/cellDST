@@ -580,6 +580,20 @@ impl Checker {
         );
     }
 
+    /// Watched: **sealing is permanent on a follower disk.** Record an
+    /// accepted append, even if fresh ownership checks later prevent any
+    /// client from observing it.
+    pub fn follower_appended(&mut self, t: u64, follower: usize, session: &str, sealed: bool) {
+        if sealed {
+            self.watch(
+                t,
+                "append-after-seal",
+                format!("{follower} {session}"),
+                format!("follower {follower} accepted an append to sealed session {session}"),
+            );
+        }
+    }
+
     /// A follower fsynced a cell epoch's database for leader `who`.
     pub fn follower_fsynced(
         &mut self,

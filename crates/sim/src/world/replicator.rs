@@ -860,8 +860,8 @@ impl World {
         let mut settled = Vec::new();
         let mut fleet_proved = false;
         replica.waiters.retain(|waiter| {
-            // Either proof releases it; the fleet's is preferred, as it
-            // spares the ownership read (`wait_for_durability_ticket`).
+            // Either source satisfies durability; the output gate follows
+            // both with ownership verification (`wait_for_durability_ticket`).
             let answer = if waiter.position() <= fleet {
                 fleet_proved = true;
                 waiter.answer_from(Ok(fleet), ProofSource::Fleet)

@@ -313,7 +313,24 @@ impl World {
             Effect::VerifyOwnership { op, .. }
                 if self.config.mutation == Some(Mutation::BlindVerify) =>
             {
-                immediate.push_back(Event::OwnershipVerified { op, result: Ok(()) });
+                immediate.push_back(Event::OwnershipVerified {
+                    op,
+                    result: Ok(()),
+                    now_mono_ms: 0,
+                });
+            }
+            Effect::VerifyOwnership { op, cell, epoch }
+                if self.config.mutation == Some(Mutation::ReuseOwnershipProof)
+                    && self.machines[node]
+                        .proc()
+                        .ownership_proofs
+                        .contains(&(cell.clone(), epoch)) =>
+            {
+                immediate.push_back(Event::OwnershipVerified {
+                    op,
+                    result: Ok(()),
+                    now_mono_ms: 0,
+                });
             }
             Effect::VerifyOwnership { op, cell, epoch } => {
                 self.store_call(node, StoreReq::Verify { op, cell, epoch })
@@ -413,6 +430,7 @@ pub(super) fn stamp(event: &mut Event, wall: u64, mono: u64) {
         | Event::GateRequestAt { now_mono_ms, .. }
         | Event::GenerationChanged { now_mono_ms, .. }
         | Event::WakeHintAt { now_mono_ms, .. } => *now_mono_ms = mono,
+        Event::OwnershipVerified { .. } => event.stamp_delivery(mono),
         Event::OwnerRead { now_ms, .. } | Event::NodeLeaseRead { now_ms, .. } => *now_ms = wall,
         // Stamped where it is built: the core judges a capacity sample at
         // the instant the bucket took it, not when the answer arrives.
@@ -427,7 +445,6 @@ pub(super) fn stamp(event: &mut Event, wall: u64, mono: u64) {
         | Event::ActivityFinished { .. }
         | Event::Output { .. }
         | Event::DurableReached { .. }
-        | Event::OwnershipVerified { .. }
         | Event::WebSocketOpened { .. }
         | Event::WebSocketClosed { .. }
         | Event::WakeHint { .. }

@@ -169,10 +169,9 @@ pub enum Mutation {
     /// An owner write keeps the epoch the record already had. Caught by
     /// `epoch-reused`.
     StaleEpoch,
-    /// Each process's monotonic clock runs at a quarter speed, so its core
-    /// believes in its node lease long after peers think it expired. Caught
-    /// by `stale-read`.
-    SlowMonoClock,
+    /// The shell reuses a successful ownership read for later outputs in
+    /// that cell epoch, even after a peer took over. Caught by `stale-read`.
+    ReuseOwnershipProof,
     /// A WebSocket the core asks to close is reported closed but stays
     /// open. Caught by `evicted-pinned` when a drain then evicts its cell.
     PhantomSocketClose,
@@ -199,9 +198,9 @@ pub enum Mutation {
     /// takeover restores a bucket that lacks the dead owner's fleet-acked
     /// writes. Caught by `lost-write`.
     SkipLogRecovery,
-    /// A follower accepts appends after recovery sealed it, so a stale
-    /// owner can still prove writes through the fleet. Caught by
-    /// `late-ack`.
+    /// A follower accepts appends after recovery sealed it. Fresh output
+    /// ownership checks can prevent a late ack, but the follower contract
+    /// itself must still be checked. Caught by `append-after-seal`.
     FollowerIgnoresSeal,
     /// A peer answers a handoff offer that it accepted the moment the offer
     /// arrives, at the next epoch, without claiming the cell. Caught by
@@ -290,7 +289,7 @@ impl Mutation {
         Mutation::RejectClaims,
         Mutation::TornRestore,
         Mutation::StaleEpoch,
-        Mutation::SlowMonoClock,
+        Mutation::ReuseOwnershipProof,
         Mutation::StaleRegistry,
         Mutation::PhantomSocketClose,
         Mutation::LostWakeEntry,
@@ -368,6 +367,10 @@ pub struct Faults {
     /// Each node's wall clock is off by a fixed amount, up to this either
     /// way.
     pub max_skew_ms: u64,
+    /// Monotonic time and timers run at quarter speed. This is a clock
+    /// fault, not a broken shell contract: fresh ownership reads must keep
+    /// output safe even while the local lease belief outlives a takeover.
+    pub slow_mono_clock: bool,
     /// Chance per bucket call: it fails and did not apply; its request was
     /// lost; or it applied and its response was lost.
     pub store_definite: f64,
@@ -596,6 +599,8 @@ impl Faults {
             clock_steps: maybe(r, 1, 4),
             max_clock_step_ms: r.range(100, 3_000),
             max_skew_ms: *r.pick(&[0, 50, 300]).unwrap(),
+            // Keep the existing swarm configurations and random draws.
+            slow_mono_clock: false,
             store_definite: either(r, 0.02),
             store_lost_request: either(r, 0.02),
             store_lost_response: either(r, 0.03),

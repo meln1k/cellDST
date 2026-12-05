@@ -38,16 +38,23 @@ probes! {
     GateRefusedEpochMoved,
     /// A read that observed an unproven write waits for a proof of it.
     GateReadHeldOnObserved,
-    /// A fleet proof released a gate with no ownership read.
+    /// A read reuses a durability proof from the current residency.
+    GateReadUsesProven,
+    /// A read finds no open durability barrier on its cell.
+    GateReadNoBarrier,
+    /// A fleet durability proof advances a gate to ownership verification.
     GateProvenByFleet,
-    /// A bucket proof was confirmed by an ownership read.
-    GateProvenByBucket,
+    /// An ownership read confirmed this gate's exact node and epoch.
+    GateOwnershipConfirmed,
     /// A proof covered less than the position it was asked to prove.
     GateProofShort,
     /// A proof failed outright.
     GateProofFailed,
-    /// An ownership read refused a bucket proof.
+    /// An ownership read refused a gate.
     GateOwnershipRefused,
+    /// An ownership read confirmed a gate, but reached the core after this
+    /// node's lease had lapsed.
+    GateOwnershipAfterLease,
     /// A gate outlived the operation deadline.
     GateDeadline,
 

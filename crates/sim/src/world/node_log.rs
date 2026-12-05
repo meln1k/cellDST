@@ -7,9 +7,9 @@
 //!   nothing through the fleet until one of them has landed.
 //! - Each commit ships the cell's database to every follower, which keeps
 //!   it on its disk. Once every follower has confirmed a position, the
-//!   output gate may release it: `DurableReached { source: Fleet }`, with
-//!   no read of the owner record. The bucket gets the same writes only on
-//!   the bundle loop's tick, as one bundle of the session
+//!   output gate may verify ownership: `DurableReached { source: Fleet }`.
+//!   Neither durability source releases output alone. The bucket gets the same
+//!   writes only on the bundle loop's tick, as one bundle of the session
 //!   (`log/<session>/bundle/<seq>`) for every open database with writes
 //!   past what the bucket covers. A bundle counts as durable for the gate
 //!   only if the record is still open at its log epoch once it lands
@@ -649,13 +649,16 @@ impl World {
     ) {
         let ignore_seal = self.config.mutation == Some(Mutation::FollowerIgnoresSeal);
         let disk = &mut self.machines[node].disk.log;
-        if disk.sealed.contains(&session) && !ignore_seal {
+        let sealed = disk.sealed.contains(&session);
+        if sealed && !ignore_seal {
             return;
         }
         let frames = disk.joined.entry(session.clone()).or_default();
         if log_epoch < frames.epoch {
             return;
         }
+        self.checker
+            .follower_appended(self.t, node, &session, sealed);
         if log_epoch > frames.epoch {
             *frames = Frames {
                 epoch: log_epoch,

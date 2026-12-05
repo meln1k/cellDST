@@ -271,75 +271,346 @@ pub(crate) fn drain_step_output(
 // This exercises the production timer queues, not the simulated clock.
 #[cfg(all(test, not(celld_internal_tests)))]
 mod tests {
-    use super::super::TimerSlot;
+    use super::super::{
+        Actor, ActorIdentity, ActorInput, AdmissionLimits, GateTicket, Message, TimerSlot,
+        WebSocketOpening,
+    };
     use super::*;
-    use celld_logic::Timer;
+    use crate::asyncrt::test_runtime as runtime;
+    use celld_logic::{OwnerRecord, RequestError, Route, Timer};
     use futures_util::StreamExt;
     use std::collections::BTreeSet;
+    use tokio::sync::{mpsc, oneshot};
+
+    /// Run every effect job the Actor queued, feeding each completion back,
+    /// until it queues no more.
+    async fn complete(actor: &mut Actor, out: &mut StepOutput) {
+        while !out.effects.is_empty() {
+            for job in std::mem::take(&mut out.effects) {
+                let (EffectJob::Spawn(future) | EffectJob::Lease(future)) = job;
+                actor.step(ActorInput::Completed(future.await), out);
+            }
+        }
+    }
+
+    /// Route `request` for cell `c`, which must stay on this node.
+    async fn route_local(actor: &mut Actor, out: &mut StepOutput, request: u64) {
+        let (reply, routed) = oneshot::channel();
+        let message = Message::Request {
+            request,
+            cell: "c".into(),
+            capacity_handoff: false,
+            handoff_accept: None,
+            resident_work: None,
+            reply,
+        };
+        actor.step(ActorInput::Message(message), out);
+        complete(actor, out).await;
+        assert_eq!(routed.await.unwrap().unwrap().route, Route::Local);
+    }
+
+    /// A started, hostless Actor named `node` on in-memory ownership, with
+    /// cell `c` activated here for request 1.
+    async fn local_actor(node: &str) -> (Actor, StepOutput) {
+        let (fence, _) = mpsc::unbounded_channel();
+        let limits = AdmissionLimits {
+            resident: 4,
+            activations: 4,
+            releases: 1,
+            placement_weight: 1,
+        };
+        let identity = ActorIdentity {
+            node: node.into(),
+            advertise: node.into(),
+            region: "test".into(),
+        };
+        let mut actor = Actor::from_environment(limits, false, fence, None, None, identity, None)
+            .await
+            .unwrap();
+        let mut out = StepOutput::default();
+        actor.start(&mut out);
+        complete(&mut actor, &mut out).await;
+        route_local(&mut actor, &mut out, 1).await;
+        (actor, out)
+    }
+
+    /// Point the in-memory ownership record of cell `c` at `node`.
+    async fn set_owner(actor: &Actor, node: &str, epoch: u64) {
+        let Ownership::Memory(memory) = &actor.ownership else {
+            unreachable!("hostless actors own cells in memory")
+        };
+        let record = OwnerRecord {
+            node: Some(node.into()),
+            epoch,
+            etag: format!("{node}-{epoch}"),
+        };
+        memory.lock().await.owners.insert("c".into(), record);
+    }
+
+    /// Ask the Actor to release request 1's output, and return its verdict.
+    async fn output(
+        actor: &mut Actor,
+        out: &mut StepOutput,
+        ticket: GateTicket,
+    ) -> Result<(), RequestError> {
+        let (reply, released) = oneshot::channel();
+        let message = Message::Output {
+            request: 1,
+            ticket,
+            reply,
+        };
+        actor.step(ActorInput::Message(message), out);
+        complete(actor, out).await;
+        released.await.unwrap()
+    }
+
+    #[test]
+    fn write_output_keeps_one_deadline_through_ownership_verification() {
+        runtime().block_on(async {
+            let cells = crate::storage::Cells::default();
+            let _turn = cells.install();
+            let (mut actor, mut out) = local_actor("holder").await;
+            out.timers.clear();
+            // The hostless durability adapter completes immediately. The
+            // real Actor still executes both gate stages and arms its actual
+            // timer slots, including their duplicate-operation assertion.
+            let ticket = GateTicket::response(Some(7), None);
+            assert_eq!(output(&mut actor, &mut out, ticket).await, Ok(()));
+            let deadlines = (out.timers.iter())
+                .filter(|arm| matches!(arm.timer, Timer::OperationDeadline { .. }))
+                .count();
+            assert_eq!(deadlines, 1);
+        });
+    }
+
+    #[test]
+    fn outbound_handshake_cannot_register_with_a_replacement_runtime() {
+        use crate::ws_registry::{ws_next_id, ws_register, ws_register_outbound, WsOut};
+
+        runtime().block_on(async {
+            let cells = crate::storage::Cells::default();
+            let _turn = cells.install();
+            let (mut actor, mut out) = local_actor("old").await;
+            crate::storage::open("c", ":memory:").unwrap();
+            let old_origin = crate::storage::cell_lifetime("c").unwrap();
+
+            // A later owner makes the output gate reset the old runtime.
+            set_owner(&actor, "successor", 2).await;
+            let ticket = GateTicket::response(None, None);
+            let refused = output(&mut actor, &mut out, ticket).await;
+            assert_eq!(refused, Err(RequestError::DurabilityUnproven));
+            // This actor has no V8 host. Perform the database close that the
+            // real stop adapter performs before acknowledging RuntimeStopped.
+            crate::storage::close("c");
+            set_owner(&actor, "old", 3).await;
+            route_local(&mut actor, &mut out, 2).await;
+            crate::storage::open_at_epoch("c", ":memory:", 3, false, None, false).unwrap();
+            let replaced_origin = crate::storage::cell_lifetime("c").unwrap();
+            // Reopening at the same epoch also retires the old identity.
+            crate::storage::close("c");
+            crate::storage::open_at_epoch("c", ":memory:", 3, false, None, false).unwrap();
+            let current_origin = crate::storage::cell_lifetime("c").unwrap();
+            for (origin, held) in [
+                (old_origin, false),
+                (replaced_origin, false),
+                (current_origin, true),
+            ] {
+                let socket = ws_next_id();
+                ws_register_outbound(socket, "c", None);
+                let (transport, mut frames) = mpsc::unbounded_channel();
+                ws_register(socket, transport);
+                let (reply, registration) = oneshot::channel();
+                let message = Message::WebSocketOpened {
+                    cell: "c".into(),
+                    websocket: socket,
+                    opening: WebSocketOpening::Outbound(origin),
+                    reply,
+                };
+                actor.step(ActorInput::Message(message), &mut out);
+                let closed = matches!(frames.try_recv(), Ok(WsOut::Close(_, _)));
+                assert_eq!(
+                    (registration.await.unwrap(), closed),
+                    (held, !held),
+                    "an old runtime's handshake must not register after reactivation"
+                );
+                let message = Message::WebSocketClosed {
+                    cell: "c".into(),
+                    websocket: socket,
+                };
+                actor.step(ActorInput::Message(message), &mut out);
+                crate::ws_registry::ws_unregister(socket);
+            }
+            crate::storage::close("c");
+        });
+    }
+
+    #[test]
+    fn outbound_open_callback_cannot_move_to_a_reopened_realm() {
+        use crate::js::WorkerConfigOptions;
+        use crate::js::{CellJob, CellStorage, RequestBody, Worker, WorkerConfig};
+        use std::sync::Arc;
+
+        const SRC: &str = concat!(
+            "export class Counter { fetch(req) {",
+            " if (req.url.endsWith('/state')) return new Response(String(this.socket.readyState));",
+            " this.socket = new WebSocket('ws://unused.test/');",
+            " return new Response('ok'); } }",
+            " export default { fetch() { return new Response('worker'); } };",
+        );
+        fn fetch(
+            url: &str,
+            reply: oneshot::Sender<anyhow::Result<crate::js::HttpResponse>>,
+        ) -> CellJob {
+            CellJob::Fetch {
+                request_id: None,
+                scope: "Counter:c".into(),
+                name: None,
+                url: url.into(),
+                method: "GET".into(),
+                body: RequestBody::Bytes(Default::default()),
+                headers: vec![],
+                reply,
+                order: None,
+            }
+        }
+
+        runtime().block_on(async {
+            crate::js::Engine::init();
+            let (dial, mut dials) = mpsc::unbounded_channel();
+            crate::js::set_outbound_ws_tx(dial);
+            let config = WorkerConfig::new(WorkerConfigOptions {
+                src: SRC.into(),
+                script_name: "handshake-test".into(),
+                do_classes: vec!["Counter".into()],
+                bindings: vec![],
+                r2_bindings: vec![],
+                d1_bindings: vec![],
+                kv_bindings: vec![],
+                queue_bindings: vec![],
+                queue_consumers: vec![],
+                workflow_bindings: vec![],
+                vars: vec![],
+                node: "test".into(),
+                modules: vec![],
+                compat: Default::default(),
+            });
+            let mut worker = Worker::load_config(Arc::new(config)).unwrap();
+            let storage = || CellStorage {
+                path: ":memory:",
+                epoch: 7,
+                replicated_wake: false,
+                vfs: None,
+            };
+            let mut origins = Vec::new();
+            let mut websocket = 0;
+            for _ in 0..2 {
+                worker.own_cell("Counter:c", Some(storage())).unwrap();
+                let (reply, _response) = oneshot::channel();
+                let (_entry, _ops) = worker.turn_begin_cell(fetch("https://test/", reply), None);
+                let dial = dials.try_recv().expect("real JS constructor starts a dial");
+                websocket = dial.id;
+                origins.push(
+                    dial.origin
+                        .expect("cell dial carries its initiating lifetime"),
+                );
+                // Keep the reply alive only for this turn; it must not keep
+                // the runtime alive after own_cell gives its storage back.
+                drop(dial.reply);
+                if origins.len() == 1 {
+                    worker.own_cell("Counter:c", None).unwrap();
+                    assert!(!origins[0].is_live());
+                }
+            }
+            for (origin, expected) in origins.into_iter().zip([false, true]) {
+                let (reply, response) = oneshot::channel();
+                let open = CellJob::WsOpen {
+                    scope: "Counter:c".into(),
+                    ws_id: websocket,
+                    facet_opening: None,
+                    origin,
+                    protocol: String::new(),
+                    reply,
+                };
+                let (_entry, _ops) = worker.turn_begin_cell(open, None);
+                let opened = response.await.unwrap();
+                assert_eq!(opened.is_ok(), expected, "{opened:?}");
+                let (reply, response) = oneshot::channel();
+                let (_entry, _ops) =
+                    worker.turn_begin_cell(fetch("https://test/state", reply), None);
+                let state = response.await.unwrap().unwrap().body;
+                assert_eq!(state, if expected { b"1" } else { b"0" });
+            }
+            worker.own_cell("Counter:c", None).unwrap();
+        });
+    }
 
     #[test]
     fn lease_renewal_is_not_queued_behind_expired_cell_deadlines() {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(async {
-                crate::asyncrt::set_host_handle(tokio::runtime::Handle::current());
-                let mut out = StepOutput::default();
-                let now = crate::asyncrt::mono_ms();
-                for op in 0..800 {
-                    out.timers.push(TimerArm {
-                        slot: TimerSlot::OperationDeadline(op),
-                        ordinal: op,
-                        timer: Timer::OperationDeadline { op },
-                        at_mono_ms: now,
-                    });
-                }
-                // Replacement must remove the old lease key, not an unrelated
-                // cell deadline with the same queue-local key.
-                for (ordinal, generation, delay) in [(800, 1, 5_000), (801, 2, 100)] {
-                    out.timers.push(TimerArm {
-                        slot: TimerSlot::NodeLeaseRenew,
-                        ordinal,
-                        timer: Timer::NodeLeaseRenew { generation },
-                        at_mono_ms: now + delay,
-                    });
-                }
-                let mut effects = FuturesUnordered::new();
-                let mut delays = DelayQueue::new();
-                let mut leases = DelayQueue::new();
-                let mut slots = TimerSlots::default();
-                drain_step_output(&mut out, &mut effects, &mut delays, &mut leases, &mut slots);
-                let started = crate::asyncrt::mono_ms();
-                let mut delivered = BTreeSet::new();
-                loop {
-                    let arm = crate::asyncrt::select! {
-                        Some(expired) = delays.next(), if !delays.is_empty() => expired.into_inner(),
-                        Some(expired) = leases.next(), if !leases.is_empty() => expired.into_inner(),
-                    };
-                    assert!(slots.fire(&arm.slot, arm.ordinal).is_some());
-                    match arm.timer {
-                        Timer::NodeLeaseRenew { generation } => {
-                            assert_eq!(generation, 2);
-                            assert!(crate::asyncrt::mono_ms() - started < 1_000, "lease timer starved by cell deadline backlog");
-                            assert!(delivered.len() < 800);
-                            assert!(leases.is_empty());
-                            break;
-                        }
-                        Timer::OperationDeadline { op } => { assert!(delivered.insert(op)); }
-                        other => panic!("unexpected timer: {other:?}"),
+        runtime().block_on(async {
+            let mut out = StepOutput::default();
+            let now = crate::asyncrt::mono_ms();
+            for op in 0..800 {
+                out.timers.push(TimerArm {
+                    slot: TimerSlot::OperationDeadline(op),
+                    ordinal: op,
+                    timer: Timer::OperationDeadline { op },
+                    at_mono_ms: now,
+                });
+            }
+            // Replacement must remove the old lease key, not an unrelated
+            // cell deadline with the same queue-local key.
+            for (ordinal, generation, delay) in [(800, 1, 5_000), (801, 2, 100)] {
+                out.timers.push(TimerArm {
+                    slot: TimerSlot::NodeLeaseRenew,
+                    ordinal,
+                    timer: Timer::NodeLeaseRenew { generation },
+                    at_mono_ms: now + delay,
+                });
+            }
+            let mut effects = FuturesUnordered::new();
+            let mut delays = DelayQueue::new();
+            let mut leases = DelayQueue::new();
+            let mut slots = TimerSlots::default();
+            drain_step_output(&mut out, &mut effects, &mut delays, &mut leases, &mut slots);
+            let started = crate::asyncrt::mono_ms();
+            let mut delivered = BTreeSet::new();
+            loop {
+                let arm = crate::asyncrt::select! {
+                    Some(expired) = delays.next(), if !delays.is_empty() => expired.into_inner(),
+                    Some(expired) = leases.next(), if !leases.is_empty() => expired.into_inner(),
+                };
+                assert!(slots.fire(&arm.slot, arm.ordinal).is_some());
+                match arm.timer {
+                    Timer::NodeLeaseRenew { generation } => {
+                        assert_eq!(generation, 2);
+                        assert!(
+                            crate::asyncrt::mono_ms() - started < 1_000,
+                            "lease timer starved by cell deadline backlog"
+                        );
+                        assert!(delivered.len() < 800);
+                        assert!(leases.is_empty());
+                        break;
                     }
-                    let step = crate::asyncrt::mono_ms();
-                    while crate::asyncrt::mono_ms() - step < 2 { std::hint::spin_loop(); }
-                    tokio::task::yield_now().await;
+                    Timer::OperationDeadline { op } => {
+                        assert!(delivered.insert(op));
+                    }
+                    other => panic!("unexpected timer: {other:?}"),
                 }
-                while let Some(expired) = delays.next().await {
-                    let arm = expired.into_inner();
-                    assert!(slots.fire(&arm.slot, arm.ordinal).is_some());
-                    let Timer::OperationDeadline { op } = arm.timer else { panic!("unexpected timer"); };
-                    assert!(delivered.insert(op));
+                let step = crate::asyncrt::mono_ms();
+                while crate::asyncrt::mono_ms() - step < 2 {
+                    std::hint::spin_loop();
                 }
-                assert_eq!(delivered, (0..800).collect());
-            });
+                tokio::task::yield_now().await;
+            }
+            while let Some(expired) = delays.next().await {
+                let arm = expired.into_inner();
+                assert!(slots.fire(&arm.slot, arm.ordinal).is_some());
+                let Timer::OperationDeadline { op } = arm.timer else {
+                    panic!("unexpected timer");
+                };
+                assert!(delivered.insert(op));
+            }
+            assert_eq!(delivered, (0..800).collect());
+        });
     }
 }

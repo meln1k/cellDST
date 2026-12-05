@@ -192,7 +192,7 @@ impl World {
     }
 
     pub(super) fn resume(&mut self, node: usize, inc: u64) {
-        let (t, mutation) = (self.t, self.config.mutation);
+        let (t, slow) = (self.t, self.config.faults.slow_mono_clock);
         let m = &mut self.machines[node];
         let Some(p) = m.proc.as_mut().filter(|_| m.inc == inc) else {
             return;
@@ -200,7 +200,7 @@ impl World {
         p.paused_until = None;
         if let Some(at) = p.suspended_at.take() {
             // The monotonic clock did not count the time it was suspended.
-            p.mono_base -= mono_ms(mutation, t) - mono_ms(mutation, at);
+            p.mono_base -= mono_ms(slow, t) - mono_ms(slow, at);
         }
         self.note(|| format!("resume n{node}#{inc}"));
     }

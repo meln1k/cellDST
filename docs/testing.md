@@ -158,7 +158,13 @@ Half of the swarm seeds run the fleet posture (`CELLD_DURABILITY=fleet`,
 
 - Each process leads a log with up to two followers on other machines.
   Each commit ships to them, and once both have confirmed it, the output gate
-  releases the response with no read of the owner record. Every 2 s the
+  checks the exact cell owner before releasing the response. Clean and
+  already-proven outputs also need a fresh owner read after their sample;
+  samples arriving after a read was issued cannot share its result. A failed
+  or missing owner read refuses output, including during a bucket outage.
+  This output-authority candidate is not yet accepted: the broader seeded
+  comparisons, fleet recovery and production delayed-egress gates remain open.
+  Every 2 s the
   bundle loop puts one bundle per session in the bucket, holding every open
   database with writes past what the bucket covers. A bundle counts for the
   gate only if the record is still open at its log epoch when it lands;
@@ -389,6 +395,8 @@ core, not to the simulator or to the property itself.
   not hold, neither in a prefix nor in a bundle a recovery can still drain.
 - **fleet-proof-unbacked**: a fleet proof covered writes that a follower of
   the log's newest ensemble never fsynced.
+- **append-after-seal**: a follower accepted an append to a durably sealed
+  log session, even if the output authority check later refused its reply.
 - **credit-before-activation**: a recovery or a fold read a log record as
   having no fleet acks at a log epoch at which the fleet proved writes.
 - **bundle-deleted-uncovered**: bundle GC deleted a bundle holding an
@@ -512,7 +520,178 @@ memory has no allocator slack, cgroup or containers, no noise between
 samples, and returns a cell's whole share when the cell goes, and its heap's
 the moment the heap is empty.
 
-The core on `main` fails some seeds.
+### Combined authority, reset and refusal acceptance (2026-11-29)
+
+The candidate is based on `acd151b7d3d5a3467209f1978dac2ba9fc017e2d`,
+not a claim that the remote branch contains these fixes. Each immutable
+output now needs a fresh exact-node/epoch ownership read after its sample
+and required durability proofs; later samples cannot reuse that authority.
+Reset closes sockets and retires a firing alarm. A placement traversal
+retains refusals until its demand ends. Production outbound handshakes
+also carry the initiating storage opening's identity, including across a
+same-epoch replacement. A delayed immutable response that overlaps a
+takeover remains legal; this is not physical exclusion of old handlers or
+destination-side fencing of arbitrary network effects.
+
+All seed execution was in bounded nonroot Kubernetes Jobs in `tasks`.
+The final 100,000-seed sweep in each mode reproduced the previous combined
+run's 200 chunk logs byte-for-byte: **3,957 validated / 645 unvalidated**
+failed seeds, versus the pinned parent's **10,105 / 805**. Counts alone
+are not acceptance. The simulator-only acceptance changes also preserve
+4,400 reference trace hashes (200 calm and 2,000 swarm seeds per mode).
+
+Before reconciling `known-failures.txt`, all 1,280 changed swarm records in
+its 10,000-seed range were replayed against parent and candidate:
+
+- 939 now pass.
+- 109 still fail because repeated folds find no complete follower for
+  every failed cell. Fold remains deferred, not excused as a fixed bug.
+- 45 overwrite an unanswered older `ReleaseOwner` slot during a newer
+  epoch's rebalance stop, leaving an indexed operation orphaned.
+- 133 exceed the release ceiling during drain.
+- 17 retain a handoff flag after fencing its pipeline.
+- 37 retain a confirmation index after preserve or lease fencing.
+
+The five invariant mechanisms were independently reproduced by identical
+public-event sequences on the unmodified parent and candidate, not
+classified by matching panic text alone. The additional suite witnesses
+are chaos 10 and true-clocks 3 (overlapping releases), and true-clocks 8
+(drain ceiling). The exact list now contains 379 validated / 58
+unvalidated swarm failures plus those three validated suite failures.
+Its guard no longer permits stale-read, lost-write, late-ack,
+evicted-pinned or the two repaired reset invariants to be listed.
+
+The broader unvalidated sweep has 641 seeds with repeated incomplete-
+follower fold witnesses. The other four, 20828/59753/62753/69691, stall
+on the pre-existing memory cut that counts a stopping cell after its
+bytes have disappeared. Trace-only probes preserve their hashes. These
+are availability failures, not new safety failures. Validated runs may
+stop before a later violation, so absence of a safety kind is bounded
+evidence, not a proof for every future execution.
+
+All 38 planted bugs have passing unplanted controls again. A slow
+monotonic clock is now a supported fault in both sides of the ownership
+mutation test; `ReuseOwnershipProof` plants the actual broken contract.
+`FollowerIgnoresSeal` is caught directly by the new watched
+**append-after-seal** property, since fresh ownership reads may suppress
+the old late-ack symptom. Existing consistency checks are unchanged.
+Branch witnesses still assert that their target probes are reached.
+
+The retained production regression uses real member lanes, two disk
+followers, tail codecs, recovery/CAS and SQLite restore, with only network
+scheduling replaced. It recovers the acknowledged first transaction,
+includes the second transaction if acknowledged before sealing, and
+refuses its fleet proof when the append arrives after sealing and both
+followers restart. It starts with an already-active log; it does not test
+first activation, live sockets or a real object-store outage.
+
+#### One deadline per output gate (2026-11-30)
+
+A gate is now in one explicit phase: `AwaitingDurability { position }`,
+`VerifyingWrite { position }` once the proof covered it, or
+`VerifyingSample` for an output that reveals no unproven write. Before,
+the phase was an optional position plus a `verifying` flag. A gate opens
+only in `open_gate`, which registers the barrier, starts its first proof
+and arms its one operation deadline. A durability proof that moves a write
+to its owner read no longer arms a second deadline for the same op. That
+second deadline tripped the Actor's "an operation deadline displaced
+another" assertion, and without the assertion it silently extended the
+deadline. A deadline settles the gate unproven in whatever phase it is.
+The Actor regression
+`write_output_keeps_one_deadline_through_ownership_verification` failed
+before the fix and passes after it.
+
+The fix changes seeded schedules from the first removed duplicate timer
+onward. The 100,000-seed sweep went from 3,957 / 645 to **3,944 / 626**
+failed seeds. In 0..10000, 39 validated and 4 unvalidated records changed.
+Each was replayed with and without the duplicate deadline, and every pair
+first diverges at that removed timer:
+
+- 18 records now pass: 805 in both modes, and 2338, 2607, 4349, 4421,
+  4428, 5837, 6493, 6752, 6998, 7174, 7243, 7416, 8110, 8324, 9043, 9092
+  validated.
+- 17 validated seeds exceed the release ceiling: 15 newly, and 1561 and
+  7479 now with 3 handoffs instead of 4. Each panics on a node already
+  draining after `ReleaseAll`.
+- 851 orphans an indexed op (overlapping releases), and 5920 retains a
+  confirmation index.
+- 828, 2555 and 6757 fail liveness in both modes behind 224 to 725
+  "finds no complete follower" fold attempts. Fold stays parked.
+
+Outside the listed range, 67900 (both modes) is the memory-cut wedge
+above: n1's cut still counts 4 cells at 738,197,504 bytes, occupancy drops
+to 3 with the sample flat, the futile-stop latch holds and c7 waits for
+capacity until its probe deadline. 98789 (validated) is the drain
+ceiling: while nominating c5, `pump_release` cancels c5's held outputs,
+the finished activity runs `shed_one`, which evicts c8 outside the batch
+count, and the stale resident list then also marks c8 quiescing. c8 is
+counted twice, giving 3 handoffs against 2. Both paths exist on the
+pinned parent. The exact list now has 380 validated / 58 unvalidated
+swarm failures.
+
+#### An ownership answer after a lapsed lease refuses (2026-12-04)
+
+A 1,000,000-seed sweep found swarm **660217** failing late-ack, lost-write
+and stale-read in both modes. Fleet is on, there are 2 nodes and the lease
+is 5 s. At t=13610, n1 holds c1 at epoch 4. Write 278 gets a fleet proof,
+and the gate issues its owner read. n1 then pauses for 11.4 s. Meanwhile n0
+restarts with its disk wiped, recovers n1's log with every follower gone
+and declares a loss. Write 278 was never acknowledged, so the loss does
+not forgive it, and n0 restores c1 at epoch 5 without it. On resume, n1
+handles the owner read's `Ok`, which the store answered before the pause,
+and acknowledged 278 before fencing itself 6 s past its lease. Every later
+epoch then serves c1 without the write. The pre-fix build fails the same way.
+
+`Event::OwnershipVerified` now carries `now_mono_ms`, stamped by the actor
+in `Actor::drive` and by the simulator at delivery, and it advances the core
+clock like every other stamped event. So `node_authoritative` and the fence
+timer judge the lease on one clock. An `Ok` acted on at or past the lease's
+end fences the node, as its fence timer would have (probe
+`GateOwnershipAfterLease`). The fence refuses every open gate with
+`NodeFenced`. An earlier candidate judged the lapse on a second clock and
+refused only this gate with `DurabilityUnproven`, leaving the node serving
+on a lease it no longer held until the timer fired. The public-event
+regression is
+`ownership_answer_delivered_after_the_node_lease_lapsed_refuses_the_write`:
+4,999 ms acknowledges, and 5,001 and 16,000 refuse with `NodeFenced` and
+halt. It fails with the check disabled.
+
+The simulator's alarm oracle no longer predicts `settle_gate`. It records
+a covering proof's source before the core takes the event, and afterwards
+counts a handler commit proven only when the core closed that gate while
+confirming its ownership read (`GateOwnershipConfirmed`). A refused late
+answer, a deadline, a reset or a fence closes it unproven.
+
+Advancing the clock moves every later deadline and clock-judged choice on
+that node by a few milliseconds. In 0..10000, 65 records changed: 57
+validated and 8 unvalidated. Each paired replay against the second-clock
+candidate is identical up to its first divergence. 123 first diverge at a
+deadline armed later on a node that had already taken an
+`OwnershipVerified` stamped ahead of its clock. 838 diverges at an
+eviction victim and 6462 at a cached remote lease judged expired, both
+read from the same clock. No new failure kind appears, and the list stays
+at 379 validated / 58 unvalidated. Paged-restore witness 1685 still pages
+but no longer passes an epoch by its marker's source; 127, the lowest seed
+in 0..20000 that does and passes in both modes, replaces it beside 3197
+and 4105. The 100,000-seed sweep went from 3,936
+/ 625 to 3,967 / 620 failed seeds, with no new kind. The extra validated
+failures are mostly the drain ceiling (2,287 to 2,309).
+
+The fresh GET adds a store round trip to uncovered outputs and a fail-
+closed store dependency, including each stream chunk. Adversarial seeds
+87/7350 measured successful GET means of 120.0/40.8 ms and p95 of
+200/69 ms, with refused calls including 15-second deadlines. These are
+simulator call latencies, not production request percentiles or outage
+probabilities; production latency, throughput and cost remain unmeasured.
+
+### Historical pinned-main failures
+
+The following descriptions and sweep counts record the baseline and
+earlier simulator development. The acceptance section above describes
+which mechanisms remain in the candidate; the exact list is authoritative
+for its current bounded failure contract.
+
+The core at the pinned `main` revision fails some seeds.
 
 - **Stale reads.** A clean read is released without a read of the owner
   record, so it is only as fresh as its node's belief that it still owns the
@@ -1041,9 +1220,11 @@ faults, zero status faults, and zero lost messages.
 - **The epoch fence holds under contention.** Five hundred concurrent
   claimants made 5,500 attempts on the same cells: one writer for each epoch,
   zero violations.
-- **A warm resident request is local.** A request to a resident cell does zero
-  bucket operations and returns in p50 ~1.1 ms and p99 ~7 ms (a fixed-host
-  measurement). Only a cold activation touches object storage.
+- **Historical warm-request baseline, before output-bound ownership reads.**
+  A request to a resident cell did zero bucket operations and returned in
+  p50 ~1.1 ms and p99 ~7 ms (a fixed-host measurement). These numbers do not
+  describe the output-authority candidate: it adds a fresh owner GET even
+  for clean reads. Its production latency and throughput remain unmeasured.
 - **A durable write waits for a durability proof.** A single node proves each
   write through the bucket, so one storage round trip is the minimum. A fleet
   of two or more nodes can instead prove a write when each follower holds it

@@ -609,6 +609,8 @@ pub enum CellJob {
         ws_id: u64,
         /// As on `WsMessage`, for a socket that a facet dialed.
         facet_opening: Option<u64>,
+        /// Checked inside the isolate turn, not only before enqueueing it.
+        origin: storage::RuntimeLife,
         protocol: String,
         reply: tokio::sync::oneshot::Sender<Result<Option<u64>>>,
     },
@@ -5329,9 +5331,14 @@ fn begin_cell(tc: &mut v8::PinScope, job: CellJob, event_time: i64) -> Begun {
             scope,
             ws_id,
             facet_opening,
+            origin,
             protocol,
             reply,
         } => {
+            if !origin.is_installed(&scope) {
+                let _ = reply.send(Err(anyhow!("outbound WebSocket runtime stopped")));
+                return Begun::Nothing;
+            }
             // The dial fails rather than open a socket that no handler of
             // the facet can receive.
             if let Some(refusal) = facet_socket_refusal(&scope, facet_opening) {

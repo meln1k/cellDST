@@ -1,7 +1,7 @@
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 
 //! Routed local execution and the durability gate for outgoing effects.
-use crate::actor::{ActivityGuard, AppHandle, LocalRequestFailure, Routed};
+use crate::actor::{ActivityGuard, AppHandle, LocalRequestFailure, Routed, WebSocketOpening};
 use crate::engine_api::{
     HttpResponse, HttpResponseWebSocket, RequestBody, RequestId, RuntimeFetch,
 };
@@ -9,7 +9,7 @@ use crate::http_streams::RequestBodyGuard;
 use crate::js::{CallOrder, DoCallReq};
 use crate::telemetry::TraceContext;
 use anyhow::Context as _;
-use celld_logic::{Epoch, NodeId, RequestError, Route, WebSocketKind};
+use celld_logic::{Epoch, NodeId, RequestError, Route};
 use futures_util::StreamExt as _;
 use tokio::sync::oneshot;
 
@@ -350,12 +350,8 @@ async fn dispatch_local_fetch(
                 // node the caller runs on.
                 anyhow::ensure!(upgrade, "TypeError: {WEBSOCKET_WITHOUT_UPGRADE}");
                 let (cell, hibernatable) = crate::js::ws_core_registration(target);
-                let kind = if hibernatable {
-                    WebSocketKind::Hibernatable
-                } else {
-                    WebSocketKind::Regular
-                };
-                app.websocket_opened(cell, target.id, kind).await?;
+                let opening = WebSocketOpening::Inbound { hibernatable };
+                app.websocket_opened(cell, target.id, opening).await?;
             }
             Ok(response)
         })

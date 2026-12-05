@@ -3140,8 +3140,8 @@ impl LtxRepl {
             // releases the gate: the bucket upload, or every ensemble
             // member's fsync — whichever lands first.
             let ready = handle.ready.notified();
-            // Prefer the fleet proof when both hold: it is the arbitrated
-            // one, and it spares the caller an ownership read.
+            // Prefer the fleet proof when both hold. The output gate follows
+            // either proof with its own current-ownership read.
             let shipped = handle.shipped_seq.load(Ordering::SeqCst) >= ticket;
             if handle.synced_seq.load(Ordering::SeqCst) >= ticket || shipped {
                 let source = if shipped {
