@@ -74,13 +74,16 @@ const WRANGLER: &str = r#"{
   "name": "transaction-overlap",
   "main": "index.js",
   "compatibility_date": "2026-08-30",
-  "durable_objects": { "bindings": [{ "name": "CELL", "class_name": "Cell" }] },
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Cell"] }]
+  "durable_objects": { "bindings": [
+    { "name": "CELL", "class_name": "Cell" },
+    { "name": "INIT", "class_name": "InitCell" }
+  ] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Cell", "InitCell"] }]
 }
 "#;
 
-// The Worker from the issue. Each transaction reads and writes its key, and
-// each mode runs on its own object.
+// The issue's call patterns, shared-key isolation and enclosing-block
+// readiness. Each mode runs on its own object.
 const WORKER: &str = r#"
 import { DurableObject } from "cloudflare:workers";
 
@@ -119,15 +122,95 @@ export class Cell extends DurableObject {
       await this.tx("claim-next", log);
       await this.tx("rearm", log);
       await job;
+    } else if (mode === "shared-counter" || mode === "sibling-rollback") {
+      await this.ctx.blockConcurrencyWhile(async () => {
+        const increment = (label) => this.ctx.storage.transaction(async (t) => {
+          const n = (await t.get("n")) ?? 0;
+          log.push(`${label} read ${n}`);
+          await t.put("n", n + 1);
+          await t.put(label, 1);
+          if (mode === "sibling-rollback" && label === "b") throw new Error("rollback b");
+        }).then(() => log.push(`${label} ok`), () => log.push(`${label} rolled back`));
+        const a = increment("a");
+        const b = increment("b");
+        await a;
+        const c = increment("c");
+        await Promise.all([b, c]);
+      });
+    } else if (mode === "outer-drain") {
+      await this.ctx.blockConcurrencyWhile(() => {
+        this.tx("a", log);
+        this.ctx.storage.transaction(async (t) => {
+          await new Promise((resolve) => setTimeout(resolve, 100));
+          await t.put("b", 1);
+        });
+      });
+    } else if (mode === "after-callback") {
+      const later = async () => {
+        let resume, child;
+        const ready = new Promise((resolve) => { resume = resolve; });
+        await this.ctx.storage.transaction(async (t) => {
+          await t.put("n", ((await t.get("n")) ?? 0) + 1);
+          child = ready.then(() => this.ctx.storage.transaction(async (inner) => {
+            await inner.put("n", (await inner.get("n")) + 2);
+          }));
+          this.ctx.waitUntil(child);
+        });
+        resume();
+        await child;
+      };
+      await later();
+      await this.ctx.storage.transaction(later);
+    } else if (mode === "nested") {
+      await this.ctx.storage.transaction(async (t) => {
+        await t.put("n", 1);
+        await Promise.resolve();
+        await this.ctx.storage.transaction(async (inner) => {
+          await inner.put("n", (await inner.get("n")) + 2);
+        });
+        try {
+          await this.ctx.storage.transaction(async (inner) => {
+            await inner.put("n", 99);
+            throw new Error("inner rollback");
+          });
+        } catch {}
+        this.ctx.storage.transactionSync(() => {
+          this.ctx.storage.kv.put("n", this.ctx.storage.kv.get("n") + 8);
+        });
+        this.ctx.storage.transaction(async (inner) => {
+          await new Promise((resolve) => setTimeout(resolve, 20));
+          await inner.put("n", (await inner.get("n")) + 4);
+        });
+      });
     }
     const keys = [...(await this.ctx.storage.list()).keys()];
-    return new Response(`${log.sort().join(",")} keys=${keys.join(",")}`);
+    const n = await this.ctx.storage.get("n");
+    return new Response(`${log.sort().join(",")} keys=${keys.join(",")}${n === undefined ? "" : ` n=${n}`}`);
+  }
+}
+
+export class InitCell extends DurableObject {
+  constructor(ctx, env) {
+    super(ctx, env);
+    this.ready = false;
+    ctx.blockConcurrencyWhile(() => {
+      ctx.storage.transaction(async (t) => { await t.put("init-a", 1); });
+      ctx.storage.transaction(async (t) => {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        await t.put("init-b", 1);
+      });
+    }).then(() => { this.ready = true; });
+  }
+  async fetch() {
+    const keys = [...(await this.ctx.storage.list()).keys()];
+    return new Response(` keys=${keys.join(",")} ready=${Number(this.ready)}`);
   }
 }
 
 export default {
   fetch(request, env) {
     const mode = new URL(request.url).searchParams.get("mode") ?? "probe";
+    if (mode === "constructor") return env.INIT.get(env.INIT.idFromName(mode)).fetch(request);
     return env.CELL.get(env.CELL.idFromName(mode)).fetch(request);
   },
 };
@@ -177,6 +260,18 @@ fn check_modes(ports: &[u16]) {
             "background-settle",
             "claim-next ok,rearm ok,settle ok,stage ok keys=claim-next,rearm,settle,stage",
         ),
+        (
+            "shared-counter",
+            "a ok,a read 0,b ok,b read 1,c ok,c read 2 keys=a,b,c,n n=3",
+        ),
+        (
+            "sibling-rollback",
+            "a ok,a read 0,b read 1,b rolled back,c ok,c read 1 keys=a,c,n n=2",
+        ),
+        ("outer-drain", "a ok keys=a,b"),
+        ("after-callback", " keys=n n=6"),
+        ("nested", " keys=n n=15"),
+        ("constructor", " keys=init-a,init-b ready=1"),
     ]
     .into_iter()
     .enumerate()

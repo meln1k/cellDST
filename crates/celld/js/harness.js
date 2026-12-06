@@ -1568,8 +1568,6 @@ class DurableObjectStorage {
       // settles with the last of them.
       this._transactionBlocks = 0;
       this._transactionBlockTail = Promise.resolve();
-      this._transactionOwner = "";
-      this._activeTransaction = null;
       this._activeSyncTransaction = null;
       this._syncKvListGeneration = 0;
     }
@@ -1777,19 +1775,15 @@ class DurableObjectStorage {
       // because it is the innermost open layer whenever both are open.
       if (root._activeSyncTransaction !== null)
         return root._activeSyncTransaction.transactionSync(f);
-      const owner = String(__io_context_id());
-      if (owner !== "" && root._transactionOwner === owner &&
-          root._activeTransaction !== null)
-        return root._activeTransaction.transactionSync(f);
+      const transaction = this._enclosingTransaction();
+      if (transaction !== undefined) return transaction.transactionSync(f);
     }
     const savepoint = this._transactionStart();
     const control = this._newTransactionControl(savepoint);
     const view = this._transactionView(control);
-    // No owner check guards this slot, unlike `_activeTransaction`, which an
-    // asynchronous transaction publishes across awaits and must therefore keep
-    // with the event that opened it. The callback below runs to its end before
-    // any other event starts, so only that event can read the slot, and the
-    // restore below runs at exactly the point the savepoint ends.
+    // The callback below runs to its end before any other continuation can
+    // read this slot; asynchronous callbacks instead carry their view in
+    // their continuation-preserved frame.
     const previousSync = root._activeSyncTransaction;
     root._activeSyncTransaction = view;
     try {
@@ -1833,15 +1827,32 @@ class DurableObjectStorage {
     while (control.pending.size !== 0)
       await Promise.allSettled(Array.from(control.pending));
   }
+  _enclosingTransaction() {
+    let transaction = __als_get()?.get(this._transactionRoot);
+    // A descendant can resume after an inner callback ended but while an
+    // ancestor still runs. It belongs to the nearest live ancestor.
+    while (transaction && !transaction.active) transaction = transaction.parent;
+    return transaction?.view;
+  }
   async _runTransactionWith(f, savepoint, control) {
     const view = this._transactionView(control);
     const root = this._transactionRoot;
-    const owner = String(__io_context_id());
-    const installsActive = owner !== "" && root._transactionOwner === owner;
-    const previousActive = root._activeTransaction;
-    if (installsActive) root._activeTransaction = view;
+    const prior = __als_get();
+    const transaction = { view, active: true, parent: prior?.get(root) };
     try {
-      const value = await f(view);
+      // Only the callback and its descendants inherit this view. An event
+      // can also have sibling continuations outside the callback; sharing
+      // its event id would incorrectly nest those inside this savepoint.
+      const frame = new Map(prior);
+      frame.set(root, transaction);
+      let result;
+      __als_set(frame);
+      try {
+        result = f(view);
+      } finally {
+        __als_set(prior);
+      }
+      const value = await result;
       // A helper can start a reentrant transaction through the root storage
       // handle and omit the returned promise. That child already owns a
       // savepoint, so ending this layer first would make SQLite release the
@@ -1872,8 +1883,9 @@ class DurableObjectStorage {
       }
       throw error;
     } finally {
-      if (installsActive && root._activeTransaction === view)
-        root._activeTransaction = previousActive;
+      // Descendants may outlive the callback, e.g. through waitUntil(). A
+      // later call through root storage then starts a fresh transaction.
+      transaction.active = false;
     }
   }
   // `cause` is the failure that led to the rollback; the abort's error keeps
@@ -1912,10 +1924,8 @@ class DurableObjectStorage {
       return nested;
     }
     const root = this._transactionRoot;
-    const owner = String(__io_context_id());
-    if (owner !== "" && root._transactionOwner === owner &&
-        root._activeTransaction !== null)
-      return root._activeTransaction.transaction(f);
+    const transaction = this._enclosingTransaction();
+    if (transaction !== undefined) return transaction.transaction(f);
     // Workerd runs the callback under blockConcurrencyWhile: the input gate
     // shuts, so no other event starts in the object while the transaction is
     // open. Without it another event's reads saw uncommitted rows, its
@@ -1956,7 +1966,6 @@ class DurableObjectStorage {
     let abandoned = null;
     const guarded = async () => {
       started = true;
-      let ownsTransaction = false;
       try {
         await previous;
         // The block ended while this waited for its slot, or the object was
@@ -1967,14 +1976,6 @@ class DurableObjectStorage {
         if (root._state._aborted) {
           return { error: new Error("the Durable Object was reset before the transaction started") };
         }
-        // A callback can compose a helper which reaches the root
-        // `ctx.storage` handle instead of the transaction view. The input
-        // gate excludes other events, but an event which entered before the
-        // gate closed can still be waiting for this slot. Keep the owner with
-        // the open transaction so only the callback's event takes the
-        // savepoint path; another event still waits on the tail.
-        root._transactionOwner = owner;
-        ownsTransaction = true;
         // The start is a host op that can fail like any other statement, and
         // a failure there is the transaction's to report, not the block's:
         // a throw that escaped here would reset the object.
@@ -1986,22 +1987,31 @@ class DurableObjectStorage {
           return { error };
         }
       } finally {
-        if (ownsTransaction && root._transactionOwner === owner) {
-          root._activeTransaction = null;
-          root._transactionOwner = "";
-        }
         release();
       }
     };
     let outcome;
     try {
-      if (previousBlock !== null) {
-        await previousBlock;
-        if (root._state._aborted) {
-          throw new Error("the Durable Object was reset before the transaction started");
+      const block = (async () => {
+        if (previousBlock !== null) {
+          await previousBlock;
+          if (root._state._aborted) {
+            throw new Error("the Durable Object was reset before the transaction started");
+          }
         }
+        return root._state.blockConcurrencyWhile(guarded);
+      })();
+      if (previousBlock !== null) {
+        // Register with the calling block now, not after the queue drains.
+        // Its constructor/readiness hold must include work it did not await.
+        // A sibling outside any block must NOT join the preceding
+        // transaction's lifetime: that would make its caller wait on itself.
+        let enclosing = __als_get()?.get(root._state);
+        while (enclosing && !enclosing.active) enclosing = enclosing.parent;
+        if (enclosing?.active)
+          enclosing.pending.push(block.then(() => null, __describeFailure));
       }
-      outcome = await root._state.blockConcurrencyWhile(guarded);
+      outcome = await block;
     } catch (error) {
       // The block itself failed: its limit ended the callback while it still
       // ran, or the block ahead of it failed and this one never started. A
@@ -2750,14 +2760,31 @@ class DurableObjectState {
   }
   _runConcurrencyBlock(f) {
     this._blockDepth++;
+    const prior = __als_get();
+    const enclosing = { pending: [], active: true, parent: prior?.get(this) };
+    const frame = new Map(prior);
+    frame.set(this, enclosing);
     let result;
+    __als_set(frame);
     try {
       result = f();
     } catch (error) {
+      enclosing.active = false;
       this._blockDepth--;
       this._resetAfterConcurrencyFailure(error);
       throw error;
+    } finally {
+      __als_set(prior);
     }
+    const completed = (async () => {
+      const value = await result;
+      while (enclosing.pending.length > 0) {
+        for (const failure of await Promise.all(enclosing.pending.splice(0))) {
+          if (failure !== null) throw new Error(failure);
+        }
+      }
+      return value;
+    })();
     const timerId = __timer_alloc();
     let settled = false;
     const timeout = __op_timer(
@@ -2771,14 +2798,16 @@ class DurableObjectState {
         );
       }
     });
-    return Promise.race([Promise.resolve(result), timeout]).then(
+    return Promise.race([completed, timeout]).then(
       (value) => {
+        enclosing.active = false;
         settled = true;
         __timer_cancel(timerId);
         this._blockDepth--;
         return value;
       },
       (error) => {
+        enclosing.active = false;
         settled = true;
         __timer_cancel(timerId);
         this._blockDepth--;
