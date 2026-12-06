@@ -208,23 +208,27 @@ pub(super) struct Extras {
     /// Clients arm cells' alarms, and every node runs celld's wake-entry
     /// gate and waker.
     pub(super) alarms: bool,
+    /// With `alarms`, a tenth of the arms are due past year 9999, as a
+    /// `setAlarm` of a far JavaScript `Date` is.
+    pub(super) far_alarms: bool,
 }
 
 impl Extras {
-    const NAMES: [&'static str; 3] = ["lost-record", "drain", "alarms"];
+    const NAMES: [&'static str; 4] = ["lost-record", "drain", "alarms", "far-alarms"];
 
     fn set(&mut self, name: &str) {
         match name {
             "lost-record" => self.lost_record = true,
             "drain" => self.drain = true,
             "alarms" => self.alarms = true,
+            "far-alarms" => self.far_alarms = true,
             other => panic!("no extra {other}; there are {:?}", Self::NAMES),
         }
     }
 
     /// The names of the extras that are on.
     pub(super) fn names(&self) -> Vec<&'static str> {
-        let on = [self.lost_record, self.drain, self.alarms];
+        let on = [self.lost_record, self.drain, self.alarms, self.far_alarms];
         (Self::NAMES.into_iter().zip(on))
             .filter_map(|(name, on)| on.then_some(name))
             .collect()
