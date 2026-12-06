@@ -1184,14 +1184,17 @@
   }
   // `$$scrypt` returns undefined for parameters OpenSSL refuses: N not a
   // power of two above 1, r * p at or above 2^30, N at or above 2^(16r), or
-  // a working set above maxmem (or above the isolate's heap limit).
+  // scratch above maxmem. Input copies, scratch and output together must
+  // also fit the isolate-sized per-call budget.
   function getScrypt({ password, salt, keylen, N, r, p, maxmem }) {
     const out = $$scrypt(asU8(password), asU8(salt), N, r, p, maxmem, keylen);
     if (out === undefined) {
       throw nodeErr(RangeError, "ERR_CRYPTO_INVALID_SCRYPT_PARAMS",
         "Invalid scrypt params");
     }
-    return out;
+    // The host transfers ownership of this buffer; a view avoids another
+    // output-sized allocation outside its admission check.
+    return Buffer.from(out.buffer, out.byteOffset, out.byteLength);
   }
   function scrypt(password, salt, keylen, options, callback = scryptDefaults) {
     if (callback === scryptDefaults) {
@@ -1203,13 +1206,12 @@
     new Promise((resolve, reject) => {
       try { resolve(getScrypt(params)); } catch (err) { reject(err); }
     }).then(
-      (val) => callback(null, Buffer.from(val)),
+      (val) => callback(null, val),
       (err) => callback(err),
     );
   }
   function scryptSync(password, salt, keylen, options) {
-    return Buffer.from(
-      getScrypt(scryptCheck(password, salt, keylen, options)));
+    return getScrypt(scryptCheck(password, salt, keylen, options));
   }
 
   // ---- hkdf ----------------------------------------------------------------

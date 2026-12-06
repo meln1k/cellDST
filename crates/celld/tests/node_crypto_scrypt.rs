@@ -42,12 +42,30 @@ const cases = {
   // isolate's heap limit.
   overHeapLimit: () => scryptSync("a", "b", 16, { N: 2 ** 20, r: 8, maxmem: 2 ** 40 }),
 };
+// Under a 16 MiB isolate limit: 16,264,832 bytes of scratch plus the
+// two-byte password, four-byte salt and 512,378-byte output fit exactly.
+const budgetOptions = { N: 4096, r: 31, p: 1, maxmem: 16264832 };
+const budgetCases = {
+  boundary: () => scryptSync("pw", "salt", 512378, budgetOptions),
+  aboveBoundary: () => derive("pw", "salt", 512379, budgetOptions),
+  largerInput: () => scryptSync("pw", "12345", 512378, budgetOptions),
+  oversizedOutput: () => scryptSync("pw", "salt", 32 * 1024 * 1024,
+    { N: 2, r: 1, p: 1 }),
+  // maxmem still limits scratch, not output or input copies.
+  maxmemIsScratchOnly: () => scryptSync("pw", "salt", 1024,
+    { N: 2, r: 1, p: 1, maxmem: 640 }),
+};
 export default {
-  async fetch() {
+  async fetch(request) {
+    const budget = new URL(request.url).pathname === "/budget";
     const lines = [];
-    for (const [name, run] of Object.entries(cases)) {
+    for (const [name, run] of Object.entries(budget ? budgetCases : cases)) {
       try {
-        lines.push(`${name}=${(await run()).toString("hex")}`);
+        const key = await run();
+        const value = budget
+          ? `${key.length}:${key.subarray(0, 16).toString("hex")}`
+          : key.toString("hex");
+        lines.push(`${name}=${value}`);
       } catch (error) {
         lines.push(`${name}=${error.name} ${error.code}`);
       }
@@ -62,7 +80,7 @@ fn scrypt_derives_the_key_node_derives() {
     let project = tempfile::tempdir().expect("a project directory");
     std::fs::write(project.path().join("wrangler.jsonc"), WRANGLER).expect("wrangler.jsonc");
     std::fs::write(project.path().join("worker.js"), WORKER).expect("worker.js");
-    let server = Server::start(project.path());
+    let server = Server::start(project.path(), 128);
     let response = server.request("/");
     assert!(response.starts_with("HTTP/1.1 200"), "{response}");
     let body = response.split_once("\r\n\r\n").expect("a body").1;
@@ -77,6 +95,26 @@ fn scrypt_derives_the_key_node_derives() {
         "notPowerOfTwo=RangeError ERR_CRYPTO_INVALID_SCRYPT_PARAMS",
         "aliasPair=TypeError ERR_INCOMPATIBLE_OPTION_PAIR",
         "overHeapLimit=RangeError ERR_CRYPTO_INVALID_SCRYPT_PARAMS",
+    ];
+    assert_eq!(body.lines().collect::<Vec<_>>(), expected);
+}
+
+#[test]
+fn scrypt_holds_inputs_scratch_and_output_to_the_isolate_budget() {
+    let project = tempfile::tempdir().expect("a project directory");
+    std::fs::write(project.path().join("wrangler.jsonc"), WRANGLER).expect("wrangler.jsonc");
+    std::fs::write(project.path().join("worker.js"), WORKER).expect("worker.js");
+    let server = Server::start(project.path(), 16);
+    let response = server.request("/budget");
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    let body = response.split_once("\r\n\r\n").expect("a body").1;
+    // Prefixes independently derived with Python's hashlib.scrypt (OpenSSL).
+    let expected = [
+        "boundary=512378:eef2415f6831797bda2c74d6e67a2fbc",
+        "aboveBoundary=RangeError ERR_CRYPTO_INVALID_SCRYPT_PARAMS",
+        "largerInput=RangeError ERR_CRYPTO_INVALID_SCRYPT_PARAMS",
+        "oversizedOutput=RangeError ERR_CRYPTO_INVALID_SCRYPT_PARAMS",
+        "maxmemIsScratchOnly=1024:a22ef056777184a8f40be275b0749299",
     ];
     assert_eq!(body.lines().collect::<Vec<_>>(), expected);
 }

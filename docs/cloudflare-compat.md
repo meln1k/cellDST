@@ -149,9 +149,11 @@ execution.
 - `node:diagnostics_channel` does not export messages to a tail Worker.
 - `node:crypto` does not implement Diffie-Hellman, streaming signatures,
   ciphers, RSA-PSS, or DSA signatures and key generation.
-- `node:crypto` `scrypt` refuses a working set above the isolate's V8 heap
-  limit (`CELLD_V8_HEAP_LIMIT_MB`, 128 MiB by default), whatever `maxmem`
-  allows.
+- `node:crypto` `scrypt` limits each call's native input copies, scratch and
+  output together to the isolate's configured V8 heap limit
+  (`CELLD_V8_HEAP_LIMIT_MB`, 128 MiB by default). The result moves into V8
+  without copying. `maxmem` separately limits scratch, as in Node. This is
+  a per-call allocation bound, not a process-wide memory reservation.
 - `KeyObject.toCryptoKey()` applies the requested algorithm, extractability,
   and usages to an asymmetric key.
 - `node:zlib` implements only the synchronous gzip and deflate functions.

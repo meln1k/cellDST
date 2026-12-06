@@ -17,7 +17,7 @@ pub struct Server {
 }
 
 impl Server {
-    pub fn start(project: &Path) -> Self {
+    pub fn start(project: &Path, heap_limit_mb: usize) -> Self {
         let port = TcpListener::bind("127.0.0.1:0")
             .and_then(|listener| listener.local_addr())
             .expect("a free local port")
@@ -27,6 +27,7 @@ impl Server {
                 .arg("dev")
                 .arg(project)
                 .args(["--no-watch", "--port", &port.to_string()])
+                .env("CELLD_V8_HEAP_LIMIT_MB", heap_limit_mb.to_string())
                 .stdout(Stdio::null())
                 .spawn()
                 .expect("celld starts"),
