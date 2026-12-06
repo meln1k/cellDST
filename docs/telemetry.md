@@ -58,6 +58,15 @@ celld reads the W3C `traceparent` header on incoming requests and sends it on
 outbound `fetch()`. A malformed header starts a new trace. A Worker call to a
 Durable Object stays in one trace.
 
+A Worker or Durable Object `fetch` handler receives a `traceparent` that
+names the span celld runs it in, as behind a tracing proxy, so the handler
+can return or record its trace id and span id. The caller's span is that
+span's parent. When the sampler drops a request that arrived with a
+`traceparent`, the handler still sees a new span id, with the sampled flag
+clear, and celld exports no span. Without telemetry, or when the sampler
+drops a request that arrived without a `traceparent`, the handler sees the
+caller's headers unchanged.
+
 The sampler decides at the start of a request, and an unsampled request
 records nothing. A ratio of `0` records no traces and `1` records all. An
 intermediate ratio makes the same trace-id decision on each node. celld keeps
