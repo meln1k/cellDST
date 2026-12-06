@@ -231,6 +231,10 @@ The accepted top-level keys:
 
 Any other top-level key, including `routes`, stops the deployment.
 
+A `durable_objects` binding accepts `name`, `class_name`, and `script_name`.
+A script runs only the classes it exports, so a `script_name` that names
+another script stops the deployment, as does Wrangler's `environment`.
+
 `define` and `rules` go to the esbuild run. Each `define` value is a
 JavaScript expression, as in Wrangler. A rule `type` must be `Text`, `Data`,
 or `CompiledWasm`, and each glob must have the form `**/*.ext` or `*.ext`,

@@ -36,6 +36,8 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 mod python;
+#[cfg(test)]
+mod tests;
 
 /// Config keys we understand. Anything else is an error: refusing is
 /// compat-safe, guessing produces confusing activation failures later.
@@ -1397,30 +1399,7 @@ fn read_project(path: &Path, root: &Path, overrides: &VarOverrides) -> anyhow::R
 
     // Wrangler-shaped upload metadata, so a manifest written here and one
     // written by the control plane describe a deployment the same way.
-    let mut bindings = Vec::new();
-    let mut do_classes = Vec::new();
-    for binding in object
-        .get("durable_objects")
-        .and_then(|value| value.get("bindings"))
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or_default()
-    {
-        let name = binding
-            .get("name")
-            .and_then(Value::as_str)
-            .ok_or_else(|| anyhow!("durable object binding has no `name`"))?;
-        let class_name = binding
-            .get("class_name")
-            .and_then(Value::as_str)
-            .ok_or_else(|| anyhow!("durable object binding {name} has no `class_name`"))?;
-        do_classes.push(class_name.to_string());
-        bindings.push(json!({
-            "type": "durable_object_namespace",
-            "name": name,
-            "class_name": class_name,
-        }));
-    }
+    let (mut bindings, mut do_classes) = read_durable_object_bindings(object, &script_name)?;
     let services = match object.get("services") {
         None => &[][..],
         Some(Value::Array(services)) => services.as_slice(),
@@ -1602,10 +1581,10 @@ fn read_project(path: &Path, root: &Path, overrides: &VarOverrides) -> anyhow::R
         Some(_) => bail!("config `queues.producers` must be an array"),
     };
     for producer in queue_producers {
-        reject_queue_keys(
+        reject_unmodelled_keys(
             producer,
             &["binding", "queue", "delivery_delay"],
-            "producer",
+            "queue producer",
         )?;
         let binding = producer
             .get("binding")
@@ -1640,7 +1619,7 @@ fn read_project(path: &Path, root: &Path, overrides: &VarOverrides) -> anyhow::R
         if consumer.get("script_name").is_some() {
             bail!("queue consumer declares `script_name`; celld attaches it to the current script");
         }
-        reject_queue_keys(
+        reject_unmodelled_keys(
             consumer,
             &[
                 "queue",
@@ -1651,7 +1630,7 @@ fn read_project(path: &Path, root: &Path, overrides: &VarOverrides) -> anyhow::R
                 "max_concurrency",
                 "retry_delay",
             ],
-            "consumer",
+            "queue consumer",
         )?;
         let queue = queue_name(consumer, "consumer")?.to_string();
         if !consumed_queues.insert(queue.clone()) {
@@ -1766,14 +1745,11 @@ fn read_project(path: &Path, root: &Path, overrides: &VarOverrides) -> anyhow::R
                  `class_name`; export a WorkflowEntrypoint subclass of your own"
             );
         }
-        if let Some(script) = workflow.get("script_name").and_then(Value::as_str) {
-            if script != script_name {
-                bail!(
-                    "workflow {workflow_name:?} sets `script_name` {script:?}; celld runs a \
-                     workflow only in the script that declares it"
-                );
-            }
-        }
+        refuse_foreign_script(
+            workflow,
+            &script_name,
+            &format!("workflow {workflow_name:?}"),
+        )?;
         bindings.push(json!({
             "type": "workflow",
             "name": binding,
@@ -2015,6 +1991,63 @@ fn read_project(path: &Path, root: &Path, overrides: &VarOverrides) -> anyhow::R
     })
 }
 
+/// The `durable_objects` bindings as Wrangler-shaped upload metadata, and the
+/// classes they declare, each counted as one this script exports.
+fn read_durable_object_bindings(
+    object: &Map<String, Value>,
+    script_name: &str,
+) -> anyhow::Result<(Vec<Value>, Vec<String>)> {
+    let mut bindings = Vec::new();
+    let mut classes = Vec::new();
+    for binding in object
+        .get("durable_objects")
+        .and_then(|value| value.get("bindings"))
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+    {
+        let name = binding
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("durable object binding has no `name`"))?;
+        // Wrangler's `environment` picks an environment of another script,
+        // which celld never binds.
+        let what = format!("durable object binding {name}");
+        reject_unmodelled_keys(binding, &["name", "class_name", "script_name"], &what)?;
+        let class_name = binding
+            .get("class_name")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("durable object binding {name} has no `class_name`"))?;
+        refuse_foreign_script(binding, script_name, &what)?;
+        classes.push(class_name.to_string());
+        bindings.push(json!({
+            "type": "durable_object_namespace",
+            "name": name,
+            "class_name": class_name,
+        }));
+    }
+    Ok((bindings, classes))
+}
+
+/// Refuse a `script_name` that names another script. celld counts a bound
+/// class as one the deploying script exports, so a class of another script
+/// would be exported twice, and no node could load both scripts.
+fn refuse_foreign_script(value: &Value, script_name: &str, what: &str) -> anyhow::Result<()> {
+    let Some(script) = value.get("script_name") else {
+        return Ok(());
+    };
+    let script = script
+        .as_str()
+        .ok_or_else(|| anyhow!("{what} has a non-string `script_name`"))?;
+    if script != script_name {
+        bail!(
+            "{what} sets `script_name` {script:?}; celld runs a class only in the script \
+             that declares it"
+        );
+    }
+    Ok(())
+}
+
 /// The config's `define` and `rules`, as esbuild arguments.
 ///
 /// Wrangler owns the spelling of both keys, so celld reads them as written
@@ -2235,12 +2268,14 @@ fn read_containers(
     Ok(declared)
 }
 
-fn reject_queue_keys(value: &Value, accepted: &[&str], kind: &str) -> anyhow::Result<()> {
+/// Refuse any key of `value` outside `accepted`, per the loud-gap rule: an
+/// unread key would be a setting that silently does nothing.
+fn reject_unmodelled_keys(value: &Value, accepted: &[&str], what: &str) -> anyhow::Result<()> {
     let object = value
         .as_object()
-        .ok_or_else(|| anyhow!("queue {kind} must be an object"))?;
+        .ok_or_else(|| anyhow!("{what} must be an object"))?;
     if let Some(key) = object.keys().find(|key| !accepted.contains(&key.as_str())) {
-        bail!("queue {kind} declares `{key}`, which celld does not model");
+        bail!("{what} declares `{key}`, which celld does not model");
     }
     Ok(())
 }
