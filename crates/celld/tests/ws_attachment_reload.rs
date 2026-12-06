@@ -16,10 +16,7 @@
 
 use std::io::BufRead;
 use std::io::BufReader;
-use std::io::Read;
-use std::io::Write;
 use std::net::TcpListener;
-use std::net::TcpStream;
 use std::process::Child;
 use std::process::Command;
 use std::process::Stdio;
@@ -47,32 +44,6 @@ fn free_port() -> u16 {
         .and_then(|listener| listener.local_addr())
         .expect("a free local port")
         .port()
-}
-
-fn connect(address: &str) -> Option<TcpStream> {
-    let stream = TcpStream::connect(address).ok()?;
-    stream
-        .set_read_timeout(Some(Duration::from_secs(20)))
-        .expect("a read timeout");
-    Some(stream)
-}
-
-/// One request on a fresh connection; `None` while nothing listens yet.
-fn request(address: &str, method: &str, path: &str) -> Option<String> {
-    let mut stream = connect(address)?;
-    stream
-        .write_all(
-            format!(
-                "{method} {path} HTTP/1.1\r\nhost: localhost\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
-            )
-            .as_bytes(),
-        )
-        .expect("the request is written");
-    let mut response = String::new();
-    stream
-        .read_to_string(&mut response)
-        .unwrap_or_else(|error| panic!("{method} {path} got no answer: {error}"));
-    Some(response)
 }
 
 async fn ask(connection: &mut celld::ws_client::Connection, text: &str) -> String {
@@ -114,6 +85,7 @@ async fn an_attachment_set_before_accept_survives_a_deploy() {
     std::thread::spawn(move || {
         let mut internal_tx = Some(internal_tx);
         for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            eprintln!("{line}");
             if let Some(rest) = line.split("internal listening on ").nth(1) {
                 let address: String = rest
                     .chars()
@@ -127,18 +99,26 @@ async fn an_attachment_set_before_accept_survives_a_deploy() {
     });
     let mut server = Server(child);
 
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_millis(200))
+        .timeout(Duration::from_secs(20))
+        .build()
+        .expect("an HTTP client");
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         if let Some(status) = server.0.try_wait().expect("celld's status") {
             panic!("celld exited with {status}; `celld dev` bundles with esbuild, on PATH or in CELLD_ESBUILD");
         }
-        if request(&public, "GET", "/.well-known/celld/health")
-            .is_some_and(|response| response.starts_with("HTTP/1.1 200"))
+        if client
+            .get(format!("http://{public}/.well-known/celld/health"))
+            .send()
+            .await
+            .is_ok_and(|response| response.status().is_success())
         {
             break;
         }
         assert!(Instant::now() < deadline, "celld did not become ready");
-        std::thread::sleep(Duration::from_millis(200));
+        tokio::time::sleep(Duration::from_millis(200)).await;
     }
     let internal = internal_rx
         .recv_timeout(Duration::from_secs(10))
@@ -157,12 +137,26 @@ async fn an_attachment_set_before_accept_survives_a_deploy() {
         sockets.push((order, connection));
     }
 
+    let mut last_generation = 0;
     for generation in 0..2 {
-        let reload = request(&internal, "POST", "/reload").expect("the operator listener answers");
+        let reload: serde_json::Value = client
+            .post(format!("http://{internal}/reload"))
+            .send()
+            .await
+            .expect("the operator listener answers")
+            .error_for_status()
+            .expect("reload succeeds")
+            .json()
+            .await
+            .expect("a reload outcome");
+        assert_eq!(reload["ok"], true, "{reload}");
+        assert_eq!(reload["outcome"], "adopted", "{reload}");
+        let adopted = reload["generation"].as_u64().expect("a generation number");
         assert!(
-            reload.starts_with("HTTP/1.1 200"),
-            "POST /reload answered {reload}"
+            adopted > last_generation,
+            "reload must advance generation {last_generation}: {reload}"
         );
+        last_generation = adopted;
         for (order, connection) in &mut sockets {
             let expected = if generation == 0 {
                 serde_json::json!({

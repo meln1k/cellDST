@@ -2817,10 +2817,7 @@ class DurableObjectState {
     if (ws._peer) ws._peer._hibernatable = true;
     ws._tags = Array.from(tags, String);
     __ws_accept(ws._id, this._scope, JSON.stringify(ws._tags));
-    if (ws._attachmentBytes !== undefined) {
-      __ws_attachment_set(ws._id, ws._attachmentBytes);
-      ws._attachmentBytes = undefined;
-    }
+    ws._flushAttachment();
     __sockets.set(ws._id, ws);
   }
   _socket(id) {
@@ -10648,6 +10645,7 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
     __ws_close(this._id, code, reason);
   }
   _flushPending() {
+    this._flushAttachment();
     const pending = this._pending.splice(0);
     for (const frame of pending) {
       if (frame[0] === "send") __ws_send(this._id, frame[1]);
@@ -10659,6 +10657,12 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
         __ws_send_binary(this._id, bytes);
       }
       else __ws_close(this._id, frame[1], frame[2]);
+    }
+  }
+  _flushAttachment() {
+    if (this._attachmentBytes !== undefined) {
+      __ws_attachment_set(this._id, this._attachmentBytes);
+      this._attachmentBytes = undefined;
     }
   }
   serializeAttachment(value) {

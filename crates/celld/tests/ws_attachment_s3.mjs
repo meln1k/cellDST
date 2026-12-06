@@ -3,7 +3,7 @@
 // Run from the repo root after `cargo build -p celld --bin celld`:
 // MINIO_BIN=/path/to/minio node crates/celld/tests/ws_attachment_s3.mjs
 // CELLD_BIN selects a baseline binary; CELLD_TEST_DURABILITY=bucket|fleet.
-// CELLD_TEST_KEEP=1 preserves the isolated data directory and component logs.
+// Failed runs preserve data and logs; CELLD_TEST_KEEP=1 also keeps successful runs.
 // Use MinIO RELEASE.2025-04-22T22-12-26Z, not the incompatible September release.
 
 import assert from "node:assert/strict";
@@ -188,6 +188,7 @@ try {
     if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
     await exited;
   }
-  if (process.env.CELLD_TEST_KEEP !== "1") await rm(root, { recursive: true, force: true });
-  else console.log(`logs and isolated S3 data preserved at ${root}`);
+  if (process.exitCode === 1 || process.env.CELLD_TEST_KEEP === "1")
+    console.log(`logs and isolated S3 data preserved at ${root}`);
+  else await rm(root, { recursive: true, force: true });
 }

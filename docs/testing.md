@@ -1988,9 +1988,10 @@ MINIO_BIN=/path/to/minio CELLD_TEST_DURABILITY=fleet \
 The default posture is `bucket`, forcing S3 durability even with peers.
 `CELLD_BIN` selects another built binary for a before/after comparison.
 The script binds only loopback ports, uses disposable local credentials and
-cleans up its processes and temporary data on completion, including test
-failures. `CELLD_TEST_KEEP=1` preserves component logs, operator state,
-deployment output and the bucket listing alongside the isolated data.
+always stops its processes on completion. Successful runs remove temporary
+data; failed runs retain it and print its location for diagnosis.
+`CELLD_TEST_KEEP=1` also preserves successful runs' component logs, operator
+state, deployment output and bucket listing alongside the isolated data.
 This is a local full-stack regression, not cloud-provider qualification or
 a crash/recovery test.
 
