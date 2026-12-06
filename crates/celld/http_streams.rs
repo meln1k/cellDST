@@ -1747,16 +1747,22 @@ pub(crate) fn claim_http_stream(stream_id: u64) -> Option<HttpStreamClaim> {
 /// JS string (cheap, lossless), binary as a byte array, and a streaming body
 /// by id — serializing a Vec<u8> as a JSON number array is the dominant cost
 /// for real DO responses. `ws_target` is carried by the paths that can answer
-/// with a WebSocket upgrade: a Durable Object call and a service-binding call.
+/// with a WebSocket upgrade: a Durable Object call, a service-binding call,
+/// and a loaded Worker's fetch. `worker_socket` names a loaded Worker's own
+/// socket, which the caller already holds as a handoff.
 pub(crate) fn encode_http_response(
     mut response: HttpResponse,
     ws_target: bool,
+    worker_socket: Option<u64>,
     stream_service: &Arc<HttpStreamService>,
 ) -> Result<String, String> {
     let mut obj = serde_json::json!({
         "status": response.status,
         "headers": response.headers,
     });
+    if let Some(id) = worker_socket {
+        obj["workerSocketId"] = serde_json::json!(id);
+    }
     if ws_target {
         let target = match response.websocket.as_ref() {
             Some(HttpResponseWebSocket::Cell(target)) => Some(target),

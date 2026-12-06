@@ -41,6 +41,17 @@ pub(super) fn transfer_worker_websocket_handoff(id: u64) -> Option<WorkerWebSock
     Some(WorkerWebSocket { id, inbound })
 }
 
+/// Hand the socket of a loaded Worker's 101 to the request that called it.
+///
+/// The caller's own response transfers it onward, as if the caller had
+/// returned a socket of its own. Until then the caller owns it, so a caller
+/// that drops the response closes the socket when its request retires.
+pub(super) fn park_worker_websocket_handoff(worker: WorkerWebSocket, owner: &IoContext) -> u64 {
+    let id = worker.park();
+    owner.sockets.lock().unwrap().push(id);
+    id
+}
+
 /// Close every isolate-polled socket a finished request opened.
 ///
 /// The close frame is what actually ends the connection: the connector task

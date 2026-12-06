@@ -458,10 +458,32 @@ impl WorkerWebSocket {
     pub fn inbound(&self) -> WsPullSender {
         self.inbound.clone()
     }
+
+    /// Put the frame channel back in the handoff table, so that another
+    /// response can transfer the socket again.
+    ///
+    /// A loaded Worker's response reaches its caller, not the client. The
+    /// socket keeps its id and its host registrations; only the owner
+    /// changes.
+    pub(crate) fn park(mut self) -> u64 {
+        // Id 0 is never a socket's (the allocator starts at 1, and JS uses 0
+        // for none), so the drop below unregisters nothing.
+        let id = std::mem::take(&mut self.id);
+        let replaced = ws_registry()
+            .lock()
+            .unwrap()
+            .worker_handoffs
+            .insert(id, self.inbound.clone());
+        drop(replaced);
+        id
+    }
 }
 
 impl Drop for WorkerWebSocket {
     fn drop(&mut self) {
+        if self.id == 0 {
+            return;
+        }
         ws_pull_unregister(self.id);
         ws_unregister(self.id);
     }

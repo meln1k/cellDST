@@ -7225,7 +7225,7 @@ fn op_svc_call_impl(
         let mut cancel_guard = cancel_guard;
         gated_channel_send(gate, &SVC_CALL_TX, request, "no service binding channel").await?;
         let result = match rx.await {
-            Ok(Ok(response)) => encode_http_response(response, true, &stream_service),
+            Ok(Ok(response)) => encode_http_response(response, true, None, &stream_service),
             Ok(Err(error)) => Err(format!("{error}")),
             Err(error) => Err(format!("service dropped: {error}")),
         };
@@ -7807,7 +7807,9 @@ fn op_loader_fetch(
         .unwrap()
         .get(&id)
         .map(|entry| entry.state.clone());
-    let gate = egress_gate_request(&event_context(scope), celld_logic::Channel::Service);
+    let caller = event_context(scope);
+    let gate = egress_gate_request(&caller, celld_logic::Channel::Service);
+    let caller = Arc::downgrade(&caller);
     let stream_service = http_stream_service();
     let async_id = asyncrt::enqueue(async move {
         let mut cancel_guard = cancel_guard;
@@ -7854,12 +7856,28 @@ fn op_loader_fetch(
         if let Some(cancel_guard) = cancel_guard.as_mut() {
             cancel_guard.disarm();
         }
-        let response = response.map_err(|error| format!("{error}"))?;
+        let mut response = response.map_err(|error| format!("{error}"))?;
         // The response proves that the loaded Worker installed its request
         // context. That context owns an unread body tail through its
         // waitUntil work.
         body_guard.disarm();
-        encode_http_response(response, false, &stream_service)
+        // A 101 carries its socket across, or the caller's handshake fails
+        // (denoland/celld#305). A Durable Object's socket crosses as its
+        // target. The loaded Worker's own socket is polled by its isolate, so
+        // the caller's request takes it as a handoff to return in turn.
+        let worker_socket = match response.websocket.take() {
+            Some(HttpResponseWebSocket::Worker(worker)) => {
+                let caller = caller
+                    .upgrade()
+                    .ok_or_else(|| "worker loader: the calling request ended".to_string())?;
+                Some(websocket::park_worker_websocket_handoff(worker, &caller))
+            }
+            websocket => {
+                response.websocket = websocket;
+                None
+            }
+        };
+        encode_http_response(response, true, worker_socket, &stream_service)
     });
     let response = promise_for(scope, async_id);
     if let Some(request_id) = cancel_id {
@@ -8556,7 +8574,7 @@ fn op_facet_fetch(
                 };
                 facet.gate_response(socket).await?;
                 facet.attach_websocket(&response);
-                encode_http_response(response, true, &stream_service)
+                encode_http_response(response, true, None, &stream_service)
             }
             Ok(Err(error)) => Err(format!("{error}")),
             Err(_) => match driving.await {
@@ -8852,7 +8870,7 @@ fn op_do_call_impl(
     let id = asyncrt::enqueue(async move {
         gated_channel_send(gate, &DO_CALL_TX, request, "no proxy channel").await?;
         let result = match rx.await {
-            Ok(Ok(response)) => encode_http_response(response, true, &stream_service),
+            Ok(Ok(response)) => encode_http_response(response, true, None, &stream_service),
             Ok(Err(e)) => Err(format!("{e}")),
             Err(e) => Err(format!("proxy dropped: {e}")),
         };
@@ -9172,7 +9190,7 @@ fn op_fetch(
             let mut cancel_guard = cancel_guard;
             gated_channel_send(gate, &SVC_CALL_TX, request, "no service binding channel").await?;
             let result = match rx.await {
-                Ok(Ok(response)) => encode_http_response(response, true, &stream_service),
+                Ok(Ok(response)) => encode_http_response(response, true, None, &stream_service),
                 Ok(Err(error)) => Err(format!("{error}")),
                 Err(error) => Err(format!("globalOutbound Fetcher dropped: {error}")),
             };
@@ -9404,7 +9422,7 @@ fn op_asset_fetch(
             return Err("no asset resolver channel".to_string());
         }
         match rx.await {
-            Ok(Ok(response)) => encode_http_response(response, false, &stream_service),
+            Ok(Ok(response)) => encode_http_response(response, false, None, &stream_service),
             Ok(Err(error)) => Err(format!("asset fetch: {error}")),
             Err(error) => Err(format!("asset resolver dropped: {error}")),
         }

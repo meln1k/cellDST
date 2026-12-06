@@ -3439,8 +3439,16 @@ __celld.__makeLoader = () => {
         const responseBody = r.streamId !== undefined
           ? new CelldHttpBodyStream(r.streamId)
           : r.body !== undefined ? r.body : Uint8Array.from(r.bodyBytes || []);
+        // A 101 keeps its socket (denoland/celld#305): a Durable Object's
+        // crosses as its target, and the loaded Worker's own as a handoff
+        // this request returns in turn.
         return __wrapServiceResponse(
-          new Response(responseBody, { status: r.status, headers: r.headers }),
+          new Response(responseBody, {
+            status: r.status, headers: r.headers, __wsTarget: r.wsTarget,
+            webSocket: r.workerSocketId
+              ? __workerHandoffSocket(r.workerSocketId)
+              : undefined,
+          }),
           req.url);
       },
     };
@@ -10700,6 +10708,10 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
     if (value === "blob" || value === "arraybuffer") this._binaryType = value;
   }
   accept() {
+    if (this._handoff)
+      throw new TypeError(
+        "A WebSocket that a loaded Worker accepted can only be returned " +
+        "in a 101 response; accepting it here is not supported yet.");
     this._accepted = true;
     // A pair used directly, without being returned through a 101 response,
     // still has to carry frames once both ends are accepted. celld only
@@ -10870,6 +10882,15 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
   }
 };
 const __makeSocket = __celld.__makeSocket = (id) => new WebSocket(id);
+// The client end of a socket that another isolate's Worker accepted and this
+// request holds as a host handoff. Returning it in a 101 passes the handoff
+// on; nothing joins it to this isolate, so it cannot be accepted here.
+const __workerHandoffSocket = (id) => {
+  const socket = new WebSocket(id);
+  socket._handoff = true;
+  socket.readyState = WebSocket.READY_STATE_CONNECTING;
+  return socket;
+};
 const __socketFromRow = __celld.__socketFromRow = (row) => {
   let ws = __sockets.get(Number(row.id));
   if (!ws) {
@@ -11572,7 +11593,9 @@ __celld.__readResponse = (r) => {
     return { error: __ERROR_RESPONSE_MESSAGE };
   let workerSocketId = 0;
   let wsTarget = r._wsTarget || (r.webSocket && r.webSocket._target) || null;
-  if (r.status === 101 && r.webSocket && wsTarget === null) {
+  if (r.status === 101 && r.webSocket?._handoff) {
+    workerSocketId = r.webSocket._id;
+  } else if (r.status === 101 && r.webSocket && wsTarget === null) {
     const server = r.webSocket._peer;
     if (server && server._accepted) {
       workerSocketId = server._id;
