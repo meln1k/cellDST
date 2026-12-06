@@ -2223,11 +2223,6 @@ const __blockLeave = (scope, block, event) => {
 };
 const __durableClassMeta = new WeakMap();
 let __nextFacetOwner = 1;
-// Parent scope -> facet name -> the close of that facet's aborted run. A
-// reset replaces the parent's instance, and with it its facet manager, while
-// the runs it aborted are still closing. The replacement must not start a
-// facet before its old run has closed, so the barriers belong to the scope.
-const __facetBarriers = new Map();
 // Takes encoded props, not the caller's options bag: an options bag reaching
 // here is a bag nothing validated, and reading one key out of it is how every
 // other key came to be dropped in silence. The loader stub validates the bag
@@ -2269,10 +2264,7 @@ class DurableObjectFacets {
     this._owner = String(__nextFacetOwner++);
     this._next = 1;
     this._running = new Map();
-    let barriers = __facetBarriers.get(state._scope);
-    if (barriers === undefined)
-      __facetBarriers.set(state._scope, barriers = new Map());
-    this._barriers = barriers;
+    this._barriers = new Map();
   }
   _validName(name) {
     name = String(name);
@@ -2371,10 +2363,7 @@ class DurableObjectFacets {
     this._running.set(name, record);
     return record.stub;
   }
-  // `detached`: the calling event is about to be terminated (`ctx.abort()`),
-  // so the close must not be an op of that event. The host runs it on its
-  // own, and the next run of the facet waits for it there.
-  _abort(name, reason, detached = false) {
+  _abort(name, reason) {
     name = this._validName(name);
     const record = this._running.get(name);
     if (record === undefined) return Promise.resolve();
@@ -2382,15 +2371,10 @@ class DurableObjectFacets {
     record.error = reason;
     this._running.delete(name);
     const close = ([loader, className]) =>
-      __facet_abort(
-        loader, className, this._state._scope, record.owner, name, detached);
-    if (detached) {
-      if (record.loaded !== undefined) close(record.loaded);
-      else record.started?.then(close, () => {});
-      return Promise.resolve();
-    }
-    // A started run closes now rather than in a reaction, so its close is
-    // enqueued while the event that aborts it still runs.
+      __facet_abort(loader, className, this._state._scope, record.owner, name);
+    // A loaded run closes now, not in a reaction: `ctx.abort()` terminates
+    // the calling event as soon as this returns. The host runs the close on
+    // its own, and the facet's next run waits for it there.
     const barrier = record.loaded !== undefined ? close(record.loaded)
       : record.started === null ? Promise.resolve()
       : record.started.then(close, () => {});
@@ -2408,9 +2392,8 @@ class DurableObjectFacets {
   // Its facets go with it, as workerd's do, so no run of the old instance
   // keeps its timers, sockets, and database connection beside the run its
   // replacement starts.
-  _abortAll(reason, detached = false) {
-    for (const name of Array.from(this._running.keys()))
-      this._abort(name, reason, detached);
+  _abortAll(reason) {
+    for (const name of Array.from(this._running.keys())) this._abort(name, reason);
   }
   delete(name) {
     name = this._validName(name);
@@ -2959,7 +2942,7 @@ class DurableObjectState {
     const message = reason instanceof Error
       ? reason.message
       : String(reason);
-    this.facets._abortAll(reason instanceof Error ? reason : new Error(message), true);
+    this.facets._abortAll(reason instanceof Error ? reason : new Error(message));
     // Direct host-dispatched event on this actor: the uncatchable
     // terminate_execution path. Under a same-isolate stub caller,
     // termination would unwind the caller too, so break in JS.
@@ -4138,7 +4121,6 @@ const __actorBreak = (scope, reason) => {
 // live in the host registry, so a hibernated cell keeps them.
 const __cellRelease = (scope) => {
   __cell.instances[scope]?.ctx?.facets?._release();
-  __facetBarriers.delete(scope);
   delete __cell.instances[scope];
   delete __cell.idNames[scope];
   delete __cell.facetConfigs[scope];
