@@ -498,7 +498,7 @@ const KNOWN_CORE_PANICS: [&str; 7] = [
 /// known failures may break these and no other.
 ///
 /// - `liveness` and `alarm-not-fired`: a node whose memory walk-down wedged
-///   refuses every new cell, or a degraded log cannot fold a retained tail.
+///   refuses every new cell.
 /// - `uncovered-alarm`: a background alarm write reported after an
 ///   eviction's proof answered, which does not abandon the eviction's stop.
 ///

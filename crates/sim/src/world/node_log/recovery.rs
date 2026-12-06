@@ -29,7 +29,7 @@
 //! A step's read or write of the record does not fail on its own; only a
 //! partition fails it.
 
-use celld_logic::log_tier::LogState;
+use celld_logic::log_tier::{self, FoldVerdict, LogState};
 use celld_logic::{Event, Failure, OpId};
 
 use super::super::{Item, Work, World};
@@ -255,9 +255,15 @@ impl World {
         let (dead, proved) = (self.who_at(entry.node, entry.inc), entry.proved);
         self.judge_activated(session);
         let gathered = self.gather(session, None);
-        let loss = proved && !gathered.witnessed;
+        // A dead leader ships nothing more.
         let wait = self.config.mutation != Some(Mutation::LossWithoutWaiting);
-        if loss && gathered.undecided && wait {
+        let verdict = log_tier::fold_verdict(
+            proved,
+            gathered.witnessed,
+            gathered.undecided && wait,
+            false,
+        );
+        if verdict == FoldVerdict::Refuse {
             return Err(Failure::Ambiguous);
         }
         for member in gathered.answering {
@@ -273,14 +279,14 @@ impl World {
         }
         // Declared once what the recovery restores is in, so it forgives
         // only what it could not restore.
-        if loss {
+        if verdict == FoldVerdict::DeclareLoss {
             let on_disk: Vec<_> = (self.machines.iter())
                 .filter(|m| !m.retired)
                 .flat_map(|m| &m.disk.log.copies)
                 .filter(|((s, _, _), _)| s == session)
                 .map(|((_, cell, epoch), copy)| (cell.clone(), *epoch, copy.rows.as_slice()))
                 .collect();
-            let lost = self.checker.declare_loss(self.t, &dead, &on_disk);
+            let lost = self.checker.declare_loss(self.t, &dead, None, &on_disk);
             self.stats.fleet_losses += lost;
         }
         Ok(())
