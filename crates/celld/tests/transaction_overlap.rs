@@ -243,7 +243,7 @@ fn overlapping_transactions_on_s3() {
     let durability =
         std::env::var("CELLD_TRANSACTION_TEST_DURABILITY").unwrap_or_else(|_| "bucket".to_string());
     assert!(matches!(durability.as_str(), "bucket" | "fleet"));
-    let bucket = servers::Bucket::deploy("transaction-overlap", binary, WRANGLER, WORKER);
+    let bucket = servers::Bucket::deploy("transaction-overlap", binary, WRANGLER, WORKER, &[]);
     let (_a, a) = bucket.node("transaction-test-a", &durability);
     let (_b, b) = bucket.node("transaction-test-b", &durability);
     eprintln!("two production nodes, durability={durability}");

@@ -1380,8 +1380,7 @@ fn validate_index(index: &AssetIndex, reference: &AssetManifestRef) -> anyhow::R
     }
     let mut total = 0_u64;
     for (path, entry) in &index.entries {
-        if !is_canonical_asset_path(path) || path == "/" || asset_blob_key(&entry.sha256).is_none()
-        {
+        if !is_canonical_asset_path(path) || asset_blob_key(&entry.sha256).is_none() {
             return Err(anyhow!("invalid asset index entry: {path:?}"));
         }
         validate_asset_file_size(path, entry.bytes, max_file_bytes)?;
@@ -1410,11 +1409,15 @@ fn decode_path(path: &str) -> Option<String> {
         return None;
     }
     let decoded = percent_decode_str(path).decode_utf8().ok()?.into_owned();
+    // A trailing slash names a directory, such as `/sub/` for
+    // `/sub/index.html`; only the segments before it must be non-empty.
+    let segments = decoded.strip_suffix('/').unwrap_or(&decoded);
     if decoded.contains('\\')
         || decoded.contains('\0')
-        || decoded.split('/').skip(1).any(|segment| {
-            segment.is_empty() && decoded != "/" || segment == "." || segment == ".."
-        })
+        || segments
+            .split('/')
+            .skip(1)
+            .any(|segment| segment.is_empty() || segment == "." || segment == "..")
     {
         return None;
     }
@@ -1423,9 +1426,10 @@ fn decode_path(path: &str) -> Option<String> {
 
 /// A stored path must survive request-path decoding unchanged. The deployer
 /// uses this same predicate because publishing an index with a second decoded
-/// spelling would make every node reject the complete deployment.
+/// spelling would make every node reject the complete deployment. A stored
+/// path names a file, so it never ends in a slash.
 pub(crate) fn is_canonical_asset_path(path: &str) -> bool {
-    decode_path(path).as_deref() == Some(path)
+    !path.ends_with('/') && decode_path(path).as_deref() == Some(path)
 }
 
 fn route_pattern_matches(pattern: &str, path: &str) -> bool {
