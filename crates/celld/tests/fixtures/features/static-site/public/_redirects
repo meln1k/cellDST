@@ -1,2 +1,3 @@
 /old/* /posts/:splat 301
 /u/:name /profiles/:name 302
+/news/ /blog/ 301
