@@ -2070,6 +2070,63 @@ fn op_webcrypto_aes(
     }
 }
 
+/// AES-KW (RFC 3394) for the Web Crypto ops, under a 128-, 192- or 256-bit
+/// key-encryption key. Like AES-GCM it reports a failure -- a key of another
+/// size, or wrapped bytes that fail the integrity check -- by returning
+/// nothing, which `crypto.js` turns into an `OperationError`. The data's
+/// length rules are checked there too, by name.
+fn webcrypto_aes_kw(key: &[u8], data: &[u8], wrapping: bool) -> Option<Vec<u8>> {
+    macro_rules! run {
+        ($kek:ty) => {{
+            let kek = <$kek>::try_from(key).ok()?;
+            if wrapping {
+                kek.wrap_vec(data)
+            } else {
+                kek.unwrap_vec(data)
+            }
+            .ok()
+        }};
+    }
+    match key.len() {
+        16 => run!(aes_kw::KekAes128),
+        24 => run!(aes_kw::KekAes192),
+        32 => run!(aes_kw::KekAes256),
+        _ => None,
+    }
+}
+
+/// `$$aesWrapKey(key, data)` and `$$aesUnwrapKey(key, data)` return a
+/// Uint8Array, or nothing when the key or the wrapped bytes are refused.
+fn op_webcrypto_aes_kw(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    rv: v8::ReturnValue<v8::Value>,
+    wrapping: bool,
+) {
+    let (Some(key), Some(data)) = (view_bytes(args.get(0)), view_bytes(args.get(1))) else {
+        return;
+    };
+    if let Some(out) = webcrypto_aes_kw(&key, &data, wrapping) {
+        webcrypto_return_bytes(scope, rv, &out);
+    }
+}
+
+pub(super) fn op_webcrypto_aes_wrap_key(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    rv: v8::ReturnValue<v8::Value>,
+) {
+    op_webcrypto_aes_kw(scope, args, rv, true);
+}
+
+pub(super) fn op_webcrypto_aes_unwrap_key(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    rv: v8::ReturnValue<v8::Value>,
+) {
+    op_webcrypto_aes_kw(scope, args, rv, false);
+}
+
 pub(super) fn op_webcrypto_aes_encrypt(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
