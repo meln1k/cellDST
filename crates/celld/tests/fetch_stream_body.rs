@@ -7,10 +7,9 @@
 //! `FixedLengthStream` that wraps another fetch's response body in multipart
 //! framing, and that response body passed through as it is.
 //!
-//! The upstream's `/source` holds back its last chunk until `/sink` has
-//! received a byte. A `fetch()` that reads the whole body before it sends
-//! anything gets that chunk only after the hold times out, so the sink then
-//! reports that nothing arrived before the source finished.
+//! The source stays within a fixed payload window of the sink throughout
+//! the transfer, excluding multipart framing. Buffering the body or a large
+//! tail stalls this handshake and fails. The sink also checks its digest.
 //!
 //! `celld dev` bundles with esbuild, found on `PATH` or in `CELLD_ESBUILD`:
 //!
@@ -34,10 +33,16 @@ use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
 
+use sha2::Digest;
+use sha2::Sha256;
+
 /// The source body: large enough to span many chunks on every hop.
 const SOURCE_BYTES: usize = 4 << 20;
-/// How long the source holds its last chunk for the sink's first byte.
+const CHUNK_BYTES: usize = 64 << 10;
+const PAYLOAD_WINDOW: u64 = 1 << 20;
 const SOURCE_HOLD: Duration = Duration::from_secs(8);
+const HEAD: &[u8] = b"--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"f\"\r\n\r\n";
+const TAIL: &[u8] = b"\r\n--b--\r\n";
 
 struct Server(Child);
 
@@ -52,8 +57,8 @@ impl Drop for Server {
 struct Upstream {
     /// Body bytes the sink has read so far.
     sink_received: AtomicU64,
-    /// Whether the sink had a byte when the source sent its last chunk.
-    sink_before_source_done: AtomicBool,
+    multipart: AtomicBool,
+    window_exceeded: AtomicBool,
 }
 
 fn free_port() -> u16 {
@@ -82,8 +87,13 @@ fn read_head(reader: &mut impl BufRead) -> Option<(String, Vec<(String, String)>
     Some((request_line, headers))
 }
 
+fn source_chunk(index: usize) -> Vec<u8> {
+    (0..CHUNK_BYTES)
+        .map(|i| (i.wrapping_mul(73) + (i >> 8) * 19 + index * 41) as u8)
+        .collect()
+}
+
 fn serve_source(mut stream: TcpStream, upstream: &Upstream) {
-    let chunk = vec![b'a'; 64 * 1024];
     let head = format!(
         "HTTP/1.1 200 OK\r\ncontent-type: application/octet-stream\r\n\
          content-length: {SOURCE_BYTES}\r\nconnection: close\r\n\r\n"
@@ -91,24 +101,40 @@ fn serve_source(mut stream: TcpStream, upstream: &Upstream) {
     if stream.write_all(head.as_bytes()).is_err() {
         return;
     }
-    for _ in 0..SOURCE_BYTES / chunk.len() - 1 {
-        if stream.write_all(&chunk).is_err() {
+    let prefix = if upstream.multipart.load(Ordering::SeqCst) {
+        HEAD.len() as u64
+    } else {
+        0
+    };
+    for index in 0..SOURCE_BYTES / CHUNK_BYTES {
+        let sent = ((index + 1) * CHUNK_BYTES) as u64;
+        let deadline = Instant::now() + SOURCE_HOLD;
+        while sent.saturating_sub(
+            upstream
+                .sink_received
+                .load(Ordering::SeqCst)
+                .saturating_sub(prefix),
+        ) > PAYLOAD_WINDOW
+        {
+            if Instant::now() >= deadline {
+                upstream.window_exceeded.store(true, Ordering::SeqCst);
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        if stream.write_all(&source_chunk(index)).is_err() {
             return;
         }
     }
-    let deadline = Instant::now() + SOURCE_HOLD;
-    while upstream.sink_received.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    upstream.sink_before_source_done.store(
-        upstream.sink_received.load(Ordering::SeqCst) > 0,
-        Ordering::SeqCst,
-    );
-    let _ = stream.write_all(&chunk);
 }
 
 /// Read `length` body bytes, counting each read as it arrives.
-fn read_counted(reader: &mut impl Read, mut length: u64, upstream: &Upstream) -> Option<()> {
+fn read_counted(
+    reader: &mut impl Read,
+    mut length: u64,
+    upstream: &Upstream,
+    digest: &mut Sha256,
+) -> Option<()> {
     let mut buffer = vec![0; 64 * 1024];
     while length > 0 {
         let want = buffer.len().min(length as usize);
@@ -116,6 +142,7 @@ fn read_counted(reader: &mut impl Read, mut length: u64, upstream: &Upstream) ->
         if read == 0 {
             return None;
         }
+        digest.update(&buffer[..read]);
         upstream
             .sink_received
             .fetch_add(read as u64, Ordering::SeqCst);
@@ -133,6 +160,7 @@ fn serve_sink(mut reader: BufReader<TcpStream>, headers: &[(String, String)], up
     };
     let content_length = header("content-length");
     let chunked = header("transfer-encoding").is_some_and(|value| value.contains("chunked"));
+    let mut digest = Sha256::new();
     let complete = if chunked {
         loop {
             let mut size = String::new();
@@ -147,7 +175,7 @@ fn serve_sink(mut reader: BufReader<TcpStream>, headers: &[(String, String)], up
                 let _ = reader.read_line(&mut trailer);
                 break true;
             }
-            if read_counted(&mut reader, size, upstream).is_none() {
+            if read_counted(&mut reader, size, upstream, &mut digest).is_none() {
                 break false;
             }
             let mut crlf = [0; 2];
@@ -160,13 +188,14 @@ fn serve_sink(mut reader: BufReader<TcpStream>, headers: &[(String, String)], up
             .as_deref()
             .and_then(|value| value.parse().ok())
             .unwrap_or(0);
-        read_counted(&mut reader, length, upstream).is_some()
+        read_counted(&mut reader, length, upstream, &mut digest).is_some()
     };
     let body = serde_json::json!({
         "complete": complete,
         "received": upstream.sink_received.load(Ordering::SeqCst),
         "contentLength": content_length,
         "chunked": chunked,
+        "sha256": format!("{:x}", digest.finalize()),
     })
     .to_string();
     let _ = reader.get_mut().write_all(
@@ -222,6 +251,26 @@ fn request(port: u16, path: &str) -> Option<String> {
 
 const WORKER: &str = r#"
 const encoder = new TextEncoder();
+const REFUSED = `
+export default {
+  async fetch() {
+    let cancelled = 0;
+    const errors = [];
+    for (let i = 0; i < 3; i++) {
+      const body = new ReadableStream({
+        pull(c) { c.enqueue(new Uint8Array(65536)); },
+        cancel() {
+          cancelled++;
+          if (i === 1) return new Promise(() => {});
+        }
+      });
+      try { await fetch('https://blocked.invalid/', {method: 'POST', body}); }
+      catch (e) { errors.push(String(e)); }
+    }
+    await new Promise(resolve => setTimeout(resolve, 20));
+    return Response.json({cancelled, errors});
+  }
+};`;
 
 // Yield each part in turn: a Uint8Array as it is, a stream chunk by chunk.
 function concat(parts) {
@@ -250,6 +299,35 @@ function concat(parts) {
 export default {
   async fetch(request, env) {
     const mode = new URL(request.url).searchParams.get("mode");
+    if (mode === "response") {
+      return new Response(new ReadableStream({
+        start(c) { c.enqueue(encoder.encode("streamed response")); c.close(); }
+      }));
+    }
+    if (mode === "aborted") {
+      let cancelled = false;
+      const controller = new AbortController();
+      const reason = new Error("stop upload");
+      const body = new ReadableStream({
+        pull() { return new Promise(() => {}); },
+        cancel() { cancelled = true; }
+      });
+      const pending = fetch(`${env.UPSTREAM}/sink`, {
+        method: "POST", body, signal: controller.signal
+      });
+      await new Promise(resolve => setTimeout(resolve, 20));
+      controller.abort(reason);
+      try { await pending; }
+      catch (error) { return Response.json({cancelled, reasonPreserved: error === reason}); }
+      throw new Error("the upload did not abort");
+    }
+    if (mode === "denied" || mode === "limited") {
+      return env.LOADER.get(mode, () => ({
+        compatibilityDate: "2026-01-01",
+        mainModule: "refused.js", modules: {"refused.js": REFUSED},
+        ...(mode === "denied" ? {globalOutbound: null} : {limits: {subRequests: 0}})
+      })).getEntrypoint().fetch(request);
+    }
     try {
       const source = await fetch(`${env.UPSTREAM}/source`);
       const size = Number(source.headers.get("content-length"));
@@ -284,6 +362,7 @@ fn fetch_streams_a_stream_request_body() {
         format!(
             r#"{{ "name": "fetch-stream-body", "main": "index.js",
                  "compatibility_date": "2026-01-01",
+                 "worker_loaders": [{{ "binding": "LOADER" }}],
                  "vars": {{ "UPSTREAM": "http://127.0.0.1:{upstream_port}" }} }}"#
         ),
     )
@@ -313,11 +392,18 @@ fn fetch_streams_a_stream_request_body() {
         std::thread::sleep(Duration::from_millis(200));
     }
 
+    let response = request(port, "/?mode=response").expect("celld still listens");
+    assert!(
+        response.starts_with("HTTP/1.1 200") && response.contains("streamed response"),
+        "{response}"
+    );
+
     for mode in ["multipart", "passthrough"] {
         upstream.sink_received.store(0, Ordering::SeqCst);
         upstream
-            .sink_before_source_done
-            .store(false, Ordering::SeqCst);
+            .multipart
+            .store(mode == "multipart", Ordering::SeqCst);
+        upstream.window_exceeded.store(false, Ordering::SeqCst);
         let response = request(port, &format!("/?mode={mode}")).expect("celld still listens");
         assert!(response.starts_with("HTTP/1.1 200"), "{mode}: {response}");
         let json: serde_json::Value = serde_json::from_str(
@@ -332,9 +418,23 @@ fn fetch_streams_a_stream_request_body() {
         assert_eq!(sink["complete"], true, "{mode}: {json}");
         assert_eq!(sink["received"].as_u64(), Some(length), "{mode}: {json}");
         assert!(
-            upstream.sink_before_source_done.load(Ordering::SeqCst),
-            "{mode}: the sink got no byte before the source finished, so fetch() \
-             read the whole body before sending it: {json}"
+            !upstream.window_exceeded.load(Ordering::SeqCst),
+            "{mode}: source exceeded the fixed outstanding-payload window: {json}"
+        );
+        let mut expected = Sha256::new();
+        if mode == "multipart" {
+            expected.update(HEAD);
+        }
+        for index in 0..SOURCE_BYTES / CHUNK_BYTES {
+            expected.update(source_chunk(index));
+        }
+        if mode == "multipart" {
+            expected.update(TAIL);
+        }
+        assert_eq!(
+            sink["sha256"],
+            format!("{:x}", expected.finalize()),
+            "{mode}: {json}"
         );
         if mode == "multipart" {
             // A FixedLengthStream body is sent with its length.
@@ -342,4 +442,30 @@ fn fetch_streams_a_stream_request_body() {
             assert_eq!(sink["chunked"], false, "{mode}: {json}");
         }
     }
+
+    for (mode, error) in [("denied", "not permitted"), ("limited", "subrequest limit")] {
+        let response = request(port, &format!("/?mode={mode}")).expect("celld still listens");
+        let json: serde_json::Value =
+            serde_json::from_str(response.split_once("\r\n\r\n").expect("a response body").1)
+                .expect("refused upload result");
+        let errors = json["errors"].as_array().expect("fetch refusals");
+        assert_eq!(errors.len(), 3, "{json}");
+        assert!(
+            errors.iter().all(|e| e.as_str().unwrap().contains(error)),
+            "{json}"
+        );
+        assert_eq!(
+            json["cancelled"], 3,
+            "every refused upload must cancel its producer: {json}"
+        );
+    }
+
+    let response = request(port, "/?mode=aborted").expect("celld still listens");
+    let json: serde_json::Value =
+        serde_json::from_str(response.split_once("\r\n\r\n").expect("a response body").1)
+            .expect("aborted upload result");
+    assert_eq!(
+        json,
+        serde_json::json!({"cancelled": true, "reasonPreserved": true})
+    );
 }

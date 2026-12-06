@@ -5,6 +5,8 @@ Requires esbuild on PATH. From the repository root:
   uv run --with 'moto[server]==5.1.18' python crates/celld/tests/fetch_stream_s3.py target/debug/celld
 
 Use --expect-bug with an unpatched binary to check the original failure.
+Streaming modes keep at most 1 MiB of source payload ahead of the receiver
+throughout the upload, excluding multipart framing, and verify its digest.
 Moto is an S3 emulator, not a production-qualified storage provider. This
 uses celld's real S3 client, deploy, durable-object dispatch and bucket gates;
 it does not use `celld dev`, LocalStore or the scripted DST handler.
@@ -72,7 +74,13 @@ export default { fetch(req, env) { return env.UPLOAD.getByName('only').fetch(req
 """
 HEAD = b'--b\r\nContent-Disposition: form-data; name="file"; filename="f"\r\n\r\n'
 TAIL = b"\r\n--b--\r\n"
-CHUNK = bytes(range(256)) * 256
+CHUNK_BYTES = 65536
+PAYLOAD_WINDOW = 1 << 20
+
+
+def source_chunk(index):
+    # Distinct chunks and non-repeating contents expose reordering and corruption.
+    return hashlib.shake_256(index.to_bytes(8, "little")).digest(CHUNK_BYTES)
 
 
 def port():
@@ -96,10 +104,27 @@ class SourceSink(http.server.BaseHTTPRequestHandler):
         self.server.done.clear()
         self.send_response(200)
         self.send_header("Content-Length", str(self.server.size))
+        self.send_header("Connection", "close")
         self.end_headers()
         try:
-            for _ in range(self.server.size // len(CHUNK)):
-                self.wfile.write(CHUNK)
+            for index in range(self.server.size // CHUNK_BYTES):
+                sent = (index + 1) * CHUNK_BYTES
+                with self.server.progress:
+
+                    def outstanding():
+                        return sent - max(0, self.server.received - self.server.prefix)
+
+                    if self.server.windowed and not self.server.progress.wait_for(
+                        lambda: outstanding() <= PAYLOAD_WINDOW, timeout=8
+                    ):
+                        self.server.window_error = (
+                            "source exceeded fixed payload window"
+                        )
+                        return
+                    self.server.max_outstanding = max(
+                        self.server.max_outstanding, outstanding()
+                    )
+                self.wfile.write(source_chunk(index))
         except (BrokenPipeError, ConnectionResetError):
             # Expected when the unfixed passthrough rejects its source body.
             return
@@ -118,6 +143,9 @@ class SourceSink(http.server.BaseHTTPRequestHandler):
                     raise EOFError("upload ended early")
                 digest.update(chunk)
                 received += len(chunk)
+                with self.server.progress:
+                    self.server.received = received
+                    self.server.progress.notify_all()
                 if not self.server.done.is_set():
                     before = received
                 length -= len(chunk)
@@ -184,6 +212,7 @@ def main():
     upstream = http.server.ThreadingHTTPServer(("127.0.0.1", 0), SourceSink)
     upstream.size = args.mib * 1048576
     upstream.done = threading.Event()
+    upstream.progress = threading.Condition()
     threading.Thread(target=upstream.serve_forever, daemon=True).start()
     common = ["--bucket", bucket, "--endpoint", endpoint, "--region", "us-east-1"]
     nodes = []
@@ -244,11 +273,31 @@ def main():
                     pass
                 assert time.monotonic() < deadline, "fleet did not become ready"
                 time.sleep(0.25)
-        subprocess.run([args.binary, "diagnose", *common], env=env, check=True)
+        # Diagnose binds listeners too; never contend for its default :8080
+        # when several validation runs share a host.
+        subprocess.run(
+            [
+                args.binary,
+                "diagnose",
+                *common,
+                "--listen",
+                "127.0.0.1:0",
+                "--internal-listen",
+                "127.0.0.1:0",
+            ],
+            env=env,
+            check=True,
+        )
         for index, mode in enumerate(["bytes", "multipart", "passthrough"]):
+            upstream.received = upstream.max_outstanding = 0
+            upstream.prefix = len(HEAD) if mode == "multipart" else 0
+            upstream.windowed = mode != "bytes" and not args.expect_bug
+            upstream.window_error = None
             # Alternate ingress nodes; both dispatch to the same durable object.
             result = get_json(addresses[index % 2] + "/?mode=" + mode)
+            result["maxOutstandingPayload"] = upstream.max_outstanding
             print(json.dumps(result), flush=True)
+            assert upstream.window_error is None, upstream.window_error
             if args.expect_bug and mode == "passthrough":
                 assert "body stream is not owned" in result.get("error", ""), result
                 continue
@@ -256,8 +305,8 @@ def main():
             expected = hashlib.sha256()
             if mode == "multipart":
                 expected.update(HEAD)
-            for _ in range(upstream.size // len(CHUNK)):
-                expected.update(CHUNK)
+            for chunk_index in range(upstream.size // CHUNK_BYTES):
+                expected.update(source_chunk(chunk_index))
             if mode == "multipart":
                 expected.update(TAIL)
             sink = result["sink"]
@@ -268,7 +317,7 @@ def main():
             if mode == "bytes" or args.expect_bug:
                 assert sink["beforeSourceDone"] == 0, result
             else:
-                assert sink["beforeSourceDone"] > upstream.size // 2, result
+                assert upstream.max_outstanding <= PAYLOAD_WINDOW, result
             if mode == "multipart":
                 assert int(sink["contentLength"]) == result["length"], result
         states = [get_json(a + "/state") for a in addresses]
