@@ -181,3 +181,108 @@ fn fleet_proof_survives_recovery_and_a_delayed_append_cannot_cross_the_seal() {
         }
     });
 }
+
+/// Serves one follower's tail, or fails as an unreachable peer does.
+struct TailOnly(Mutex<Option<Arc<FollowerStore>>>);
+
+impl LogTransport for TailOnly {
+    fn post<'a>(
+        &'a self,
+        _node: &'a str,
+        _addr: &'a str,
+        path: &'a str,
+        body: Vec<u8>,
+        _deadline: Option<std::time::Duration>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = anyhow::Result<bytes::Bytes>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            anyhow::ensure!(path == "/peer/log/tail", "unexpected log route {path}");
+            let follower = self.0.lock().unwrap().clone();
+            let follower = follower.ok_or_else(|| anyhow!("peer is unreachable"))?;
+            let request: TailWireReq = serde_json::from_slice(&body)?;
+            Ok(request
+                .encode_response(&follower.tail(&request.request).await?)?
+                .into())
+        })
+    }
+}
+
+/// A live session's only follower lost its disk: it answers with no
+/// fragment of the log epoch that may have fleet acks. The fold must fail
+/// while that answer can still change (the member does not answer, or this
+/// leader still ships at that epoch), and declare the loss, once, when it
+/// cannot, rather than fail every activation of the cell forever.
+#[test]
+fn a_fold_declares_a_loss_only_when_every_answer_is_final() {
+    crate::asyncrt::test_runtime().block_on(async {
+        let root = tempfile::tempdir().unwrap();
+        let bucket_path = root.path().join("bucket.sqlite");
+        let bucket = Arc::new(Bucket::open_dev(&bucket_path).unwrap());
+        bucket.put("nodes/n0.json", serde_json::to_vec(&serde_json::json!({
+            "node": "n0", "expires_ms": u64::MAX / 2, "addr": "n0", "ownership_index_generation": "g1",
+            "log": { "state": "open", "epoch": 1, "ensemble": ["f1"], "tiered": 0, "active": true }
+        })).unwrap()).await.unwrap();
+        bucket.put("nodes/f1.json", serde_json::to_vec(&serde_json::json!({
+            "node": "f1", "expires_ms": u64::MAX / 2, "addr": "f1",
+            "ownership_index_generation": "follower-generation"
+        })).unwrap()).await.unwrap();
+        let transport = Arc::new(TailOnly(Mutex::new(None)));
+        let own_log = Arc::new(OwnLog {
+            ownership: Arc::new(crate::ownership_store::BucketOwnership::new(
+                (*bucket).clone(), (*bucket).clone(), "n0".into(), String::new(),
+            )),
+            nudge: Box::new(|| {}),
+            write_lock: tokio::sync::Mutex::new(()),
+        });
+        let ltx = Arc::new(LtxRepl::start(
+            &root.path().join("n0"), crate::bucket::StorageBackend::Local,
+            bucket_path.display().to_string(), String::new(), None, "test".into(), None, "n0",
+        ).unwrap());
+        let tasks = ltx.take_task_owner();
+        let manager = NodeLogManager::new_with_log_transport(
+            "n0/g1", bucket.clone(), own_log.clone(), ltx.clone(), transport.clone(),
+            celld_logic::log_evict::EvictionPolicy::default(),
+        );
+        let record = read_record(&bucket, "n0/g1").await.unwrap().unwrap().record;
+        let degraded = Arc::new(AtomicBool::new(false));
+        *manager.inner.lock().unwrap() = Some(Arc::new(FleetShipper {
+            node: "n0/g1".into(), transport: transport.clone(),
+            live_log: Arc::new(LiveLogTransitions::new(own_log)), record,
+            activated: Arc::new(AtomicBool::new(true)), epoch: 1, members: Vec::new(),
+            lanes: Vec::new(), pipeline: 1, seq: AtomicU64::new(0), degraded: degraded.clone(),
+            outstanding: Arc::new(AtomicU64::new(0)), policy: manager.policy.clone(), stream: None,
+        }));
+        let loss = "log/n0/g1.e1.loss.json";
+
+        // The member does not answer, and the shipper is degraded: the
+        // member's disk may still hold the epoch.
+        degraded.store(true, Ordering::SeqCst);
+        let error = manager.fold_cell("c").await.unwrap_err();
+        assert!(error.to_string().contains("no complete follower tail"), "{error:#}");
+        assert!(bucket.get(loss).await.unwrap().is_none());
+
+        // The member answers with an empty disk, but the shipper still
+        // ships at the record's epoch, so the member may yet receive it.
+        *transport.0.lock().unwrap() =
+            Some(Arc::new(FollowerStore::new(&root.path().join("f1"), Some(bucket.clone()), "f1")));
+        degraded.store(false, Ordering::SeqCst);
+        let error = manager.fold_cell("c").await.unwrap_err();
+        assert!(error.to_string().contains("no complete follower tail"), "{error:#}");
+        assert!(bucket.get(loss).await.unwrap().is_none());
+
+        // Every member answered and nothing ships at that epoch any more.
+        degraded.store(true, Ordering::SeqCst);
+        manager.fold_cell("c").await.unwrap();
+        let (first, _) = bucket.get(loss).await.unwrap().expect("the fold declared a loss");
+        let declared: serde_json::Value = serde_json::from_slice(&first).unwrap();
+        assert_eq!((declared["leader"].as_str(), declared["epoch"].as_u64()), (Some("n0/g1"), Some(1)));
+        // A later fold of the same epoch succeeds and keeps the first record.
+        manager.fold_cell("c").await.unwrap();
+        assert_eq!(bucket.get(loss).await.unwrap().unwrap().0, first);
+
+        manager.task_stop.request_stop();
+        tasks.request_stop();
+        tasks.join().await;
+    });
+}
