@@ -9596,6 +9596,11 @@ fn op_response_stream_close(
 }
 
 /// Timer op behind `setTimeout`: a promise resolving after `ms`.
+///
+/// `__op_timer(id, ms, unrefed)`: an unrefed timer fires while its event is
+/// live but cannot keep the event alive. `AbortSignal.timeout` arms one, so a
+/// signal nobody waits on no longer holds a Durable Object event, and with it
+/// a request slot, open until it fires (denoland/celld#306).
 fn op_timer(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
@@ -9603,16 +9608,30 @@ fn op_timer(
 ) {
     let timer_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
     let ms = args.get(1).number_value(scope).unwrap_or(0.0).max(0.0) as u64;
+    let unrefed = args.get(2).boolean_value(scope);
     let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel();
     timer_cancels().lock().unwrap().insert(timer_id, cancel_tx);
-    let id = asyncrt::enqueue(async move {
+    // An event that ends drops its unrefed timers unfired, so the entry
+    // goes when the future does, not only when the timer fires.
+    struct Registered(u64);
+    impl Drop for Registered {
+        fn drop(&mut self) {
+            timer_cancels().lock().unwrap().remove(&self.0);
+        }
+    }
+    let timer = async move {
+        let _registered = Registered(timer_id);
         crate::asyncrt::select! {
             _ = tokio::time::sleep(std::time::Duration::from_millis(ms)) => {}
             _ = &mut cancel_rx => {}
         }
-        timer_cancels().lock().unwrap().remove(&timer_id);
         Ok(String::new())
-    });
+    };
+    let id = if unrefed {
+        asyncrt::enqueue_unrefed(timer)
+    } else {
+        asyncrt::enqueue(timer)
+    };
     let p = promise_for(scope, id);
     rv.set(p);
 }
