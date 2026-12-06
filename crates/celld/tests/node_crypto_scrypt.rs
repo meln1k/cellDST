@@ -16,7 +16,7 @@
 
 mod common;
 
-use common::Server;
+use common::DevServer;
 
 const WRANGLER: &str = r#"{ "name": "scrypt", "main": "worker.js", "compatibility_date": "2026-09-08", "compatibility_flags": ["nodejs_compat"] }"#;
 
@@ -80,8 +80,10 @@ fn scrypt_derives_the_key_node_derives() {
     let project = tempfile::tempdir().expect("a project directory");
     std::fs::write(project.path().join("wrangler.jsonc"), WRANGLER).expect("wrangler.jsonc");
     std::fs::write(project.path().join("worker.js"), WORKER).expect("worker.js");
-    let server = Server::start(project.path(), 128);
-    let response = server.request("/");
+    let server = DevServer::start(project.path(), 128);
+    let response = server
+        .request("/", b"Connection: close\r\n")
+        .expect("celld still listens");
     assert!(response.starts_with("HTTP/1.1 200"), "{response}");
     let body = response.split_once("\r\n\r\n").expect("a body").1;
     let expected = [
@@ -104,8 +106,10 @@ fn scrypt_holds_inputs_scratch_and_output_to_the_isolate_budget() {
     let project = tempfile::tempdir().expect("a project directory");
     std::fs::write(project.path().join("wrangler.jsonc"), WRANGLER).expect("wrangler.jsonc");
     std::fs::write(project.path().join("worker.js"), WORKER).expect("worker.js");
-    let server = Server::start(project.path(), 16);
-    let response = server.request("/budget");
+    let server = DevServer::start(project.path(), 16);
+    let response = server
+        .request("/budget", b"Connection: close\r\n")
+        .expect("celld still listens");
     assert!(response.starts_with("HTTP/1.1 200"), "{response}");
     let body = response.split_once("\r\n\r\n").expect("a body").1;
     // Prefixes independently derived with Python's hashlib.scrypt (OpenSSL).

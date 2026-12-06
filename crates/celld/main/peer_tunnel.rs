@@ -202,16 +202,9 @@ async fn serve_do(upgraded: hyper::upgrade::Upgraded, app: AppHandle) {
                 None
             };
             let (parts, body) = inner.into_parts();
-            let headers = parts
-                .headers
-                .iter()
+            let headers = worker_headers(&parts.headers)
+                .into_iter()
                 .filter(|(name, _)| !CONTROL_HEADERS.contains(&name.as_str()))
-                .filter_map(|(name, value)| {
-                    value
-                        .to_str()
-                        .ok()
-                        .map(|value| (name.as_str().to_string(), value.to_string()))
-                })
                 .collect();
             // Streaming by construction: the inner body is handed to the
             // isolate as a stream whatever its size, bounded the way the

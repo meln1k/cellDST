@@ -1,22 +1,18 @@
 //! Shared lifecycle and HTTP transport for real-binary Worker tests.
 
-use std::io::Read;
-use std::io::Write;
-use std::net::TcpListener;
-use std::net::TcpStream;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::Path;
-use std::process::Child;
-use std::process::Command;
-use std::process::Stdio;
-use std::time::Duration;
-use std::time::Instant;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
 
-pub struct Server {
+/// A real `celld dev` process, stopped even if a test panics.
+pub struct DevServer {
     child: Child,
     port: u16,
 }
 
-impl Server {
+impl DevServer {
     pub fn start(project: &Path, heap_limit_mb: usize) -> Self {
         let port = TcpListener::bind("127.0.0.1:0")
             .and_then(|listener| listener.local_addr())
@@ -38,7 +34,8 @@ impl Server {
             if let Some(status) = server.child.try_wait().expect("celld's status") {
                 panic!("celld exited with {status}; `celld dev` bundles with esbuild, on PATH or in CELLD_ESBUILD");
             }
-            if request(port, "/.well-known/celld/health")
+            if server
+                .request("/.well-known/celld/health", b"Connection: close\r\n")
                 .is_some_and(|response| response.starts_with("HTTP/1.1 200"))
             {
                 return server;
@@ -48,33 +45,28 @@ impl Server {
         }
     }
 
-    pub fn request(&self, path: &str) -> String {
-        request(self.port, path).expect("celld still listens")
+    /// GET with raw header lines, including `Connection: close` so a rejected
+    /// upgrade closes too. `None` while the listener is not yet up.
+    pub fn request(&self, path: &str, headers: &[u8]) -> Option<String> {
+        let mut stream = TcpStream::connect(("127.0.0.1", self.port)).ok()?;
+        stream
+            .set_read_timeout(Some(Duration::from_secs(60)))
+            .expect("a read timeout");
+        let mut head = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n").into_bytes();
+        head.extend_from_slice(headers);
+        head.extend_from_slice(b"\r\n");
+        stream.write_all(&head).expect("the request is written");
+        let mut response = Vec::new();
+        stream
+            .read_to_end(&mut response)
+            .unwrap_or_else(|error| panic!("GET {path} got no answer: {error}"));
+        Some(String::from_utf8(response).expect("a UTF-8 response"))
     }
 }
 
-impl Drop for Server {
+impl Drop for DevServer {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
-}
-
-/// One request on a fresh connection; `None` while nothing listens yet.
-fn request(port: u16, path: &str) -> Option<String> {
-    let mut stream = TcpStream::connect(("127.0.0.1", port)).ok()?;
-    stream
-        .set_read_timeout(Some(Duration::from_secs(60)))
-        .expect("a read timeout");
-    stream
-        .write_all(
-            format!("GET {path} HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n")
-                .as_bytes(),
-        )
-        .expect("the request is written");
-    let mut response = String::new();
-    stream
-        .read_to_string(&mut response)
-        .unwrap_or_else(|error| panic!("GET {path} got no answer: {error}"));
-    Some(response)
 }

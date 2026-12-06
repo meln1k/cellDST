@@ -17,11 +17,9 @@
 //! cargo test -p celld --test facet_turns
 //! ```
 
-mod common;
-
 use std::path::Path;
-
-use common::Server;
+mod common;
+use common::DevServer;
 
 #[test]
 fn a_facet_call_takes_its_turns_off_the_driver() {
@@ -30,11 +28,13 @@ fn a_facet_call_takes_its_turns_off_the_driver() {
     for file in ["index.js", "wrangler.jsonc"] {
         std::fs::copy(example.join(file), project.path().join(file)).expect("the facets example");
     }
-    let server = Server::start(project.path(), 128);
+    let server = DevServer::start(project.path(), 128);
 
     // Each call counts once in the facet's own storage.
     for count in 0..3 {
-        let response = server.request("/");
+        let response = server
+            .request("/", b"Connection: close\r\n")
+            .expect("celld still listens");
         assert!(
             response.starts_with("HTTP/1.1 200")
                 && response.contains(&format!("{count}:hello, facet")),
