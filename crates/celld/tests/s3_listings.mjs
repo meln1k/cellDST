@@ -42,24 +42,33 @@ async function freePort() {
   return port;
 }
 
-function start(binary, args, extraEnv, log) {
+async function start(binary, args, extraEnv, log) {
   const output = createWriteStream(log);
   const child = spawn(binary, args, { env: { ...env, ...extraEnv }, stdio: ["ignore", "pipe", "pipe"] });
-  children.add(child);
+  const server = {
+    child,
+    exited: new Promise((resolve) => child.once("close", (code) => {
+      output.end(() => {
+        children.delete(server);
+        resolve(code);
+      });
+    })),
+  };
+  children.add(server);
   child.stdout.pipe(output, { end: false });
   child.stderr.pipe(output, { end: false });
-  child.on("close", () => { children.delete(child); output.end(); });
-  return child;
+  // spawn reports ENOENT/EACCES asynchronously. Await it inside the caller's
+  // try/finally, after registering ownership and completion for cleanup.
+  await once(child, "spawn");
+  return server;
 }
 
-async function stop(child) {
-  if (child.exitCode !== null || child.signalCode !== null) return;
-  const closed = once(child, "close");
-  child.kill("SIGKILL");
-  await closed;
+async function stop({ child, exited }) {
+  if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+  await exited;
 }
 
-async function waitFor(child, url, ready = (r) => r.ok) {
+async function waitFor({ child }, url, ready = (r) => r.ok) {
   for (let attempt = 0; attempt < 300; attempt++) {
     assert(child.exitCode === null && child.signalCode === null, `${url}: server exited`);
     try {
@@ -118,19 +127,24 @@ export default { async fetch(request, env) {
   const s3Root = path.join(root, "s3");
   await mkdir(s3Root);
   await mkdir(path.join(root, "iam"));
-  const gateway = start(versity, ["--port", `127.0.0.1:${s3Port}`, "--iam-dir", path.join(root, "iam"), "posix", s3Root], {
+  const gateway = await start(versity, ["--port", `127.0.0.1:${s3Port}`, "--iam-dir", path.join(root, "iam"), "posix", s3Root], {
     ROOT_ACCESS_KEY: env.AWS_ACCESS_KEY_ID, ROOT_SECRET_KEY: env.AWS_SECRET_ACCESS_KEY,
   }, path.join(root, "versity.log"));
   await waitFor(gateway, `http://127.0.0.1:${s3Port}/`, () => true);
   // Streaming reverse proxy counts actual S3 response payloads, not SQLite or
   // process-wide I/O. Preserve Host so the original SigV4 signature still verifies.
   proxy = http.createServer((incoming, outgoing) => {
-    const entry = { method: incoming.method, url: incoming.url, bytes: 0 };
+    const entry = {
+      method: incoming.method, url: incoming.url, bytes: 0, complete: false,
+      finished: new Promise((resolve) => outgoing.once("close", resolve)),
+    };
     requests.push(entry);
     const upstream = http.request({ hostname: "127.0.0.1", port: s3Port, method: incoming.method, path: incoming.url, headers: incoming.headers }, (response) => {
       entry.status = response.statusCode;
       outgoing.writeHead(response.statusCode, response.headers);
       response.on("data", (chunk) => { entry.bytes += chunk.length; });
+      response.once("end", () => { entry.complete = response.complete; });
+      response.on("error", (error) => outgoing.destroy(error));
       response.pipe(outgoing);
     });
     upstream.on("error", (error) => outgoing.destroy(error));
@@ -143,18 +157,18 @@ export default { async fetch(request, env) {
   for (const [label, binary] of [["before", before], ["after", after]]) {
     const bucket = `celld-listings-${label}`;
     // Async curl leaves the event loop free to forward its signed request.
-    const curl = start("curl", ["--fail", "--silent", "--show-error", "--aws-sigv4", "aws:amz:us-east-1:s3", "--user", `${env.AWS_ACCESS_KEY_ID}:${env.AWS_SECRET_ACCESS_KEY}`, "-X", "PUT", `${endpoint}/${bucket}`], {}, path.join(root, `${label}-create.log`));
-    const [created] = await once(curl, "close");
+    const curl = await start("curl", ["--fail", "--silent", "--show-error", "--aws-sigv4", "aws:amz:us-east-1:s3", "--user", `${env.AWS_ACCESS_KEY_ID}:${env.AWS_SECRET_ACCESS_KEY}`, "-X", "PUT", `${endpoint}/${bucket}`], {}, path.join(root, `${label}-create.log`));
+    const created = await curl.exited;
     assert.equal(created, 0, "create isolated S3 bucket");
     const flags = ["--bucket", `s3://${bucket}`, "--endpoint", endpoint, "--region", "us-east-1"];
-    const deployment = start(binary, ["deploy", project, ...flags], {}, path.join(root, `${label}-deploy.log`));
-    const [deployed] = await once(deployment, "close");
+    const deployment = await start(binary, ["deploy", project, ...flags], {}, path.join(root, `${label}-deploy.log`));
+    const deployed = await deployment.exited;
     assert.equal(deployed, 0, "deploy fixture with 32 MiB assets");
     const nodes = [];
     for (let i = 0; i < 2; i++) {
       const port = await freePort();
       const peer = await freePort();
-      const child = start(binary, [...flags, "--listen", `127.0.0.1:${port}`, "--internal-listen", `127.0.0.1:${peer}`, "--advertise", `127.0.0.1:${peer}`], {
+      const child = await start(binary, [...flags, "--listen", `127.0.0.1:${port}`, "--internal-listen", `127.0.0.1:${peer}`, "--advertise", `127.0.0.1:${peer}`], {
         CELLD_WATCH: path.join(root, `${label}-node-${i}`),
         CELLD_ASSET_CACHE_DIR: path.join(root, `${label}-assets-${i}`),
       }, path.join(root, `${label}-node-${i}.log`));
@@ -167,10 +181,15 @@ export default { async fetch(request, env) {
     // Includes default five-second fleet sampling and the orphan-wake scan.
     await delay(72000);
     const idle = requests.slice(idleStart);
+    // Include requests already in flight at the window boundary, but do not
+    // mistake an incomplete or failed response for a cheap successful scan.
+    await Promise.all(idle.map((r) => r.finished));
     const prefixes = {};
     for (const r of idle) {
       const query = new URL(r.url, endpoint).searchParams;
       if (query.get("list-type") === "2") {
+        assert(r.complete, `background listing did not complete: ${r.url}`);
+        assert.equal(r.status, 200, `background listing failed: ${r.url}`);
         const prefix = query.get("prefix");
         prefixes[prefix] = (prefixes[prefix] ?? 0) + 1;
       }
@@ -192,6 +211,7 @@ export default { async fetch(request, env) {
       assert.equal(last.truncated, false);
     }
     const listing = requests.slice(listStart);
+    await Promise.all(listing.map((r) => r.finished));
     const listBytes = listing.reduce((sum, r) => sum + r.bytes, 0);
     assert(listBytes < 1024 * 1024, `R2 listings must not read asset bodies: ${listBytes}`);
     console.log(JSON.stringify({ label, phase: "listings", binarySha256: await sha256(binary), assetBytes: 32 * 1024 * 1024, idleSeconds: 72, idleRequests: idle.length, idleBytes, idleListPrefixes: prefixes, r2ListCalls: 30, r2S3ResponseBytes: listBytes }));
@@ -204,7 +224,7 @@ export default { async fetch(request, env) {
     await delay(12000);
     const port = await freePort();
     const peer = await freePort();
-    const fresh = start(binary, [...flags, "--listen", `127.0.0.1:${port}`, "--internal-listen", `127.0.0.1:${peer}`, "--advertise", `127.0.0.1:${peer}`], {
+    const fresh = await start(binary, [...flags, "--listen", `127.0.0.1:${port}`, "--internal-listen", `127.0.0.1:${peer}`, "--advertise", `127.0.0.1:${peer}`], {
       CELLD_WATCH: path.join(root, `${label}-fresh-node`),
       CELLD_ASSET_CACHE_DIR: path.join(root, `${label}-fresh-assets`),
     }, path.join(root, `${label}-fresh-node.log`));
