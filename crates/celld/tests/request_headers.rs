@@ -1,5 +1,3 @@
-// Copyright 2026 Deno Land Inc. Apache-2.0 license.
-
 // The test starts the built binary on a scratch Worker and talks to it over a
 // plain socket, so it can send header bytes no HTTP client library would.
 #![allow(clippy::disallowed_methods)]
