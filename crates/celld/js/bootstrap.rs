@@ -606,6 +606,34 @@ pub(super) fn inject_compatibility_flags(scope: &mut v8::PinScope, compat: Compa
     Ok(())
 }
 
+/// Copy the Worker's text vars into `globalThis.process.env`, as Workerd does
+/// with `nodejs_compat_populate_process_env`. Before the module evaluates,
+/// because a dependency reads its configuration from `process.env` at module
+/// scope, where no handler's `env` exists yet.
+pub(super) fn inject_process_env(scope: &mut v8::PinScope, config: &WorkerConfig) -> Result<()> {
+    if !config.compat.populate_process_env || config.vars.is_empty() {
+        return Ok(());
+    }
+    let context = scope.get_current_context();
+    let global = context.global(scope);
+    let key = v8::String::new(scope, "process").unwrap();
+    let env = global
+        .get(scope, key.into())
+        .and_then(|process| process.to_object(scope))
+        .and_then(|process| {
+            let key = v8::String::new(scope, "env").unwrap();
+            process.get(scope, key.into())
+        })
+        .and_then(|env| env.to_object(scope))
+        .ok_or_else(|| anyhow!("process.env is missing"))?;
+    for (name, value) in &config.vars {
+        let name = v8::String::new(scope, name).unwrap();
+        let value = v8::String::new(scope, value).unwrap();
+        env.set(scope, name.into(), value.into());
+    }
+    Ok(())
+}
+
 pub(super) fn build_env(scope: &mut v8::PinScope, config: &WorkerConfig) -> Result<()> {
     let script_name = config.script_name.as_str();
     let bindings = config.bindings.as_slice();
