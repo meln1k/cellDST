@@ -8320,6 +8320,8 @@ fn forget_root_facet(root: &str, epoch: u64, slot: &Arc<crate::pool::Slot>, scop
 }
 
 async fn prepare_facet(host: FacetHost, start: FacetStart) -> Result<LoadedFacet, String> {
+    // A run that a parent's `ctx.abort()` stopped may still be closing.
+    facet_closed(&start.parent_scope, &start.name).await;
     let pending = if host.is_loaded_worker() {
         Some(PendingFacet::begin(
             &start.parent.root_scope,
@@ -8560,6 +8562,34 @@ fn op_facet_fetch(
     rv.set(promise_for(scope, async_id));
 }
 
+/// Closes of facets that a parent's `ctx.abort()` started, by parent scope
+/// and facet name. `ctx.abort()` terminates the event that asks for them, and
+/// an op of a terminated event is dropped, so these closes run on tasks of
+/// their own, and the next run of the facet waits for its close here instead
+/// of on a JavaScript promise that would never settle.
+type FacetCloses = HashMap<(String, String), tokio::sync::watch::Receiver<bool>>;
+static FACET_CLOSES: OnceLock<Mutex<FacetCloses>> = OnceLock::new();
+
+fn facet_closes() -> std::sync::MutexGuard<'static, FacetCloses> {
+    FACET_CLOSES
+        .get_or_init(Mutex::default)
+        .lock()
+        .expect("facet closes poisoned")
+}
+
+/// Wait until a detached close of the facet `name` of `parent_scope` ends.
+async fn facet_closed(parent_scope: &str, name: &str) {
+    let pending = facet_closes()
+        .get(&(parent_scope.to_string(), name.to_string()))
+        .cloned();
+    if let Some(mut closed) = pending {
+        // A dropped sender means the close task ended as well.
+        let _ = closed.wait_for(|closed| *closed).await;
+    }
+}
+
+/// `__facet_abort(loader, className, parentScope, owner, name, detached)`.
+/// A detached close answers at once and outlives the calling event.
 fn op_facet_abort(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
@@ -8570,6 +8600,7 @@ fn op_facet_abort(
     let parent_scope = args.get(2).to_rust_string_lossy(scope);
     let owner = args.get(3).to_rust_string_lossy(scope);
     let name = args.get(4).to_rust_string_lossy(scope);
+    let detached = args.get(5).boolean_value(scope);
     let host = FacetHost::of(loader);
     let facet_scope = facet_scope(&class_name, &parent_scope, &owner, &name);
     // The root that recorded the facet, and the facet's place below it. A
@@ -8582,7 +8613,7 @@ fn op_facet_abort(
             path.push(name.clone());
             (parent.root_scope, parent.epoch, path)
         });
-    let async_id = asyncrt::enqueue_on_own_task(async move {
+    let close = async move {
         let host = host?;
         let recorded = host.is_loaded_worker();
         let slot = host.slot().await?;
@@ -8622,8 +8653,25 @@ fn op_facet_abort(
         }
         outcome.map_err(|error| format!("abort facet: {error}"))?;
         Ok(Vec::new())
-    });
-    rv.set(promise_for(scope, async_id));
+    };
+    if detached {
+        let key = (parent_scope, name);
+        let (done, closed) = tokio::sync::watch::channel(false);
+        facet_closes().insert(key.clone(), closed.clone());
+        asyncrt::op_handle().spawn(async move {
+            let outcome: Result<Vec<u8>, String> = close.await;
+            if let Err(error) = outcome {
+                tracing::warn!(parent = %key.0, facet = %key.1, %error, "an aborted parent's facet did not close");
+            }
+            let _ = done.send(true);
+            let mut closes = facet_closes();
+            if closes.get(&key).is_some_and(|entry| entry.same_channel(&closed)) {
+                closes.remove(&key);
+            }
+        });
+        return;
+    }
+    rv.set(promise_for(scope, asyncrt::enqueue_on_own_task(close)));
 }
 
 fn op_facet_delete(

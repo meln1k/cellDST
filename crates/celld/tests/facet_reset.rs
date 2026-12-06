@@ -2,12 +2,13 @@
 // over a plain socket, outside the execution boundary.
 #![allow(clippy::disallowed_methods)]
 
-//! A parent Durable Object that a `blockConcurrencyWhile()` timeout resets
-//! takes its facets down with it, as on workerd. The run of a facet that the
-//! old instance started used to keep running beside the run its replacement
-//! starts, on the same database file through a second connection: its
-//! timers, sockets and `waitUntil()` work went on, and a write transaction it
-//! held made the new run's storage fail with `database is locked`.
+//! A parent Durable Object that a `blockConcurrencyWhile()` timeout resets,
+//! or that `ctx.abort()` stops, takes its facets down with it, as on workerd.
+//! The run of a facet that the old instance started used to keep running
+//! beside the run its replacement starts, on the same database file through
+//! a second connection: its timers, sockets and `waitUntil()` work went on,
+//! and a write transaction it held made the new run's storage fail with
+//! `database is locked`.
 //!
 //! `celld dev` bundles with esbuild, found on `PATH` or in `CELLD_ESBUILD`:
 //!
@@ -75,6 +76,9 @@ export class Parent extends DurableObject {
         case "/churn": return new Response(await this.facet().churn());
         case "/churned": return new Response(String(await this.facet().churned()));
         case "/write": return new Response(await this.facet().write(arg));
+        case "/abort":
+          this.ctx.abort(new Error("stopped"));
+          return new Response("unreachable");
         case "/block":
           await this.ctx.blockConcurrencyWhile(() => sleep(60_000));
           return new Response("unreachable");
@@ -154,20 +158,25 @@ fn wait_ready(server: &mut Server, port: u16) {
 }
 
 fn check(port: u16) {
+    // The block outlives its 30 s limit, which resets the parent.
+    replaced(port, "/block", "blockConcurrencyWhile", 0);
+    // `ctx.abort()` terminates the event that stops the facets.
+    replaced(port, "/abort", "stopped", 5);
+}
+
+/// The facet churns; `stop` replaces the parent; the replacement's run of
+/// the facet then writes at once and the old run writes nothing more.
+fn replaced(port: u16, stop: &str, answer: &str, first: usize) {
     let old = body(port, "/churn");
     std::thread::sleep(Duration::from_secs(2));
     assert!(body(port, "/churned").starts_with(&old), "the facet churns");
 
-    // The block outlives its 30 s limit, which resets the parent.
-    let reset = body(port, "/block");
-    assert!(
-        reset.contains("blockConcurrencyWhile"),
-        "the block answered {reset}"
-    );
+    let stopped = body(port, stop);
+    assert!(stopped.contains(answer), "{stop} answered {stopped}");
 
     // The replacement's run writes at once, every time: no old run holds the
     // database's write lock between its transactions.
-    for attempt in 0..5 {
+    for attempt in first..first + 5 {
         let started = Instant::now();
         let written = body(port, &format!("/write?a={attempt}"));
         assert_eq!(
@@ -185,7 +194,11 @@ fn check(port: u16) {
     // And the old run writes nothing more.
     let after = body(port, "/churned");
     std::thread::sleep(Duration::from_secs(3));
-    assert_eq!(body(port, "/churned"), after, "the old run still writes");
+    assert_eq!(
+        body(port, "/churned"),
+        after,
+        "after {stop}, the old run still writes"
+    );
 }
 
 #[test]

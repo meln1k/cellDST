@@ -2371,7 +2371,10 @@ class DurableObjectFacets {
     this._running.set(name, record);
     return record.stub;
   }
-  _abort(name, reason) {
+  // `detached`: the calling event is about to be terminated (`ctx.abort()`),
+  // so the close must not be an op of that event. The host runs it on its
+  // own, and the next run of the facet waits for it there.
+  _abort(name, reason, detached = false) {
     name = this._validName(name);
     const record = this._running.get(name);
     if (record === undefined) return Promise.resolve();
@@ -2379,7 +2382,13 @@ class DurableObjectFacets {
     record.error = reason;
     this._running.delete(name);
     const close = ([loader, className]) =>
-      __facet_abort(loader, className, this._state._scope, record.owner, name);
+      __facet_abort(
+        loader, className, this._state._scope, record.owner, name, detached);
+    if (detached) {
+      if (record.loaded !== undefined) close(record.loaded);
+      else record.started?.then(close, () => {});
+      return Promise.resolve();
+    }
     // A started run closes now rather than in a reaction, so its close is
     // enqueued while the event that aborts it still runs.
     const barrier = record.loaded !== undefined ? close(record.loaded)
@@ -2395,11 +2404,13 @@ class DurableObjectFacets {
   abort(name, reason) {
     this._abort(name, reason);
   }
-  // A failed critical section reset the parent. Its facets go with it, as
-  // workerd's do, so no run of the old instance keeps its timers, sockets,
-  // and database connection beside the run its replacement starts.
-  _abortAll(reason) {
-    for (const name of Array.from(this._running.keys())) this._abort(name, reason);
+  // A failed critical section reset the parent, or `ctx.abort()` stopped it.
+  // Its facets go with it, as workerd's do, so no run of the old instance
+  // keeps its timers, sockets, and database connection beside the run its
+  // replacement starts.
+  _abortAll(reason, detached = false) {
+    for (const name of Array.from(this._running.keys()))
+      this._abort(name, reason, detached);
   }
   delete(name) {
     name = this._validName(name);
@@ -2948,6 +2959,7 @@ class DurableObjectState {
     const message = reason instanceof Error
       ? reason.message
       : String(reason);
+    this.facets._abortAll(reason instanceof Error ? reason : new Error(message), true);
     // Direct host-dispatched event on this actor: the uncatchable
     // terminate_execution path. Under a same-isolate stub caller,
     // termination would unwind the caller too, so break in JS.
