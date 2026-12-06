@@ -144,6 +144,24 @@ the limit.
 For a method other than `GET` or `HEAD`, `/do/<ID>` streams a body of unknown
 length or of at least 1 MiB. It collects a smaller body before dispatch.
 
+Separately, reading a Request or Response body with `arrayBuffer()`, `text()`,
+`json()`, `formData()`, or `blob()` is limited to 8 MiB (8,388,608 bytes) by
+default. This celld-specific buffering safeguard also applies to bodies
+supplied as bytes or strings. A larger read rejects with `RangeError`; a
+streaming source is cancelled without waiting for its cleanup to finish.
+
+Set `CELLD_MAX_BUFFERED_BODY_BYTES` to a positive byte count on every node
+and restart to change the limit. For example, `16777216` allows 16 MiB and
+`65536` lowers it to 64 KiB. Empty, zero, negative and malformed values fail
+startup rather than silently selecting the default. This setting does not
+change the ingress limit above or restrict direct stream reads and streamed
+uploads or responses. Use `request.body`, `response.body`, or `pipeTo()` for
+large transfers rather than materializing them first; see
+[upstream issue #324](https://github.com/denoland/celld/issues/324).
+
+This is a per-body byte limit, not a total memory budget. Copies, decoded
+strings, parsed data, and concurrent reads require additional memory.
+
 ## Protect the fleet bucket
 
 The fleet bucket is the root of authority. It stores the deployments, the cell

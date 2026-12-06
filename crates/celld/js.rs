@@ -6853,6 +6853,7 @@ ops! { OP_NAMES, install_op_functions,
         "__http_stream_tee" => op_http_stream_tee,
         "__response_stream_create" => op_response_stream_create,
         "__response_stream_write" => op_response_stream_write,
+        "__fetch_stream_write" => op_fetch_stream_write,
         "__response_stream_closed" => op_response_stream_closed,
         "__response_stream_close" => op_response_stream_close,
         "__op_timer" => op_timer,
@@ -9054,8 +9055,15 @@ fn op_fetch(
     // An absent argument is `false`, so a direct caller gets the uncancellable
     // request it asked for.
     let cancellable = args.get(6).boolean_value(scope);
+    // A stream the request does not own, such as another fetch's response
+    // body or a JavaScript stream the harness bridged, has no owner to move
+    // from. Claim it here, so it streams with the same guard instead of
+    // failing (denoland/celld#324).
     let mut body_guard = match body.as_ref().and_then(RequestBody::stream_id) {
-        Some(stream_id) => match current_context().transfer_body_stream(stream_id) {
+        Some(stream_id) => match current_context()
+            .transfer_body_stream(stream_id)
+            .or_else(|| claim_http_stream(stream_id).map(RequestBodyGuard::transferred))
+        {
             Some(guard) => guard,
             None => return loader_throw(scope, "fetch: the body stream is not owned"),
         },
@@ -9427,7 +9435,24 @@ fn op_response_stream_create(
 fn op_response_stream_write(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
+    rv: v8::ReturnValue<v8::Value>,
+) {
+    op_stream_write(scope, args, rv, celld_logic::Channel::Response);
+}
+
+fn op_fetch_stream_write(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    rv: v8::ReturnValue<v8::Value>,
+) {
+    op_stream_write(scope, args, rv, celld_logic::Channel::Fetch);
+}
+
+fn op_stream_write(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
+    channel: celld_logic::Channel,
 ) {
     let stream_id = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
     let bytes = args
@@ -9445,7 +9470,7 @@ fn op_response_stream_write(
     // as surely as the response head did. So each chunk takes its own ticket,
     // sampled here while JS still runs, exactly as `fetch` does.
     //
-    // The pump in `__bridgeResponseStream` awaits each write before it asks
+    // The pump in `__pumpBody` awaits each write before it asks
     // the producer for the next chunk, so one chunk is in flight at a time and
     // a held chunk cannot overtake a released one. The ticket is taken before
     // `response_stream_write` reserves the stream's write activity, so a long
@@ -9453,7 +9478,10 @@ fn op_response_stream_write(
     // expiry still runs during the wait, so a proof that never lands ends the
     // body with an error rather than releasing the chunk, which is the
     // direction this gate exists to fail in.
-    let gate = egress_gate_request(&event_context(scope), celld_logic::Channel::Response);
+    //
+    // The caller selects the fetch or response writer once when creating
+    // the pump; each native writer fixes its own channel.
+    let gate = egress_gate_request(&event_context(scope), channel);
     let service = http_stream_service();
     let id = asyncrt::enqueue(async move {
         await_egress_gate(gate).await?;

@@ -134,17 +134,32 @@ function __iterableBody(body) {
   }
   return bytes;
 }
+// A per-body materialization limit, not a limit on streamed transfers (#324).
+const __maxBufferedBodyBytes = __celld.__maxBufferedBodyBytes;
+function __checkBufferedBodySize(length) {
+  if (length > __maxBufferedBodyBytes)
+    throw new RangeError(`Body buffering exceeds the ${__maxBufferedBodyBytes}-byte limit`);
+}
 // Drain a Request/Response body stream, caching the result on the
 // instance so later consumers see the materialized bytes.
 async function __drainBody(target) {
   const chunks = [];
   let length = 0;
   const reader = target.body.getReader();
-  for (;;) {
-    const result = await reader.read();
-    if (result.done) break;
-    chunks.push(result.value);
-    length += result.value.byteLength;
+  try {
+    for (;;) {
+      const result = await reader.read();
+      if (result.done) break;
+      // Check before retaining this chunk or allocating the combined buffer.
+      __checkBufferedBodySize(length + result.value.byteLength);
+      chunks.push(result.value);
+      length += result.value.byteLength;
+    }
+  } catch (error) {
+    // Stop a network source too, but do not let producer cleanup delay or
+    // replace the error returned to the consumer.
+    reader.cancel(error).catch(() => {});
+    throw error;
   }
   const bytes = new Uint8Array(length);
   let offset = 0;
@@ -333,6 +348,7 @@ globalThis.Response = class Response {
         throw new TypeError(
           "Body has already been used. It can only be used once. " +
           "Use tee() first if you need to read it multiple times.");
+      __checkBufferedBodySize(this._bodyBytes.byteLength);
       return this._bodyBytes;
     }
     return __drainBody(this);
@@ -499,7 +515,10 @@ globalThis.Request = class Request {
     this._headersInit = undefined;
   }
   async _consume() {
-    if (this._bodyBytes !== null) return this._bodyBytes;
+    if (this._bodyBytes !== null) {
+      __checkBufferedBodySize(this._bodyBytes.byteLength);
+      return this._bodyBytes;
+    }
     return __drainBody(this);
   }
   async text() {
@@ -583,6 +602,60 @@ globalThis.console = {
 };
 
 // async-op shims: outbound fetch + timers, driven by the host event loop.
+// One bounded pump for JS upload and response bodies. The caller chooses
+// its egress writer and owns cancellation until the consumer takes over.
+const __pumpBody = (body, write, onCancel) => {
+  const reader = body.getReader();
+  const streamId = __response_stream_create();
+  let cancelled = false;
+  const cancel = (reason) => {
+    if (cancelled) return;
+    cancelled = true;
+    // Retire the host pair first: this also wakes a blocked write. Producer
+    // cancellation may never settle, so it must not hold up disposal.
+    __http_stream_cancel(streamId);
+    reader.cancel(reason).catch(() => {});
+    onCancel?.(reason);
+  };
+  const pump = (async () => {
+    const consumerClosed = __response_stream_closed(streamId)
+      .then((status) => status === "cancelled"
+        ? { consumerClosed: true }
+        : new Promise(() => {}));
+    try {
+      for (;;) {
+        const result = await Promise.race([
+          reader.read().then((read) => ({ read })),
+          consumerClosed,
+        ]);
+        if (cancelled) return;
+        if (result.consumerClosed) {
+          cancel(new Error("The client has disconnected"));
+          return;
+        }
+        if (result.read.done) {
+          await __response_stream_close(streamId, "");
+          return;
+        }
+        const bytes = __bodyBytes(result.read.value);
+        for (let offset = 0; offset < bytes.byteLength; offset += 64 * 1024) {
+          await write(streamId, bytes.subarray(offset, offset + 64 * 1024));
+        }
+      }
+    } catch (error) {
+      if (cancelled) return;
+      if (String(error).includes("response stream consumer canceled")) {
+        cancel(new Error("The client has disconnected"));
+        return;
+      }
+      reader.cancel(error).catch(() => {});
+      await __response_stream_close(streamId, String(error));
+    }
+  })();
+  __registerWaitUntil(pump);
+  return { streamId, cancel };
+};
+
 // Move one request body through a host subrequest seam. A body that already
 // names a host stream keeps that stream incremental. An ordinary JavaScript
 // stream has no host owner, so it uses the existing byte fallback.
@@ -663,15 +736,30 @@ globalThis.fetch = async (input, init) => {
   // subrequest op takes a body. Encoding them as a JSON number array cost
   // roughly ten times the body in transient allocation, and it corrupted
   // nothing only because the host decoded the same shape back.
-  const { body, streamId } = await __subrequestBody(
-    req, ["GET", "HEAD"].includes(req.method));
-  // The header list, not the iterator: the iterator sorts, lower-cases and
-  // combines, so `Array.from(req.headers)` would send one `X-Trace: a, b`
-  // for two appends and put celld's casing on the wire in place of the
-  // author's. `op_fetch` builds the request with `RequestBuilder::header`,
-  // which appends, so repeats survive.
+  let upload;
+  let streamId;
   let raw;
   try {
+    let body;
+    const absent = ["GET", "HEAD"].includes(req.method);
+    if (!absent && req._bodyBytes === null && req.body.__celldStreamId === undefined) {
+      // Unlike the other subrequest seams, fetch pumps JS streams instead
+      // of collecting them (denoland/celld#324). Keep the disposer until
+      // dispatch succeeds, including synchronous permission/limit refusals.
+      upload = __pumpBody(req.body, __fetch_stream_write);
+      req.bodyUsed = true;
+      body = new Uint8Array();
+      streamId = upload.streamId;
+    } else {
+      ({ body, streamId } = await __subrequestBody(req, absent));
+    }
+    // A FixedLengthStream carries its length; other streams are chunked.
+    if (streamId !== undefined && req.body._expectedLength !== undefined &&
+        !req.headers.has("content-length") &&
+        !req.headers.has("transfer-encoding"))
+      req.headers.set("content-length", String(req.body._expectedLength));
+    // The header list preserves casing and repeated fields; the iterator
+    // would sort, lower-case and combine them.
     const dispatch = __op_fetch(
       req.method, req.url, body,
       JSON.stringify(req.headers.__celldHeaderList), req.redirect,
@@ -689,6 +777,8 @@ globalThis.fetch = async (input, init) => {
     }
     raw = await (signal ? __awaitCancellableDoCall(dispatch, signal) : dispatch);
   } catch (error) {
+    if (upload) upload.cancel(error);
+    else if (streamId !== undefined) __http_stream_cancel(streamId);
     // An abort is the caller's reason, not a network error, so it skips
     // every translation below.
     if (signal?.aborted && error === signal.reason) throw error;
@@ -11451,57 +11541,6 @@ __celld.__fs = __fsNamespaceProxy(
   __fsNamespaceNames,
   ["readdirSync", "readlinkSync"],
 );
-const __bridgeResponseStream = (body, requestControllers) => {
-  const streamId = __response_stream_create();
-  const pump = (async () => {
-    const reader = body.getReader();
-    const consumerClosed = __response_stream_closed(streamId)
-      .then((status) => status === "cancelled"
-        ? { consumerClosed: true }
-        : new Promise(() => {}));
-    const cancelProducer = async () => {
-      const reason = new Error("The client has disconnected");
-      for (const controller of requestControllers || []) {
-        if (!controller.signal.aborted) controller.abort(reason);
-      }
-      try {
-        await reader.cancel(reason);
-      } catch {}
-      await __response_stream_close(streamId, "");
-    };
-    try {
-      for (;;) {
-        const result = await Promise.race([
-          reader.read().then((read) => ({ read })),
-          consumerClosed,
-        ]);
-        if (result.consumerClosed) {
-          await cancelProducer();
-          return;
-        }
-        if (result.read.done) {
-          await __response_stream_close(streamId, "");
-          return;
-        }
-        const bytes = __bodyBytes(result.read.value);
-        for (let offset = 0; offset < bytes.byteLength; offset += 64 * 1024) {
-          await __response_stream_write(
-            streamId,
-            bytes.subarray(offset, offset + 64 * 1024),
-          );
-        }
-      }
-    } catch (error) {
-      if (String(error).includes("response stream consumer canceled")) {
-        await cancelProducer();
-        return;
-      }
-      await __response_stream_close(streamId, String(error));
-    }
-  })();
-  __registerWaitUntil(pump);
-  return streamId;
-};
 __celld.__readResponse = (r) => {
   if (!(r instanceof Response)) {
     return {
@@ -11539,10 +11578,15 @@ __celld.__readResponse = (r) => {
     ? typeof r.body?.__celldStreamId === "number" &&
         !r.__celldRequestControllers
       ? r.body.__celldStreamId
-      : __bridgeResponseStream(
+      : __pumpBody(
         r.body,
-        r.__celldRequestControllers,
-      )
+        __response_stream_write,
+        (reason) => {
+          for (const controller of r.__celldRequestControllers || []) {
+            if (!controller.signal.aborted) controller.abort(reason);
+          }
+        },
+      ).streamId
     : 0;
   if (bodyStreamId) {
     return {
