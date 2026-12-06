@@ -14,50 +14,9 @@
 //! cargo test -p celld --test node_crypto_scrypt
 //! ```
 
-use std::io::Read;
-use std::io::Write;
-use std::net::TcpListener;
-use std::net::TcpStream;
-use std::process::Child;
-use std::process::Command;
-use std::process::Stdio;
-use std::time::Duration;
-use std::time::Instant;
+mod common;
 
-struct Server(Child);
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .and_then(|listener| listener.local_addr())
-        .expect("a free local port")
-        .port()
-}
-
-/// One request on a fresh connection; `None` while nothing listens yet.
-fn request(port: u16, path: &str) -> Option<String> {
-    let mut stream = TcpStream::connect(("127.0.0.1", port)).ok()?;
-    stream
-        .set_read_timeout(Some(Duration::from_secs(60)))
-        .expect("a read timeout");
-    stream
-        .write_all(
-            format!("GET {path} HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n")
-                .as_bytes(),
-        )
-        .expect("the request is written");
-    let mut response = String::new();
-    stream
-        .read_to_string(&mut response)
-        .unwrap_or_else(|error| panic!("GET {path} got no answer: {error}"));
-    Some(response)
-}
+use common::Server;
 
 const WRANGLER: &str = r#"{ "name": "scrypt", "main": "worker.js", "compatibility_date": "2026-09-08", "compatibility_flags": ["nodejs_compat"] }"#;
 
@@ -103,32 +62,8 @@ fn scrypt_derives_the_key_node_derives() {
     let project = tempfile::tempdir().expect("a project directory");
     std::fs::write(project.path().join("wrangler.jsonc"), WRANGLER).expect("wrangler.jsonc");
     std::fs::write(project.path().join("worker.js"), WORKER).expect("worker.js");
-    let port = free_port();
-    let mut server = Server(
-        Command::new(env!("CARGO_BIN_EXE_celld"))
-            .arg("dev")
-            .arg(project.path())
-            .args(["--no-watch", "--port", &port.to_string()])
-            .stdout(Stdio::null())
-            .spawn()
-            .expect("celld starts"),
-    );
-
-    let deadline = Instant::now() + Duration::from_secs(60);
-    loop {
-        if let Some(status) = server.0.try_wait().expect("celld's status") {
-            panic!("celld exited with {status}; `celld dev` bundles with esbuild, on PATH or in CELLD_ESBUILD");
-        }
-        if request(port, "/.well-known/celld/health")
-            .is_some_and(|response| response.starts_with("HTTP/1.1 200"))
-        {
-            break;
-        }
-        assert!(Instant::now() < deadline, "celld did not become ready");
-        std::thread::sleep(Duration::from_millis(200));
-    }
-
-    let response = request(port, "/").expect("celld still listens");
+    let server = Server::start(project.path());
+    let response = server.request("/");
     assert!(response.starts_with("HTTP/1.1 200"), "{response}");
     let body = response.split_once("\r\n\r\n").expect("a body").1;
     let expected = [
