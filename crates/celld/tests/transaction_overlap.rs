@@ -25,50 +25,11 @@
 //! Repeat with `CELLD_TRANSACTION_TEST_DURABILITY=fleet` for peer-backed writes.
 //! `CELLD_TRANSACTION_TEST_BINARY` can select an unfixed binary for a red control.
 
-use std::net::TcpListener;
 use std::path::PathBuf;
-use std::process::Child;
-use std::process::Command;
-use std::process::Stdio;
 use std::time::Duration;
 use std::time::Instant;
-
-struct Server(Child);
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .and_then(|listener| listener.local_addr())
-        .expect("a free local port")
-        .port()
-}
-
-/// One request on a fresh connection; `None` while nothing listens yet.
-fn request(port: u16, path: &str) -> Option<(u16, String)> {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap()
-        .block_on(async {
-            // Decode chunked peer-forwarded responses through the HTTP client.
-            let response = reqwest::Client::new()
-                .get(format!("http://127.0.0.1:{port}{path}"))
-                // Longer than the 30 s limit, so a deadlock shows its rejections.
-                .timeout(Duration::from_secs(45))
-                .send()
-                .await
-                .ok()?;
-            let status = response.status().as_u16();
-            let body = response.text().await.expect("the complete response body");
-            Some((status, body))
-        })
-}
+mod servers;
+use servers::get as request;
 
 const WRANGLER: &str = r#"{
   "name": "transaction-overlap",
@@ -221,33 +182,8 @@ fn overlapping_transactions_in_one_event_all_commit() {
     let project = tempfile::tempdir().expect("a project directory");
     std::fs::write(project.path().join("wrangler.jsonc"), WRANGLER).expect("wrangler.jsonc");
     std::fs::write(project.path().join("index.js"), WORKER).expect("index.js");
-    let port = free_port();
-    let mut server = Server(
-        Command::new(env!("CARGO_BIN_EXE_celld"))
-            .arg("dev")
-            .arg(project.path())
-            .args(["--no-watch", "--port", &port.to_string()])
-            .stdout(Stdio::null())
-            .spawn()
-            .expect("celld starts"),
-    );
-
-    wait_ready(&mut server, port);
+    let (_server, port) = servers::dev(project.path());
     check_modes(&[port]);
-}
-
-fn wait_ready(server: &mut Server, port: u16) {
-    let deadline = Instant::now() + Duration::from_secs(60);
-    loop {
-        if let Some(status) = server.0.try_wait().expect("celld's status") {
-            panic!("celld exited with {status}");
-        }
-        if request(port, "/.well-known/celld/health").is_some_and(|response| response.0 == 200) {
-            break;
-        }
-        assert!(Instant::now() < deadline, "celld did not become ready");
-        std::thread::sleep(Duration::from_millis(200));
-    }
 }
 
 fn check_modes(ports: &[u16]) {
@@ -301,90 +237,15 @@ fn check_modes(ports: &[u16]) {
 #[test]
 #[ignore = "requires VERSITYGW; starts a local S3 server and two production celld nodes"]
 fn overlapping_transactions_on_s3() {
-    let gateway =
-        std::env::var_os("VERSITYGW").expect("VERSITYGW points to a VersityGW v1.11.0 binary");
     let binary = std::env::var_os("CELLD_TRANSACTION_TEST_BINARY")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_celld")));
     let durability =
         std::env::var("CELLD_TRANSACTION_TEST_DURABILITY").unwrap_or_else(|_| "bucket".to_string());
     assert!(matches!(durability.as_str(), "bucket" | "fleet"));
-    let root = tempfile::tempdir().expect("an isolated fleet directory");
-    let objects = root.path().join("objects");
-    let metadata = root.path().join("metadata");
-    std::fs::create_dir_all(objects.join("transaction-overlap")).unwrap();
-    std::fs::create_dir(&metadata).unwrap();
-    let s3_port = free_port();
-    let endpoint = format!("http://127.0.0.1:{s3_port}");
-    // Disposable credentials for this loopback-only test server, never a real account.
-    let env = [
-        ("AWS_ACCESS_KEY_ID", "transaction-test"),
-        ("AWS_SECRET_ACCESS_KEY", "transaction-test-local-only"),
-        ("AWS_REGION", "us-east-1"),
-        ("S3_ENDPOINT", endpoint.as_str()),
-        ("CELLD_BUCKET", "s3://transaction-overlap"),
-    ];
-    let mut s3 = Server(
-        Command::new(gateway)
-            .env("ROOT_ACCESS_KEY_ID", env[0].1)
-            .env("ROOT_SECRET_ACCESS_KEY", env[1].1)
-            .args([
-                "--port",
-                &format!("127.0.0.1:{s3_port}"),
-                "posix",
-                "--fsync",
-                "--sidecar",
-            ])
-            .arg(&metadata)
-            .arg(&objects)
-            .stdout(Stdio::null())
-            .spawn()
-            .expect("the S3 server starts"),
-    );
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while request(s3_port, "/").is_none() {
-        assert!(s3.0.try_wait().unwrap().is_none(), "the S3 server exited");
-        assert!(Instant::now() < deadline, "the S3 server did not start");
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    std::fs::write(root.path().join("wrangler.jsonc"), WRANGLER).unwrap();
-    std::fs::write(root.path().join("index.js"), WORKER).unwrap();
-    assert!(Command::new(&binary)
-        .envs(env)
-        .env_remove("AWS_SESSION_TOKEN")
-        .arg("deploy")
-        .arg(root.path())
-        .status()
-        .expect("deploy through S3")
-        .success());
-    let mut nodes = Vec::new();
-    let mut ports = Vec::new();
-    for node in ["a", "b"] {
-        let port = free_port();
-        let peer = format!("127.0.0.1:{}", free_port());
-        let mut server = Server(
-            Command::new(&binary)
-                .envs(env)
-                .env_remove("AWS_SESSION_TOKEN")
-                .env("CELLD_NODE", format!("transaction-test-{node}"))
-                .env("CELLD_WATCH", root.path().join(node))
-                .env("CELLD_DURABILITY", &durability)
-                .args([
-                    "--listen",
-                    &format!("127.0.0.1:{port}"),
-                    "--internal-listen",
-                    &peer,
-                    "--advertise",
-                    &peer,
-                ])
-                .stdout(Stdio::null())
-                .spawn()
-                .expect("the production server starts"),
-        );
-        wait_ready(&mut server, port);
-        nodes.push(server);
-        ports.push(port);
-    }
-    eprintln!("two production nodes, durability={durability}, S3={endpoint}");
-    check_modes(&ports);
+    let bucket = servers::Bucket::deploy("transaction-overlap", binary, WRANGLER, WORKER);
+    let (_a, a) = bucket.node("transaction-test-a", &durability);
+    let (_b, b) = bucket.node("transaction-test-b", &durability);
+    eprintln!("two production nodes, durability={durability}");
+    check_modes(&[a, b]);
 }
