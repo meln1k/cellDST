@@ -41,7 +41,7 @@ fn a_header_with_non_ascii_bytes_reaches_the_worker() {
         r#"{ "name": "request-headers", "main": "worker.js", "compatibility_date": "2025-01-01" }"#,
     )
     .expect("the config");
-    let server = DevServer::start(project.path(), 128);
+    let server = DevServer::start(project.path(), 128, &[]);
 
     // A valid upgrade takes request_payload, not the ordinary ingress path.
     // The Worker deliberately declines it with the same header-echo response.

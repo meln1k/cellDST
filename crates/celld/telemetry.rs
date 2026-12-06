@@ -93,7 +93,10 @@ pub struct Config {
     pub bucket_override: Option<String>,
     pub otlp_headers: Vec<(String, String)>,
     pub otlp_timeout: Duration,
-    pub service: String,
+    /// The operator's resource attributes, `service.name` first:
+    /// `OTEL_RESOURCE_ATTRIBUTES`, with `OTEL_SERVICE_NAME` winning for
+    /// `service.name`, which defaults to `celld`.
+    pub resource: Vec<(String, String)>,
     pub sample_ratio: f64,
     /// `parentbased_*`: a caller's sampled flag decides for its children;
     /// the ratio applies to roots only.
@@ -149,7 +152,39 @@ impl Config {
         )?
         .map(Duration::from_millis)
         .unwrap_or(Duration::from_secs(10));
-        let service = get("OTEL_SERVICE_NAME")?.unwrap_or_else(|| "celld".to_string());
+        // Per the otel SDK spec: `key=value` pairs separated by commas, each
+        // percent-decoded, all values strings. A later key replaces an
+        // earlier one. The spec lets an SDK discard a malformed value; celld
+        // refuses it, as it does every malformed variable.
+        let mut resource: Vec<(String, String)> = Vec::new();
+        if let Some(list) = get("OTEL_RESOURCE_ATTRIBUTES")? {
+            for pair in list.split(',').filter(|pair| !pair.trim().is_empty()) {
+                let decode = |part: &str| {
+                    percent_encoding::percent_decode_str(part.trim())
+                        .decode_utf8()
+                        .map(|part| part.into_owned())
+                        .map_err(|_| anyhow!("OTEL_RESOURCE_ATTRIBUTES: {pair:?} is not UTF-8"))
+                };
+                let (key, value) = pair
+                    .split_once('=')
+                    .ok_or_else(|| anyhow!("OTEL_RESOURCE_ATTRIBUTES: {pair:?}"))?;
+                let key = decode(key)?;
+                if key.is_empty() {
+                    bail!("OTEL_RESOURCE_ATTRIBUTES: {pair:?} has no key");
+                }
+                let value = decode(value)?;
+                resource.retain(|(existing, _)| *existing != key);
+                resource.push((key, value));
+            }
+        }
+        let attribute_service = resource
+            .iter()
+            .position(|(key, _)| key == "service.name")
+            .map(|index| resource.remove(index).1);
+        let service = get("OTEL_SERVICE_NAME")?
+            .or(attribute_service)
+            .unwrap_or_else(|| "celld".to_string());
+        resource.insert(0, ("service.name".to_string(), service));
         // Per the otel spec: a `parentbased_*` sampler defers to the
         // caller's sampled flag and decides itself only for roots. That
         // is an explicit statement of upstream trust — appropriate here,
@@ -204,7 +239,7 @@ impl Config {
             bucket_override,
             otlp_headers,
             otlp_timeout,
-            service,
+            resource,
             sample_ratio,
             parent_based,
             retention,
@@ -677,7 +712,7 @@ pub fn init(
         sink,
         node,
         region,
-        config.service.clone(),
+        config.resource.clone(),
         config.flush,
         config.flush_bytes,
     ));
@@ -707,7 +742,7 @@ impl SinkRuntime {
         logs: Vec<Log>,
         node: &str,
         region: &str,
-        service: &str,
+        resource: &[(String, String)],
     ) -> u64 {
         let span_count = spans.len() as u64;
         let log_count = logs.len() as u64;
@@ -753,12 +788,12 @@ impl SinkRuntime {
             } => {
                 let node_ = node.to_string();
                 let region_ = region.to_string();
-                let service_ = service.to_string();
+                let resource_ = resource.to_vec();
                 let encoded = tokio::task::spawn_blocking(move || {
                     let spans = (!spans.is_empty())
-                        .then(|| crate::otlp::traces_request(&spans, &node_, &region_, &service_));
+                        .then(|| crate::otlp::traces_request(&spans, &node_, &region_, &resource_));
                     let logs = (!logs.is_empty())
-                        .then(|| crate::otlp::logs_request(&logs, &node_, &region_, &service_));
+                        .then(|| crate::otlp::logs_request(&logs, &node_, &region_, &resource_));
                     anyhow::Ok((spans, logs))
                 })
                 .await;
@@ -903,7 +938,7 @@ async fn pump(
     sink: SinkRuntime,
     node: String,
     region: String,
-    service: String,
+    resource: Vec<(String, String)>,
     flush: Duration,
     flush_bytes: usize,
 ) {
@@ -937,7 +972,7 @@ async fn pump(
                 Event::Log(log) => logs.push(log),
             }
         }
-        let sink_dropped = sink.flush(spans, logs, &node, &region, &service).await;
+        let sink_dropped = sink.flush(spans, logs, &node, &region, &resource).await;
         let dropped = sink_dropped.saturating_add(
             TELEMETRY
                 .get()

@@ -22,12 +22,21 @@ stable release. Each file carries the version in the object metadata name
 | `OTEL_TRACES_SAMPLER` | `parentbased_always_on` | A standard sampler name. `traceidratio` with `OTEL_TRACES_SAMPLER_ARG` records a fraction of the traces. |
 | `OTEL_EXPORTER_OTLP_HEADERS` | unset | A comma-separated list of `name=value` headers for the collector. |
 | `OTEL_EXPORTER_OTLP_TIMEOUT` | `10000` | The collector request timeout in milliseconds. |
-| `OTEL_SERVICE_NAME` | `celld` | The service name in the exported resource. |
+| `OTEL_SERVICE_NAME` | `celld` | The service name in the exported resource. It wins over a `service.name` in `OTEL_RESOURCE_ATTRIBUTES`. |
+| `OTEL_RESOURCE_ATTRIBUTES` | unset | Comma-separated `key=value` resource attributes for the OTLP sink, such as `service.version=abc123,deployment.environment.name=prod`. Percent-encode `,` and `=` in a key or value. A malformed list stops the node from starting. |
 
 The bucket sink requires `CELLD_BUCKET`. The OTLP sink does not.
 
 A collector URL must have no query or fragment. celld appends `/v1/traces` and
 `/v1/logs` to its path and ignores `OTEL_EXPORTER_OTLP_ENDPOINT`.
+
+The OTLP resource holds `service.name`, the attributes from
+`OTEL_RESOURCE_ATTRIBUTES`, and three that celld sets on every node:
+`service.instance.id` (the node), `celld.region`, and `celld.version` (celld's
+own version). An attribute of the same name from `OTEL_RESOURCE_ATTRIBUTES`
+does not replace those three. celld sends `service.version` only when the
+operator sets it, so a backend that tracks deployments sees the application's
+version, not celld's.
 
 `CELLD_OTEL_SINK` is removed, and a node with it set does not start. Put the
 collector base URL in `CELLD_OTEL`, or keep `CELLD_OTEL=1` for the bucket.

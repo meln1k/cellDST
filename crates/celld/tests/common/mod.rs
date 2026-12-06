@@ -13,7 +13,8 @@ pub struct DevServer {
 }
 
 impl DevServer {
-    pub fn start(project: &Path, heap_limit_mb: usize) -> Self {
+    /// `env` adds variables to the ones this process has.
+    pub fn start(project: &Path, heap_limit_mb: usize, env: &[(&str, &str)]) -> Self {
         let port = TcpListener::bind("127.0.0.1:0")
             .and_then(|listener| listener.local_addr())
             .expect("a free local port")
@@ -24,6 +25,7 @@ impl DevServer {
                 .arg(project)
                 .args(["--no-watch", "--port", &port.to_string()])
                 .env("CELLD_V8_HEAP_LIMIT_MB", heap_limit_mb.to_string())
+                .envs(env.iter().copied())
                 .stdout(Stdio::null())
                 .spawn()
                 .expect("celld starts"),
