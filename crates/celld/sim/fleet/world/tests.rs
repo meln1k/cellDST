@@ -374,3 +374,33 @@ fn alarms_fire_and_survive_faults() {
     });
     assert!(caught, "SilentAlarm passed alarm-lost for two seeds");
 }
+
+/// A cell reset while its node's log degrades leaves a tail that only a
+/// fold uploads, and the log reopens only once that tail is folded. When
+/// every follower that held the tail then loses its disk, the fold used to
+/// fail forever, so the cell never served again and the log never
+/// reopened. Once every member answers and the leader no longer ships at
+/// that log epoch, the fold now declares the loss and goes on. These seeds,
+/// fleet posture with epoch GC, each wiped a log's only follower and failed
+/// liveness with `no complete follower tail`.
+#[test]
+fn a_fold_whose_followers_lost_the_tail_declares_the_loss() {
+    let options = NodeOptions {
+        epoch_gc: true,
+        ..Posture::Fleet.into()
+    };
+    for seed in [300, 321, 323] {
+        let outcome = run_in(seed, None, options);
+        assert!(
+            outcome.violations.is_empty(),
+            "seed {seed}: {:?}\nfaults: {:#?}",
+            &outcome.violations[..outcome.violations.len().min(5)],
+            outcome.faults
+        );
+        assert!(
+            (outcome.trace.iter())
+                .any(|line| line.contains(".loss.json") && line.contains("no longer ships")),
+            "seed {seed}: no fold declared a loss"
+        );
+    }
+}

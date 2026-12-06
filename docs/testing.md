@@ -199,7 +199,11 @@ Half of the swarm seeds run the fleet posture (`CELLD_DURABILITY=fleet`,
   its current followers hold of the cell, as `fold_cell` does, and drops the
   tail. If the session may have fleet acks and no follower that answers
   holds the whole log epoch, the activation fails rather than open a
-  database missing acknowledged writes.
+  database missing acknowledged writes, while any member's answer can still
+  change: a member does not answer, or the process still ships at that log
+  epoch. Once every member answers and it no longer does, the fold declares
+  a bounded loss for that log epoch, as recovery does, and the activation
+  goes on.
 - Taking over a cell whose dead owner's log is not sealed, or restarting
   after such a process, first recovers that log, once the dead lease has
   expired by the recoverer's clock. Recovery runs step by step, as
@@ -1800,6 +1804,32 @@ What it finds on `main`:
   s on fails. The fifth (1329) is the takeover shape: n0 recovers n1's log
   and the restore fails on n0's own session. `af34c28` does not add the
   bug; it makes the restore that hits it about four times as common.
+
+  **Fixed in the real shell.** The wait never ended because nothing could
+  change the fold's answer, and the fold was the only thing that could end
+  the wait. In seed 300 (fleet posture with epoch GC), n0 leads log epoch 1
+  with n1 as its only follower. n0 resets `do:c0` at 21.5 s with txid 79
+  shipped but not yet in the bucket, n1 is wiped at 24.6 s, and from 31.1 s
+  on every restore of `do:c0` fails: n1 answers the fold's tail request with
+  fragment epoch 0, and n0's log record says epoch 1 may have fleet acks.
+  The log degrades at 32.0 s, and `maintain` then waits forever in
+  `may_reconfigure` because `all_fragment_rows_tiered` still counts the
+  retained tail (durable 78, shipped 79). n0 keeps its lease, so no
+  recovery runs either. Seeds 321 and 323 are the same loop after a wipe of
+  the only follower (n0 for n1's log; n1 for n2's). Only the leader appends
+  to its own log, so once every member answers and the leader's shipper no
+  longer ships at the record's epoch (it degraded with no round out, or a
+  later epoch replaced it), no answer can change. `fold_cell` now writes the
+  bounded-loss record `log/<session>.e<epoch>.loss.json` then, create-only,
+  as recovery does for a dead session, and folds what the bundles and
+  followers hold. The log reopens right after. A member without a lease or
+  an answer, or a leader still shipping at that epoch, still fails the fold.
+  Fleet posture with epoch GC, seeds 0..400, failed liveness in exactly
+  300, 321 and 323 (12 violations) before and in none after. Only those
+  three seeds' trace hashes changed, and no seed gained a watched hit; in
+  particular no **declared-loss**, so none of the three declarations lost a
+  write a client was told was acknowledged. The core's own model
+  (`crates/sim`) still folds as before, so its known failure stands.
 
 A sweep of 994,000 seeds of the fleet posture with epoch GC (seeds
 6000..1000000, at `de4b9b9`, validation on; 467,280,876 acknowledged
