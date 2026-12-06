@@ -523,17 +523,21 @@ fn day_of_week_matches(field: &DayOfWeek, day: u32, weekday: u32, last: u32) -> 
 }
 
 /// The first occurrence strictly after `after_ms`, or `None` when the
-/// expression cannot match within [`MAX_LOOKAHEAD_DAYS`].
+/// expression cannot match within [`MAX_LOOKAHEAD_DAYS`] or its next match
+/// is past the last minute an `Ms` can hold.
 ///
 /// Strictly after is what makes a re-arm from inside the handler terminate: an
 /// occurrence that returned itself would arm an alarm already due and spin.
+/// A wrapped one would be negative, and spin the same way.
 pub fn next_after(cron: &Cron, after_ms: Ms) -> Option<Ms> {
     let start = after_ms.div_euclid(60_000) + 1;
     let mut time = start.rem_euclid(1440);
     for day in (start.div_euclid(1440)..).take(MAX_LOOKAHEAD_DAYS) {
         if day_matches(cron, day) {
             if let Some(found) = next_time_of_day(cron, time) {
-                return Some((day * 1440 + found) * 60_000);
+                // Every later match is later still, so the first that does
+                // not fit means none does.
+                return (day * 1440 + found).checked_mul(60_000);
             }
         }
         time = 0;
