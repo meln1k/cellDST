@@ -62,9 +62,10 @@ futures-util = "0.3"
 getrandom = "0.3"
 glob = "0.3"
 hex = "0.4"
-# The two node:crypto KDFs. Both crates already reach this build without a
-# line here -- `pbkdf2` through `pkcs5`, `hkdf` through `elliptic-curve` --
-# so declaring them costs no compile time and adds no supply-chain surface.
+# The node:crypto KDFs. Each crate already reaches this build without a line
+# here -- `pbkdf2` and `scrypt` through `pkcs5`, `hkdf` through
+# `elliptic-curve` -- so declaring them costs no compile time and adds no
+# supply-chain surface.
 hkdf = "0.12"
 hmac = "0.12"
 pbkdf2 = "0.12"
@@ -128,6 +129,8 @@ rustls = { version = "0.23.46", default-features = false, features = ["ring"] }
 # the floor, a resolver can select a version that still trusts those chains
 # on a host whose own trust store still holds the emSign ECC root.
 rustls-webpki = { version = "0.103.16", default-features = false }
+# Without `simple`, as `pkcs5` takes it: no password-hash crate.
+scrypt = { version = "0.11", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 sha1 = "0.10"

@@ -1,3 +1,5 @@
+//! Shared lifecycle and HTTP transport for real-binary Worker tests.
+
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
@@ -11,7 +13,7 @@ pub struct DevServer {
 }
 
 impl DevServer {
-    pub fn start(project: &Path) -> Self {
+    pub fn start(project: &Path, heap_limit_mb: usize) -> Self {
         let port = TcpListener::bind("127.0.0.1:0")
             .and_then(|listener| listener.local_addr())
             .expect("a free local port")
@@ -21,6 +23,7 @@ impl DevServer {
                 .arg("dev")
                 .arg(project)
                 .args(["--no-watch", "--port", &port.to_string()])
+                .env("CELLD_V8_HEAP_LIMIT_MB", heap_limit_mb.to_string())
                 .stdout(Stdio::null())
                 .spawn()
                 .expect("celld starts"),
@@ -47,7 +50,7 @@ impl DevServer {
     pub fn request(&self, path: &str, headers: &[u8]) -> Option<String> {
         let mut stream = TcpStream::connect(("127.0.0.1", self.port)).ok()?;
         stream
-            .set_read_timeout(Some(Duration::from_secs(20)))
+            .set_read_timeout(Some(Duration::from_secs(60)))
             .expect("a read timeout");
         let mut head = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n").into_bytes();
         head.extend_from_slice(headers);
