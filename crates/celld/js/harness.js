@@ -2817,8 +2817,10 @@ class DurableObjectState {
     if (ws._peer) ws._peer._hibernatable = true;
     ws._tags = Array.from(tags, String);
     __ws_accept(ws._id, this._scope, JSON.stringify(ws._tags));
-    if (ws._attachmentBytes !== undefined)
+    if (ws._attachmentBytes !== undefined) {
       __ws_attachment_set(ws._id, ws._attachmentBytes);
+      ws._attachmentBytes = undefined;
+    }
     __sockets.set(ws._id, ws);
   }
   _socket(id) {
@@ -10662,12 +10664,13 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
   serializeAttachment(value) {
     // Structured clone, not JSON: Cloudflare accepts anything cloneable
     // here, so a Date must come back a Date and a Map a Map.
-    // The registry entry that outlives a deploy exists only once the socket
-    // is accepted, so the bytes stay here too: `acceptWebSocket()` stores
-    // an attachment set before it (denoland/celld#329).
-    this._attachmentBytes = __sc_encode(value);
+    // Keep the snapshot only until the registry can own it. An attachment
+    // set before acceptWebSocket() must survive acceptance, but an accepted
+    // socket needs no second serialized copy (denoland/celld#329).
+    const bytes = __sc_encode(value);
     this._attachment = value;
-    __ws_attachment_set(this._id, this._attachmentBytes);
+    this._attachmentBytes = __ws_attachment_set(this._id, bytes)
+      ? undefined : bytes;
   }
   deserializeAttachment() { return this._attachment; }
   _dispatchMessage(data) {

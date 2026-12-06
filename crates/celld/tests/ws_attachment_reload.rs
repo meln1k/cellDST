@@ -29,6 +29,9 @@ use std::sync::mpsc;
 use std::time::Duration;
 use std::time::Instant;
 
+use fastwebsockets::{Frame, OpCode, Payload};
+use tokio::time::timeout;
+
 const WORKER: &str = r#"
 export default {
   fetch(request, env) {
@@ -43,13 +46,41 @@ export class Room {
   fetch(request) {
     const order = new URL(request.url).pathname.slice(1);
     const [client, server] = Object.values(new WebSocketPair());
-    if (order === "before") server.serializeAttachment({ order });
+    const attachment = {
+      order,
+      date: new Date("2026-01-02T03:04:05.000Z"),
+      map: new Map([["count", 7]]),
+    };
+    if (order === "before") {
+      server.serializeAttachment(attachment);
+      // Acceptance must persist the serialization-time snapshot, not encode
+      // this now-mutated value again.
+      attachment.order = "mutated";
+      attachment.date.setUTCFullYear(2040);
+      attachment.map.set("count", 99);
+    }
     this.state.acceptWebSocket(server);
-    if (order === "after") server.serializeAttachment({ order });
+    if (order === "after") server.serializeAttachment(attachment);
     return new Response(null, { status: 101, webSocket: client });
   }
-  webSocketMessage(ws) {
-    ws.send(String(JSON.stringify(ws.deserializeAttachment())));
+  webSocketMessage(ws, message) {
+    if (message === "ready") {
+      ws.send("ready");
+      return;
+    }
+    if (message === "update") {
+      ws.serializeAttachment({
+        order: "updated",
+        date: new Date("2027-06-07T08:09:10.000Z"),
+        map: new Map([["count", 23]]),
+      });
+    }
+    const value = ws.deserializeAttachment();
+    ws.send(JSON.stringify(value && {
+      order: value.order,
+      date: value.date instanceof Date ? value.date.toISOString() : "not a Date",
+      count: value.map instanceof Map ? value.map.get("count") : "not a Map",
+    }));
   }
 }
 "#;
@@ -104,62 +135,23 @@ fn request(address: &str, method: &str, path: &str) -> Option<String> {
     Some(response)
 }
 
-/// A WebSocket client small enough to read: text frames only, each under
-/// 64 KiB, masked with a zero key as the protocol allows.
-struct Socket(TcpStream);
-
-impl Socket {
-    fn open(address: &str, path: &str) -> Socket {
-        let mut stream = connect(address).expect("celld still listens");
-        stream
-            .write_all(
-                format!(
-                    "GET {path} HTTP/1.1\r\nhost: localhost\r\nupgrade: websocket\r\n\
-                     connection: Upgrade\r\nsec-websocket-version: 13\r\n\
-                     sec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
-                )
-                .as_bytes(),
-            )
-            .expect("the upgrade is written");
-        let mut head = Vec::new();
-        let mut byte = [0];
-        while !head.ends_with(b"\r\n\r\n") {
-            stream.read_exact(&mut byte).expect("the upgrade response");
-            head.push(byte[0]);
-        }
-        let head = String::from_utf8_lossy(&head);
-        assert!(
-            head.starts_with("HTTP/1.1 101"),
-            "GET {path} answered {head}"
-        );
-        Socket(stream)
-    }
-
-    /// Sends a text frame and returns the text of the reply.
-    fn ask(&mut self, text: &str) -> String {
-        let mut frame = vec![0x81, 0x80 | text.len() as u8, 0, 0, 0, 0];
-        frame.extend_from_slice(text.as_bytes());
-        self.0.write_all(&frame).expect("the frame is written");
-        let mut header = [0; 2];
-        self.0.read_exact(&mut header).expect("a reply frame");
-        assert_eq!(header[0], 0x81, "the reply is one text frame");
-        let length = match header[1] & 0x7f {
-            126 => {
-                let mut extended = [0; 2];
-                self.0.read_exact(&mut extended).expect("the frame length");
-                u16::from_be_bytes(extended) as usize
-            }
-            127 => panic!("a reply this long is not expected"),
-            length => length as usize,
-        };
-        let mut payload = vec![0; length];
-        self.0.read_exact(&mut payload).expect("the frame payload");
-        String::from_utf8(payload).expect("a UTF-8 reply")
-    }
+async fn ask(connection: &mut celld::ws_client::Connection, text: &str) -> String {
+    timeout(Duration::from_secs(20), async {
+        connection
+            .socket
+            .write_frame(Frame::text(Payload::Borrowed(text.as_bytes())))
+            .await
+            .expect("the message is sent");
+        let frame = connection.socket.read_frame().await.expect("a reply frame");
+        assert_eq!(frame.opcode, OpCode::Text, "the reply is text");
+        String::from_utf8(frame.payload.to_vec()).expect("a UTF-8 reply")
+    })
+    .await
+    .expect("the socket replies within 20 seconds")
 }
 
-#[test]
-fn an_attachment_set_before_accept_survives_a_deploy() {
+#[tokio::test]
+async fn an_attachment_set_before_accept_survives_a_deploy() {
     let project = tempfile::tempdir().expect("a project directory");
     std::fs::create_dir(project.path().join("src")).expect("a source directory");
     std::fs::write(project.path().join("src/index.js"), WORKER).expect("the worker");
@@ -212,25 +204,48 @@ fn an_attachment_set_before_accept_survives_a_deploy() {
         .recv_timeout(Duration::from_secs(10))
         .expect("celld names its operator listener");
 
-    let mut before = Socket::open(&public, "/before");
-    let mut after = Socket::open(&public, "/after");
-    assert_eq!(before.ask("?"), r#"{"order":"before"}"#);
-    assert_eq!(after.ask("?"), r#"{"order":"after"}"#);
+    let mut sockets = Vec::new();
+    for order in ["before", "after"] {
+        let mut connection = timeout(
+            Duration::from_secs(20),
+            celld::ws_client::connect(&format!("ws://{public}/{order}"), Default::default()),
+        )
+        .await
+        .expect("the socket opens within 20 seconds")
+        .unwrap_or_else(|error| panic!("open {order}: {error}"));
+        assert_eq!(ask(&mut connection, "ready").await, "ready");
+        sockets.push((order, connection));
+    }
 
-    let reload = request(&internal, "POST", "/reload").expect("the operator listener answers");
-    assert!(
-        reload.starts_with("HTTP/1.1 200"),
-        "POST /reload answered {reload}"
-    );
-
-    assert_eq!(
-        before.ask("?"),
-        r#"{"order":"before"}"#,
-        "an attachment set before acceptWebSocket() survives the deploy"
-    );
-    assert_eq!(
-        after.ask("?"),
-        r#"{"order":"after"}"#,
-        "an attachment set after acceptWebSocket() survives the deploy"
-    );
+    for generation in 0..2 {
+        let reload = request(&internal, "POST", "/reload").expect("the operator listener answers");
+        assert!(
+            reload.starts_with("HTTP/1.1 200"),
+            "POST /reload answered {reload}"
+        );
+        for (order, connection) in &mut sockets {
+            let expected = if generation == 0 {
+                serde_json::json!({
+                    "order": order,
+                    "date": "2026-01-02T03:04:05.000Z",
+                    "count": 7,
+                })
+            } else {
+                serde_json::json!({
+                    "order": "updated",
+                    "date": "2027-06-07T08:09:10.000Z",
+                    "count": 23,
+                })
+            };
+            let reply = ask(connection, "?").await;
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&reply).expect("an attachment"),
+                expected,
+                "{order} attachment keeps its serialization-time snapshot across reload {generation}"
+            );
+            if generation == 0 {
+                ask(connection, "update").await;
+            }
+        }
+    }
 }
