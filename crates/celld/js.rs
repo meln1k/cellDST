@@ -3578,9 +3578,24 @@ impl InFlight {
         self.alarm.is_some()
     }
 
-    /// Done when the response is sent and no referenced work remains.
+    /// Done when the response is sent and no referenced work remains,
+    /// including work another event's turn has handed it but its driver has
+    /// not taken yet.
     pub fn finished(&self) -> bool {
-        self.retired() && !self.has_refed_ops()
+        self.retired() && !self.has_refed_ops() && !self.context.has_handed_ops()
+    }
+
+    /// End the event if it is finished: close its mailbox in the same step
+    /// as the last look into it.
+    ///
+    /// A continuation of this event can run in another event's turn and
+    /// hand it an op, such as the next timer of background work that the
+    /// other event resumed. `finished` alone can answer before that hand-off
+    /// lands and `abandon` then drop the op, so the timer never fires
+    /// (denoland/celld#309). Once this answers true, later hand-offs are
+    /// refused and stay with the turn that made them.
+    pub(crate) fn close_if_finished(&self) -> bool {
+        self.finished() && self.context.close_handed_ops_if_empty()
     }
 
     /// Whether an operation can keep this event alive.
@@ -11441,6 +11456,18 @@ impl IoContext {
         let mut handed = self.handed.lock().unwrap();
         self.handed_len.store(0, Ordering::Release);
         handed.take().unwrap_or_default()
+    }
+
+    /// Close the mailbox unless it holds an op, and report whether it is
+    /// closed. One lock covers the look and the close, so no hand-off can
+    /// land between them.
+    fn close_handed_ops_if_empty(&self) -> bool {
+        let mut handed = self.handed.lock().unwrap();
+        if handed.as_ref().is_some_and(|queue| !queue.is_empty()) {
+            return false;
+        }
+        *handed = None;
+        true
     }
 
     fn begin_event(&self) {

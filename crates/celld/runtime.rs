@@ -2286,7 +2286,7 @@ async fn drive_worker(
     }
     after_turn(&entry);
 
-    while !entry.finished() {
+    while !entry.close_if_finished() {
         let started = match wake_with_cross_entry_gate(&mut ops, &mut entry, budget).await {
             Wake::Op(op, result) => {
                 slot.turn(|worker| worker.turn_deliver(&mut entry, op, result))
@@ -3471,7 +3471,7 @@ async fn drive_cell_inner(
         notify_gated_failure_for_test(&mut entry, &mut test_observers.gated_failure);
     }
 
-    while !entry.finished() {
+    while !entry.close_if_finished() {
         let (started, moves) = match wake_with_cross_entry_gate(&mut ops, &mut entry, budget).await
         {
             Wake::Op(op, result) => {
