@@ -1729,9 +1729,9 @@ extra existed. The extras so far:
 - **far-alarms**: with **alarms**, a tenth of the arms are due at the first
   minute of year 10000 or at the largest JavaScript `Date` (year 275760),
   as `setAlarm` accepts. Their wake entries carry a year of five or more
-  digits, which `wake::parse_entry_key` rejects (denoland/celld#322):
-  **wake-entry-unclassified** hits in 200 of 200 bucket-posture seeds
-  (2,278 entries), and nothing enforced fails. The
+  digits. Before the parser read such years (denoland/celld#322),
+  **wake-entry-unclassified** hit in 200 of 200 bucket-posture seeds
+  (2,278 entries); since, in none, and nothing enforced fails. The
   simulated `DelayQueue` accepts any delay, so this extra cannot reach
   tokio's, which panics on a deadline more than about two years ahead.
 
