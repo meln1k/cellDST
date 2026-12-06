@@ -2873,6 +2873,7 @@ class DurableObjectState {
     if (ws._peer) ws._peer._hibernatable = true;
     ws._tags = Array.from(tags, String);
     __ws_accept(ws._id, this._scope, JSON.stringify(ws._tags));
+    ws._flushAttachment();
     __sockets.set(ws._id, ws);
   }
   _socket(id) {
@@ -10444,6 +10445,7 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
     this._pendingClose = null;
     this._id = outbound ? __ws_alloc() : Number(id);
     this._attachment = undefined;
+    this._attachmentBytes = undefined;
     this._target = null;
     this._accepted = false;
     this._hibernatable = false;
@@ -10699,6 +10701,7 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
     __ws_close(this._id, code, reason);
   }
   _flushPending() {
+    this._flushAttachment();
     const pending = this._pending.splice(0);
     for (const frame of pending) {
       if (frame[0] === "send") __ws_send(this._id, frame[1]);
@@ -10712,11 +10715,22 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
       else __ws_close(this._id, frame[1], frame[2]);
     }
   }
+  _flushAttachment() {
+    if (this._attachmentBytes !== undefined) {
+      __ws_attachment_set(this._id, this._attachmentBytes);
+      this._attachmentBytes = undefined;
+    }
+  }
   serializeAttachment(value) {
     // Structured clone, not JSON: Cloudflare accepts anything cloneable
     // here, so a Date must come back a Date and a Map a Map.
+    // Keep the snapshot only until the registry can own it. An attachment
+    // set before acceptWebSocket() must survive acceptance, but an accepted
+    // socket needs no second serialized copy (denoland/celld#329).
+    const bytes = __sc_encode(value);
     this._attachment = value;
-    __ws_attachment_set(this._id, __sc_encode(value));
+    this._attachmentBytes = __ws_attachment_set(this._id, bytes)
+      ? undefined : bytes;
   }
   deserializeAttachment() { return this._attachment; }
   _dispatchMessage(data) {

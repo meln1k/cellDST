@@ -755,7 +755,7 @@ pub(super) fn op_ws_list(
 pub(super) fn op_ws_attachment_set(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
-    _rv: v8::ReturnValue<v8::Value>,
+    mut rv: v8::ReturnValue<v8::Value>,
 ) {
     let id = args
         .get(0)
@@ -770,6 +770,9 @@ pub(super) fn op_ws_attachment_set(
     };
     if let Some(meta) = ws_registry().lock().unwrap().metadata.get_mut(&id) {
         meta.attachment = Some(attachment.to_vec());
+        rv.set_bool(true);
+    } else {
+        rv.set_bool(false);
     }
 }
 
