@@ -10,7 +10,7 @@
 # with its whole trace:
 #
 #   CELLD_SIM_SEEDS=N..N+1 CELLD_SIM_TRACE=1 cargo test -p celld --lib \
-#     composed_simulation::fleet::fleet_sweep -- --ignored --nocapture
+#     composed_simulation::fleet::sweep::fleet_sweep -- --ignored --nocapture
 set -euo pipefail
 from=$1 to=$2 mutation=${3:-}
 export RUSTFLAGS='--cfg celld_internal_tests' CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target/internal}
@@ -25,7 +25,7 @@ for job in $(seq 0 $((jobs - 1))); do
   ((hi > to)) && hi=$to
   ((lo >= hi)) && continue
   env CELLD_SIM_SEEDS="$lo..$hi" CELLD_SIM_COVERAGE=1 ${mutation:+CELLD_SIM_MUTATION=$mutation} \
-    "$binary" --ignored --exact composed_simulation::fleet::fleet_sweep --nocapture \
+    "$binary" --ignored --exact composed_simulation::fleet::sweep::fleet_sweep --nocapture \
     >"$out/$job.txt" 2>&1 &
 done
 wait || true

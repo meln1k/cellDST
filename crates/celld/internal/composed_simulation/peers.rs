@@ -25,7 +25,6 @@ use crate::actor::{AppHandle, HandoffAttempt, HandoffRequest, HandoffResponse};
 use crate::asyncrt;
 use crate::node_log::{FollowerStore, LogTransport};
 use rand::Rng as _;
-use std::sync::Arc;
 use std::time::Duration;
 
 /// What a request without a deadline of its own waits for a silent peer,

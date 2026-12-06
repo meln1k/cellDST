@@ -5,6 +5,7 @@
 
 use super::coverage::SharedTally;
 use super::History;
+use super::fleet::Mutation;
 use crate::actor::{Actor, ActorIdentity, AdmissionLimits, AppHandle, Ownership};
 use crate::asyncrt::{self, sim::Domain, sim::DomainOptions, sim::Simulation};
 use crate::conformance_sim_cell_host::SimCellHost;
@@ -169,14 +170,15 @@ pub(super) struct NodeOptions {
     /// Epoch GC (`CELLD_LTX_RETENTION_SECS`), with no grace.
     pub(super) epoch_gc: bool,
     pub(super) extras: Extras,
-    /// A planted bug: a peer acknowledges a handoff it never acquired.
-    pub(super) eager_handoff_ack: bool,
-    /// A planted bug: an alarm handler consumes its alarm and writes
-    /// nothing.
-    pub(super) silent_alarm: bool,
-    /// A planted bug: the repair of a lost record releases the cell at the
-    /// newest epoch with LTX, with no gap above it.
-    pub(super) ungapped_repair: bool,
+    /// The bug planted in the nodes, if any.
+    pub(super) planted: Option<Mutation>,
+}
+
+impl NodeOptions {
+    /// Whether `mutation` is planted.
+    pub(super) fn planted(&self, mutation: Mutation) -> bool {
+        self.planted == Some(mutation)
+    }
 }
 
 impl From<Posture> for NodeOptions {
@@ -185,9 +187,7 @@ impl From<Posture> for NodeOptions {
             posture,
             epoch_gc: false,
             extras: Extras::default(),
-            eager_handoff_ack: false,
-            silent_alarm: false,
-            ungapped_repair: false,
+            planted: None,
         }
     }
 }
@@ -304,7 +304,7 @@ pub(super) fn start_storage_node(
         .services()
         .set_handoff_transport_for_test(Arc::new(super::peers::SimHandoffTransport {
             directory: Arc::downgrade(directory),
-            eager_ack: options.eager_handoff_ack,
+            eager_ack: options.planted(Mutation::EagerHandoffAck),
         }));
     let (actor, host, manager, follower, shutdown) = sim.block_on(&domain, async move {
         let host = SimCellHost::start(
@@ -318,7 +318,7 @@ pub(super) fn start_storage_node(
         let bucket = crate::conformance_sim_store::bucket(&store, "");
         if options.extras.alarms {
             host.set_alarms(true);
-            host.set_silent_alarm(options.silent_alarm);
+            host.set_silent_alarm(options.planted(Mutation::SilentAlarm));
             // `main.rs` installs the arm gate beside the bucket client.
             crate::wake_entry::set_arm_gate(crate::wake_entry::ArmGate {
                 bucket: bucket.clone(),
@@ -336,7 +336,7 @@ pub(super) fn start_storage_node(
                 generation.clone(),
             )
             .with_lease_ttl_ms(10_000)
-            .with_lost_record_epoch_gap(if options.ungapped_repair {
+            .with_lost_record_epoch_gap(if options.planted(Mutation::UngappedRepair) {
                 0
             } else {
                 crate::ownership_store::LOST_RECORD_EPOCH_GAP

@@ -70,7 +70,7 @@ CELLD_SIM_EXTRAS=drain \
                                                    # or swarm
 CELLD_SIM_POSTURE=fleet CELLD_SIM_SEEDS=9..10 CELLD_SIM_TRACE=1 \
   cargo test --locked -p celld --lib \
-  composed_simulation::fleet::fleet_sweep -- --ignored --nocapture   # replay
+  composed_simulation::fleet::sweep::fleet_sweep -- --ignored --nocapture   # replay
 ```
 
 A sweep prints `FAIL` per violated enforced property and `WATCH` per hit of a
@@ -90,7 +90,7 @@ extra draws from a stream of its own and adds nothing to a run it is off
 in: the trace hash a sweep prints per seed must not change for seeds
 without it. Compare the hashes of a set of seeds in the four configurations
 before and after. The properties are in
-`internal/composed_simulation/fleet.rs` (what clients saw) and `props.rs`
+`internal/composed_simulation/fleet/checks.rs` (what clients saw) and `props.rs`
 (the bucket's history). The rules for a new check are the core DST's: it
 starts watched, and is enforced only with a planted bug (`Mutation` in
 `fleet.rs`) that it catches. `docs/testing.md` lists what the harness does
