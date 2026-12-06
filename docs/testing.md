@@ -1724,6 +1724,24 @@ extra existed. The extras so far:
   than the step: the GC judges expiry by its own clock, as a renewal does,
   and leases already assume bounded skew.
 
+- **compaction**: every node runs additive L1 compaction, with a trigger of
+  4 txids in place of production's 256, and L0 GC with no grace. Watched:
+  **l0-covered** (at the end of the run, the epoch a cell's record names
+  still lists an L0 object that L1 objects of that epoch cover, 45 s after
+  the newest of them landed: one maintenance tick and the pass) and
+  **l0-deleted-uncovered** (a node deleted an L0 object of an epoch it still
+  keeps that no L1 objects cover). **gc-kept-epoch** no longer counts the
+  delete of a covered L0 object, which is L0 GC's, not epoch GC's.
+
+  Before L0 GC (denoland/celld#303), **l0-covered** hit in each of bucket
+  seeds 0..4: the owners kept 4 to 24 covered L0 objects per cell to the end.
+  With it, over seeds 0..400 of the bucket posture and of the fleet posture
+  with epoch GC, nothing enforced failed and neither L0 property hit. The
+  bucket sweep's one **actor-panic** is the core's known `confirming cell …
+  left the owner read in Fenced`; the fleet sweep's 4 **declared-loss** and
+  31 **lease-expiry-regress** hits are the known kinds below. Seeds without
+  the extra keep their trace hashes.
+
 **All extras together, on k3s** (`CELLD_SIM_EXTRAS=all`, at `d0297af`):
 200,000 seeds of each bucket configuration and 150,000 of each fleet one,
 700,000 in all, 276,289,627 acknowledged writes. An enforced property

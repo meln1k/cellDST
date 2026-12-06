@@ -144,6 +144,15 @@ later. A bundle is deleted only when the per-cell prefixes cover every segment
 in it. A failed compaction retries after 30 seconds, backing off to at most 300
 seconds.
 
+Compaction merges a cell's L0 objects into L1 objects of the same epoch. Once
+an L1 object is five minutes old, the owner deletes the L0 objects of its own
+epoch that L1 objects cover, as Litestream's L0 retention does. It lists the
+epoch, then reads the ownership record, then deletes, the order epoch GC uses,
+so a successor that continues the epoch lists every L1 object the delete relied
+on; this assumes a listing shows an object five minutes after it lands. Every level stays contiguous, so a restore plan is unchanged. The L0
+object that a paged epoch opens with stays, because it names the epoch it
+continues. A facet stream keeps its L0 objects.
+
 ### The acknowledgement rule (RPO=0)
 
 A gate holds each response until a durability proof covers every write it can

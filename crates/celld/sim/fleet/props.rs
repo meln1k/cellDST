@@ -69,6 +69,42 @@ fn ltx_epoch(rest: &str) -> Option<u64> {
     epoch.parse().ok()
 }
 
+/// `ltx/e<epoch>/<level>/<min>-<max>.ltx`, with hex txids, as
+/// `(epoch, level, min, max)`.
+fn ltx_object(rest: &str) -> Option<(u64, u32, u64, u64)> {
+    let epoch = ltx_epoch(rest)?;
+    let mut parts = rest.split('/').skip(2);
+    let (level, name) = (parts.next()?, parts.next()?);
+    let (min, max) = name.strip_suffix(".ltx")?.split_once('-')?;
+    let hex = |txid| u64::from_str_radix(txid, 16).ok();
+    Some((epoch, level.parse().ok()?, hex(min)?, hex(max)?))
+}
+
+/// The txid spans that adjacent L1 objects cover together, from their
+/// ranges.
+fn l1_spans(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    ranges.sort_unstable();
+    let mut spans: Vec<(u64, u64)> = Vec::new();
+    for (min, max) in ranges {
+        match spans.last_mut() {
+            Some(span) if min <= span.1.saturating_add(1) => span.1 = span.1.max(max),
+            _ => spans.push((min, max)),
+        }
+    }
+    spans
+}
+
+/// Whether the L1 objects of `epoch` in `objects` (a cell's LTX keys)
+/// together span `min..=max`.
+fn l1_covers(objects: &BTreeSet<String>, epoch: u64, min: u64, max: u64) -> bool {
+    let ranges = (objects.iter())
+        .filter_map(|path| ltx_object(cell_key(path)?.1))
+        .filter(|(e, level, ..)| *e == epoch && *level == 1)
+        .map(|(_, _, lo, hi)| (lo, hi))
+        .collect();
+    (l1_spans(ranges).iter()).any(|(lo, hi)| *lo <= min && max <= *hi)
+}
+
 /// What [`check`] found.
 pub(super) struct Judged {
     pub(super) findings: Vec<Finding>,
@@ -224,7 +260,13 @@ pub(super) fn check(
                             && recoverers.contains(&(leader.clone(), change.domain.clone()))
                     })
                 };
-                if body.is_none() {
+                // L0 GC (denoland/celld#303) deletes an L0 object that the
+                // L1 objects of its epoch span, in any epoch; anything else
+                // it deletes is a hole in a level.
+                let l0_gc = (ltx_object(rest))
+                    .filter(|(_, level, ..)| *level == 0)
+                    .map(|(_, _, min, max)| l1_covers(objects, epoch, min, max));
+                if body.is_none() && l0_gc != Some(true) {
                     // Epoch GC keeps the owner's epoch and the one before.
                     let newest = claims
                         .iter()
@@ -235,14 +277,18 @@ pub(super) fn check(
                         .max();
                     if newest.is_none_or(|newest| epoch + 1 >= newest) {
                         findings.push((
-                            "gc-kept-epoch",
+                            if l0_gc.is_some() {
+                                "l0-deleted-uncovered"
+                            } else {
+                                "gc-kept-epoch"
+                            },
                             format!(
                                 "{} deleted {} at {} while its newest epoch was {newest:?}",
                                 change.domain, change.path, change.at_ms
                             ),
                         ));
                     }
-                } else if !own && !recovered() {
+                } else if body.is_some() && !own && !recovered() {
                     findings.push((
                         "ltx-without-claim",
                         format!(
@@ -473,6 +519,72 @@ pub(super) fn drain_token(changes: &[(Mutation, Option<Bytes>)]) -> Vec<Finding>
             }
         }
         held = Some((node, expires_ms));
+    }
+    findings
+}
+
+/// How long after an L1 object lands its covered L0 objects may stay: one
+/// maintenance tick (`LOG_MAINTENANCE_TICK_MS`, 30 s), with time for the
+/// pass itself.
+const L0_GC_WITHIN_MS: i64 = 45_000;
+
+/// **l0-covered**: at the end of a run, the epoch a cell's owner record
+/// names still lists an L0 object that an L1 object of that epoch covers,
+/// and that L1 landed long enough ago for L0 GC to have run
+/// (denoland/celld#303). Judged only from the bucket as the run left it.
+pub(super) fn l0_covered(changes: &[(Mutation, Option<Bytes>)]) -> Vec<Finding> {
+    let end_ms = changes.iter().map(|(c, _)| c.at_ms).max().unwrap_or(0);
+    // Each cell's objects as the run left them, with when each landed, and
+    // the epoch its last record names a node at.
+    let mut objects: BTreeMap<&str, BTreeMap<(u64, u32, u64, u64), i64>> = BTreeMap::new();
+    let mut owned: BTreeMap<&str, Option<u64>> = BTreeMap::new();
+    for (change, body) in changes {
+        let Some((cell, rest)) = cell_key(&change.path) else {
+            continue;
+        };
+        if rest == "own.json" {
+            let record = body
+                .as_ref()
+                .and_then(|body| serde_json::from_slice::<serde_json::Value>(body).ok());
+            let named = record.filter(|r| r["node"].as_str().is_some_and(|n| !n.is_empty()));
+            owned.insert(cell, named.and_then(|r| r["epoch"].as_u64()));
+        } else if let Some(key) = ltx_object(rest) {
+            let cell = objects.entry(cell).or_default();
+            match body {
+                Some(_) => cell.insert(key, change.at_ms),
+                None => cell.remove(&key),
+            };
+        }
+    }
+    let mut findings = Vec::new();
+    for (cell, objects) in &objects {
+        let Some(Some(epoch)) = owned.get(cell) else {
+            continue;
+        };
+        let settled = l1_spans(
+            (objects.iter())
+                .filter(|((e, level, ..), at_ms)| {
+                    e == epoch && *level == 1 && **at_ms + L0_GC_WITHIN_MS <= end_ms
+                })
+                .map(|((_, _, min, max), _)| (*min, *max))
+                .collect(),
+        );
+        let covered: Vec<_> = (objects.keys())
+            .filter(|(e, level, min, max)| {
+                e == epoch && *level == 0 && settled.iter().any(|(lo, hi)| lo <= min && max <= hi)
+            })
+            .collect();
+        if let (Some(first), Some(last)) = (covered.first(), covered.last()) {
+            findings.push((
+                "l0-covered",
+                format!(
+                    "{cell} e{epoch} keeps {} L0 objects ({}..={}) that an L1 covers at {end_ms}",
+                    covered.len(),
+                    first.2,
+                    last.3
+                ),
+            ));
+        }
     }
     findings
 }

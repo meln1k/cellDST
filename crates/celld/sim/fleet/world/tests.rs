@@ -404,3 +404,29 @@ fn a_fold_whose_followers_lost_the_tail_declares_the_loss() {
         );
     }
 }
+
+/// Compaction only added L1 objects, and nothing deleted the L0 objects
+/// they covered, so a cell's epoch kept one L0 object per upload for as
+/// long as it lasted (denoland/celld#303). Each of these bucket-posture
+/// seeds with compaction kept every covered L0 object of its owners'
+/// epochs to the end of the run. L0 GC now deletes them, and deletes no
+/// other L0 object.
+#[test]
+fn l0_gc_deletes_the_l0_objects_an_l1_covers() {
+    let options = NodeOptions {
+        extras: Extras::parse("compaction", 0),
+        ..Posture::Bucket.into()
+    };
+    for seed in 0..4 {
+        let outcome = run_in(seed, None, options);
+        assert!(
+            outcome.violations.is_empty(),
+            "seed {seed}: {:?}",
+            &outcome.violations[..outcome.violations.len().min(5)]
+        );
+        let l0: Vec<_> = (outcome.watched.iter())
+            .filter(|hit| matches!(kind_of(hit), "l0-covered" | "l0-deleted-uncovered"))
+            .collect();
+        assert!(l0.is_empty(), "seed {seed}: {l0:#?}");
+    }
+}
