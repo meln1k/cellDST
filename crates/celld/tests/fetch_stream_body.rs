@@ -1,5 +1,3 @@
-// Copyright 2026 Deno Land Inc. Apache-2.0 license.
-
 // The test starts the built binary on a generated project and talks to it
 // over a plain socket, outside the execution boundary.
 #![allow(clippy::disallowed_methods)]
