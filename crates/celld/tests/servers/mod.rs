@@ -4,6 +4,9 @@
 //! The S3 server is VersityGW v1.11.0
 //! (https://github.com/versity/versitygw/releases), found in `VERSITYGW`.
 
+// Each test that includes this module uses only part of it.
+#![allow(dead_code)]
+
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -149,6 +152,19 @@ impl Bucket {
             .success());
         eprintln!("S3 server on port {s3_port}");
         bucket
+    }
+
+    /// Run `celld deploy` on another project, `name`, into the same bucket.
+    pub fn deploy_project(&self, name: &str, wrangler: &str, worker: &str) -> std::process::Output {
+        let project = self.root.path().join(name);
+        std::fs::create_dir(&project).unwrap();
+        std::fs::write(project.join("wrangler.jsonc"), wrangler).unwrap();
+        std::fs::write(project.join("index.js"), worker).unwrap();
+        self.command()
+            .arg("deploy")
+            .arg(&project)
+            .output()
+            .expect("deploy through S3")
     }
 
     fn command(&self) -> Command {
