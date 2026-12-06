@@ -2223,6 +2223,11 @@ const __blockLeave = (scope, block, event) => {
 };
 const __durableClassMeta = new WeakMap();
 let __nextFacetOwner = 1;
+// Parent scope -> facet name -> the close of that facet's aborted run. A
+// reset replaces the parent's instance, and with it its facet manager, while
+// the runs it aborted are still closing. The replacement must not start a
+// facet before its old run has closed, so the barriers belong to the scope.
+const __facetBarriers = new Map();
 // Takes encoded props, not the caller's options bag: an options bag reaching
 // here is a bag nothing validated, and reading one key out of it is how every
 // other key came to be dropped in silence. The loader stub validates the bag
@@ -2264,7 +2269,10 @@ class DurableObjectFacets {
     this._owner = String(__nextFacetOwner++);
     this._next = 1;
     this._running = new Map();
-    this._barriers = new Map();
+    let barriers = __facetBarriers.get(state._scope);
+    if (barriers === undefined)
+      __facetBarriers.set(state._scope, barriers = new Map());
+    this._barriers = barriers;
   }
   _validName(name) {
     name = String(name);
@@ -2306,7 +2314,7 @@ class DurableObjectFacets {
         const idSc = __sc_encode(id instanceof DurableObjectId
           ? [id._className, id.toString(), id.name] : String(id));
         // Keep the load alive after the startup callback and class are gone.
-        return [loader, meta.name, idSc, meta.propsSc, meta];
+        return record.loaded = [loader, meta.name, idSc, meta.propsSc, meta];
       });
     const invoke = async (operation) => {
       if (record.aborted) throw record.error;
@@ -2370,10 +2378,13 @@ class DurableObjectFacets {
     record.aborted = true;
     record.error = reason;
     this._running.delete(name);
-    const barrier = record.started === null ? Promise.resolve() : record.started
-      .then(([loader, className]) =>
-        __facet_abort(
-          loader, className, this._state._scope, record.owner, name), () => {});
+    const close = ([loader, className]) =>
+      __facet_abort(loader, className, this._state._scope, record.owner, name);
+    // A started run closes now rather than in a reaction, so its close is
+    // enqueued while the event that aborts it still runs.
+    const barrier = record.loaded !== undefined ? close(record.loaded)
+      : record.started === null ? Promise.resolve()
+      : record.started.then(close, () => {});
     this._barriers.set(name, barrier);
     const clear = () => {
       if (this._barriers.get(name) === barrier) this._barriers.delete(name);
@@ -2383,6 +2394,12 @@ class DurableObjectFacets {
   }
   abort(name, reason) {
     this._abort(name, reason);
+  }
+  // A failed critical section reset the parent. Its facets go with it, as
+  // workerd's do, so no run of the old instance keeps its timers, sockets,
+  // and database connection beside the run its replacement starts.
+  _abortAll(reason) {
+    for (const name of Array.from(this._running.keys())) this._abort(name, reason);
   }
   delete(name) {
     name = this._validName(name);
@@ -2910,6 +2927,7 @@ class DurableObjectState {
     if (this._aborted) return;
     this._aborted = true;
     __storage_cancel_pending_puts(this._scope);
+    this.facets._abortAll(error);
     const instance = __cell.instances[this._scope];
     if (instance && instance.__celldState === this)
       delete __cell.instances[this._scope];
@@ -4108,6 +4126,7 @@ const __actorBreak = (scope, reason) => {
 // live in the host registry, so a hibernated cell keeps them.
 const __cellRelease = (scope) => {
   __cell.instances[scope]?.ctx?.facets?._release();
+  __facetBarriers.delete(scope);
   delete __cell.instances[scope];
   delete __cell.idNames[scope];
   delete __cell.facetConfigs[scope];
