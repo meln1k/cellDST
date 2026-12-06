@@ -299,9 +299,69 @@ function concat(parts) {
 export default {
   async fetch(request, env) {
     const mode = new URL(request.url).searchParams.get("mode");
-    if (mode === "response") {
+    if (mode === "buffer-limits") {
+      const limit = Number(new URL(request.url).searchParams.get("limit") || 8 * 1024 * 1024);
+      let checks = 0;
+      for (const kind of ["request", "response"]) {
+        const make = body => kind === "request"
+          ? new Request("http://localhost/", {method: "POST", body})
+          : new Response(body);
+        // A single chunk must not bypass the boundary check.
+        for (const size of [limit - 1, limit, limit + 1]) {
+          const body = make(new ReadableStream({
+            start(c) { c.enqueue(new Uint8Array(size)); c.close(); }
+          }));
+          let bytes, error;
+          try { bytes = await body.arrayBuffer(); } catch (e) { error = e; }
+          if (size <= limit ? error || bytes.byteLength !== size
+              : !(error instanceof RangeError))
+            throw new Error(`${kind} boundary ${size}: ${error}`);
+          checks++;
+        }
+        for (const method of ["arrayBuffer", "text", "json", "formData", "blob"]) {
+          // Constructor-supplied bytes take a different consumption path.
+          let error;
+          try { await make(new Uint8Array(limit + 1))[method](); }
+          catch (e) { error = e; }
+          if (!(error instanceof RangeError))
+            throw new Error(`${kind}.${method} buffered: ${error}`);
+          checks++;
+
+          let remaining = limit + 1, pulls = 0, cancelledWith;
+          const body = make(new ReadableStream({
+            pull(c) {
+              pulls++;
+              if (!remaining) { c.close(); return; }
+              const size = Math.min(65536, remaining);
+              remaining -= size;
+              c.enqueue(new Uint8Array(size));
+            },
+            cancel(reason) {
+              cancelledWith = reason;
+              // Refusing a body must not wait for arbitrary producer cleanup.
+              return new Promise(() => {});
+            }
+          }, {highWaterMark: 0}));
+          error = undefined;
+          try { await body[method](); } catch (e) { error = e; }
+          if (!(error instanceof RangeError) || cancelledWith !== error ||
+              pulls !== Math.ceil((limit + 1) / 65536))
+            throw new Error(`${kind}.${method} streamed: ${error}, pulls=${pulls}`);
+          checks++;
+        }
+        const original = new Error("source failure");
+        const broken = make(new ReadableStream({start(c) { c.error(original); }}));
+        let error;
+        try { await broken.arrayBuffer(); } catch (e) { error = e; }
+        if (error !== original) throw new Error(`${kind}: source error replaced`);
+        checks++;
+      }
+      return Response.json({checks});
+    }
+    if (mode === "response" || mode === "response-large") {
+      const text = mode === "response-large" ? "x".repeat(9 * 1024 * 1024) : "streamed response";
       return new Response(new ReadableStream({
-        start(c) { c.enqueue(encoder.encode("streamed response")); c.close(); }
+        start(c) { c.enqueue(encoder.encode(text)); c.close(); }
       }));
     }
     if (mode === "aborted") {
@@ -351,6 +411,36 @@ export default {
 };
 "#;
 
+fn start_server(project: &std::path::Path, body_cap: Option<usize>) -> (Server, u16) {
+    let port = free_port();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_celld"));
+    command
+        .arg("dev")
+        .arg(project)
+        .args(["--no-watch", "--port", &port.to_string()])
+        .env_remove("CELLD_MAX_BUFFERED_BODY_BYTES")
+        .stdout(Stdio::null());
+    if let Some(cap) = body_cap {
+        command.env("CELLD_MAX_BUFFERED_BODY_BYTES", cap.to_string());
+    }
+    let mut server = Server(command.spawn().expect("celld starts"));
+
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        if let Some(status) = server.0.try_wait().expect("celld's status") {
+            panic!("celld exited with {status}; `celld dev` bundles with esbuild, on PATH or in CELLD_ESBUILD");
+        }
+        if request(port, "/.well-known/celld/health")
+            .is_some_and(|response| response.starts_with("HTTP/1.1 200"))
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "celld did not become ready");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    (server, port)
+}
+
 #[test]
 fn fetch_streams_a_stream_request_body() {
     let upstream = Arc::new(Upstream::default());
@@ -367,30 +457,7 @@ fn fetch_streams_a_stream_request_body() {
         ),
     )
     .expect("the config");
-    let port = free_port();
-    let mut server = Server(
-        Command::new(env!("CARGO_BIN_EXE_celld"))
-            .arg("dev")
-            .arg(project.path())
-            .args(["--no-watch", "--port", &port.to_string()])
-            .stdout(Stdio::null())
-            .spawn()
-            .expect("celld starts"),
-    );
-
-    let deadline = Instant::now() + Duration::from_secs(60);
-    loop {
-        if let Some(status) = server.0.try_wait().expect("celld's status") {
-            panic!("celld exited with {status}; `celld dev` bundles with esbuild, on PATH or in CELLD_ESBUILD");
-        }
-        if request(port, "/.well-known/celld/health")
-            .is_some_and(|response| response.starts_with("HTTP/1.1 200"))
-        {
-            break;
-        }
-        assert!(Instant::now() < deadline, "celld did not become ready");
-        std::thread::sleep(Duration::from_millis(200));
-    }
+    let (_server, port) = start_server(project.path(), None);
 
     let response = request(port, "/?mode=response").expect("celld still listens");
     assert!(
@@ -468,4 +535,40 @@ fn fetch_streams_a_stream_request_body() {
         json,
         serde_json::json!({"cancelled": true, "reasonPreserved": true})
     );
+
+    let client_runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("HTTP client runtime");
+    for cap in [None, Some(64 * 1024), Some(16 * 1024 * 1024)] {
+        let (_server, port) = start_server(project.path(), cap);
+        let path = cap.map_or_else(
+            || "/?mode=buffer-limits".to_string(),
+            |cap| format!("/?mode=buffer-limits&limit={cap}"),
+        );
+        let response = request(port, &path).expect("celld still listens");
+        assert!(response.starts_with("HTTP/1.1 200"), "{cap:?}: {response}");
+        let json: serde_json::Value =
+            serde_json::from_str(response.split_once("\r\n\r\n").expect("a response body").1)
+                .expect("buffer limit results");
+        assert_eq!(json, serde_json::json!({"checks": 28}), "{cap:?}");
+
+        // Even a single stream chunk larger than the default cap is allowed,
+        // including when an operator lowers the materialization limit.
+        let body = client_runtime.block_on(async {
+            reqwest::Client::new()
+                .get(format!("http://127.0.0.1:{port}/?mode=response-large"))
+                .timeout(Duration::from_secs(60))
+                .send()
+                .await
+                .expect("celld still listens")
+                .error_for_status()
+                .expect("streaming response succeeds")
+                .bytes()
+                .await
+                .expect("complete streaming response")
+        });
+        assert_eq!(body.len(), 9 * 1024 * 1024, "{cap:?}");
+        assert!(body.iter().all(|&byte| byte == b'x'), "{cap:?}");
+    }
 }

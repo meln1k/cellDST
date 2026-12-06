@@ -134,17 +134,32 @@ function __iterableBody(body) {
   }
   return bytes;
 }
+// A per-body materialization limit, not a limit on streamed transfers (#324).
+const __maxBufferedBodyBytes = __celld.__maxBufferedBodyBytes;
+function __checkBufferedBodySize(length) {
+  if (length > __maxBufferedBodyBytes)
+    throw new RangeError(`Body buffering exceeds the ${__maxBufferedBodyBytes}-byte limit`);
+}
 // Drain a Request/Response body stream, caching the result on the
 // instance so later consumers see the materialized bytes.
 async function __drainBody(target) {
   const chunks = [];
   let length = 0;
   const reader = target.body.getReader();
-  for (;;) {
-    const result = await reader.read();
-    if (result.done) break;
-    chunks.push(result.value);
-    length += result.value.byteLength;
+  try {
+    for (;;) {
+      const result = await reader.read();
+      if (result.done) break;
+      // Check before retaining this chunk or allocating the combined buffer.
+      __checkBufferedBodySize(length + result.value.byteLength);
+      chunks.push(result.value);
+      length += result.value.byteLength;
+    }
+  } catch (error) {
+    // Stop a network source too, but do not let producer cleanup delay or
+    // replace the error returned to the consumer.
+    reader.cancel(error).catch(() => {});
+    throw error;
   }
   const bytes = new Uint8Array(length);
   let offset = 0;
@@ -333,6 +348,7 @@ globalThis.Response = class Response {
         throw new TypeError(
           "Body has already been used. It can only be used once. " +
           "Use tee() first if you need to read it multiple times.");
+      __checkBufferedBodySize(this._bodyBytes.byteLength);
       return this._bodyBytes;
     }
     return __drainBody(this);
@@ -499,7 +515,10 @@ globalThis.Request = class Request {
     this._headersInit = undefined;
   }
   async _consume() {
-    if (this._bodyBytes !== null) return this._bodyBytes;
+    if (this._bodyBytes !== null) {
+      __checkBufferedBodySize(this._bodyBytes.byteLength);
+      return this._bodyBytes;
+    }
     return __drainBody(this);
   }
   async text() {

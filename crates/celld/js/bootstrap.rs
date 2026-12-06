@@ -263,6 +263,17 @@ pub(super) fn install_harness<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     arguments: &InternalArguments<'s>,
 ) -> Result<()> {
+    let limit =
+        crate::env_vars::positive_or::<usize>("CELLD_MAX_BUFFERED_BODY_BYTES", 8 * 1024 * 1024)?;
+    let key = v8::String::new(scope, "__maxBufferedBodyBytes").unwrap();
+    let value = v8::Number::new(scope, limit as f64);
+    let internals = internals(scope);
+    internals.define_own_property(
+        scope,
+        key.into(),
+        value.into(),
+        v8::PropertyAttribute::READ_ONLY | v8::PropertyAttribute::DONT_DELETE,
+    );
     #[cfg(celld_internal_tests)]
     let harness = HARNESS
         .replace(

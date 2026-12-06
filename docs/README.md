@@ -658,6 +658,7 @@ unset variable selects its default. A Boolean variable accepts only `0` or
 | `CELLD_OPERATION_DEADLINE_MS` | The deadline for a non-restore operation (default: 15000) |
 | `CELLD_MAX_CELL_REQUESTS` | Concurrent fetch events for one Durable Object (default: 64) |
 | `CELLD_MAX_REQUEST_BODY_BYTES` | The body limit for a public Worker request or a direct Durable Object request (default: 1 GiB) |
+| `CELLD_MAX_BUFFERED_BODY_BYTES` | Positive byte limit for materializing one Request or Response body with `arrayBuffer()`, `text()`, `json()`, `formData()`, or `blob()` (default: 8388608, 8 MiB). Larger reads reject with `RangeError`; streamed transfers are unaffected. Set on every node and restart to raise or lower it; see [body limits](security.md#limit-request-bodies) |
 | `CELLD_MAX_RESIDENT_CELLS` | The hard limit for resident cells, enforced at admission |
 | `CELLD_IDLE_EVICT_S` | Seconds after which an idle cell leaves memory and hibernates (unset: only pressure or the residency cap removes an idle cell) |
 | `CELLD_PLACEMENT_WEIGHT` | The ownership share of this node, relative to the other nodes (default: the CPU count) |

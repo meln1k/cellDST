@@ -7,6 +7,7 @@ Requires esbuild on PATH. From the repository root:
 Use --expect-bug with an unpatched binary to check the original failure.
 Streaming modes keep at most 1 MiB of source payload ahead of the receiver
 throughout the upload, excluding multipart framing, and verify its digest.
+The explicit arrayBuffer() control must reject at the default 8 MiB cap.
 Moto is an S3 emulator, not a production-qualified storage provider. This
 uses celld's real S3 client, deploy, durable-object dispatch and bucket gates;
 it does not use `celld dev`, LocalStore or the scripted DST handler.
@@ -126,7 +127,7 @@ class SourceSink(http.server.BaseHTTPRequestHandler):
                     )
                 self.wfile.write(source_chunk(index))
         except (BrokenPipeError, ConnectionResetError):
-            # Expected when the unfixed passthrough rejects its source body.
+            # Expected on a buffering-limit refusal or unfixed passthrough.
             return
         self.server.done.set()
 
@@ -195,6 +196,7 @@ def main():
         CELLD_TOKIO_THREADS="2",
     )
     env.pop("AWS_SESSION_TOKEN", None)
+    env.pop("CELLD_MAX_BUFFERED_BODY_BYTES", None)
     s3port = port()
     endpoint = f"http://127.0.0.1:{s3port}"
     logging.getLogger("werkzeug").setLevel(logging.ERROR)
@@ -300,6 +302,11 @@ def main():
             assert upstream.window_error is None, upstream.window_error
             if args.expect_bug and mode == "passthrough":
                 assert "body stream is not owned" in result.get("error", ""), result
+                continue
+            if mode == "bytes" and not args.expect_bug:
+                assert result.get("error") == (
+                    "RangeError: Body buffering exceeds the 8388608-byte limit"
+                ), result
                 continue
             assert "error" not in result, result
             expected = hashlib.sha256()
