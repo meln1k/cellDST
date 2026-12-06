@@ -1825,6 +1825,42 @@ What it finds on `main`:
   and the restore fails on n0's own session. `af34c28` does not add the
   bug; it makes the restore that hits it about four times as common.
 
+  **Fixed in the real shell.** The wait never ended because nothing could
+  change the fold's answer, and the fold was the only thing that could end
+  the wait. In seed 300 (fleet posture with epoch GC), n0 leads log epoch 1
+  with n1 as its only follower. n0 resets `do:c0` at 21.5 s with txid 79
+  shipped but not yet in the bucket, n1 is wiped at 24.6 s, and from 31.1 s
+  on every restore of `do:c0` fails: n1 answers the fold's tail request with
+  fragment epoch 0, and n0's log record says epoch 1 may have fleet acks.
+  The log degrades at 32.0 s, and `maintain` then waits forever in
+  `may_reconfigure` because `all_fragment_rows_tiered` still counts the
+  retained tail (durable 78, shipped 79). n0 keeps its lease, so no
+  recovery runs either. Seeds 321 and 323 are the same loop after a wipe of
+  the only follower (n0 for n1's log; n1 for n2's). Only the leader appends
+  to its own log, so once every member answers and the leader's shipper no
+  longer ships at the record's epoch (it degraded with no round out, or a
+  later epoch replaced it), no answer can change. `fold_cell` now writes the
+  bounded-loss record `log/<session>.e<epoch>.loss.json` then, as recovery
+  does for a dead session, and folds what the bundles and followers hold.
+  Both write it through one helper (`declare_epoch_loss`), create-only, so
+  a later declaration of the same epoch keeps the first, and its `cause`
+  field says which path declared it (`recovery` or `fold`). Recovery used
+  to overwrite the record, and kept its own copy of the rule; it now
+  decides with `fold_verdict` too. Over the same 0..400 fleet seeds this
+  still passes 400/400 with the same watched hits. 69 trace hashes change,
+  each by a loss record's body (its `cause`, and recovery's
+  `declared_at_ms` now read when it writes), and in seed 258 by a second
+  recovery of n1's log epoch 1, which no longer overwrites the first's
+  record. The bucket posture's hashes do not change. The log reopens right after. A member without a lease or
+  an answer, or a leader still shipping at that epoch, still fails the fold.
+  Fleet posture with epoch GC, seeds 0..400, failed liveness in exactly
+  300, 321 and 323 (12 violations) before and in none after. Only those
+  three seeds' trace hashes changed, and no seed gained a watched hit; in
+  particular no **declared-loss**, so none of the three declarations lost a
+  write a client was told was acknowledged. The core's own model
+  (`crates/sim`) folds by the same rule; see "A degraded log used to wait
+  forever on a tail" above.
+
 A sweep of 994,000 seeds of the fleet posture with epoch GC (seeds
 6000..1000000, at `de4b9b9`, validation on; 467,280,876 acknowledged
 writes, 219,224,577 reads) broke no enforced property but **liveness**, in
