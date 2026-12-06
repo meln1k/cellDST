@@ -182,7 +182,7 @@ fn overlapping_transactions_in_one_event_all_commit() {
     let project = tempfile::tempdir().expect("a project directory");
     std::fs::write(project.path().join("wrangler.jsonc"), WRANGLER).expect("wrangler.jsonc");
     std::fs::write(project.path().join("index.js"), WORKER).expect("index.js");
-    let (_server, port) = servers::dev(project.path());
+    let (_server, port) = servers::dev(project.path(), &[]);
     check_modes(&[port]);
 }
 
@@ -244,8 +244,8 @@ fn overlapping_transactions_on_s3() {
         std::env::var("CELLD_TRANSACTION_TEST_DURABILITY").unwrap_or_else(|_| "bucket".to_string());
     assert!(matches!(durability.as_str(), "bucket" | "fleet"));
     let bucket = servers::Bucket::deploy("transaction-overlap", binary, WRANGLER, WORKER);
-    let (_a, a) = bucket.node("transaction-test-a", &durability);
-    let (_b, b) = bucket.node("transaction-test-b", &durability);
+    let (_a, a) = bucket.node("transaction-test-a", &durability, &[]);
+    let (_b, b) = bucket.node("transaction-test-b", &durability, &[]);
     eprintln!("two production nodes, durability={durability}");
     check_modes(&[a, b]);
 }

@@ -157,7 +157,7 @@ fn a_parent_reset_stops_its_facets() {
     let project = tempfile::tempdir().expect("a project directory");
     std::fs::write(project.path().join("index.js"), WORKER).unwrap();
     std::fs::write(project.path().join("wrangler.jsonc"), WRANGLER).unwrap();
-    let (_server, port) = servers::dev(project.path());
+    let (_server, port) = servers::dev(project.path(), &[]);
     check(port);
 }
 
@@ -170,7 +170,7 @@ fn a_parent_reset_stops_its_facets_on_s3() {
     let durability =
         std::env::var("CELLD_FACET_TEST_DURABILITY").unwrap_or_else(|_| "bucket".to_string());
     let bucket = servers::Bucket::deploy("facet-reset", binary, WRANGLER, WORKER);
-    let (_node, port) = bucket.node("facet-test", &durability);
+    let (_node, port) = bucket.node("facet-test", &durability, &[]);
     eprintln!("production node, durability={durability}");
     check(port);
 }

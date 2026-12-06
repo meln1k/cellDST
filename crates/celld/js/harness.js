@@ -9164,6 +9164,7 @@ const __WorkflowCell = (() => {
   }
   async alarm() {
     const storage = this._state.storage;
+    const event = __currentActorEvent();
     // One drive at a time. A sendEvent nudge (setAlarm(now)) landing
     // mid-fire replaces the firing alarm in the core, and the replacement
     // can dispatch a second alarm() into this isolate while the first drive
@@ -9176,9 +9177,27 @@ const __WorkflowCell = (() => {
     // seeing the flag, the re-arm below starts a fresh drive immediately.
     // A failed drive is not re-raised here: the engine already retries the
     // alarm that fired it.
+    //
+    // A drive whose alarm event the engine ended -- it ran past the handler
+    // budget, or waited on nothing -- never settles: its native ops are
+    // gone. Its event's retirement removed that event from the actor event
+    // stack, so the guard holds only for a drive whose event is still there.
+    // Parking behind a dead drive parked every retry until its own budget,
+    // and the instance stayed "running" forever (denoland/celld#299).
+    const stale = this._wfDriving;
+    if (
+      stale !== undefined && stale.event !== undefined &&
+      !__actorEventStack.includes(stale.event)
+    ) {
+      // Silence the dead drive, so nothing it left can start a step or
+      // settle beside the replay below.
+      stale.driver?.clearStall();
+      if (stale.driver !== undefined) stale.driver.finished = true;
+      this._wfDriving = undefined;
+    }
     if (this._wfDriving !== undefined) {
       this._wfNudge = Date.now();
-      await this._wfDriving.catch(() => {});
+      await this._wfDriving.promise.catch(() => {});
       if (this._wfNudge !== undefined) {
         this._wfNudge = undefined;
         const meta = await storage.get("__wf.meta");
@@ -9235,15 +9254,17 @@ const __WorkflowCell = (() => {
     // the suspend-time re-arm would strand a "running" instance with no
     // alarm and no wake entry. The suspend path re-arms explicitly, and a
     // terminal drive deletes.
-    const driving = this._drive(meta);
-    this._wfDriving = driving;
+    const drive = { event };
+    drive.promise = this._drive(meta, drive);
+    this._wfDriving = drive;
     try {
-      await driving;
+      await drive.promise;
     } finally {
-      this._wfDriving = undefined;
+      // A later alarm may have replaced a drive it found dead.
+      if (this._wfDriving === drive) this._wfDriving = undefined;
     }
   }
-  async _drive(meta) {
+  async _drive(meta, drive) {
     const storage = this._state.storage;
     // The drive owns `status`, `output`, and `error`; every other piece of
     // instance state belongs to the RPCs (sendEvent's sequence lives in its
@@ -9304,6 +9325,7 @@ const __WorkflowCell = (() => {
       },
     };
     driver.storage = __wfTrackStorageFailures(storage, driver);
+    drive.driver = driver;
     const outcome = new Promise((resolve) => {
       driver.finish = (result) => {
         if (driver.finished) return;

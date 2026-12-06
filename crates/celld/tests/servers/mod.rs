@@ -64,12 +64,13 @@ fn ready(mut command: Command, port: u16) -> (Server, u16) {
     }
 }
 
-/// `celld dev` on `project`, which bundles with esbuild, found on `PATH` or
-/// in `CELLD_ESBUILD`.
-pub fn dev(project: &Path) -> (Server, u16) {
+/// `celld dev` on `project` with the extra environment `env`, which bundles
+/// with esbuild, found on `PATH` or in `CELLD_ESBUILD`.
+pub fn dev(project: &Path, env: &[(&str, &str)]) -> (Server, u16) {
     let port = free_port();
     let mut command = Command::new(env!("CARGO_BIN_EXE_celld"));
     command
+        .envs(env.iter().copied())
         .arg("dev")
         .arg(project)
         .args(["--no-watch", "--port", &port.to_string()]);
@@ -159,12 +160,14 @@ impl Bucket {
         command
     }
 
-    /// A production node named `node` serving the bucket, in `durability`.
-    pub fn node(&self, node: &str, durability: &str) -> (Server, u16) {
+    /// A production node named `node` serving the bucket, in `durability`,
+    /// with the extra environment `env`.
+    pub fn node(&self, node: &str, durability: &str, env: &[(&str, &str)]) -> (Server, u16) {
         let port = free_port();
         let peer = format!("127.0.0.1:{}", free_port());
         let mut command = self.command();
         command
+            .envs(env.iter().copied())
             .env("CELLD_NODE", node)
             .env("CELLD_WATCH", self.root.path().join(node))
             .env("CELLD_DURABILITY", durability)
