@@ -1962,6 +1962,38 @@ The scenarios:
 Across every run of every scenario, the verification sweeps show zero body
 faults, zero status faults, and zero lost messages.
 
+### Local S3 deployment and WebSocket regression
+
+`crates/celld/tests/ws_attachment_s3.mjs` runs three real celld servers, not
+`celld dev`, against an isolated MinIO instance. It deploys the shared
+`tests/fixtures/ws_attachment` Worker through S3, opens before/after-accept
+sockets through every ingress node, deploys v2, and checks the same sockets
+for the new deployment version, their attachments and a SQLite marker. It
+also requires S3 ownership, the deployment pointer and durable SQLite
+artifacts in the bucket. Fleet mode waits for paced S3 tiering rather than
+assuming a follower acknowledgement means the upload has already finished.
+This covers [upstream #329](https://github.com/denoland/celld/issues/329),
+which neither DST runs through V8.
+
+Requires Node 22+, curl with `--aws-sigv4`, esbuild and a MinIO binary
+(`RELEASE.2025-04-22T22-12-26Z`; not the incompatible September release):
+
+```sh
+cargo build -p celld --bin celld --locked
+MINIO_BIN=/path/to/minio node crates/celld/tests/ws_attachment_s3.mjs
+MINIO_BIN=/path/to/minio CELLD_TEST_DURABILITY=fleet \
+  node crates/celld/tests/ws_attachment_s3.mjs
+```
+
+The default posture is `bucket`, forcing S3 durability even with peers.
+`CELLD_BIN` selects another built binary for a before/after comparison.
+The script binds only loopback ports, uses disposable local credentials and
+cleans up its processes and temporary data on completion, including test
+failures. `CELLD_TEST_KEEP=1` preserves component logs, operator state,
+deployment output and the bucket listing alongside the isolated data.
+This is a local full-stack regression, not cloud-provider qualification or
+a crash/recovery test.
+
 ## A few numbers we trust
 
 - **The epoch fence holds under contention.** Five hundred concurrent

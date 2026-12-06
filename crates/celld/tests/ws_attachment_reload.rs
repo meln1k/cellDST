@@ -1,5 +1,3 @@
-// Copyright 2026 Deno Land Inc. Apache-2.0 license.
-
 // The test starts the built binary on a small project and talks to it over
 // plain sockets, outside the execution boundary.
 #![allow(clippy::disallowed_methods)]
@@ -32,66 +30,8 @@ use std::time::Instant;
 use fastwebsockets::{Frame, OpCode, Payload};
 use tokio::time::timeout;
 
-const WORKER: &str = r#"
-export default {
-  fetch(request, env) {
-    return env.ROOM.get(env.ROOM.idFromName("room")).fetch(request);
-  },
-};
-
-export class Room {
-  constructor(state) {
-    this.state = state;
-  }
-  fetch(request) {
-    const order = new URL(request.url).pathname.slice(1);
-    const [client, server] = Object.values(new WebSocketPair());
-    const attachment = {
-      order,
-      date: new Date("2026-01-02T03:04:05.000Z"),
-      map: new Map([["count", 7]]),
-    };
-    if (order === "before") {
-      server.serializeAttachment(attachment);
-      // Acceptance must persist the serialization-time snapshot, not encode
-      // this now-mutated value again.
-      attachment.order = "mutated";
-      attachment.date.setUTCFullYear(2040);
-      attachment.map.set("count", 99);
-    }
-    this.state.acceptWebSocket(server);
-    if (order === "after") server.serializeAttachment(attachment);
-    return new Response(null, { status: 101, webSocket: client });
-  }
-  webSocketMessage(ws, message) {
-    if (message === "ready") {
-      ws.send("ready");
-      return;
-    }
-    if (message === "update") {
-      ws.serializeAttachment({
-        order: "updated",
-        date: new Date("2027-06-07T08:09:10.000Z"),
-        map: new Map([["count", 23]]),
-      });
-    }
-    const value = ws.deserializeAttachment();
-    ws.send(JSON.stringify(value && {
-      order: value.order,
-      date: value.date instanceof Date ? value.date.toISOString() : "not a Date",
-      count: value.map instanceof Map ? value.map.get("count") : "not a Map",
-    }));
-  }
-}
-"#;
-
-const WRANGLER: &str = r#"{
-  "name": "attachment-reload",
-  "main": "src/index.js",
-  "compatibility_date": "2026-06-17",
-  "durable_objects": { "bindings": [{ "name": "ROOM", "class_name": "Room" }] },
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Room"] }]
-}"#;
+const WORKER: &str = include_str!("fixtures/ws_attachment/index.js");
+const WRANGLER: &str = include_str!("fixtures/ws_attachment/wrangler.json");
 
 struct Server(Child);
 
