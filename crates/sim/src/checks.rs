@@ -681,9 +681,11 @@ impl Checker {
     }
 
     /// Recovery found every follower of `who`'s log gone with its disk and
-    /// declared a bounded loss, as production may. The acknowledged writes
-    /// only that log held, and the bucket still lacks, are gone; forget
-    /// them, so no later check expects them. Returns how many.
+    /// declared a bounded loss, as production may; or `who`'s own fold of
+    /// `only_cell` did, once no answer could change. The acknowledged writes
+    /// only that log held, of that cell when one is named, and the bucket
+    /// still lacks, are gone; forget them, so no later check expects them.
+    /// Returns how many.
     ///
     /// Watched: **a loss is declared only for writes that are gone.** A
     /// forgiven write that a follower disk of a machine still in the fleet
@@ -692,12 +694,14 @@ impl Checker {
         &mut self,
         t: u64,
         who: &str,
+        only_cell: Option<&str>,
         on_disk: &[(String, Epoch, &[WriteId])],
     ) -> u64 {
         let lost: Vec<(String, Epoch, WriteId)> = self
             .fleet_acked
             .iter()
-            .filter(|(w, cell, epoch, write)| w == who && !self.held(cell, *epoch).contains(write))
+            .filter(|(w, cell, _, _)| w == who && only_cell.is_none_or(|only| only == cell))
+            .filter(|(_, cell, epoch, write)| !self.held(cell, *epoch).contains(write))
             .map(|(_, cell, epoch, write)| (cell.clone(), *epoch, *write))
             .collect();
         for (cell, epoch, write) in &lost {

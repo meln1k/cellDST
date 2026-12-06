@@ -30,14 +30,12 @@
 131 swarm validated panic: handoff cell "c1" is outside the pipeline in Fenced
 133 swarm validated panic: indexed cell op 67 has no owning slot in "c5"
 143 swarm validated panic: handoffs 4 exceeds release ceiling 2
-167 swarm validated liveness
 189 swarm validated panic: indexed cell op 47 has no owning slot in "c7"
 199 swarm validated panic: indexed cell op 224 has no owning slot in "c0"
 240 swarm validated panic: indexed cell op 318 has no owning slot in "c0"
 246 swarm validated panic: handoffs 3 exceeds release ceiling 2
 247 swarm validated panic: handoffs 3 exceeds release ceiling 2
 347 swarm validated panic: handoffs 3 exceeds release ceiling 2
-366 swarm validated alarm-not-fired liveness
 374 swarm validated panic: indexed cell op 23 has no owning slot in "c0"
 381 swarm validated panic: handoffs 3 exceeds release ceiling 2
 457 swarm validated panic: confirming cell "c0" left the owner read in Fenced
@@ -47,7 +45,6 @@
 612 swarm validated panic: handoffs 3 exceeds release ceiling 2
 643 swarm validated panic: indexed cell op 46 has no owning slot in "c0"
 646 swarm validated panic: confirming cell "c1" left the owner read in Fenced
-744 swarm validated liveness
 757 swarm validated panic: handoffs 3 exceeds release ceiling 2
 874 swarm validated panic: handoffs 3 exceeds release ceiling 2
 878 swarm validated panic: handoffs 3 exceeds release ceiling 2
@@ -58,18 +55,14 @@
 1011 swarm validated panic: handoffs 3 exceeds release ceiling 2
 1070 swarm validated panic: handoffs 3 exceeds release ceiling 2
 1071 swarm validated panic: handoffs 3 exceeds release ceiling 2
-1092 swarm validated liveness
-1095 swarm validated alarm-not-fired liveness
 1096 swarm validated panic: handoffs 3 exceeds release ceiling 2
 1118 swarm validated panic: indexed cell op 55 has no owning slot in "c2"
 1120 swarm validated panic: handoffs 3 exceeds release ceiling 2
 1133 swarm validated panic: handoffs 3 exceeds release ceiling 2
 1152 swarm validated panic: indexed cell op 67 has no owning slot in "c1"
-1171 swarm validated liveness
 1213 swarm validated panic: handoffs 3 exceeds release ceiling 2
 1240 swarm validated panic: confirming cell "c0" left the owner read in Inactive
 1256 swarm validated panic: handoffs 3 exceeds release ceiling 2
-1281 swarm validated alarm-not-fired liveness
 1293 swarm validated panic: handoffs 4 exceeds release ceiling 2
 1303 swarm validated panic: handoffs 3 exceeds release ceiling 2
 1326 swarm validated panic: handoffs 4 exceeds release ceiling 2
@@ -77,7 +70,6 @@
 1347 swarm validated panic: handoffs 3 exceeds release ceiling 2
 1374 swarm validated panic: handoffs 3 exceeds release ceiling 2
 1413 swarm validated panic: handoffs 3 exceeds release ceiling 2
-1426 swarm validated liveness
 1428 swarm validated panic: handoffs 3 exceeds release ceiling 2
 1499 swarm validated panic: handoff cell "c8" is outside the pipeline in Fenced
 1523 swarm validated panic: handoffs 3 exceeds release ceiling 2
@@ -94,15 +86,9 @@
 1733 swarm validated panic: handoffs 3 exceeds release ceiling 2
 1753 swarm validated panic: handoffs 3 exceeds release ceiling 2
 1796 swarm validated panic: handoffs 3 exceeds release ceiling 2
-1809 swarm validated alarm-not-fired liveness
 1830 swarm validated panic: handoffs 3 exceeds release ceiling 2
 1928 swarm validated panic: handoffs 3 exceeds release ceiling 2
-1959 swarm validated liveness
 1963 swarm validated panic: confirming cell "c3" left the owner read in Fenced
-1996 swarm validated liveness
-2046 swarm validated alarm-not-fired liveness
-2060 swarm validated alarm-not-fired liveness
-2062 swarm validated alarm-not-fired liveness
 2070 swarm validated panic: handoffs 4 exceeds release ceiling 2
 2100 swarm validated panic: handoffs 3 exceeds release ceiling 2
 2120 swarm validated panic: indexed cell op 72 has no owning slot in "c4"
@@ -116,15 +102,12 @@
 2417 swarm validated panic: handoffs 3 exceeds release ceiling 2
 2430 swarm validated panic: handoffs 3 exceeds release ceiling 2
 2449 swarm validated panic: handoffs 3 exceeds release ceiling 2
-2462 swarm validated alarm-not-fired liveness
 2489 swarm validated panic: handoffs 3 exceeds release ceiling 2
 2544 swarm validated panic: handoffs 3 exceeds release ceiling 2
 2601 swarm validated panic: handoffs 3 exceeds release ceiling 2
-2628 swarm validated liveness
 2651 swarm validated panic: handoff cell "c2" is outside the pipeline in Fenced
 2672 swarm validated panic: indexed cell op 154 has no owning slot in "c2"
 2679 swarm validated panic: handoffs 3 exceeds release ceiling 2
-2764 swarm validated alarm-not-fired liveness
 2777 swarm validated panic: handoffs 4 exceeds release ceiling 2
 2783 swarm validated panic: confirming cell "c1" left the owner read in Inactive
 2809 swarm validated panic: handoffs 3 exceeds release ceiling 2
@@ -145,7 +128,6 @@
 3344 swarm validated panic: handoffs 3 exceeds release ceiling 2
 3373 swarm validated panic: handoff cell "c6" is outside the pipeline in Fenced
 3379 swarm validated panic: handoffs 3 exceeds release ceiling 2
-3412 swarm validated liveness
 3425 swarm validated panic: handoffs 3 exceeds release ceiling 2
 3448 swarm validated panic: confirming cell "c1" left the owner read in Fenced
 3477 swarm validated panic: handoff cell "c2" is outside the pipeline in Fenced
@@ -153,6 +135,7 @@
 3550 swarm validated panic: handoffs 3 exceeds release ceiling 2
 3558 swarm validated panic: handoffs 3 exceeds release ceiling 2
 3567 swarm validated panic: handoffs 3 exceeds release ceiling 2
+3637 swarm validated panic: handoffs 4 exceeds release ceiling 2
 3664 swarm validated panic: handoffs 3 exceeds release ceiling 2
 3687 swarm validated panic: handoffs 3 exceeds release ceiling 2
 3703 swarm validated panic: handoffs 4 exceeds release ceiling 2
@@ -163,13 +146,11 @@
 3760 swarm validated panic: handoffs 3 exceeds release ceiling 2
 3779 swarm validated panic: handoffs 3 exceeds release ceiling 2
 3842 swarm validated panic: handoffs 3 exceeds release ceiling 2
-3877 swarm validated liveness
 3898 swarm validated panic: handoffs 3 exceeds release ceiling 2
 3906 swarm validated panic: handoffs 3 exceeds release ceiling 2
 3915 swarm validated panic: handoffs 3 exceeds release ceiling 2
 3920 swarm validated panic: indexed cell op 313 has no owning slot in "c1"
 3933 swarm validated panic: handoffs 3 exceeds release ceiling 2
-3955 swarm validated liveness
 3986 swarm validated panic: handoffs 3 exceeds release ceiling 2
 3994 swarm validated panic: confirming cell "c1" left the owner read in Inactive
 4012 swarm validated panic: handoff cell "c2" is outside the pipeline in Fenced
@@ -184,21 +165,18 @@
 4282 swarm validated panic: handoffs 3 exceeds release ceiling 2
 4299 swarm validated panic: indexed cell op 253 has no owning slot in "c1"
 4307 swarm validated panic: handoffs 3 exceeds release ceiling 2
-4318 swarm validated alarm-not-fired liveness
+4349 swarm validated panic: handoffs 3 exceeds release ceiling 2
 4352 swarm validated panic: handoffs 3 exceeds release ceiling 2
 4368 swarm validated panic: handoffs 3 exceeds release ceiling 2
 4400 swarm validated panic: confirming cell "c0" left the owner read in Fenced
-4403 swarm validated liveness
 4415 swarm validated panic: indexed cell op 54 has no owning slot in "c2"
 4421 swarm validated panic: handoffs 3 exceeds release ceiling 2
 4490 swarm validated panic: handoffs 3 exceeds release ceiling 2
 4494 swarm validated panic: indexed cell op 38 has no owning slot in "c2"
 4513 swarm validated panic: indexed cell op 145 has no owning slot in "c2"
-4590 swarm validated liveness
 4720 swarm validated panic: handoffs 3 exceeds release ceiling 2
 4728 swarm validated panic: indexed cell op 32 has no owning slot in "c5"
 4752 swarm validated panic: handoff cell "c6" is outside the pipeline in Fenced
-4804 swarm validated liveness
 4810 swarm validated panic: handoffs 3 exceeds release ceiling 2
 4814 swarm validated panic: handoffs 3 exceeds release ceiling 2
 4830 swarm validated panic: confirming cell "c3" left the owner read in Inactive
@@ -207,18 +185,14 @@
 4899 swarm validated panic: indexed cell op 326 has no owning slot in "c2"
 5010 swarm validated panic: handoffs 3 exceeds release ceiling 2
 5094 swarm validated panic: handoffs 3 exceeds release ceiling 2
-5099 swarm validated alarm-not-fired liveness
 5129 swarm validated panic: indexed cell op 210 has no owning slot in "c0"
 5200 swarm validated panic: handoffs 3 exceeds release ceiling 2
 5205 swarm validated panic: handoff cell "c0" is outside the pipeline in Fenced
-5223 swarm validated liveness
 5230 swarm validated panic: handoffs 3 exceeds release ceiling 2
-5239 swarm validated liveness
 5243 swarm validated panic: confirming cell "c5" left the owner read in Fenced
 5277 swarm validated panic: handoffs 4 exceeds release ceiling 2
 5288 swarm validated panic: handoff cell "c6" is outside the pipeline in Fenced
 5352 swarm validated panic: handoffs 3 exceeds release ceiling 2
-5363 swarm validated liveness
 5434 swarm validated panic: handoffs 3 exceeds release ceiling 2
 5442 swarm validated panic: confirming cell "c0" left the owner read in Fenced
 5449 swarm validated panic: handoffs 4 exceeds release ceiling 2
@@ -234,15 +208,12 @@
 5627 swarm validated panic: handoffs 3 exceeds release ceiling 2
 5638 swarm validated panic: handoffs 3 exceeds release ceiling 2
 5662 swarm validated panic: handoffs 3 exceeds release ceiling 2
-5706 swarm validated liveness
-5772 swarm validated alarm-not-fired liveness
 5814 swarm validated panic: indexed cell op 217 has no owning slot in "c1"
 5864 swarm validated panic: handoffs 3 exceeds release ceiling 2
 5866 swarm validated panic: handoffs 3 exceeds release ceiling 2
 5920 swarm validated panic: handoffs 3 exceeds release ceiling 2
 5957 swarm validated panic: indexed cell op 682 has no owning slot in "c5"
 5983 swarm validated panic: handoff cell "c3" is outside the pipeline in Fenced
-6032 swarm validated liveness
 6065 swarm validated panic: indexed cell op 48 has no owning slot in "c2"
 6066 swarm validated panic: handoffs 3 exceeds release ceiling 2
 6100 swarm validated panic: handoffs 3 exceeds release ceiling 2
@@ -251,26 +222,22 @@
 6118 swarm validated panic: handoffs 3 exceeds release ceiling 2
 6147 swarm validated panic: handoffs 3 exceeds release ceiling 2
 6183 swarm validated panic: handoffs 3 exceeds release ceiling 2
-6245 swarm validated alarm-not-fired liveness
 6248 swarm validated panic: confirming cell "c4" left the owner read in Fenced
 6281 swarm validated panic: handoffs 4 exceeds release ceiling 2
 6308 swarm validated panic: handoff cell "c2" is outside the pipeline in Fenced
 6362 swarm validated panic: handoffs 3 exceeds release ceiling 2
 6384 swarm validated panic: confirming cell "c1" left the owner read in Inactive
 6386 swarm validated panic: handoffs 4 exceeds release ceiling 2
-6420 swarm validated liveness
 6426 swarm validated panic: handoffs 3 exceeds release ceiling 2
 6486 swarm validated panic: handoffs 3 exceeds release ceiling 2
 6495 swarm validated panic: handoffs 3 exceeds release ceiling 2
 6537 swarm validated panic: handoffs 3 exceeds release ceiling 2
+6586 swarm validated panic: confirming cell "c0" left the owner read in Inactive
 6608 swarm validated panic: handoffs 3 exceeds release ceiling 2
 6632 swarm validated panic: handoffs 4 exceeds release ceiling 2
 6680 swarm validated panic: handoffs 3 exceeds release ceiling 2
 6685 swarm validated panic: handoffs 3 exceeds release ceiling 2
 6745 swarm validated panic: handoffs 3 exceeds release ceiling 2
-6749 swarm validated liveness
-6757 swarm validated alarm-not-fired liveness
-6768 swarm validated alarm-not-fired liveness
 6777 swarm validated panic: indexed cell op 66 has no owning slot in "c1"
 6848 swarm validated panic: indexed cell op 47 has no owning slot in "c1"
 6859 swarm validated panic: handoffs 3 exceeds release ceiling 2
@@ -291,7 +258,6 @@
 7281 swarm validated panic: handoffs 3 exceeds release ceiling 2
 7323 swarm validated panic: handoffs 3 exceeds release ceiling 2
 7390 swarm validated panic: handoffs 3 exceeds release ceiling 2
-7426 swarm validated liveness
 7467 swarm validated panic: handoffs 3 exceeds release ceiling 2
 7479 swarm validated panic: handoffs 3 exceeds release ceiling 2
 7488 swarm validated panic: indexed cell op 193 has no owning slot in "c2"
@@ -300,44 +266,32 @@
 7581 swarm validated panic: handoffs 3 exceeds release ceiling 2
 7584 swarm validated panic: handoffs 3 exceeds release ceiling 2
 7599 swarm validated panic: confirming cell "c3" left the owner read in Inactive
-7616 swarm validated alarm-not-fired liveness
 7639 swarm validated panic: handoffs 4 exceeds release ceiling 2
 7660 swarm validated panic: confirming cell "c4" left the owner read in Fenced
 7672 swarm validated panic: handoff cell "c6" is outside the pipeline in Fenced
-7690 swarm validated alarm-not-fired liveness
 7696 swarm validated panic: handoff cell "c0" is outside the pipeline in Fenced
-7707 swarm validated liveness
 7724 swarm validated panic: confirming cell "c1" left the owner read in Inactive
-7753 swarm validated alarm-not-fired liveness
 7804 swarm validated panic: handoffs 3 exceeds release ceiling 2
-7826 swarm validated liveness
 7848 swarm validated panic: handoffs 3 exceeds release ceiling 2
-7867 swarm validated liveness
 7889 swarm validated panic: handoffs 3 exceeds release ceiling 2
 7930 swarm validated panic: handoffs 3 exceeds release ceiling 2
 7964 swarm validated panic: confirming cell "c4" left the owner read in Fenced
-7975 swarm validated alarm-not-fired liveness
 7997 swarm validated panic: handoff cell "c6" is outside the pipeline in Fenced
 7999 swarm validated panic: handoffs 3 exceeds release ceiling 2
-8021 swarm validated alarm-not-fired liveness
 8034 swarm validated panic: handoffs 3 exceeds release ceiling 2
 8041 swarm validated panic: handoffs 3 exceeds release ceiling 2
 8086 swarm validated panic: confirming cell "c3" left the owner read in Fenced
 8095 swarm validated panic: handoffs 3 exceeds release ceiling 2
 8100 swarm validated panic: confirming cell "c7" left the owner read in Fenced
 8147 swarm validated panic: handoffs 3 exceeds release ceiling 2
-8171 swarm validated alarm-not-fired liveness
 8186 swarm validated panic: handoffs 3 exceeds release ceiling 2
 8193 swarm validated panic: handoffs 3 exceeds release ceiling 2
-8233 swarm validated liveness
 8243 swarm validated panic: handoffs 3 exceeds release ceiling 2
 8269 swarm validated panic: handoffs 3 exceeds release ceiling 2
 8286 swarm validated panic: handoffs 3 exceeds release ceiling 2
 8313 swarm validated panic: handoffs 3 exceeds release ceiling 2
 8341 swarm validated panic: handoffs 3 exceeds release ceiling 2
-8344 swarm validated alarm-not-fired liveness
 8378 swarm validated panic: handoffs 3 exceeds release ceiling 2
-8421 swarm validated liveness
 8460 swarm validated panic: handoffs 3 exceeds release ceiling 2
 8482 swarm validated panic: indexed cell op 402 has no owning slot in "c0"
 8513 swarm validated panic: confirming cell "c4" left the owner read in Inactive
@@ -345,11 +299,9 @@
 8525 swarm validated panic: handoffs 3 exceeds release ceiling 2
 8541 swarm validated panic: handoffs 3 exceeds release ceiling 2
 8557 swarm validated panic: handoffs 3 exceeds release ceiling 2
-8562 swarm validated alarm-not-fired liveness
 8570 swarm validated panic: confirming cell "c1" left the owner read in Fenced
 8590 swarm validated panic: handoffs 3 exceeds release ceiling 2
 8614 swarm validated panic: confirming cell "c6" left the owner read in Fenced
-8643 swarm validated liveness
 8676 swarm validated panic: indexed cell op 165 has no owning slot in "c3"
 8700 swarm validated panic: handoffs 3 exceeds release ceiling 2
 8726 swarm validated panic: handoffs 4 exceeds release ceiling 2
@@ -358,10 +310,8 @@
 8739 swarm validated panic: handoff cell "c7" is outside the pipeline in Fenced
 8761 swarm validated panic: handoffs 3 exceeds release ceiling 2
 8780 swarm validated panic: handoffs 3 exceeds release ceiling 2
-8818 swarm validated liveness
 8845 swarm validated panic: indexed cell op 74 has no owning slot in "c8"
 8890 swarm validated panic: handoffs 3 exceeds release ceiling 2
-8902 swarm validated alarm-not-fired liveness
 8904 swarm validated panic: handoffs 3 exceeds release ceiling 2
 8905 swarm validated panic: confirming cell "c6" left the owner read in Fenced
 8958 swarm validated panic: handoffs 3 exceeds release ceiling 2
@@ -369,28 +319,20 @@
 8984 swarm validated panic: indexed cell op 160 has no owning slot in "c3"
 8990 swarm validated panic: handoffs 4 exceeds release ceiling 2
 9002 swarm validated panic: handoffs 3 exceeds release ceiling 2
-9026 swarm validated liveness
 9033 swarm validated panic: handoffs 4 exceeds release ceiling 2
 9041 swarm validated panic: handoffs 3 exceeds release ceiling 2
-9060 swarm validated alarm-not-fired liveness
 9068 swarm validated panic: handoff cell "c1" is outside the pipeline in Fenced
-9104 swarm validated liveness
 9107 swarm validated panic: handoffs 4 exceeds release ceiling 2
 9134 swarm validated panic: handoffs 3 exceeds release ceiling 2
 9137 swarm validated panic: indexed cell op 90 has no owning slot in "c7"
 9146 swarm validated panic: handoffs 3 exceeds release ceiling 2
 9156 swarm validated uncovered-alarm
 9163 swarm validated panic: handoffs 3 exceeds release ceiling 2
-9195 swarm validated liveness
-9205 swarm validated alarm-not-fired liveness
 9221 swarm validated panic: indexed cell op 91 has no owning slot in "c7"
 9230 swarm validated panic: handoffs 3 exceeds release ceiling 2
 9236 swarm validated panic: confirming cell "c3" left the owner read in Fenced
-9251 swarm validated alarm-not-fired liveness
 9268 swarm validated panic: handoffs 3 exceeds release ceiling 2
 9281 swarm validated panic: handoffs 3 exceeds release ceiling 2
-9306 swarm validated alarm-not-fired liveness
-9316 swarm validated liveness
 9324 swarm validated panic: handoffs 3 exceeds release ceiling 2
 9366 swarm validated panic: handoffs 3 exceeds release ceiling 2
 9368 swarm validated panic: handoffs 3 exceeds release ceiling 2
@@ -399,85 +341,18 @@
 9583 swarm validated panic: handoffs 4 exceeds release ceiling 2
 9585 swarm validated panic: handoffs 3 exceeds release ceiling 2
 9592 swarm validated panic: handoffs 3 exceeds release ceiling 2
-9605 swarm validated alarm-not-fired liveness
 9621 swarm validated panic: handoffs 3 exceeds release ceiling 2
 9622 swarm validated panic: handoffs 3 exceeds release ceiling 2
 9630 swarm validated panic: handoffs 3 exceeds release ceiling 2
 9650 swarm validated panic: handoffs 3 exceeds release ceiling 2
-9654 swarm validated liveness
 9687 swarm validated panic: indexed cell op 126 has no owning slot in "c3"
 9720 swarm validated panic: handoffs 3 exceeds release ceiling 2
 9736 swarm validated panic: indexed cell op 39 has no owning slot in "c5"
 9817 swarm validated panic: handoffs 3 exceeds release ceiling 2
 9841 swarm validated panic: handoffs 3 exceeds release ceiling 2
 9857 swarm validated panic: handoffs 3 exceeds release ceiling 2
-9963 swarm validated alarm-not-fired liveness
 9997 swarm validated panic: confirming cell "c6" left the owner read in Inactive
 
 # SimConfig::swarm, seeds 0..10000, unvalidated.
-167 swarm unvalidated liveness
-366 swarm unvalidated alarm-not-fired liveness
-744 swarm unvalidated liveness
-1092 swarm unvalidated liveness
-1095 swarm unvalidated alarm-not-fired liveness
-1171 swarm unvalidated liveness
-1281 swarm unvalidated alarm-not-fired liveness
-1426 swarm unvalidated liveness
-1809 swarm unvalidated alarm-not-fired liveness
-1959 swarm unvalidated liveness
-1996 swarm unvalidated liveness
-2046 swarm unvalidated alarm-not-fired liveness
-2060 swarm unvalidated alarm-not-fired liveness
-2062 swarm unvalidated alarm-not-fired liveness
-2462 swarm unvalidated alarm-not-fired liveness
-2628 swarm unvalidated liveness
-2764 swarm unvalidated alarm-not-fired liveness
-3412 swarm unvalidated liveness
 3706 swarm unvalidated uncovered-alarm
-3877 swarm unvalidated liveness
-3955 swarm unvalidated liveness
-4318 swarm unvalidated alarm-not-fired liveness
-4403 swarm unvalidated liveness
-4590 swarm unvalidated liveness
-4804 swarm unvalidated liveness
-5099 swarm unvalidated alarm-not-fired liveness
-5223 swarm unvalidated liveness
-5239 swarm unvalidated liveness
-5363 swarm unvalidated liveness
-5706 swarm unvalidated liveness
-5772 swarm unvalidated alarm-not-fired liveness
-6032 swarm unvalidated liveness
-6245 swarm unvalidated alarm-not-fired liveness
-6420 swarm unvalidated liveness
-6749 swarm unvalidated liveness
-6757 swarm unvalidated alarm-not-fired liveness
-6768 swarm unvalidated alarm-not-fired liveness
-7426 swarm unvalidated liveness
-7616 swarm unvalidated alarm-not-fired liveness
-7690 swarm unvalidated alarm-not-fired liveness
-7707 swarm unvalidated liveness
-7753 swarm unvalidated alarm-not-fired liveness
-7826 swarm unvalidated liveness
-7867 swarm unvalidated liveness
-7975 swarm unvalidated alarm-not-fired liveness
-8021 swarm unvalidated alarm-not-fired liveness
-8171 swarm unvalidated alarm-not-fired liveness
-8233 swarm unvalidated liveness
-8344 swarm unvalidated alarm-not-fired liveness
-8421 swarm unvalidated liveness
-8562 swarm unvalidated alarm-not-fired liveness
-8643 swarm unvalidated liveness
-8818 swarm unvalidated liveness
-8902 swarm unvalidated alarm-not-fired liveness
-9026 swarm unvalidated liveness
-9060 swarm unvalidated alarm-not-fired liveness
-9104 swarm unvalidated liveness
 9156 swarm unvalidated uncovered-alarm
-9195 swarm unvalidated liveness
-9205 swarm unvalidated alarm-not-fired liveness
-9251 swarm unvalidated alarm-not-fired liveness
-9306 swarm unvalidated alarm-not-fired liveness
-9316 swarm unvalidated liveness
-9605 swarm unvalidated alarm-not-fired liveness
-9654 swarm unvalidated liveness
-9963 swarm unvalidated alarm-not-fired liveness

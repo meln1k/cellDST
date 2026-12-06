@@ -210,7 +210,7 @@ impl World {
     /// Whether a round is outstanding (`outstanding`): a frame some lane
     /// still waits on, or proofs waiting on the activation write, which
     /// production's round awaits before it completes.
-    fn outstanding(&self, node: usize) -> bool {
+    pub(super) fn outstanding(&self, node: usize) -> bool {
         let Some(log) = self.machines[node].proc().log.as_ref() else {
             return false;
         };

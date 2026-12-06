@@ -124,6 +124,8 @@ pub(super) struct FleetRun {
     pub(super) trace: Vec<String>,
     /// What the run reached (`coverage.rs`).
     pub(super) coverage: Coverage,
+    /// Every log epoch loss record written (`log/<session>.e<epoch>.loss.json`).
+    pub(super) losses: Vec<serde_json::Value>,
 }
 
 struct Fleet {
@@ -597,14 +599,19 @@ pub(super) fn run_in(seed: u64, mutation: Option<Mutation>, options: NodeOptions
 
     let ops = ops.lock().unwrap().clone();
     let changes = fleet.store.mutations_with_bodies();
-    // `log/<node>/<generation>.e<epoch>.loss.json`, by leader.
-    let declared: Vec<(String, i64)> = changes
-        .iter()
+    // `log/<node>/<generation>.e<epoch>.loss.json`: who declared each when,
+    // by leader, and what each said.
+    let loss_records: Vec<_> = (changes.iter())
         .filter(|(change, _)| change.path.ends_with(".loss.json"))
+        .collect();
+    let declared: Vec<(String, i64)> = (loss_records.iter())
         .filter_map(|(change, _)| {
             let leader = change.path.strip_prefix("log/")?.split('/').next()?;
             Some((leader.to_string(), change.at_ms))
         })
+        .collect();
+    let losses = (loss_records.iter())
+        .filter_map(|(_, body)| serde_json::from_slice(body.as_ref()?).ok())
         .collect();
     // Each answer with the operation it belongs to.
     let (answered, answers): (Vec<usize>, Vec<props::Answer>) = ops
@@ -771,6 +778,7 @@ pub(super) fn run_in(seed: u64, mutation: Option<Mutation>, options: NodeOptions
         faults: fleet.faults,
         trace,
         coverage,
+        losses,
     }
 }
 

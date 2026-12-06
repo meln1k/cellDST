@@ -36,12 +36,14 @@
 //!   bundle of the session.
 //! - A follower is a complete witness when it holds every frame of the
 //!   session's current log epoch up to the highest it received. Without
-//!   one, a session that may have fleet acks at that epoch fails a fold,
-//!   and makes recovery wait for every follower that might still come
-//!   back; once all are conclusively gone, recovery declares a bounded
-//!   loss, as production does. A booting process answers for its disk
-//!   while it waits for its own predecessor
-//!   (`recover_with_follower_listener`).
+//!   one, a session that may have fleet acks at that epoch fails a fold
+//!   while an answer can still change (a member does not answer, or the
+//!   leader still ships at that epoch), and otherwise declares the loss of
+//!   the cell's tail. Recovery waits for every follower that might still
+//!   come back; once all are conclusively gone, it declares a bounded loss,
+//!   as production does. Both decide with `log_tier::fold_verdict` (`fold`).
+//!   A booting process answers for its disk while it waits for its own
+//!   predecessor (`recover_with_follower_listener`).
 //! - A member that fails an append degrades the shipper, which reopens the
 //!   log at the next log epoch with a new ensemble (`ensemble`). A joiner
 //!   holds only the rows from where the old epoch's shipping stopped, and a
@@ -66,7 +68,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use celld_logic::log_evict::{EvictionPolicy, FollowerHealth};
 use celld_logic::log_tier::LogState;
-use celld_logic::{Epoch, Event, Failure, OpId};
+use celld_logic::{Epoch, Event, OpId};
 
 pub(super) use self::recovery::{Recovery, Step as RecoveryStep};
 use self::recovery::{Runner, Waiter};
@@ -79,6 +81,7 @@ mod activation;
 mod bundle_gc;
 mod ensemble;
 mod evict;
+mod fold;
 mod recovery;
 
 use activation::Activation;
@@ -191,17 +194,6 @@ pub(super) struct Session {
     /// The oracle's side of `proved`: a fleet proof did credit the gate at
     /// this log epoch, whatever the record says.
     credited: bool,
-}
-
-/// What the members of a session that answer hold of it.
-struct Gathered {
-    answering: Vec<usize>,
-    /// The longest copy of each cell epoch among them.
-    copies: BTreeMap<(String, Epoch), Vec<WriteId>>,
-    /// One of them holds everything the session shipped.
-    witnessed: bool,
-    /// A member that did not answer might still come back.
-    undecided: bool,
 }
 
 /// When the replicator uploads a cell epoch to the bucket.
@@ -857,99 +849,6 @@ impl World {
         if !self.machines[node].retired {
             self.schedule_restart(node);
         }
-    }
-
-    /// What the members of `session` that answer now hold of it: of
-    /// `cell` alone, when given. A member that answers holding every frame
-    /// up to the highest it received is a witness; one that answers without it, or whose machine
-    /// is retired, is conclusively gone; one that does not answer is
-    /// undecided.
-    fn gather(&self, session: &str, cell: Option<&str>) -> Gathered {
-        let mut gathered = Gathered {
-            answering: Vec::new(),
-            copies: BTreeMap::new(),
-            witnessed: false,
-            undecided: false,
-        };
-        let entry = self.session(session);
-        // What the bucket has of each cell epoch below a fragment: its
-        // per-cell prefix, or this session's bundles, which the fold and
-        // the recovery upload first.
-        let bundles = self.store.bundle_rows(session, cell);
-        let bucket = |c: &str, epoch: Epoch| {
-            let bundled = bundles.get(&(c.to_string(), epoch)).map_or(0, Vec::len);
-            self.store.percell_len(c, epoch).max(bundled)
-        };
-        for &member in &entry.ensemble {
-            let m = &self.machines[member];
-            if !m.serves_follower_disk() {
-                gathered.undecided |= !m.retired;
-                continue;
-            }
-            gathered.answering.push(member);
-            // A member still on an earlier log epoch holds nothing of this
-            // one; what it holds of the earlier, the reopen tiered.
-            let frames = m.disk.log.joined.get(session);
-            if frames.is_some_and(|f| f.epoch < entry.epoch) {
-                continue;
-            }
-            gathered.witnessed |= frames.is_some_and(|f| f.held == f.highest);
-            for ((s, c, epoch), copy) in &m.disk.log.copies {
-                if s != session || cell.is_some_and(|cell| cell != c) {
-                    continue;
-                }
-                // A fragment that starts past what the bucket holds leaves
-                // a hole: its rows cannot be restored.
-                if bucket(c, *epoch) < copy.from {
-                    continue;
-                }
-                let longest = gathered.copies.entry((c.clone(), *epoch)).or_default();
-                if copy.rows.len() > longest.len() {
-                    *longest = copy.rows.clone();
-                }
-            }
-        }
-        gathered
-    }
-
-    /// `fold_cell`, as a restore here reaches the bucket: upload what the
-    /// followers of this process's session hold of `cell`, the tail an
-    /// epoch that ended without its final upload left. Without a witness,
-    /// a session that may have fleet acks fails the restore rather than
-    /// open a database that may miss acknowledged writes.
-    /// A recovery or a fold reads the session's record: it must say the
-    /// log epoch may have fleet acks if the fleet proved any.
-    fn judge_activated(&mut self, session: &str) {
-        let entry = self.session(session);
-        if entry.credited && !entry.proved {
-            let who = self.who_at(entry.node, entry.inc);
-            let log_epoch = entry.epoch;
-            self.checker.credit_unactivated(self.t, &who, log_epoch);
-        }
-    }
-
-    pub(super) fn fold_tail(&mut self, node: usize, inc: u64, cell: &str) -> Result<(), Failure> {
-        let session = shutdown::generation(node, inc);
-        if !self.sessions.contains_key(&session) {
-            return Ok(());
-        }
-        if self.machines[node].partition.is_some() {
-            return Err(Failure::Ambiguous);
-        }
-        let gathered = self.gather(&session, Some(cell));
-        self.judge_activated(&session);
-        if self.session(&session).proved && !gathered.witnessed {
-            self.note(|| format!("fold of {cell} in {session} finds no complete follower"));
-            return Err(Failure::Ambiguous);
-        }
-        let writer = self.who_at(node, inc);
-        for ((cell, epoch), content) in self.store.bundle_rows(&session, Some(cell)) {
-            self.land_upload(&writer, &cell, epoch, &content);
-        }
-        for ((cell, epoch), content) in gathered.copies {
-            self.land_upload(&writer, &cell, epoch, &content);
-        }
-        Ok(())
     }
 
     /// A process exits gracefully. If the per-cell layout holds everything
