@@ -3977,7 +3977,7 @@ fn set_cped(
 ///
 /// Returns the previous slot value *only when a trace was installed*; the
 /// caller restores it before releasing the isolate. An untraced turn does not
-/// install the trace rider. A cell event separately installs its `IoContext`
+/// install the trace rider. An event separately installs its `IoContext`
 /// token, so V8 can attribute a continuation that runs during another event's
 /// checkpoint.
 fn install_trace<'s>(
@@ -4008,7 +4008,7 @@ fn restore_trace(scope: &mut v8::PinScope, previous: Option<v8::Local<v8::Value>
     }
 }
 
-/// Install the current cell event's native context in CPED. V8 restores this
+/// Install the current event's native context in CPED. V8 restores this
 /// token for each reaction, including a reaction that runs during another
 /// event's microtask checkpoint.
 fn install_io_context<'s>(
@@ -4103,9 +4103,9 @@ fn op_with_input_gate_context(
 /// Resolve the exact tracked reaction, or use the active context when this
 /// isolate does not track reactions at all.
 ///
-/// Cell events always install a token. A token that no longer resolves names
-/// a retired event and must not borrow another event's ambient context.
-/// Stateless requests install no token, so their current turn remains the
+/// Every event installs a token. A token that no longer resolves names a
+/// retired event and must not borrow another event's ambient context. Code
+/// that runs outside any event has no token, so the current turn remains the
 /// only context that can own a synchronous operation such as `process.exit`.
 fn current_reaction_or_untracked_io_context(scope: &mut v8::PinScope) -> Option<Arc<IoContext>> {
     if cped_io_context(scope).is_undefined() {
@@ -4196,7 +4196,10 @@ impl Worker {
         let tc = &mut tc.init();
 
         advance_io_time(tc);
-        let previous = install_trace(tc, trace.as_ref());
+        // `begin` also installs the event's token, which its first turn and
+        // `finish_turn` run under; the slot is restored once, at the end.
+        let previous = tc.get_continuation_preserved_embedder_data();
+        install_trace(tc, trace.as_ref());
         let invocation_limits = match &job {
             crate::WorkerJob::Fetch {
                 invocation_limits, ..
@@ -4242,7 +4245,7 @@ impl Worker {
             }
             Begun::Nothing => (None, Vec::new()),
         };
-        restore_trace(tc, previous);
+        tc.set_continuation_preserved_embedder_data(previous);
         out
     }
 
@@ -4567,7 +4570,8 @@ fn begin<'s>(
     // option also applies to RPC and cell events, but those events have no
     // report to consume retained logs, so enabling capture for them only
     // holds records until their IoContext retires.
-    let context = IoContext::with_options(
+    let context = IoContext::tracked_with_options(
+        &runtime_state,
         effective_resource_limits(runtime_state.resource_limits, invocation_limits),
         tail_reporting,
     );
@@ -4575,6 +4579,8 @@ fn begin<'s>(
         context.own_body_stream(stream_id);
     }
     let guard = CurrentGuard::enter(context.clone());
+    // `turn_begin` restores the slot.
+    install_io_context(tc, &context);
     context.begin_cpu_turn();
     let target = match entrypoint {
         Some(entrypoint) => FetchTarget::Entrypoint(entrypoint),
@@ -4665,11 +4671,15 @@ fn begin_entrypoint_rpc(
     invocation_limits: Option<ResourceLimits>,
     reply: tokio::sync::oneshot::Sender<Result<Vec<u8>>>,
 ) -> Begun {
-    let context = IoContext::with_resource_limits(effective_resource_limits(
-        actor_runtime_state(tc).resource_limits,
-        invocation_limits,
-    ));
+    let runtime_state = actor_runtime_state(tc);
+    let context = IoContext::tracked_with_options(
+        &runtime_state,
+        effective_resource_limits(runtime_state.resource_limits, invocation_limits),
+        false,
+    );
     let guard = CurrentGuard::enter(context.clone());
+    // `turn_begin` restores the slot.
+    install_io_context(tc, &context);
     context.begin_cpu_turn();
     let started = (|| {
         let f = internal_function(tc, "__dispatchEntrypointRpc")?;
@@ -4924,8 +4934,10 @@ fn begin_queue(
     batch: QueueBatch,
     reply: tokio::sync::oneshot::Sender<Result<QueueDispatchResult>>,
 ) -> Begun {
-    let context = IoContext::with_resource_limits(actor_runtime_state(tc).resource_limits);
+    let context = IoContext::tracked(&actor_runtime_state(tc));
     let guard = CurrentGuard::enter(context.clone());
+    // `turn_begin` restores the slot.
+    install_io_context(tc, &context);
     context.begin_cpu_turn();
     let started = (|| {
         let dispatch = internal_function(tc, "__dispatchEntrypointQueue")?;
@@ -11306,6 +11318,18 @@ impl IoContext {
     }
 
     fn tracked(runtime_state: &Arc<ActorRuntimeState>) -> Arc<Self> {
+        Self::tracked_with_options(runtime_state, runtime_state.resource_limits, false)
+    }
+
+    /// A tracked context for a stateless event: a fetch, an entrypoint RPC
+    /// or a queue batch. Two requests of one isolate can share a promise, and
+    /// the one it resumes runs in the other's turn; its token keeps the I/O
+    /// it starts there its own (denoland/celld#319).
+    fn tracked_with_options(
+        runtime_state: &Arc<ActorRuntimeState>,
+        limits: Option<ResourceLimits>,
+        tail_reporting: bool,
+    ) -> Arc<Self> {
         let id = allocate_io_context_id();
         let context = Arc::new(Self {
             continuation: Some((id, Arc::downgrade(runtime_state))),
@@ -11324,21 +11348,15 @@ impl IoContext {
             handed_len: AtomicUsize::new(0),
             handed_wake: tokio::sync::Notify::new(),
             pending_events: Mutex::new(HashSet::new()),
-            subrequest_limit: runtime_state
-                .resource_limits
-                .and_then(|limits| limits.sub_requests),
+            subrequest_limit: limits.and_then(|limits| limits.sub_requests),
             subrequests: AtomicUsize::new(0),
             redirect_client: OnceLock::new(),
-            cpu_limit_nanos: runtime_state
-                .resource_limits
+            cpu_limit_nanos: limits
                 .and_then(|limits| limits.cpu_ms)
                 .map(|milliseconds| u64::from(milliseconds).saturating_mul(1_000_000)),
             cpu_used_nanos: AtomicU64::new(0),
             cpu_turn: Mutex::new(None),
-            // Tracked contexts drive cell and RPC events. Dynamic Worker tail
-            // reports currently belong only to fetch jobs, whose untracked
-            // context is constructed from the report sender in `begin`.
-            tail_reporting: false,
+            tail_reporting,
             tail_logs: Mutex::new(TailLogCapture::default()),
         });
         runtime_state
