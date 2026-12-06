@@ -3513,8 +3513,13 @@ __celld.__makeLoader = () => {
         const responseBody = r.streamId !== undefined
           ? new CelldHttpBodyStream(r.streamId)
           : r.body !== undefined ? r.body : Uint8Array.from(r.bodyBytes || []);
+        // A 101 keeps its socket (denoland/celld#305) as a target, whether
+        // the loaded Worker accepted it or a Durable Object did: the caller
+        // returns it or accepts it, as after a Durable Object subrequest.
         return __wrapServiceResponse(
-          new Response(responseBody, { status: r.status, headers: r.headers }),
+          new Response(responseBody, {
+            status: r.status, headers: r.headers, __wsTarget: r.wsTarget,
+          }),
           req.url);
       },
     };

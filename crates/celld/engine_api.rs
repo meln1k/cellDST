@@ -112,6 +112,14 @@ pub struct WsTarget {
     pub tunnel: Option<u64>,
 }
 
+impl WsTarget {
+    /// A Worker's isolate-polled socket rather than a cell's. It has no
+    /// scope: no cell routes its events, its isolate reads them itself.
+    pub fn is_worker(&self) -> bool {
+        self.scope.is_empty()
+    }
+}
+
 pub enum HttpResponseWebSocket {
     Cell(WsTarget),
     Worker(WorkerWebSocket),
