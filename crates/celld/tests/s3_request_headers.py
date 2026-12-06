@@ -26,6 +26,7 @@ import os
 from pathlib import Path
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 import uuid
@@ -57,9 +58,9 @@ export default {
 """
 
 
-def request(port, path, headers=b''):
+def request(port, path, headers=b'Connection: close\r\n'):
     with socket.create_connection(('127.0.0.1', port), timeout=30) as sock:
-        sock.sendall(f'GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n'.encode()
+        sock.sendall(f'GET {path} HTTP/1.1\r\nHost: localhost\r\n'.encode()
                      + headers + b'\r\n')
         response = http.client.HTTPResponse(sock)
         response.begin()
@@ -96,6 +97,15 @@ def run(args):
             subprocess.run([binary, 'deploy', str(root), *common], check=True)
             public0, peer0, public1, peer1 = ports()
             with ExitStack() as stack:
+                # Registered first, so this runs after nodes stop and log
+                # handles close, but before TemporaryDirectory deletes them.
+                def dump_logs_on_error(exc_type, _error, _traceback):
+                    if exc_type is not None:
+                        for path in sorted(root.glob('node-*.log')):
+                            print(f'===== {path.name} =====', file=sys.stderr)
+                            print(path.read_text(), file=sys.stderr)
+                stack.push(dump_logs_on_error)
+
                 def start(index, public, peer):
                     log = stack.enter_context(open(root / f'node-{index}.log', 'w+'))
                     env = dict(os.environ, CELLD_WATCH=str(root / f'disk-{index}'),
@@ -122,8 +132,7 @@ def run(args):
                             return stop
                         except (OSError, AssertionError):
                             if process.poll() is not None or time.monotonic() > deadline:
-                                log.seek(0)
-                                raise RuntimeError(log.read())
+                                raise RuntimeError(f'node {index} failed readiness (exit={process.poll()})')
                             time.sleep(0.2)
 
                 stop0 = start(0, public0, peer0)
@@ -131,21 +140,27 @@ def run(args):
                 count = 0
                 for public in [public0, public1]:
                     for path in ['/', '/cell']:
-                        for label, raw, cookie, probe in [
-                            ('ascii', b'Cookie: a=b; s=XYZ\r\nX-Probe: plain\r\n', 'a=b; s=XYZ', 'plain'),
-                            ('utf8', 'Cookie: x=café; a=b; s=XYZ\r\nX-Probe: café\r\n'.encode(),
-                             'x=café; a=b; s=XYZ', 'café'),
-                            ('invalid', b'Cookie: a=b\r\nX-Probe: caf\xe9\r\n', 'a=b', 'caf\ufffd'),
+                        for transport, handshake in [
+                            ('http', b'Connection: close\r\n'),
+                            ('websocket', b'Connection: Upgrade, close\r\nUpgrade: websocket\r\n'
+                             b'Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n'),
                         ]:
-                            result = request(public, path, raw)
-                            expected_cookie = None if args.expect_dropped and label == 'utf8' else cookie
-                            expected_probe = None if args.expect_dropped and label != 'ascii' else probe
-                            assert result['cookie'] == expected_cookie, (label, result)
-                            assert result['probe'] == expected_probe, (label, result)
-                            if path == '/cell':
-                                count += 1
-                                assert result['count'] == count, result
-                            print(json.dumps({'port': public, 'path': path, 'case': label, **result}), flush=True)
+                            for label, raw, cookie, probe in [
+                                ('ascii', b'Cookie: a=b; s=XYZ\r\nX-Probe: plain\r\n', 'a=b; s=XYZ', 'plain'),
+                                ('utf8', 'Cookie: x=café; a=b; s=XYZ\r\nX-Probe: café\r\n'.encode(),
+                                 'x=café; a=b; s=XYZ', 'café'),
+                                ('invalid', b'Cookie: a=b\r\nX-Probe: caf\xe9\r\n', 'a=b', 'caf\ufffd'),
+                            ]:
+                                result = request(public, path, handshake + raw)
+                                expected_cookie = None if args.expect_dropped and label == 'utf8' else cookie
+                                expected_probe = None if args.expect_dropped and label != 'ascii' else probe
+                                assert result['cookie'] == expected_cookie, (transport, label, result)
+                                assert result['probe'] == expected_probe, (transport, label, result)
+                                if path == '/cell':
+                                    count += 1
+                                    assert result['count'] == count, result
+                                print(json.dumps({'port': public, 'path': path, 'transport': transport,
+                                                  'case': label, **result}), flush=True)
                 objects = [obj['Key'] for page in s3.get_paginator('list_objects_v2').paginate(Bucket=bucket)
                            for obj in page.get('Contents', [])]
                 assert any(key.startswith('cells/') and '.ltx' in key for key in objects), objects
@@ -153,7 +168,7 @@ def run(args):
                 stop1()
                 # No local database from either original node is available.
                 start(2, public0, peer0)
-                restored = request(public0, '/cell', b'Cookie: restored=yes\r\n')
+                restored = request(public0, '/cell', b'Connection: close\r\nCookie: restored=yes\r\n')
                 assert restored['count'] == count + 1, restored
                 assert restored['cookie'] == 'restored=yes', restored
                 print('S3 recovery on empty disk:', json.dumps(restored), flush=True)

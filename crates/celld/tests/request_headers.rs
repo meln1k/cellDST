@@ -13,15 +13,8 @@
 //! cargo test -p celld --test request_headers
 //! ```
 
-use std::io::Read;
-use std::io::Write;
-use std::net::TcpListener;
-use std::net::TcpStream;
-use std::process::Child;
-use std::process::Command;
-use std::process::Stdio;
-use std::time::Duration;
-use std::time::Instant;
+mod common;
+use common::DevServer;
 
 const WORKER: &str = r#"export default {
   fetch(request) {
@@ -32,41 +25,6 @@ const WORKER: &str = r#"export default {
   },
 };
 "#;
-
-struct Server(Child);
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .and_then(|listener| listener.local_addr())
-        .expect("a free local port")
-        .port()
-}
-
-/// One GET with `extra` header lines, raw bytes, on a fresh connection;
-/// `None` while nothing listens yet.
-fn request(port: u16, path: &str, extra: &[u8]) -> Option<String> {
-    let mut stream = TcpStream::connect(("127.0.0.1", port)).ok()?;
-    stream
-        .set_read_timeout(Some(Duration::from_secs(20)))
-        .expect("a read timeout");
-    let mut head =
-        format!("GET {path} HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n").into_bytes();
-    head.extend_from_slice(extra);
-    head.extend_from_slice(b"\r\n");
-    stream.write_all(&head).expect("the request is written");
-    let mut response = Vec::new();
-    stream
-        .read_to_end(&mut response)
-        .unwrap_or_else(|error| panic!("GET {path} got no answer: {error}"));
-    Some(String::from_utf8(response).expect("a UTF-8 response"))
-}
 
 fn body(response: &str) -> serde_json::Value {
     assert!(response.starts_with("HTTP/1.1 200"), "{response}");
@@ -83,44 +41,25 @@ fn a_header_with_non_ascii_bytes_reaches_the_worker() {
         r#"{ "name": "request-headers", "main": "worker.js", "compatibility_date": "2025-01-01" }"#,
     )
     .expect("the config");
-    let port = free_port();
-    let mut server = Server(
-        Command::new(env!("CARGO_BIN_EXE_celld"))
-            .arg("dev")
-            .arg(project.path())
-            .args(["--no-watch", "--port", &port.to_string()])
-            .stdout(Stdio::null())
-            .spawn()
-            .expect("celld starts"),
-    );
+    let server = DevServer::start(project.path());
 
-    let deadline = Instant::now() + Duration::from_secs(60);
-    loop {
-        if let Some(status) = server.0.try_wait().expect("celld's status") {
-            panic!("celld exited with {status}; `celld dev` bundles with esbuild, on PATH or in CELLD_ESBUILD");
-        }
-        if request(port, "/.well-known/celld/health", b"")
-            .is_some_and(|response| response.starts_with("HTTP/1.1 200"))
-        {
-            break;
-        }
-        assert!(Instant::now() < deadline, "celld did not become ready");
-        std::thread::sleep(Duration::from_millis(200));
-    }
-
-    // UTF-8 `é` (c3 a9) arrives as `é`, and the cookies beside it with it.
-    let utf8 = body(
-        &request(
-            port,
-            "/",
+    // A valid upgrade takes request_payload, not the ordinary ingress path.
+    // The Worker deliberately declines it with the same header-echo response.
+    for (transport, handshake) in [
+        ("http", b"Connection: close\r\n".as_slice()),
+        ("websocket", b"Connection: Upgrade, close\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"),
+    ] {
+        let headers = [
+            handshake,
             b"cookie: x=caf\xc3\xa9; a=b\r\nx-probe: caf\xc3\xa9\r\n",
-        )
-        .expect("celld listens"),
-    );
-    assert_eq!(utf8["cookie"], "x=café; a=b");
-    assert_eq!(utf8["probe"], "café");
+        ]
+        .concat();
+        let utf8 = body(&server.request("/", &headers).expect("celld listens"));
+        assert_eq!(utf8["cookie"], "x=café; a=b", "{transport:?}");
+        assert_eq!(utf8["probe"], "café", "{transport:?}");
 
-    // A byte that is not UTF-8 becomes U+FFFD; the value still arrives.
-    let latin1 = body(&request(port, "/", b"x-probe: caf\xe9\r\n").expect("celld listens"));
-    assert_eq!(latin1["probe"], "caf\u{fffd}");
+        let headers = [handshake, b"x-probe: caf\xe9\r\n"].concat();
+        let invalid = body(&server.request("/", &headers).expect("celld listens"));
+        assert_eq!(invalid["probe"], "caf\u{fffd}", "{transport:?}");
+    }
 }
