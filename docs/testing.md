@@ -1481,9 +1481,8 @@ swarm seeds 0..10000 against the known failures in both modes
 
 ### The system simulator: the shell itself
 
-[`crates/celld/internal`](../crates/celld/internal) and
-[`crates/celld/conformance`](../crates/celld/conformance) run the real shell
-on simulated I/O. A build with `--cfg celld_internal_tests` replaces
+[`crates/celld/sim`](../crates/celld/sim) runs the real shell on simulated
+I/O; [`sim.rs`](../crates/celld/sim.rs) maps it. A build with `--cfg celld_internal_tests` replaces
 `crate::asyncrt` with a seeded single-thread executor on virtual time, and
 gives each node a simulated disk (`SimDisk`, under both SQLite's VFS and the
 replicator's filesystem) and all nodes one simulated bucket (`SimStore`).
@@ -1492,7 +1491,7 @@ virtual clock, the real `BucketOwnership`, `LtxRepl`, `NodeLogManager` and
 `FollowerStore`, and SQLite. The node log's peer traffic goes through
 `LogTransport` to the peer's follower store, on the peer's own domain.
 
-A fleet run (`internal/composed_simulation/fleet.rs`) is three nodes, six
+A fleet run (`sim/fleet/world.rs`) is three nodes, six
 cells and eight clients for 40 s under faults, then 60 s healed: process
 crash, power loss, an empty disk, pause, bucket partition, wall-clock step,
 and failed, lost and slow store requests. A supervisor restarts a node that
@@ -1599,7 +1598,7 @@ extra existed. The extras so far:
   clients run, as a rolling restart does with SIGTERM; half the runs with
   more than one stop put two of them a moment apart. A stopped node follows
   the handoff shutdown of `main.rs` on its own domain (`graceful_stop` in
-  `storage.rs`): it closes public admission, claims the fleet's drain token
+  `sim/fleet/node.rs`): it closes public admission, claims the fleet's drain token
   (`drain_token.rs`) while its admitted requests finish, sends the core
   `ReleaseAll`, and polls the drain status until nothing is left or the
   stall and process deadlines cut it (the defaults, 25 s and 40 s). Then it
@@ -1867,8 +1866,26 @@ moves (`Rebalance`), the preserve shutdown and clean reload
 restore, memory pressure, deploys, the HTTP ingress, peer authentication and
 the ordered log stream. Peer handoff and the handoff shutdown run only with
 the **drain** extra. The executor charges no CPU time, so a starved timer
-cannot show. The node assembly and the shutdown loop in `storage.rs`, and
+cannot show. The node assembly and the shutdown loop in `sim/fleet/node.rs`, and
 the handoff router in `peers.rs`, follow `main.rs` by hand.
+
+Until `v0.3.0` brought them in, 32 test suites of the shell came from a
+harness outside this repository, through `include!(env!("CELLD_…"))` slots in
+the modules they tested. No commit here ever held them, the archive of the
+earlier system DST does not either, and the slots compiled to empty modules
+until they were removed. Their names are all that is left:
+
+| Module | Missing suites |
+| --- | --- |
+| crate root (`lib.rs`) | `core_loop_tests`, `facet_failure_tests`, `simulation_reproduction`, `token_probe`, `o3_oracle_tests`, `world_tests`, `world_s1_tests`, `world_s2_tests`, `world_s3_tests`, `world_s5a_tests`, `world_s5b_tests`, `world_s5c_tests`, `world_coverage_tests` |
+| `main.rs` | `main_durability_tests` |
+| `main/peer_tunnel.rs` | `peer_tunnel_tests` |
+| `main/websocket.rs` | `socket_cancel_tests`: both cell socket loops read the socket in the same `select!` as the cell's outbound queue, so an outbound frame that won the race dropped a read in progress |
+| `ws_registry.rs` | `websocket_tests` (the input queue) |
+| `js/input_gate_lifecycle.rs` | `input_gate_tests` |
+| `storage.rs` | `storage_observers` |
+| `ownership_store.rs`, `bucket.rs`, `local_store.rs`, `fleet.rs`, `machine.rs`, `memory.rs`, `telemetry.rs` | one `*_tests` suite each |
+| `assets.rs`, `cli_output.rs`, `deploy.rs`, `deploy/python.rs`, `dev.rs`, `kv_cli.rs` | one `*_tests` suite each |
 
 A sweep measures what it reached (`coverage.rs`): each effect the core gave
 the shell, each event the shell sent, each timer, each code probe and cell

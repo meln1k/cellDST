@@ -17,7 +17,7 @@ fn stale_owner_run(
     seed: u64,
     mutation: Option<Mutation>,
 ) -> (Vec<props::Finding>, Vec<String>, usize) {
-    use super::super::storage::read_log;
+    use super::super::node::read_log;
     const CELL: &str = "do:c0";
     let sim = Simulation::new(seed);
     let store = SimStore::new(StoreFaults::default());
@@ -233,7 +233,10 @@ fn a_lost_owner_record_is_refused_until_repaired() {
         let outcome = run_in(seed, Some(Mutation::HideLtx), options);
         (outcome.watched.iter()).any(|hit| kind_of(hit) == "claim-over-lost-record")
     });
-    assert!(caught, "HideLtx passed claim-over-lost-record for four seeds");
+    assert!(
+        caught,
+        "HideLtx passed claim-over-lost-record for four seeds"
+    );
     // Without its gap the repair releases the cell at the newest epoch with
     // LTX, and an epoch that shipped nothing is given out again. Few seeds
     // reach that; these are from a lost-record sweep with the mutation
@@ -319,7 +322,10 @@ fn a_draining_node_hands_its_cells_to_its_peers() {
         let outcome = run_in(seed, Some(Mutation::EagerHandoffAck), options);
         (outcome.watched.iter()).any(|hit| kind_of(hit) == "handoff-unclaimed")
     });
-    assert!(caught, "EagerHandoffAck passed handoff-unclaimed for four seeds");
+    assert!(
+        caught,
+        "EagerHandoffAck passed handoff-unclaimed for four seeds"
+    );
 }
 
 /// Clients arm cells' alarms through the scripted host, and every node runs

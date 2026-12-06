@@ -99,7 +99,6 @@ fn trace_hash(trace: &[String]) -> u64 {
     hasher.finish()
 }
 
-
 /// How many findings there are of each kind.
 fn kinds_of(findings: &[String]) -> BTreeMap<&str, usize> {
     let mut kinds = BTreeMap::new();

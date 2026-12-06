@@ -2651,7 +2651,10 @@ impl LtxRepl {
                 None => Db::open_with_host(&dst_, ltx_host),
             };
             #[cfg(celld_internal_tests)]
-            let mut db = crate::fault::with_connection_role("celld_ltx_db", || open_db(ltx_host))?;
+            let mut db =
+                crate::sim::io::sqlite_fault::with_connection_role("celld_ltx_db", || {
+                    open_db(ltx_host)
+                })?;
             #[cfg(not(celld_internal_tests))]
             let mut db = open_db(ltx_host)?;
             if let Some(pages) = truncate_pages {
@@ -5625,4 +5628,4 @@ impl Drop for LtxRepl {
 }
 
 #[cfg(celld_internal_tests)]
-include!(env!("CELLD_INTERNAL_LTX_REPL_OBSERVERS"));
+include!("sim/hooks/ltx_repl.rs");

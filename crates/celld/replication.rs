@@ -433,7 +433,7 @@ pub(crate) fn sqlite_snapshot(
             #[cfg(celld_internal_tests)]
             {
                 match vfs {
-                    Some(vfs) => crate::fault::with_connection_role(role, || {
+                    Some(vfs) => crate::sim::io::sqlite_fault::with_connection_role(role, || {
                         Connection::open_with_flags_and_vfs(path, flags, vfs)
                     }),
                     None => Connection::open_with_flags(path, flags),

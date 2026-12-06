@@ -1328,12 +1328,3 @@ fn emit_websocket_connection_timing(
         "WebSocket connection resolved"
     );
 }
-
-// Both cell socket loops had the same hazard as the tunnel: they read the socket
-// in the same select! as the cell's outbound queue, so an outbound frame that
-// won the race dropped a read in progress. A lost frame keeps the workload
-// ledger exact while delivery is not, so frame-level observation is required.
-#[cfg(all(test, celld_internal_tests))]
-mod socket_cancel_private {
-    include!(env!("CELLD_CONFORMANCE_SOCKET_CANCEL_TESTS"));
-}

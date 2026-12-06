@@ -31,28 +31,24 @@
 //! hands its cells to its peers before it exits (`Roller`).
 
 use super::coverage::{self, Coverage, SharedTally};
-use super::props;
-use super::storage::{
+use super::node::{
     graceful_stop, serve, start_storage_node, Directory, Extras, Handoffs, NodeOptions, Posture,
     Runtimes, Served, StorageNode, STOPPED,
 };
+use super::props;
 use super::History;
 use crate::asyncrt::{self, sim::Simulation};
-use crate::conformance_sim_store::{SimDisk, SimStore, StoreFaults};
+use crate::sim::io::{disk::SimDisk, store::SimStore, store::StoreFaults};
 use rand::{Rng as _, SeedableRng as _};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-#[path = "fleet/checks.rs"]
 mod checks;
-#[path = "fleet/extras.rs"]
 mod extras;
-#[path = "fleet/sweep.rs"]
 mod sweep;
 #[cfg(test)]
-#[path = "fleet/tests.rs"]
 mod tests;
 
 use checks::{alarm_checks, check, one_writer_per_epoch};
@@ -155,11 +151,10 @@ struct Fleet {
     /// What each process did to hand its cells off, beside `processes`.
     handoffs: Vec<Handoffs>,
     /// Each process's cell host, beside `processes`, for the alarms it ran.
-    hosts: Vec<crate::conformance_sim_cell_host::SimCellHost>,
+    hosts: Vec<crate::sim::io::cell_host::SimCellHost>,
     /// Hits of watched properties found while the run went on.
     watched: Vec<String>,
 }
-
 
 /// How a node dies.
 #[derive(Clone, Copy, Debug)]
@@ -205,9 +200,8 @@ impl Fleet {
             .push((format!("{name}#{incarnation}"), node.runtimes.clone()));
         self.tallies.push(node.coverage.clone());
         self.handoffs.push(node.handoffs.clone());
-        self.hosts.push(
-            (node.app.scripted_activity_host.clone()).expect("a storage node has a host"),
-        );
+        self.hosts
+            .push((node.app.scripted_activity_host.clone()).expect("a storage node has a host"));
         if self.mutation == Some(Mutation::EarlyAck) {
             node.app
                 .scripted_activity_host
@@ -660,8 +654,13 @@ pub(super) fn run_in(seed: u64, mutation: Option<Mutation>, options: NodeOptions
     for (kind, finding) in props::drain_token(&changes) {
         watched.push(format!("{kind}: {finding}"));
     }
-    let arms = arms.map(|arms| arms.lock().unwrap().clone()).unwrap_or_default();
-    let marks: BTreeSet<String> = arms.iter().map(|(_, value, _)| format!("{value}!")).collect();
+    let arms = arms
+        .map(|arms| arms.lock().unwrap().clone())
+        .unwrap_or_default();
+    let marks: BTreeSet<String> = arms
+        .iter()
+        .map(|(_, value, _)| format!("{value}!"))
+        .collect();
     let fired: Vec<_> = fleet.hosts.iter().flat_map(|host| host.fired()).collect();
     watched.extend(alarm_checks(&ops, &arms, &fired));
     for finding in check(&ops, &declared, &unowned, &marks) {
@@ -695,7 +694,7 @@ pub(super) fn run_in(seed: u64, mutation: Option<Mutation>, options: NodeOptions
     // A panic in the actor is a bug wherever it is; the core's known ones
     // are `State::validate` invariants (docs/testing.md).
     for fault in &fleet.faults {
-        if fault.contains(super::storage::ACTOR_PANICKED) {
+        if fault.contains(super::node::ACTOR_PANICKED) {
             watched.push(format!("actor-panic: {fault}"));
         }
     }

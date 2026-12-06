@@ -334,8 +334,3 @@ pub fn tune_allocator() {
         );
     }
 }
-
-#[cfg(all(test, celld_internal_tests))]
-mod internal_tests {
-    include!(env!("CELLD_INTERNAL_MEMORY_TESTS"));
-}

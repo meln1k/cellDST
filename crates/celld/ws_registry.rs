@@ -419,11 +419,6 @@ impl WsPullReceiver {
     }
 }
 
-#[cfg(all(test, celld_internal_tests))]
-mod input_queue_private {
-    include!(env!("CELLD_INTERNAL_WEBSOCKET_TESTS"));
-}
-
 /// One socket's inbound queue. Shared so an op can await it without holding
 /// the registry lock; one isolate polls a given socket serially.
 type WsPullQueue = Arc<tokio::sync::Mutex<WsPullReceiver>>;

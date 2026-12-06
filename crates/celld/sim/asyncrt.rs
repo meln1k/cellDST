@@ -1,15 +1,15 @@
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 
-// The simulated execution facade, `crate::asyncrt` under
-// `--cfg celld_internal_tests`.
-//
-// It has the production facade's surface (`crates/celld/asyncrt.rs`) and
-// answers every call from the simulated domain of the code running now:
-// tasks run on the deterministic executor in `asyncrt/executor.rs`, clocks
-// are virtual, every random stream is seeded by label, and each process has
-// its own host services and counters. Calling it outside a domain panics,
-// because there is no ambient world to fall back on. Worlds build domains
-// through `asyncrt::sim`.
+//! The simulated execution facade, `crate::asyncrt` under
+//! `--cfg celld_internal_tests`.
+//!
+//! It has the production facade's surface (`crates/celld/asyncrt.rs`) and
+//! answers every call from the simulated domain of the code running now:
+//! tasks run on the deterministic executor in `asyncrt/executor.rs`, clocks
+//! are virtual, every random stream is seeded by label, and each process has
+//! its own host services and counters. Calling it outside a domain panics,
+//! because there is no ambient world to fall back on. Worlds build domains
+//! through `asyncrt::sim`.
 
 #[path = "asyncrt/executor.rs"]
 mod executor;
@@ -641,3 +641,7 @@ pub mod rng {
     // A simulation needs reproducible streams, not secret ones.
     impl CryptoRng for Stream {}
 }
+
+#[cfg(test)]
+#[path = "asyncrt/tests.rs"]
+mod tests;

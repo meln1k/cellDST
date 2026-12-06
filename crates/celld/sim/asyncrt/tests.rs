@@ -1,6 +1,6 @@
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 
-// Contract tests for the simulated `asyncrt`: what a world may rely on.
+//! Contract tests for the simulated `asyncrt`: what a world may rely on.
 
 use crate::asyncrt::{self, sim::Simulation};
 use std::sync::{Arc, Mutex};

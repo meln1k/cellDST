@@ -5667,8 +5667,3 @@ fn forwarder_response_stream(
         },
     ))
 }
-
-#[cfg(all(test, celld_internal_tests))]
-mod durability_lifecycle_private {
-    include!(env!("CELLD_CONFORMANCE_MAIN_DURABILITY_TESTS"));
-}

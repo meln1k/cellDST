@@ -12,7 +12,7 @@ use crate::runtime::RuntimeManager;
 pub(crate) enum CellHost {
     Engine(RuntimeManager),
     #[cfg(all(test, celld_internal_tests))]
-    Scripted(crate::conformance_sim_cell_host::SimCellHost),
+    Scripted(crate::sim::io::cell_host::SimCellHost),
 }
 
 impl From<RuntimeManager> for CellHost {

@@ -7009,4 +7009,4 @@ impl NodeLogManager {
 mod tests;
 
 #[cfg(all(test, celld_internal_tests))]
-include!(env!("CELLD_INTERNAL_NODE_LOG_OBSERVERS"));
+include!("sim/hooks/node_log.rs");

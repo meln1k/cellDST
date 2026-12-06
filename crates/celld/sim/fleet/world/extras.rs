@@ -13,7 +13,7 @@ const LOST_RECORD_MIN_AGE_MS: i64 = 10_000;
 
 /// The drain extra: an operator stops nodes gracefully, as a rolling
 /// restart or a scale-down does with SIGTERM. Each stopped node drains,
-/// hands its cells to its peers and exits (`storage::graceful_stop`), and
+/// hands its cells to its peers and exits (`node::graceful_stop`), and
 /// its supervisor starts it again. Two stops can overlap, which the
 /// fleet's drain token serializes. It draws from a stream of its own.
 pub(super) struct Roller {
@@ -77,7 +77,11 @@ impl Fleet {
         let Some(mut roller) = self.roller.take() else {
             return;
         };
-        while roller.stops.last().is_some_and(|at| *at <= self.sim.now_ms()) {
+        while roller
+            .stops
+            .last()
+            .is_some_and(|at| *at <= self.sim.now_ms())
+        {
             roller.stops.pop();
             // Mostly a node that runs cells, which has something to hand
             // off.

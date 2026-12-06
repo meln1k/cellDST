@@ -1210,11 +1210,6 @@ impl BucketOwnership {
     }
 }
 
-#[cfg(all(test, celld_internal_tests))]
-mod internal_tests {
-    include!(env!("CELLD_INTERNAL_OWNERSHIP_STORE_TESTS"));
-}
-
 impl BucketOwnership {
     /// Replace the folded log object the next lease write carries and
     /// return its publish seq. The caller nudges a renewal and awaits

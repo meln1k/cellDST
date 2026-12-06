@@ -52,7 +52,7 @@ about five minutes on 32 cores.
 
 The system DST runs the real `celld` shell (`Actor::run`, `LtxRepl`, the node
 log, `BucketOwnership`, SQLite) on a simulated runtime, bucket, disk and peer
-network. It lives in `crates/celld/internal/` and `crates/celld/conformance/`
+network. It lives in `crates/celld/sim/` (`crates/celld/sim.rs` maps it)
 and builds only with `--cfg celld_internal_tests`, in its own target
 directory. Run it on every change to `crates/celld` or `crates/ltx`.
 
@@ -60,17 +60,17 @@ directory. Run it on every change to `crates/celld` or `crates/ltx`.
 export RUSTFLAGS='--cfg celld_internal_tests' CARGO_TARGET_DIR=target/internal \
   CARGO_PROFILE_DEV_DEBUG=0
 cargo test --locked -p celld --lib                 # the suite
-crates/celld/internal/sweep.sh 0 400               # a sweep, bucket posture
+crates/celld/sim/sweep.sh 0 400                    # a sweep, bucket posture
 CELLD_SIM_POSTURE=fleet CELLD_SIM_EPOCH_GC=1 \
-  crates/celld/internal/sweep.sh 0 400             # fleet posture, epoch GC on
-crates/celld/internal/sweep.sh 0 24 blind-cas      # with a planted bug
+  crates/celld/sim/sweep.sh 0 400                  # fleet posture, epoch GC on
+crates/celld/sim/sweep.sh 0 24 blind-cas           # with a planted bug
 CELLD_SIM_EXTRAS=drain \
-  crates/celld/internal/sweep.sh 0 400             # with an extra: lost-record,
+  crates/celld/sim/sweep.sh 0 400                  # with an extra: lost-record,
                                                    # drain, alarms, a list, all
                                                    # or swarm
 CELLD_SIM_POSTURE=fleet CELLD_SIM_SEEDS=9..10 CELLD_SIM_TRACE=1 \
   cargo test --locked -p celld --lib \
-  composed_simulation::fleet::sweep::fleet_sweep -- --ignored --nocapture   # replay
+  sim::fleet::world::sweep::fleet_sweep -- --ignored --nocapture   # replay
 ```
 
 A sweep prints `FAIL` per violated enforced property and `WATCH` per hit of a
@@ -79,21 +79,21 @@ seed with a finding, for sweeps too large to keep. Replay a **liveness**
 failure with `CELLD_SIM_HEAL_MS=600000`: a node that then serves was slow,
 one that does not is wedged. A sweep ends with a `NEVER` line per class of
 what no seed reached: core effects, events, timers, probes and phases, and
-peer requests (`internal/composed_simulation/coverage.rs`).
+peer requests (`sim/fleet/coverage.rs`).
 `CELLD_SIM_COVERAGE=1` prints every count. A property over an effect, a
 phase or a probe on a `NEVER` line passes without testing anything: extend
 what the fleet generates first, and check that a sweep reaches it.
 
 What a run generates beyond its base faults and clients is an *extra*
-(`Extras` in `storage.rs`), off unless `CELLD_SIM_EXTRAS` names it. A new
+(`Extras` in `sim/fleet/node.rs`), off unless `CELLD_SIM_EXTRAS` names it. A new
 extra draws from a stream of its own and adds nothing to a run it is off
 in: the trace hash a sweep prints per seed must not change for seeds
 without it. Compare the hashes of a set of seeds in the four configurations
 before and after. The properties are in
-`internal/composed_simulation/fleet/checks.rs` (what clients saw) and `props.rs`
+`sim/fleet/world/checks.rs` (what clients saw) and `props.rs`
 (the bucket's history). The rules for a new check are the core DST's: it
 starts watched, and is enforced only with a planted bug (`Mutation` in
-`fleet.rs`) that it catches. `docs/testing.md` lists what the harness does
+`sim/fleet/world.rs`) that it catches. `docs/testing.md` lists what the harness does
 not run.
 
 ## When a change touches the core

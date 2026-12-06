@@ -59,11 +59,6 @@ use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::Duration;
 
-#[cfg(all(test, celld_internal_tests))]
-mod internal_tests {
-    include!(env!("CELLD_INTERNAL_BUCKET_TESTS"));
-}
-
 /// The stored form of an empty blob key segment. See [`Bucket::blob_path`].
 const EMPTY_SEGMENT: &str = "%";
 

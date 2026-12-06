@@ -4,13 +4,13 @@
 //! and the power-loss test that reads them back.
 
 use super::coverage::SharedTally;
+use super::world::Mutation;
 use super::History;
-use super::fleet::Mutation;
 use crate::actor::{Actor, ActorIdentity, AdmissionLimits, AppHandle, Ownership};
 use crate::asyncrt::{self, sim::Domain, sim::DomainOptions, sim::Simulation};
-use crate::conformance_sim_cell_host::SimCellHost;
-use crate::conformance_sim_store::{SimDisk, SimStore, StoreFaults};
 use crate::engine_api::{RequestBody, RuntimeFetch};
+use crate::sim::io::cell_host::SimCellHost;
+use crate::sim::io::{disk::SimDisk, store::SimStore, store::StoreFaults};
 use anyhow::Context as _;
 use celld_logic::{Effect, Route};
 use futures_util::FutureExt as _;
@@ -315,7 +315,7 @@ pub(super) fn start_storage_node(
             &node,
         )
         .expect("the cell host starts");
-        let bucket = crate::conformance_sim_store::bucket(&store, "");
+        let bucket = crate::sim::io::store::bucket(&store, "");
         if options.extras.alarms {
             host.set_alarms(true);
             host.set_silent_alarm(options.planted(Mutation::SilentAlarm));
@@ -591,7 +591,8 @@ pub(super) async fn graceful_stop(node: StorageNode, name: String) {
     let handoff_deadline = process_deadline - (timing.total_ms / 10).min(1_000);
     let stall_window = timing.drain_no_progress_ms;
     let (app, shutdown) = (&node.app, &node.shutdown);
-    app.draining.store(true, std::sync::atomic::Ordering::SeqCst);
+    app.draining
+        .store(true, std::sync::atomic::Ordering::SeqCst);
 
     let slot: Arc<Mutex<Option<Outcome>>> = Arc::default();
     {
@@ -635,7 +636,11 @@ pub(super) async fn graceful_stop(node: StorageNode, name: String) {
         Some(Outcome::Acquired(hold)) => Some(hold),
         _ => None,
     };
-    let mut token = if hold.is_some() { "acquired" } else { "bypassed" };
+    let mut token = if hold.is_some() {
+        "acquired"
+    } else {
+        "bypassed"
+    };
     if admitted_drained {
         let _ = app.tx.send(crate::actor::Message::ReleaseAll);
     }
@@ -790,7 +795,7 @@ pub(super) async fn serve(app: &AppHandle, cell: &str, method: &str, body: &str)
             let epoch = response
                 .headers
                 .iter()
-                .find(|(name, _)| name == crate::conformance_sim_cell_host::EPOCH_HEADER)
+                .find(|(name, _)| name == crate::sim::io::cell_host::EPOCH_HEADER)
                 .and_then(|(_, epoch)| epoch.parse().ok())
                 .expect("the scripted host names its epoch");
             Served::Answer(String::from_utf8_lossy(&response.body).into_owned(), epoch)
@@ -981,24 +986,29 @@ fn a_first_claim_does_not_land_over_a_lost_record() {
     let (outcome, record) = sim.block_on(&domain, {
         let store = store.clone();
         async move {
-            let bucket = crate::conformance_sim_store::bucket(&store, "");
-            let ownership = Ownership::Bucket(Arc::new(
-                crate::ownership_store::BucketOwnership::new(
+            let bucket = crate::sim::io::store::bucket(&store, "");
+            let ownership =
+                Ownership::Bucket(Arc::new(crate::ownership_store::BucketOwnership::new(
                     bucket.clone(),
                     bucket.clone(),
                     "n0".into(),
                     "generation".into(),
-                ),
-            ));
+                )));
             // What another node's epoch left once its record was lost.
             bucket
-                .put("cells/do:c0/ltx/e1/0000/0000000000000001-0000000000000001.ltx", b"ltx".to_vec())
+                .put(
+                    "cells/do:c0/ltx/e1/0000/0000000000000001-0000000000000001.ltx",
+                    b"ltx".to_vec(),
+                )
                 .await
                 .expect("the LTX lands");
             let outcome = ownership
                 .cas_owner("do:c0", celld_logic::CasGuard::Absent, 1)
                 .await;
-            (outcome, bucket.get("cells/do:c0/own.json").await.expect("a read"))
+            (
+                outcome,
+                bucket.get("cells/do:c0/own.json").await.expect("a read"),
+            )
         }
     });
     assert_eq!(outcome, Ok(celld_logic::CasOutcome::Rejected));

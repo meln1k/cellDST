@@ -885,13 +885,6 @@ fn otlp_backoff(attempt: u32) -> Duration {
     Duration::from_millis(rand::random::<u64>() % (ceiling_ms + 1))
 }
 
-#[cfg(all(test, celld_internal_tests))]
-mod telemetry_contract {
-    use super::*;
-
-    include!(env!("CELLD_INTERNAL_TELEMETRY_TESTS"));
-}
-
 /// A `spawn_blocking` result unwrapped honestly: the panic and the
 /// encode error both lose the batch with a reason.
 fn flatten<T>(joined: Result<anyhow::Result<T>, tokio::task::JoinError>) -> anyhow::Result<T> {

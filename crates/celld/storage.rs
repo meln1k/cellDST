@@ -505,11 +505,6 @@ fn valid_sql_boolean(value: &str) -> bool {
     )
 }
 
-#[cfg(all(test, celld_internal_tests))]
-mod internal_tests {
-    include!(env!("CELLD_INTERNAL_STORAGE_TESTS"));
-}
-
 fn valid_sql_i32(value: &str) -> bool {
     value.parse::<i32>().is_ok()
         || value
@@ -793,7 +788,7 @@ pub(crate) fn open_at_epoch(
 pub fn open_with_fault_vfs_for_test(scope: &str, path: &str) -> anyhow::Result<()> {
     finish_open(
         scope,
-        crate::fault::open_database(path)?,
+        crate::sim::io::sqlite_fault::open_database(path)?,
         1,
         true,
         false,
@@ -3369,7 +3364,7 @@ pub fn set_max_page_count_for_test(scope: &str, pages: u32) -> anyhow::Result<()
 
 #[cfg(celld_internal_tests)]
 pub fn set_write_fault_for_test(enabled: bool) {
-    crate::fault::set_write_fault(enabled);
+    crate::sim::io::sqlite_fault::set_write_fault(enabled);
 }
 
 /// Shrink the page cache so a large write spills to disk mid-statement.
@@ -4499,6 +4494,3 @@ pub fn bump_alarm_with_policy(scope: &str, now_ms: i64, counts_against_limit: bo
     });
     publish_alarm(scope);
 }
-
-#[cfg(celld_internal_tests)]
-include!(env!("CELLD_INTERNAL_STORAGE_OBSERVERS"));

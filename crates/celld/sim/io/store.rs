@@ -1,20 +1,17 @@
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 
-// The simulated object store and node disk, `crate::conformance_sim_store`.
-//
-// `SimStore` is the bucket every node of a simulated fleet shares: an
-// in-memory object store with compare-and-swap writes, stamped by the
-// simulation's clock, whose requests take seeded time and can fail. A
-// request that fails before the store applies it changed nothing; one whose
-// response is lost changed the store, and the caller cannot tell the two
-// apart, as with a real bucket. A partitioned domain reaches nothing.
-//
-// `SimDisk` is one node's local disk, in `disk.rs`.
+//! The simulated object store, `crate::sim::io::store`.
+//!
+//! `SimStore` is the bucket every node of a simulated fleet shares: an
+//! in-memory object store with compare-and-swap writes, stamped by the
+//! simulation's clock, whose requests take seeded time and can fail. A
+//! request that fails before the store applies it changed nothing; one whose
+//! response is lost changed the store, and the caller cannot tell the two
+//! apart, as with a real bucket. A partitioned domain reaches nothing.
+//!
+//! `SimDisk`, one node's local disk, is beside it in `disk.rs`.
 
-#[path = "sim_store/disk.rs"]
-mod disk;
-
-pub use disk::SimDisk;
+pub use super::disk::SimDisk;
 
 use crate::asyncrt;
 use async_trait::async_trait;
@@ -641,6 +638,4 @@ pub fn bucket(store: &SimStore, prefix: &str) -> crate::bucket::Bucket {
 }
 
 #[cfg(test)]
-mod tests {
-    include!("sim_store/tests.rs");
-}
+mod tests;

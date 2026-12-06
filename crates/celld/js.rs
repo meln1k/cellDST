@@ -12686,4 +12686,4 @@ pub fn init_engine_for_tests() {
 }
 
 #[cfg(celld_internal_tests)]
-include!(env!("CELLD_INTERNAL_JS_OBSERVERS"));
+include!("sim/hooks/js.rs");

@@ -106,7 +106,10 @@ fn closed_classes() -> [(&'static str, Vec<&'static str>); 7] {
         ("event", EVENTS.to_vec()),
         ("timer-scheduled", TIMERS.to_vec()),
         ("timer-fired", TIMERS.to_vec()),
-        ("probe", Probe::ALL.iter().map(|probe| probe.name()).collect()),
+        (
+            "probe",
+            Probe::ALL.iter().map(|probe| probe.name()).collect(),
+        ),
         ("phase", PHASES.to_vec()),
         ("peer-request", PEER_REQUESTS.to_vec()),
     ]
@@ -270,7 +273,10 @@ fn a_key_shape_drops_what_varies() {
             "cells/do:c#/ltx/e#/#/#-#.ltx",
         ),
         ("cells/do:c0/own.json", "cells/do:c#/own.json"),
-        ("cells/do:c5/ltx/retired.json", "cells/do:c#/ltx/retired.json"),
+        (
+            "cells/do:c5/ltx/retired.json",
+            "cells/do:c#/ltx/retired.json",
+        ),
         ("nodes/n2.json", "nodes/n#.json"),
         ("fleet/capacity-v1.json", "fleet/capacity-v#.json"),
         (

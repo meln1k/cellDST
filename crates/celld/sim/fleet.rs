@@ -1,26 +1,21 @@
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 
-// The composed simulation: real celld actors on simulated domains.
-//
-// Each node is an `Actor` running production's own loop, `Actor::run`: its
-// effects are spawned on the node's domain and its two timer queues run on
-// the domain's monotonic clock (`asyncrt::DelayQueue`). The node's core
-// events go to an observer, so a run's history is the events every node
-// applied, in order.
+//! The composed simulation: real celld actors on simulated domains.
+//!
+//! Each node is an `Actor` running production's own loop, `Actor::run`: its
+//! effects are spawned on the node's domain and its two timer queues run on
+//! the domain's monotonic clock (`asyncrt::DelayQueue`). The node's core
+//! events go to an observer, so a run's history is the events every node
+//! applied, in order.
 
-#[path = "composed_simulation/storage.rs"]
-mod storage;
+mod node;
 
-#[path = "composed_simulation/fleet.rs"]
-mod fleet;
+mod world;
 
-#[path = "composed_simulation/props.rs"]
 mod props;
 
-#[path = "composed_simulation/peers.rs"]
 mod peers;
 
-#[path = "composed_simulation/coverage.rs"]
 mod coverage;
 
 use crate::actor::{Actor, ActorIdentity, AdmissionLimits, Message};
@@ -200,34 +195,34 @@ fn a_seed_replays_the_same_run_in_process() {
     assert_eq!(first, fleet_run(5));
     assert_ne!(first, fleet_run(6));
 
-    let first = storage::power_loss_run(5, "n1").history;
+    let first = node::power_loss_run(5, "n1").history;
     assert!(
         first.len() > 1_000,
         "the power-loss run ran {} lines",
         first.len()
     );
-    assert_eq!(first, storage::power_loss_run(5, "n1").history);
-    assert_ne!(first, storage::power_loss_run(6, "n1").history);
+    assert_eq!(first, node::power_loss_run(5, "n1").history);
+    assert_ne!(first, node::power_loss_run(6, "n1").history);
 
-    let first = fleet::run(5, None).trace;
+    let first = world::run(5, None).trace;
     assert!(
         first.len() > 1_000,
         "the faulted fleet ran {} lines",
         first.len()
     );
-    assert_eq!(first, fleet::run(5, None).trace);
-    assert_ne!(first, fleet::run(6, None).trace);
+    assert_eq!(first, world::run(5, None).trace);
+    assert_ne!(first, world::run(6, None).trace);
 
     // The fleet posture adds the node log: leader lanes, follower stores
     // and recovery, with epoch GC deleting behind them.
-    let options = storage::NodeOptions {
-        posture: storage::Posture::Fleet,
+    let options = node::NodeOptions {
+        posture: node::Posture::Fleet,
         epoch_gc: true,
-        ..storage::Posture::Fleet.into()
+        ..node::Posture::Fleet.into()
     };
-    let first = fleet::run_in(5, None, options).trace;
-    assert_eq!(first, fleet::run_in(5, None, options).trace);
-    assert_ne!(first, fleet::run_in(6, None, options).trace);
+    let first = world::run_in(5, None, options).trace;
+    assert_eq!(first, world::run_in(5, None, options).trace);
+    assert_ne!(first, world::run_in(6, None, options).trace);
 }
 
 /// The child half of `a_seed_replays_across_processes`: write the run of
@@ -244,12 +239,12 @@ fn replay_child() {
     let out = std::env::var("CELLD_SIM_TRACE_OUT").expect("CELLD_SIM_TRACE_OUT");
     let mut lines = fleet_run(seed);
     lines.push("== power loss".into());
-    let run = storage::power_loss_run(seed, "n1");
+    let run = node::power_loss_run(seed, "n1");
     lines.extend(run.history);
     lines.push("== bucket".into());
     lines.extend(run.objects);
     lines.push("== faulted fleet".into());
-    lines.extend(fleet::run(seed, None).trace);
+    lines.extend(world::run(seed, None).trace);
     let mut text = lines.join("\n");
     text.push('\n');
     std::fs::write(&out, text).unwrap();
@@ -283,7 +278,7 @@ fn a_seed_replays_across_processes() {
     let run = |seed: u64, name: &str| {
         let out = directory.path().join(name);
         let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--ignored", "--exact", "composed_simulation::replay_child"])
+            .args(["--ignored", "--exact", "sim::fleet::replay_child"])
             .env("CELLD_SIM_SEED", seed.to_string())
             .env("CELLD_SIM_TRACE_OUT", &out)
             .status()

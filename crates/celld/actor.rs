@@ -1312,7 +1312,7 @@ pub struct AppHandle {
     pub tx: mpsc::UnboundedSender<Message>,
     pub runtime: Option<RuntimeManager>,
     #[cfg(all(test, celld_internal_tests))]
-    pub(crate) scripted_activity_host: Option<crate::conformance_sim_cell_host::SimCellHost>,
+    pub(crate) scripted_activity_host: Option<crate::sim::io::cell_host::SimCellHost>,
     /// Asks the pointer watcher to adopt the current deployment now. Sending
     /// fails on a node with no pointer to watch, such as a local-script node.
     pub reload: crate::generation::ReloadSender,
@@ -2407,7 +2407,7 @@ impl Actor {
         limits: AdmissionLimits,
         fail_publish_once: bool,
         fence: mpsc::UnboundedSender<i32>,
-        host: crate::conformance_sim_cell_host::SimCellHost,
+        host: crate::sim::io::cell_host::SimCellHost,
         ownership: Option<Ownership>,
         peer_http: reqwest::Client,
         identity: ActorIdentity,
@@ -2442,7 +2442,7 @@ impl Actor {
     pub(crate) async fn from_environment_with_scripted_host_and_config(
         fail_publish_once: bool,
         fence: mpsc::UnboundedSender<i32>,
-        host: crate::conformance_sim_cell_host::SimCellHost,
+        host: crate::sim::io::cell_host::SimCellHost,
         ownership: Option<Ownership>,
         peer_http: reqwest::Client,
         identity: ActorIdentity,
@@ -4448,4 +4448,4 @@ fn apply_core_event(state: &mut ActorState, event: Event) -> Vec<Effect> {
 }
 
 #[cfg(all(test, celld_internal_tests))]
-include!(env!("CELLD_INTERNAL_ACTOR_OBSERVERS"));
+include!("sim/hooks/actor.rs");

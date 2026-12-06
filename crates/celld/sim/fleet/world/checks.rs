@@ -148,7 +148,7 @@ pub(super) const ALARM_SLACK_MS: i64 = 30_000;
 pub(super) fn alarm_checks(
     ops: &[Op],
     arms: &[(&'static str, String, i64)],
-    fired: &[crate::conformance_sim_cell_host::Fired],
+    fired: &[crate::sim::io::cell_host::Fired],
 ) -> Vec<String> {
     let mut findings = Vec::new();
     if arms.is_empty() {
@@ -188,7 +188,9 @@ pub(super) fn alarm_checks(
                     continue;
                 };
                 if !seen.insert(value) {
-                    findings.push(format!("alarm-refired: a read of {cell} holds {value} twice"));
+                    findings.push(format!(
+                        "alarm-refired: a read of {cell} holds {value} twice"
+                    ));
                 }
                 if !log[..index].iter().any(|earlier| earlier == armed) {
                     findings.push(format!(
@@ -207,7 +209,9 @@ pub(super) fn alarm_checks(
             .rev()
             .find_map(|(index, value)| Some((index, value, *due.get(value.as_str())?)));
         if let Some((index, value, at_ms)) = last {
-            let fired_after = log[index + 1..].iter().any(|later| *later == format!("{value}!"));
+            let fired_after = log[index + 1..]
+                .iter()
+                .any(|later| *later == format!("{value}!"));
             if at_ms + ALARM_SLACK_MS <= *read_ms && !fired_after {
                 findings.push(format!(
                     "alarm-lost: {cell}'s alarm armed by {value} was due at {at_ms}, and the \

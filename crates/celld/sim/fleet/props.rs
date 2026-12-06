@@ -14,8 +14,8 @@
 //! ([`ENFORCED`]). The others are watched: a hit prints and fails nothing,
 //! until a sweep has shown what the hits are.
 
-use super::storage::{Adoption, Runtimes};
-use crate::conformance_sim_store::{Mutation, OUTSIDE};
+use super::node::{Adoption, Runtimes};
+use crate::sim::io::store::{Mutation, OUTSIDE};
 use bytes::Bytes;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -399,10 +399,7 @@ pub(super) fn check(
             ));
         }
     }
-    Judged {
-        findings,
-        unowned,
-    }
+    Judged { findings, unowned }
 }
 
 /// The handoffs one donor process completed, against the bucket.

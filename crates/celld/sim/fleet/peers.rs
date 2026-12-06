@@ -20,7 +20,7 @@
 //! [`handoff`] is `internal_handoff` by hand, without its peer
 //! authentication and body limit.
 
-use super::storage::DirectoryMap;
+use super::node::DirectoryMap;
 use crate::actor::{AppHandle, HandoffAttempt, HandoffRequest, HandoffResponse};
 use crate::asyncrt;
 use crate::node_log::{FollowerStore, LogTransport};
@@ -123,7 +123,10 @@ async fn handoff(app: &AppHandle, body: &[u8], eager_ack: bool) -> (u16, Vec<u8>
             peer_protocol: owner.peer_protocol,
             published,
         };
-        (status, serde_json::to_vec(&response).expect("a handoff response encodes"))
+        (
+            status,
+            serde_json::to_vec(&response).expect("a handoff response encodes"),
+        )
     };
     if eager_ack {
         let owner = celld_logic::AdoptedCell {

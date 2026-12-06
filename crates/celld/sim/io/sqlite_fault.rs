@@ -1,12 +1,12 @@
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 
-// The SQLite fault VFS, `crate::fault`.
-//
-// A thin wrapper over SQLite's default VFS. Every method forwards, except
-// `xOpen`, which labels the file with the connection role in force on the
-// opening thread, and `xWrite`, which fails with `SQLITE_IOERR_WRITE` while
-// the write fault is armed. A role names who opened a connection, so a test
-// can tell the cell's own connection from celld's replication connections.
+//! The SQLite fault VFS, `crate::sim::io::sqlite_fault`.
+//!
+//! A thin wrapper over SQLite's default VFS. Every method forwards, except
+//! `xOpen`, which labels the file with the connection role in force on the
+//! opening thread, and `xWrite`, which fails with `SQLITE_IOERR_WRITE` while
+//! the write fault is armed. A role names who opened a connection, so a test
+//! can tell the cell's own connection from celld's replication connections.
 
 use rusqlite::ffi;
 use std::cell::RefCell;
@@ -230,3 +230,6 @@ forward_vfs!(x_randomness(n: c_int, out: *mut c_char) -> c_int => xRandomness);
 forward_vfs!(x_sleep(micros: c_int) -> c_int => xSleep);
 forward_vfs!(x_current_time(out: *mut f64) -> c_int => xCurrentTime);
 forward_vfs!(x_get_last_error(n: c_int, out: *mut c_char) -> c_int => xGetLastError);
+
+#[cfg(test)]
+mod tests;
