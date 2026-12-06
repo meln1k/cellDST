@@ -93,7 +93,9 @@ pub struct Config {
     pub bucket_override: Option<String>,
     pub otlp_headers: Vec<(String, String)>,
     pub otlp_timeout: Duration,
-    pub service: String,
+    /// The operator's OTLP resource attributes, from
+    /// `OTEL_RESOURCE_ATTRIBUTES` and `OTEL_SERVICE_NAME`.
+    pub resource: Vec<(String, String)>,
     pub sample_ratio: f64,
     /// `parentbased_*`: a caller's sampled flag decides for its children;
     /// the ratio applies to roots only.
@@ -149,7 +151,10 @@ impl Config {
         )?
         .map(Duration::from_millis)
         .unwrap_or(Duration::from_secs(10));
-        let service = get("OTEL_SERVICE_NAME")?.unwrap_or_else(|| "celld".to_string());
+        let resource = crate::otlp::resource_attributes(
+            get("OTEL_RESOURCE_ATTRIBUTES")?.as_deref(),
+            get("OTEL_SERVICE_NAME")?,
+        )?;
         // Per the otel spec: a `parentbased_*` sampler defers to the
         // caller's sampled flag and decides itself only for roots. That
         // is an explicit statement of upstream trust — appropriate here,
@@ -204,7 +209,7 @@ impl Config {
             bucket_override,
             otlp_headers,
             otlp_timeout,
-            service,
+            resource,
             sample_ratio,
             parent_based,
             retention,
@@ -625,6 +630,8 @@ pub fn init(
             SinkRuntime::Bucket {
                 bucket,
                 retention: config.retention.label(),
+                node,
+                region,
             }
         }
         SinkChoice::Otlp { endpoint } => {
@@ -641,6 +648,7 @@ pub fn init(
                 traces_url: format!("{endpoint}/v1/traces"),
                 logs_url: format!("{endpoint}/v1/logs"),
                 headers: config.otlp_headers.clone(),
+                resource: crate::otlp::resource(&config.resource, &node, &region).into(),
             }
         }
     };
@@ -654,15 +662,7 @@ pub fn init(
     if TELEMETRY.set(telemetry).is_err() {
         panic!("telemetry initialized twice");
     }
-    tokio::spawn(pump(
-        rx,
-        sink,
-        node,
-        region,
-        config.service.clone(),
-        config.flush,
-        config.flush_bytes,
-    ));
+    tokio::spawn(pump(rx, sink, config.flush, config.flush_bytes));
     Ok(())
 }
 
@@ -670,12 +670,17 @@ enum SinkRuntime {
     Bucket {
         bucket: Bucket,
         retention: String,
+        /// The node and region every Parquet row and object key names.
+        node: String,
+        region: String,
     },
     Otlp {
         client: reqwest::Client,
         traces_url: String,
         logs_url: String,
         headers: Vec<(String, String)>,
+        /// The encoded `resource.v1.Resource`, the same for every batch.
+        resource: bytes::Bytes,
     },
 }
 
@@ -683,18 +688,16 @@ impl SinkRuntime {
     /// Ship one flush interval's events. Encoding runs on the blocking
     /// pool either way. For OTLP, the return value counts records discarded
     /// after a permanent refusal or retry exhaustion.
-    async fn flush(
-        &self,
-        spans: Vec<Span>,
-        logs: Vec<Log>,
-        node: &str,
-        region: &str,
-        service: &str,
-    ) -> u64 {
+    async fn flush(&self, spans: Vec<Span>, logs: Vec<Log>) -> u64 {
         let span_count = spans.len() as u64;
         let log_count = logs.len() as u64;
         match self {
-            SinkRuntime::Bucket { bucket, retention } => {
+            SinkRuntime::Bucket {
+                bucket,
+                retention,
+                node,
+                region,
+            } => {
                 let node_ = node.to_string();
                 let region_ = region.to_string();
                 let encoded = tokio::task::spawn_blocking(move || {
@@ -732,15 +735,14 @@ impl SinkRuntime {
                 traces_url,
                 logs_url,
                 headers,
+                resource,
             } => {
-                let node_ = node.to_string();
-                let region_ = region.to_string();
-                let service_ = service.to_string();
+                let resource = resource.clone();
                 let encoded = tokio::task::spawn_blocking(move || {
-                    let spans = (!spans.is_empty())
-                        .then(|| crate::otlp::traces_request(&spans, &node_, &region_, &service_));
-                    let logs = (!logs.is_empty())
-                        .then(|| crate::otlp::logs_request(&logs, &node_, &region_, &service_));
+                    let spans =
+                        (!spans.is_empty()).then(|| crate::otlp::traces_request(&spans, &resource));
+                    let logs =
+                        (!logs.is_empty()).then(|| crate::otlp::logs_request(&logs, &resource));
                     anyhow::Ok((spans, logs))
                 })
                 .await;
@@ -883,9 +885,6 @@ fn flatten<T>(joined: Result<anyhow::Result<T>, tokio::task::JoinError>) -> anyh
 async fn pump(
     mut rx: tokio::sync::mpsc::Receiver<Event>,
     sink: SinkRuntime,
-    node: String,
-    region: String,
-    service: String,
     flush: Duration,
     flush_bytes: usize,
 ) {
@@ -919,7 +918,7 @@ async fn pump(
                 Event::Log(log) => logs.push(log),
             }
         }
-        let sink_dropped = sink.flush(spans, logs, &node, &region, &service).await;
+        let sink_dropped = sink.flush(spans, logs).await;
         let dropped = sink_dropped.saturating_add(
             TELEMETRY
                 .get()
