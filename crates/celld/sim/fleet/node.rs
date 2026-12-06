@@ -209,6 +209,7 @@ impl Life {
                     &vfs,
                     options.epoch_gc,
                     options.extras.bundles,
+                    options.extras.compaction,
                     &node,
                     world_ms.clone(),
                     node_seen_ms,
@@ -220,6 +221,9 @@ impl Life {
         };
         host.set_wait_until(options.extras.drain_grace_ms > 0);
         host.set_ack_before_proof(options.planted(Mutation::EarlyAck));
+        if let Some(bug) = options.planted.and_then(Mutation::l0_gc) {
+            host.ltx().plant_l0_gc(bug);
+        }
         if options.extras.alarms {
             host.set_alarms(true);
             host.set_silent_alarm(options.planted(Mutation::SilentAlarm));

@@ -24,7 +24,7 @@
 //! Only the in-crate tests drive an actor through it.
 
 use crate::engine_api::{HttpResponse, RuntimeFetch, StopMode};
-use crate::ltx_repl::{LtxConfig, LtxRepl};
+use crate::ltx_repl::{CompactionConfig, LtxConfig, LtxRepl};
 use crate::replication::ActivationOptions;
 use anyhow::{anyhow, Context as _};
 use rusqlite::OptionalExtension as _;
@@ -175,7 +175,8 @@ pub type WorldClock = Arc<dyn Fn() -> i64 + Send + Sync>;
 impl SimCellHost {
     /// Start a node's host over its bucket client `store` and its disk's
     /// SQLite VFS `vfs`, keeping cells under `data_dir`, tiering writes into
-    /// bundles with `bundles`, and reporting to `observer`. Runs in the node's domain, which the replicator's loops
+    /// bundles with `bundles`, compacting L1 objects with `compaction`, and
+    /// reporting to `observer`. Runs in the node's domain, which the replicator's loops
     /// belong to.
     #[allow(clippy::too_many_arguments)]
     pub fn start(
@@ -184,6 +185,7 @@ impl SimCellHost {
         vfs: &str,
         epoch_gc: bool,
         bundles: bool,
+        compaction: bool,
         node: &str,
         world_ms: WorldClock,
         node_seen_ms: WorldClock,
@@ -195,7 +197,13 @@ impl SimCellHost {
         let ltx = LtxRepl::start_with_store_on_vfs(
             data_dir,
             store,
-            None,
+            // Additive L1 compaction, with production's trigger scaled to a
+            // short run's histories, as the core simulator scales it.
+            compaction.then_some(CompactionConfig {
+                min_txids: 4,
+                min_bytes: 64 << 20,
+                concurrency: 2,
+            }),
             if bundles { BUNDLE_FLUSH_MS } else { 0 },
             vfs,
             LtxConfig {
@@ -205,6 +213,9 @@ impl SimCellHost {
                 // With no grace, an owner deletes a superseded epoch as
                 // soon as its plan allows, which a short run can reach.
                 epoch_gc_grace_ms: epoch_gc.then_some(0),
+                // With no grace, L0 GC deletes the L0 objects an L1 covers
+                // on the first maintenance tick after the fold.
+                l0_gc_grace_ms: Some(0),
                 ..LtxConfig::from_env()
             },
             node,

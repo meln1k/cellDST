@@ -2407,7 +2407,9 @@ checks of the extras below (`HideLtx`, `EagerHandoffAck`, `SilentAlarm`): `Early
 `UngappedRepair` (one-writer after the repair of a lost record: the repair
 releases the cell at the newest epoch with LTX, with no gap), and
 `RereadEvictedBundles` (bundle-reread, in the scripted bundle-GC run: GC
-downloads every bundle that left the row index again). Since
+downloads every bundle that left the row index again). Three more plant
+L0 GC bugs for the watched checks of the **compaction** extra below:
+`KeepCoveredL0`, `DeleteUncoveredL0` and `DeleteNewestL0`. Since
 every output gate ends with a fresh owner read, `UnverifiedAck` makes that
 read stale: a node reads each owner record as it last wrote it.
 
@@ -2697,6 +2699,44 @@ The extras so far:
   production (faden-prod, December 2026) each about every seven minutes,
   up to 15 GB a day. The planted bug `RereadEvictedBundles` restores that
   download, and the run catches it. No sweep with this extra has run yet.
+
+- **compaction**: every node runs additive L1 compaction, with a trigger of
+  4 txids in place of production's 256, and L0 GC with no grace. Watched,
+  each with the planted bug it catches (`props/l0.rs`):
+  - **l0-covered** (`KeepCoveredL0`, which is L0 GC before it existed): at
+    the end of the run, the epoch a cell's record names still lists L0
+    objects that confirmed L1 objects of that epoch cover. An L1 object is
+    confirmed when it landed at least 75 s before the end (two maintenance
+    ticks and the pass) and a later L1 object, landed that long before the
+    end too, starts above it, which shows that the round that uploaded it
+    finished and that L0 GC has had its window since: a round that fails after its
+    upload folds the same txids again, and leaves L0 GC nothing due until
+    one finishes. The newest L0 object, the marker, and the highest covered
+    one may stay: a pass keeps the then newest object and decides the epoch
+    through it, so once a newer one lands it waits for the next fold.
+    Judged only where the record and the owner's process predate the L1
+    objects, the owner's lease still runs, and the run had no storage,
+    network or hang faults.
+  - **l0-deleted-uncovered** (`DeleteUncoveredL0`): a node deleted an L0
+    object that no L1 objects cover, in an epoch it claimed, its newest
+    or the one before.
+  - **l0-tip-deleted** (`DeleteNewestL0`): a node deleted the newest L0
+    object of such an epoch.
+
+  With this extra, a delete of an L0 object in such an epoch is L0 GC's,
+  and only one that these checks flag is also a **gc-kept-epoch** hit: a pass confirms
+  the owner and then deletes, and the node can release the cell and claim
+  the next epoch while it does. Without the extra, every such delete is
+  judged as epoch GC's. With `DeleteUncoveredL0` some seeds reach no
+  verdict: cells never restore ("non-contiguous ltx files") and a client's
+  workload is lost. `every_planted_bug_is_caught` skips those seeds for
+  that bug alone.
+
+  A paged epoch's marker and the fence against a successor that pages from
+  the epoch are out of reach: no simulated restore pages
+  (`SimCellHost::restore_cell`), and one that does deadlocks, because the
+  paged reader drives the store from a helper thread's own runtime while
+  the simulation's thread waits. The logic tests cover the marker.
 
 **All extras together, on k3s** (`CELLD_SIM_EXTRAS=all`, at `d0297af`,
 before the **bundles** extra existed, so `all` now runs more than this):

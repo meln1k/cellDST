@@ -45,6 +45,7 @@ use crate::ltx_repl::ShipEntry;
 use crate::peer_auth::PeerAuth;
 
 pub(crate) mod bundles;
+mod gc;
 mod recovery_progress;
 
 use bundles::BundleIndex;
@@ -3792,24 +3793,9 @@ impl FleetShipper {
 
 // ── Recovery and the takeover interlock ─────────────────────────────────────
 
-/// The wait before epoch GC retries a cell whose last pass decided nothing
-/// or left an epoch inside the grace.
-pub(crate) const EPOCH_GC_RETRY_MS: u64 = 5 * 60 * 1000;
-
-/// The period of the node-log maintenance loop, which runs epoch GC.
+/// The period of the node-log maintenance loop, which runs epoch GC and
+/// L0 GC.
 pub(crate) const LOG_MAINTENANCE_TICK_MS: u64 = 30 * 1000;
-
-/// The wait before epoch GC looks again at a cell whose last pass deleted
-/// everything it could.
-const EPOCH_GC_SETTLED_RETRY_MS: u64 = 60 * 60 * 1000;
-
-/// The most cells one maintenance pass examines for epoch GC. Each costs a
-/// few bucket listings, and on a fleet node the pass shares the 30 s tick
-/// with the lease and log maintenance, so a node holding thousands of cells
-/// spreads them over several ticks instead of stalling the others behind
-/// one pass. A bucket node runs the pass alone on the tick, and the bound
-/// still keeps one tick from listing the bucket thousands of times.
-pub(crate) const EPOCH_GC_CELLS_PER_PASS: usize = 32;
 
 /// Everything node-log recovery needs from the node: the bucket, the signed
 /// peer client, address resolution, and the raw per-cell upload.
@@ -3843,13 +3829,10 @@ pub struct NodeLogManager {
     /// record) must not cost a bundle LIST on every sweep tick forever
     /// Process-local; a restart re-confirms once.
     gc_confirmed_empty: Mutex<std::collections::BTreeSet<String>>,
-    /// When each resident (cell, epoch) pair is next due for an epoch-GC
-    /// attempt, in monotonic milliseconds. A pair enters at the time a pass
-    /// first sees it, so it waits behind the overdue pairs. A
-    /// pass that decides nothing (an idle cell whose opener is not listed
-    /// yet, a paged cell still filling, an epoch inside the grace) waits
-    /// [`EPOCH_GC_RETRY_MS`] instead of listing the bucket every tick.
-    epoch_gc_due: Mutex<BTreeMap<(String, u64), u64>>,
+    /// Epoch GC's schedule; see [`NodeLogManager::gc_superseded_epochs`].
+    epoch_gc: gc::GcSchedule<()>,
+    /// L0 GC's schedule; see [`NodeLogManager::gc_compacted_l0`].
+    l0_gc: gc::GcSchedule<celld_logic::l0_gc::Mark>,
     /// Retained bundles this process has already declared unreadable. The
     /// record is the durable one; this only keeps one process from
     /// rewriting the same declaration on every scan.
@@ -4296,7 +4279,8 @@ impl NodeLogManager {
             predecessors_clean: std::sync::atomic::AtomicBool::new(false),
             recovery_locks: Mutex::new(BTreeMap::new()),
             gc_confirmed_empty: Mutex::new(std::collections::BTreeSet::new()),
-            epoch_gc_due: Mutex::new(BTreeMap::new()),
+            epoch_gc: gc::GcSchedule::new(),
+            l0_gc: gc::GcSchedule::new(),
             declared_bundle_losses: Mutex::new(BTreeSet::new()),
             task_stop,
             child_tasks,
@@ -5986,98 +5970,6 @@ impl NodeLogManager {
         Ok(())
     }
 
-    /// Does the ownership record still name this node at `epoch`? Epoch GC
-    /// reads it only after the owner's own opener is listed; see
-    /// [`crate::ltx_repl::LtxRepl::gc_superseded_epochs`] for why that order
-    /// is the fence.
-    async fn owns_epoch(&self, cell: &str, epoch: u64) -> anyhow::Result<bool> {
-        Ok(matches!(
-            self.ownership.read_owner(cell).await?,
-            Some(record)
-                if record.node.as_deref() == Some(self.node.as_str()) && record.epoch == epoch
-        ))
-    }
-
-    /// The maintenance pass of epoch GC (denoland/celld#240): for each root
-    /// cell this node holds, delete the epochs below its restore chain's
-    /// base. Off unless `CELLD_LTX_RETENTION_SECS` is positive. A facet stream is
-    /// skipped: it has no ownership record, its epochs are a sparse subset of
-    /// its root's, and its own chain base is usually far below the root's.
-    /// A per-cell failure does not stop the pass.
-    pub async fn gc_superseded_epochs(&self) -> anyhow::Result<()> {
-        let Some(grace_ms) = self.ltx.epoch_gc_grace_ms() else {
-            return Ok(());
-        };
-        let resident: BTreeSet<(String, u64)> = self.ltx.resident_epochs().into_iter().collect();
-        let now = mono_ms();
-        // The cells that have been due longest go first. A cell this pass
-        // sees for the first time is due from now, so it queues behind every
-        // overdue cell and ages like them. Due time 0 for an unseen cell put
-        // a node that gains more than `EPOCH_GC_CELLS_PER_PASS` cells per
-        // tick ahead of every overdue cell for as long as the arrivals lasted.
-        // Stamping `now` without recording it would restart the
-        // wait of an unexamined cell on every pass, so the stamp is kept.
-        let due: Vec<(String, u64)> = {
-            let mut schedule = self.epoch_gc_due.lock().unwrap();
-            schedule.retain(|key, _| resident.contains(key));
-            let mut due: Vec<(u64, (String, u64))> = resident
-                .into_iter()
-                .filter(|(cell, _)| !crate::engine_api::is_facet_cell(cell))
-                .map(|key| (*schedule.entry(key.clone()).or_insert(now), key))
-                .filter(|(at, _)| *at <= now)
-                .collect();
-            due.sort();
-            due.into_iter()
-                .take(EPOCH_GC_CELLS_PER_PASS)
-                .map(|(_, key)| key)
-                .collect()
-        };
-        for (cell, epoch) in due {
-            let next = match self
-                .ltx
-                .gc_superseded_epochs(&cell, epoch, grace_ms, || self.owns_epoch(&cell, epoch))
-                .await
-            {
-                Ok(Some(outcome)) => {
-                    if !outcome.deleted.is_empty() {
-                        info!(
-                            event = "ltx_epoch_gc",
-                            cell = %cell,
-                            epoch,
-                            retired_below = outcome.retired_below,
-                            deleted = ?outcome.deleted,
-                            "deleted superseded epoch prefixes"
-                        );
-                    }
-                    // A settled cell is looked at again later, because a
-                    // recovery upload issued before the retirement can still
-                    // recreate a deleted prefix.
-                    mono_ms().saturating_add(if outcome.settled {
-                        EPOCH_GC_SETTLED_RETRY_MS
-                    } else {
-                        EPOCH_GC_RETRY_MS
-                    })
-                }
-                Ok(None) => mono_ms().saturating_add(EPOCH_GC_RETRY_MS),
-                Err(error) => {
-                    warn!(
-                        event = "ltx_epoch_gc",
-                        cell = %cell,
-                        epoch,
-                        %error,
-                        "epoch GC pass failed"
-                    );
-                    mono_ms().saturating_add(EPOCH_GC_RETRY_MS)
-                }
-            };
-            self.epoch_gc_due
-                .lock()
-                .unwrap()
-                .insert((cell, epoch), next);
-        }
-        Ok(())
-    }
-
     /// Eager recovery ("Recovery is one verb"): every maintenance tick,
     /// sweep `log/` for a foreign, unsealed record whose owner's lease has
     /// expired, and recover it — traffic or none. Lazy-only recovery left
@@ -6246,6 +6138,7 @@ fn spawn_maintenance(
                 phases.push(("bundle GC", manager.gc_bundles().boxed()));
             }
             phases.push(("epoch GC", manager.gc_superseded_epochs().boxed()));
+            phases.push(("L0 GC", manager.gc_compacted_l0().boxed()));
             for (phase, work) in phases {
                 let started = mono_ms();
                 let mut work = work;

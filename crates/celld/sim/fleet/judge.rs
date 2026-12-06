@@ -143,7 +143,7 @@ pub(super) fn judge(record: Record, options: NodeOptions) -> FleetRun {
         })
         .unzip();
     let bucket_proofs = options.posture == Posture::Bucket;
-    let judged = props::check(&changes, &cores, &answers, bucket_proofs);
+    let judged = props::check(&changes, &cores, &answers, bucket_proofs, options.extras);
     let unowned: BTreeSet<usize> = judged
         .unowned
         .iter()

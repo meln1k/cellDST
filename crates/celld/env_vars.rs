@@ -291,6 +291,7 @@ pub fn validate() -> anyhow::Result<()> {
         "CELLD_LOCAL_CACHE_MAX_BYTES",
         "CELLD_LTX_TRUNCATE_PAGES",
         "CELLD_LTX_RETENTION_SECS",
+        "CELLD_LTX_L0_RETENTION_SECS",
         "CELLD_LOG_HEDGE_MS",
         "CELLD_LOG_WINDOW",
         "CELLD_LOG_WINDOW_BYTES",
