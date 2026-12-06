@@ -4143,6 +4143,19 @@ pub(crate) fn current_trace_context(
     })
 }
 
+/// Point the `traceparent` of the Request a fetch handler receives at the
+/// span celld runs the handler in, as a tracing proxy would, so handler
+/// code can read its trace id and span id (denoland/celld#313). The
+/// caller's span stays the exported span's parent. Outside a trace the
+/// headers stay as the caller sent them.
+fn set_handler_traceparent(scope: &mut v8::PinScope, headers: &mut Vec<(String, String)>) {
+    let Some(trace) = current_trace_context(scope) else {
+        return;
+    };
+    headers.retain(|(name, _)| !name.eq_ignore_ascii_case("traceparent"));
+    headers.push(("traceparent".into(), crate::telemetry::traceparent(&trace)));
+}
+
 /// The isolate, entered for one turn. Everything a request does to a shared
 /// isolate goes through one of these, and none of them may be held across an
 /// await: the caller takes the pool's async permit first, runs a turn, and
@@ -4548,7 +4561,7 @@ fn begin<'s>(
         url,
         method,
         body,
-        headers,
+        mut headers,
         request_id,
         tail_report,
         reply,
@@ -4580,6 +4593,7 @@ fn begin<'s>(
         Some(entrypoint) => FetchTarget::Entrypoint(entrypoint),
         None => FetchTarget::Default(fetch),
     };
+    set_handler_traceparent(tc, &mut headers);
     let started = start_fetch(tc, target, &url, &method, body, &headers, request_id);
     let tail_headers = tail_request_headers(&headers);
     let mut tail_report = tail_report.map(|reply| TailReportState {
@@ -5245,7 +5259,7 @@ fn begin_cell(tc: &mut v8::PinScope, job: CellJob, event_time: i64) -> Begun {
             url,
             method,
             body,
-            headers,
+            mut headers,
             reply,
             order: _,
         } => {
@@ -5253,6 +5267,7 @@ fn begin_cell(tc: &mut v8::PinScope, job: CellJob, event_time: i64) -> Begun {
                 let _ = reply.send(Err(error));
                 return Begun::Nothing;
             }
+            set_handler_traceparent(tc, &mut headers);
             let body_stream_id = body.stream_id();
             start_cell_event(
                 tc,
