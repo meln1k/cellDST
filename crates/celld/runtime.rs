@@ -2321,7 +2321,8 @@ async fn drive_worker(
                 entry.time_out(budget);
                 Vec::new()
             }
-            // Only Durable Object events run for an instance.
+            // Only a Durable Object instance ends while its events run: a
+            // stateless request ends below, after its driver.
             Wake::InstanceEnded => {
                 entry.end_with_instance();
                 abort_ops(&mut ops, &mut entry);
@@ -2350,6 +2351,13 @@ async fn drive_worker(
     // Dropping `ops` aborts whatever is still pending, which is what a region
     // does on every exit path; their resolvers have to go with them.
     entry.finish_tail_report();
+    // The request has ended, as on workerd, where each request is an
+    // `IoContext` of its own: a later request awaiting a promise it left
+    // pending gets an error.
+    if entry.end_request() {
+        slot.turn(|worker| worker.turn_end_request(&mut entry))
+            .await;
+    }
     entry.abandon();
 }
 

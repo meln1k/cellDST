@@ -2429,7 +2429,8 @@ struct ActorRuntimeState {
     termination: std::sync::Mutex<Option<ExecutionTermination>>,
     pending_puts: std::sync::Mutex<PendingPuts>,
     io_contexts: std::sync::Mutex<HashMap<u64, Weak<IoContext>>>,
-    /// The Durable Object instances running now, and their promises.
+    /// The Durable Object instances and stateless requests running now, and
+    /// their promises.
     instances: Mutex<instances::Instances>,
     /// WebSocket captures that received a frame in the current isolate turn.
     /// Weak references record every continuation context without extending
@@ -3800,6 +3801,13 @@ impl InFlight {
         self.request_id
     }
 
+    /// End this stateless request (`IoContext::end_request`): whether
+    /// another request follows one of its promises, so that
+    /// `Worker::turn_end_request` must stop it.
+    pub(crate) fn end_request(&self) -> bool {
+        self.context.end_request()
+    }
+
     /// The request is over and its remaining ops are being dropped. Purge
     /// their resolvers.
     ///
@@ -4126,10 +4134,11 @@ fn op_with_input_gate_context(
 /// Resolve the exact tracked reaction, or use the active context when this
 /// isolate does not track reactions at all.
 ///
-/// Cell events always install a token. A token that no longer resolves names
-/// a retired event and must not borrow another event's ambient context.
-/// Stateless requests install no token, so their current turn remains the
-/// only context that can own a synchronous operation such as `process.exit`.
+/// Cell events and stateless requests install a token. A token that no longer
+/// resolves names a retired event and must not borrow another event's ambient
+/// context. A context made with `IoContext::new` installs none, so its
+/// current turn remains the only context that can own a synchronous
+/// operation such as `process.exit`.
 fn current_reaction_or_untracked_io_context(scope: &mut v8::PinScope) -> Option<Arc<IoContext>> {
     if cped_io_context(scope).is_undefined() {
         return Some(current_context());
@@ -4220,23 +4229,35 @@ impl Worker {
 
         advance_io_time(tc);
         let previous = install_trace(tc, trace.as_ref());
-        let invocation_limits = match &job {
+        let (invocation_limits, tail_reporting) = match &job {
             crate::WorkerJob::Fetch {
+                invocation_limits,
+                tail_report,
+                ..
+            } => (*invocation_limits, tail_report.is_some()),
+            crate::WorkerJob::Rpc {
                 invocation_limits, ..
-            }
-            | crate::WorkerJob::Rpc {
-                invocation_limits, ..
-            } => *invocation_limits,
-            crate::WorkerJob::Queue { .. } => None,
+            } => (*invocation_limits, false),
+            crate::WorkerJob::Queue { .. } => (None, false),
         };
         let initial_limits =
             effective_resource_limits(inner.runtime_state.resource_limits, invocation_limits);
+        // The report sender is the invocation-level authority. The
+        // isolate-level option also applies to RPC and cell events, but those
+        // events have no report to consume retained logs, so enabling capture
+        // for them only holds records until their IoContext retires.
+        debug_assert!(
+            !tail_reporting || inner.runtime_state.tail_reporting,
+            "a tail report reached a Worker that was loaded without tails",
+        );
+        let request = IoContext::stateless(&inner.runtime_state, initial_limits, tail_reporting);
+        let previous_io_context = install_io_context(tc, &request);
         let declared_ms = initial_limits.and_then(|limits| limits.cpu_ms);
         let cpu_watchdog = inner.cpu_watchdog(
             declared_ms.map(|milliseconds| Duration::from_millis(u64::from(milliseconds))),
             declared_ms,
         );
-        let begun = begin(tc, realm.fetch, job);
+        let begun = begin(tc, realm.fetch, job, request);
         drop(cpu_watchdog);
         let out = match begun {
             Begun::Running(mut entry) => {
@@ -4265,6 +4286,7 @@ impl Worker {
             }
             Begun::Nothing => (None, Vec::new()),
         };
+        restore_io_context(tc, previous_io_context);
         restore_trace(tc, previous);
         out
     }
@@ -4324,6 +4346,25 @@ impl Worker {
         entry.context.force_retire_cross_entry_gates();
         let _ = abandon_context_input_gates(&entry.context);
         self.turn_retire_input_gate_context(entry);
+    }
+
+    /// Run the checkpoint that ends a stateless request another request
+    /// follows a promise of: those followers reject now, as workerd's do,
+    /// rather than at whichever turn the isolate runs next. Their reactions'
+    /// ops go to their own events; this request's are dropped.
+    pub(crate) fn turn_end_request(&mut self, entry: &mut InFlight) {
+        let Some(inner) = self.inner.as_mut() else {
+            return;
+        };
+        let (mut locker, _cells) = inner.lock();
+        v8::scope!(let hs, &mut *locker);
+        let realm = inner.realm(hs);
+        let context = realm.context;
+        let cs = &mut v8::ContextScope::new(hs, context);
+        let tc = std::pin::pin!(v8::TryCatch::new(cs));
+        let tc = &mut tc.init();
+        instances::perform_microtask_checkpoint(tc);
+        drop(adopt(entry));
     }
 
     /// Enforce the host-side invariant when an ordinarily completed event
@@ -4557,32 +4598,25 @@ fn begin<'s>(
     tc: &mut v8::PinScope<'s, '_>,
     fetch: v8::Local<'s, v8::Function>,
     job: crate::WorkerJob,
+    context: Arc<IoContext>,
 ) -> Begun {
     let job = match job {
         crate::WorkerJob::Rpc {
             entrypoint,
             operation,
             props,
-            invocation_limits,
             reply,
+            ..
         } => {
-            return begin_entrypoint_rpc(
-                tc,
-                &entrypoint,
-                operation,
-                props,
-                invocation_limits,
-                reply,
-            );
+            return begin_entrypoint_rpc(tc, context, &entrypoint, operation, props, reply);
         }
         crate::WorkerJob::Queue { batch, reply, .. } => {
-            return begin_queue(tc, batch, reply);
+            return begin_queue(tc, context, batch, reply);
         }
         job => job,
     };
     let crate::WorkerJob::Fetch {
         entrypoint,
-        invocation_limits,
         url,
         method,
         body,
@@ -4596,19 +4630,6 @@ fn begin<'s>(
         return Begun::Nothing;
     };
     let runtime_state = actor_runtime_state(tc);
-    let tail_reporting = tail_report.is_some();
-    debug_assert!(
-        !tail_reporting || runtime_state.tail_reporting,
-        "a tail report reached a Worker that was loaded without tails",
-    );
-    // The report sender is the invocation-level authority. The isolate-level
-    // option also applies to RPC and cell events, but those events have no
-    // report to consume retained logs, so enabling capture for them only
-    // holds records until their IoContext retires.
-    let context = IoContext::with_options(
-        effective_resource_limits(runtime_state.resource_limits, invocation_limits),
-        tail_reporting,
-    );
     if let Some(stream_id) = body.stream_id() {
         context.own_body_stream(stream_id);
     }
@@ -4697,16 +4718,13 @@ fn begin<'s>(
 /// needed a thread of its own and why `WorkerPool` outlived the fetch path.
 fn begin_entrypoint_rpc(
     tc: &mut v8::PinScope,
+    context: Arc<IoContext>,
     entrypoint: &str,
     operation: crate::WorkerRpcOperation,
     props: Vec<u8>,
-    invocation_limits: Option<ResourceLimits>,
     reply: tokio::sync::oneshot::Sender<Result<Vec<u8>>>,
 ) -> Begun {
-    let context = IoContext::with_resource_limits(effective_resource_limits(
-        actor_runtime_state(tc).resource_limits,
-        invocation_limits,
-    ));
+    let runtime_state = actor_runtime_state(tc);
     let guard = CurrentGuard::enter(context.clone());
     context.begin_cpu_turn();
     let started = (|| {
@@ -4744,7 +4762,7 @@ fn begin_entrypoint_rpc(
         Ok(promise) => {
             instances::perform_microtask_checkpoint(tc);
             let entry = InFlight {
-                runtime_state: actor_runtime_state(tc),
+                runtime_state,
                 promise: v8::Global::new(tc, promise),
                 context,
                 scope: None,
@@ -4959,10 +4977,11 @@ fn queue_batch_value<'s>(
 /// into V8, and only the small settlement record crosses back out.
 fn begin_queue(
     tc: &mut v8::PinScope,
+    context: Arc<IoContext>,
     batch: QueueBatch,
     reply: tokio::sync::oneshot::Sender<Result<QueueDispatchResult>>,
 ) -> Begun {
-    let context = IoContext::with_resource_limits(actor_runtime_state(tc).resource_limits);
+    let runtime_state = actor_runtime_state(tc);
     let guard = CurrentGuard::enter(context.clone());
     context.begin_cpu_turn();
     let started = (|| {
@@ -4983,7 +5002,7 @@ fn begin_queue(
         Ok(promise) => {
             instances::perform_microtask_checkpoint(tc);
             let entry = InFlight {
-                runtime_state: actor_runtime_state(tc),
+                runtime_state,
                 promise: v8::Global::new(tc, promise),
                 context,
                 scope: None,
@@ -10156,7 +10175,7 @@ fn op_instance_end(
         .then(|| serial.number_value(scope))
         .flatten()
         .map(|serial| serial as u64);
-    instances::end(scope, &cell, serial);
+    instances::end(scope, instances::Owner::Cell(cell), serial);
 }
 
 fn op_process_exit(
@@ -11092,6 +11111,9 @@ pub struct IoContext {
     /// cross-entry input gate adds an explicit claim that prevents this
     /// context's `InFlight` from retiring while its callback still runs.
     continuation: Option<(u64, Weak<ActorRuntimeState>)>,
+    /// Whether this is a stateless request's context, whose request ends
+    /// when it drops (`instances`).
+    request: bool,
     /// This caller's delivery order for each cell it has called. See
     /// `CallOrder` — it is here rather than in a process-wide map because
     /// nothing outside this caller ever reads it.
@@ -11342,21 +11364,60 @@ impl IoContext {
     #[allow(clippy::new_ret_no_self, clippy::new_without_default)]
     #[doc(hidden)]
     pub fn new() -> Arc<Self> {
-        Self::with_resource_limits(None)
+        Arc::new(Self::build(None, false, None, false))
     }
 
-    fn with_resource_limits(limits: Option<ResourceLimits>) -> Arc<Self> {
-        Self::with_options(limits, false)
+    /// The context of an event of the Durable Object `scope`.
+    fn tracked(runtime_state: &Arc<ActorRuntimeState>, scope: &str) -> Arc<Self> {
+        let id = runtime_state.instances.lock().unwrap().next_event_id(scope);
+        // Dynamic Worker tail reports belong only to stateless requests.
+        Self::register(
+            runtime_state,
+            id,
+            false,
+            runtime_state.resource_limits,
+            false,
+        )
     }
 
-    #[cfg(all(test, celld_internal_tests))]
-    fn with_tail_reporting(tail_reporting: bool) -> Arc<Self> {
-        Self::with_options(None, tail_reporting)
+    /// The context of a stateless request: a fetch, an entrypoint RPC or a
+    /// queue batch. The request is an instance of its own, which ends when
+    /// this context drops (`instances`).
+    fn stateless(
+        runtime_state: &Arc<ActorRuntimeState>,
+        limits: Option<ResourceLimits>,
+        tail_reporting: bool,
+    ) -> Arc<Self> {
+        let id = runtime_state.instances.lock().unwrap().next_request_id();
+        Self::register(runtime_state, id, true, limits, tail_reporting)
     }
 
-    fn with_options(limits: Option<ResourceLimits>, tail_reporting: bool) -> Arc<Self> {
-        Arc::new(Self {
-            continuation: None,
+    fn register(
+        runtime_state: &Arc<ActorRuntimeState>,
+        id: u64,
+        request: bool,
+        limits: Option<ResourceLimits>,
+        tail_reporting: bool,
+    ) -> Arc<Self> {
+        let continuation = Some((id, Arc::downgrade(runtime_state)));
+        let context = Arc::new(Self::build(continuation, request, limits, tail_reporting));
+        runtime_state
+            .io_contexts
+            .lock()
+            .unwrap()
+            .insert(id, Arc::downgrade(&context));
+        context
+    }
+
+    fn build(
+        continuation: Option<(u64, Weak<ActorRuntimeState>)>,
+        request: bool,
+        limits: Option<ResourceLimits>,
+        tail_reporting: bool,
+    ) -> Self {
+        Self {
+            continuation,
+            request,
             call_chains: Mutex::new(CallChains::default()),
             events: Mutex::new(IoEventState::default()),
             vfs: OnceLock::new(),
@@ -11383,53 +11444,19 @@ impl IoContext {
             cpu_turn: Mutex::new(None),
             tail_reporting,
             tail_logs: Mutex::new(TailLogCapture::default()),
-        })
+        }
     }
 
-    /// The context of an event of the Durable Object `scope`.
-    fn tracked(runtime_state: &Arc<ActorRuntimeState>, scope: &str) -> Arc<Self> {
-        let id = runtime_state.instances.lock().unwrap().next_event_id(scope);
-        let context = Arc::new(Self {
-            continuation: Some((id, Arc::downgrade(runtime_state))),
-            call_chains: Mutex::new(CallChains::default()),
-            events: Mutex::new(IoEventState::default()),
-            vfs: OnceLock::new(),
-            sockets: Mutex::new(Vec::new()),
-            rewriters: Mutex::new(Vec::new()),
-            tcp_sockets: Mutex::new(Vec::new()),
-            input_gates: Mutex::new(InputGateClaims::default()),
-            cross_entry_gates: CrossEntryGateClaims::default(),
-            body_streams: Mutex::new(HashMap::new()),
-            ws_capture: Mutex::new(Vec::new()),
-            egress: Mutex::new(Vec::new()),
-            handed: Mutex::new(Some(Vec::new())),
-            handed_len: AtomicUsize::new(0),
-            handed_wake: tokio::sync::Notify::new(),
-            instance_ended: AtomicBool::new(false),
-            pending_events: Mutex::new(HashSet::new()),
-            subrequest_limit: runtime_state
-                .resource_limits
-                .and_then(|limits| limits.sub_requests),
-            subrequests: AtomicUsize::new(0),
-            redirect_client: OnceLock::new(),
-            cpu_limit_nanos: runtime_state
-                .resource_limits
-                .and_then(|limits| limits.cpu_ms)
-                .map(|milliseconds| u64::from(milliseconds).saturating_mul(1_000_000)),
-            cpu_used_nanos: AtomicU64::new(0),
-            cpu_turn: Mutex::new(None),
-            // Tracked contexts drive cell and RPC events. Dynamic Worker tail
-            // reports currently belong only to fetch jobs, whose untracked
-            // context is constructed from the report sender in `begin`.
-            tail_reporting: false,
-            tail_logs: Mutex::new(TailLogCapture::default()),
-        });
+    /// End the stateless request of this context; see
+    /// `instances::Instances::end_request`. Does nothing for another context
+    /// or an ended request.
+    fn end_request(&self) -> bool {
+        let (true, Some((id, runtime_state))) = (self.request, &self.continuation) else {
+            return false;
+        };
         runtime_state
-            .io_contexts
-            .lock()
-            .unwrap()
-            .insert(id, Arc::downgrade(&context));
-        context
+            .upgrade()
+            .is_some_and(|state| state.instances.lock().unwrap().end_request(*id))
     }
 
     /// Take an op that another event's turn enqueued for this event.
@@ -11851,6 +11878,9 @@ impl Drop for IoContext {
                 runtime_state.io_contexts.lock().unwrap().remove(id);
             }
         }
+        // A request whose driver ended it already, or never had one, as one
+        // that threw before it could suspend.
+        self.end_request();
         if let Some(payload) = first_panic {
             if already_panicking {
                 std::mem::forget(payload);

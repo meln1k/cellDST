@@ -1,12 +1,18 @@
-//! Durable Object instances: which one each event runs for, whether it still
-//! runs, and its promises, as workerd keeps them with its V8 patches
-//! (`Implement-Promise-Context-Tagging` and
+//! Durable Object instances and stateless requests: which one each event runs
+//! for, whether it still runs, and its promises, as workerd keeps them with
+//! its V8 patches (`Implement-Promise-Context-Tagging` and
 //! `Implement-cross-request-context-promise-resolve-handling`).
 //!
 //! An instance runs from its scope's first event until it is aborted, reset
-//! or released; the scope's next event starts another. Every event's context
-//! id carries a serial of its instance, so code knows its instance after its
-//! event ended. Ending an instance:
+//! or released; the scope's next event starts another. A stateless request
+//! (a fetch, an entrypoint RPC or a queue batch) is an instance of its own
+//! with one event, which ends with the request's context, as workerd ends a
+//! request's `IoContext`: everything below then holds for its promises, so a
+//! later request awaiting one it left pending gets an error. The context may
+//! drop on any thread, so it only queues the request; the isolate's next
+//! checkpoint ends it. Every event's context id carries a serial of its
+//! instance, so code knows its instance after its event ended. Ending an
+//! instance:
 //!
 //! - fails its events still in flight (`IoContext::end_instance`), as
 //!   workerd tears down an actor's contexts with it;
@@ -54,7 +60,8 @@ static NEXT_SERIAL: AtomicU64 = AtomicU64::new(1);
 /// are dropped.
 const FOLLOWERS_KEPT: usize = 1024;
 
-/// Workerd's message for a wait on a promise whose creator has ended.
+/// Workerd's message for a wait on a promise whose creator has ended,
+/// without its last sentence, which names a workerd compatibility flag.
 const ENDED: &str = "This promise was created by a request that has since ended, so it can \
                      never settle.";
 
@@ -67,17 +74,29 @@ fn serial_of(id: u64) -> u64 {
     id >> EVENT_BITS
 }
 
+/// What an instance runs for: a Durable Object's scope, or one stateless
+/// request, named by its serial.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(super) enum Owner {
+    Cell(String),
+    Request(u64),
+}
+
 /// The instances of an isolate (`ActorRuntimeState::instances`). Only the
-/// isolate's lock holder touches the V8 handles here.
+/// isolate's lock holder touches the V8 handles here, and only it removes an
+/// instance (`end`): `follow` relies on that.
 #[derive(Default)]
 pub(super) struct Instances {
-    by_scope: HashMap<String, Instance>,
-    /// The scope of every serial of every running instance.
-    scope_of: HashMap<u64, String>,
+    by_owner: HashMap<Owner, Instance>,
+    /// The owner of every serial of every running instance.
+    owner_of: HashMap<u64, Owner>,
     /// The serial whose instance's tag the isolate carries, and V8's scope
     /// for it.
     entered: Option<(u64, Raw)>,
     deferred: VecDeque<Deferred>,
+    /// Stateless requests that ended away from the isolate; the next
+    /// checkpoint ends their instances (`end_requests`).
+    ending: Vec<u64>,
 }
 
 #[derive(Default)]
@@ -159,12 +178,13 @@ unsafe extern "C" {
 impl Instances {
     /// The running instance of `scope`, started when it has none.
     fn instance(&mut self, scope: &str) -> &mut Instance {
-        let instance = self.by_scope.entry(scope.to_string()).or_default();
+        let owner = Owner::Cell(scope.to_string());
+        let instance = self.by_owner.entry(owner.clone()).or_default();
         if instance.serials.is_empty() || instance.events + 1 >= 1 << EVENT_BITS {
             let serial = NEXT_SERIAL.fetch_add(1, Ordering::Relaxed);
             instance.serials.push(serial);
             instance.events = 0;
-            self.scope_of.insert(serial, scope.to_string());
+            self.owner_of.insert(serial, owner);
         }
         instance
     }
@@ -188,11 +208,41 @@ impl Instances {
 
     /// Whether the instance the event context `id` ran for still runs.
     pub(super) fn live(&self, id: u64) -> bool {
-        self.scope_of.contains_key(&serial_of(id))
+        self.owner_of.contains_key(&serial_of(id))
     }
 
     fn live_serial(&self, serial: u64) -> bool {
-        self.scope_of.contains_key(&serial)
+        self.owner_of.contains_key(&serial)
+    }
+
+    /// A context id for a stateless request, whose one event is an instance
+    /// of its own, as each request is an `IoContext` of its own on workerd.
+    pub(super) fn next_request_id(&mut self) -> u64 {
+        let serial = NEXT_SERIAL.fetch_add(1, Ordering::Relaxed);
+        let instance = Instance {
+            serials: vec![serial],
+            events: 1,
+            ..Instance::default()
+        };
+        self.owner_of.insert(serial, Owner::Request(serial));
+        self.by_owner.insert(Owner::Request(serial), instance);
+        serial << EVENT_BITS | 1
+    }
+
+    /// The stateless request `id` has ended. Takes no isolate, so it only
+    /// queues the request: the isolate's next checkpoint ends its instance.
+    /// Returns whether someone follows one of its promises, and so waits for
+    /// that checkpoint. Does nothing for a cell event's id, or twice.
+    pub(super) fn end_request(&mut self, id: u64) -> bool {
+        let serial = serial_of(id);
+        let Some(instance) = self.by_owner.get(&Owner::Request(serial)) else {
+            return false;
+        };
+        let followed = !instance.followers.is_empty();
+        if !self.ending.contains(&serial) {
+            self.ending.push(serial);
+        }
+        followed
     }
 }
 
@@ -228,8 +278,8 @@ fn switch(scope: &mut v8::PinScope, state: &ActorRuntimeState, serial: Option<u6
         return;
     };
     let instance = instances
-        .by_scope
-        .get_mut(&instances.scope_of[&serial])
+        .by_owner
+        .get_mut(&instances.owner_of[&serial])
         .expect("a live serial has an instance");
     let tag = match &instance.tag {
         Some(tag) => v8::Local::new(scope, tag),
@@ -266,8 +316,12 @@ fn tag_serial(scope: &mut v8::PinScope, tag: v8::Local<v8::Object>) -> Option<u6
 /// keep its waiters waiting.
 #[allow(clippy::disallowed_methods)]
 pub(super) fn perform_microtask_checkpoint(scope: &mut v8::PinScope) {
-    scope.perform_microtask_checkpoint();
     let state = actor_runtime_state(scope);
+    let ending = std::mem::take(&mut state.instances.lock().unwrap().ending);
+    for serial in ending {
+        end(scope, Owner::Request(serial), None);
+    }
+    scope.perform_microtask_checkpoint();
     loop {
         let Some(deferred) = state.instances.lock().unwrap().deferred.pop_front() else {
             return;
@@ -303,23 +357,23 @@ pub(super) fn perform_microtask_checkpoint(scope: &mut v8::PinScope) {
     }
 }
 
-/// End `cell`'s running instance, or nothing when `serial` names one that
+/// End `owner`'s running instance, or nothing when `serial` names one that
 /// has already ended: its events in flight fail, its code does no more I/O,
 /// and whoever follows one of its pending promises stops waiting, with
 /// workerd's error.
-pub(super) fn end(scope: &mut v8::PinScope, cell: &str, serial: Option<u64>) {
+pub(super) fn end(scope: &mut v8::PinScope, owner: Owner, serial: Option<u64>) {
     let state = actor_runtime_state(scope);
     let ended = {
         let mut instances = state.instances.lock().unwrap();
-        let Some(instance) = instances.by_scope.get(cell) else {
+        let Some(instance) = instances.by_owner.get(&owner) else {
             return;
         };
         if serial.is_some_and(|serial| !instance.serials.contains(&serial)) {
             return;
         }
-        let instance = instances.by_scope.remove(cell).expect("found above");
+        let instance = instances.by_owner.remove(&owner).expect("found above");
         for serial in &instance.serials {
-            instances.scope_of.remove(serial);
+            instances.owner_of.remove(serial);
         }
         instance
     };
@@ -377,14 +431,14 @@ unsafe extern "C" fn follow<'s>(
     };
     let follower = resolver.get_promise(scope);
     let state = actor_runtime_state(scope);
-    let cell = state
+    let owner = state
         .instances
         .lock()
         .unwrap()
-        .scope_of
+        .owner_of
         .get(&serial)
         .cloned();
-    let Some(cell) = cell else {
+    let Some(owner) = owner else {
         // V8 attaches the reactions to the returned promise as to a pending
         // one, so it must not settle before this returns.
         let Some(reject) = v8::Function::builder(reject_ended_task)
@@ -412,8 +466,8 @@ unsafe extern "C" fn follow<'s>(
     // Nothing since the lookup above ran JavaScript, so the instance runs.
     let mut instances = state.instances.lock().unwrap();
     let instance = instances
-        .by_scope
-        .get_mut(&cell)
+        .by_owner
+        .get_mut(&owner)
         .expect("a live serial has an instance");
     instance.followers.push(v8::Global::new(scope, resolver));
     if instance.followers.len() >= instance.prune_at.max(FOLLOWERS_KEPT) {

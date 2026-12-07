@@ -9,6 +9,11 @@
 //! the abort closed, forever, inside an event of the new run that then never
 //! finished.
 //!
+//! A stateless request ends the same way once it is done, as each request is
+//! an `IoContext` of its own on workerd: a later request awaiting a promise
+//! it left pending gets workerd's error instead of waiting forever, and its
+//! continuations do not run.
+//!
 //! ```sh
 //! cargo test -p celld --test aborted_leftover
 //! ```
@@ -160,9 +165,92 @@ export class Parent extends DurableObject {
   }
 }
 
+// What one kind of stateless request left: a promise, its settle function,
+// and how often its continuation ran.
+const left = () => ({ promise: null, settle: null, ran: 0 });
+
+// The same three steps for any stateless request: leave a promise with a
+// continuation, settle it from a later request, await it from a later one.
+const steps = {
+  leave(state) {
+    state.promise = new Promise((resolve) => { state.settle = resolve; });
+    state.promise.then(() => { state.ran++; });
+    return "left";
+  },
+  async settle(state) {
+    state.settle();
+    await sleep(50);
+    return "ran " + state.ran;
+  },
+  // How the promise ends, waiting at most 1 s.
+  async await(state) {
+    const timeout = sleep(1000).then(() => "still pending");
+    try {
+      return await Promise.race([state.promise.then(() => "settled"), timeout]);
+    } catch (error) {
+      return "rejected: " + error.message;
+    }
+  },
+};
+
+// A loaded Worker whose entrypoint RPC calls each run as a stateless request.
+const LOADED = `
+import { WorkerEntrypoint } from "cloudflare:workers";
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const steps = { ${Object.entries(steps).map(([name, step]) => step.toString()).join(", ")} };
+const state = { promise: null, settle: null, ran: 0 };
+export class Api extends WorkerEntrypoint {
+  step(name) { return steps[name](state); }
+}
+export default { fetch() { return new Response("loaded"); } };
+`;
+
+// Module state outlives each stateless request: it is how one request's
+// promise reaches the next.
+const requests = { fetch: left(), queue: left(), held: null };
+
 export default {
-  fetch(request, env) {
+  async fetch(request, env) {
+    const path = new URL(request.url).pathname;
+    const [, prefix, kind, step] = path.split("/");
+    if (prefix === "request" && step in steps) {
+      switch (kind) {
+        case "fetch":
+          return new Response(await steps[step](requests.fetch));
+        // The steps run in another isolate, as RPC calls to its entrypoint.
+        case "rpc": {
+          const api = env.LOADER.get("api", () => ({
+            compatibilityDate: "2026-01-01",
+            mainModule: "index.js",
+            modules: { "index.js": LOADED },
+          })).getEntrypoint("Api");
+          return new Response(await api.step(step));
+        }
+        // The queue consumer leaves the promise; fetches settle and await it.
+        case "queue":
+          if (step !== "leave") {
+            return new Response(await steps[step](requests.queue));
+          }
+          await env.JOBS.send("leave");
+          for (let i = 0; i < 100 && requests.queue.promise === null; i++) await sleep(100);
+          return new Response(requests.queue.promise === null ? "not consumed" : "left");
+      }
+    }
+    switch (path) {
+      // Leaves a promise, and ends 300 ms later.
+      case "/request/hold":
+        requests.held = new Promise(() => {});
+        await sleep(300);
+        return new Response("held");
+      // Starts waiting on it while /request/hold still runs.
+      case "/request/await-held":
+        return new Response(await steps.await({ promise: requests.held }));
+    }
     return env.PARENT.getByName("only").fetch(request);
+  },
+  async queue(batch) {
+    steps.leave(requests.queue);
+    for (const message of batch.messages) message.ack();
   },
 };
 "#;
@@ -175,7 +263,12 @@ const WRANGLER: &str = r#"{
     { "name": "PARENT", "class_name": "Parent" },
     { "name": "OTHER", "class_name": "Other" }
   ] },
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Parent", "Other"] }]
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Parent", "Other"] }],
+  "worker_loaders": [{ "binding": "LOADER" }],
+  "queues": {
+    "producers": [{ "binding": "JOBS", "queue": "leftover" }],
+    "consumers": [{ "queue": "leftover", "max_batch_size": 1, "max_batch_timeout": 0 }]
+  }
 }"#;
 
 fn body(port: u16, path: &str) -> String {
@@ -248,13 +341,54 @@ fn check(port: u16) {
     assert_eq!(body(port, "/write?a=2"), "2");
 }
 
-#[test]
-fn an_aborted_runs_leftover_work_does_no_io() {
+/// A promise a stateless request (a fetch, an entrypoint RPC or a queue
+/// batch) left pending: settling it later drops the settlement, so its
+/// continuation never runs, and awaiting it rejects, whether the wait starts
+/// after its request ended or before.
+fn check_requests(port: u16) {
+    let ended = "rejected: This promise was created by a request that has since ended, \
+                 so it can never settle.";
+    for kind in ["fetch", "rpc", "queue"] {
+        assert_eq!(
+            body(port, &format!("/request/{kind}/leave")),
+            "left",
+            "{kind}"
+        );
+        assert_eq!(
+            body(port, &format!("/request/{kind}/settle")),
+            "ran 0",
+            "{kind}"
+        );
+        assert_eq!(
+            body(port, &format!("/request/{kind}/await")),
+            ended,
+            "{kind}"
+        );
+    }
+    let hold = std::thread::spawn(move || body(port, "/request/hold"));
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(body(port, "/request/await-held"), ended);
+    assert_eq!(hold.join().unwrap(), "held");
+}
+
+fn dev_server() -> (tempfile::TempDir, servers::Server, u16) {
     let project = tempfile::tempdir().expect("a project directory");
     std::fs::write(project.path().join("index.js"), WORKER).unwrap();
     std::fs::write(project.path().join("wrangler.jsonc"), WRANGLER).unwrap();
-    let (_server, port) = servers::dev(project.path());
+    let (server, port) = servers::dev(project.path());
+    (project, server, port)
+}
+
+#[test]
+fn an_aborted_runs_leftover_work_does_no_io() {
+    let (_project, _server, port) = dev_server();
     check(port);
+}
+
+#[test]
+fn an_ended_requests_promises_never_settle() {
+    let (_project, _server, port) = dev_server();
+    check_requests(port);
 }
 
 #[test]
@@ -269,4 +403,5 @@ fn an_aborted_runs_leftover_work_does_no_io_on_s3() {
     let (_node, port) = bucket.node("leftover-test", &durability);
     eprintln!("production node, durability={durability}");
     check(port);
+    check_requests(port);
 }
