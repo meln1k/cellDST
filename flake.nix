@@ -136,6 +136,12 @@
             pkgs.pkg-config
           ];
           env = v8Env self.packages.${pkgs.stdenv.hostPlatform.system}.rusty-v8;
+          # Debug builds compile C at -O0, where _FORTIFY_SOURCE warns, and
+          # jemalloc's configure checks compile with -Werror.
+          hardeningDisable = [
+            "fortify"
+            "fortify3"
+          ];
         };
       });
     };
