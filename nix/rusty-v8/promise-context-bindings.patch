@@ -1,0 +1,98 @@
+diff --git a/src/binding.cc b/src/binding.cc
+--- a/src/binding.cc
++++ b/src/binding.cc
+@@ -1,9 +1,11 @@
+ // Copyright 2019-2021 the Deno authors. All rights reserved. MIT license.
+ #include <algorithm>
++#include <atomic>
+ #include <cassert>
+ #include <cstddef>
+ #include <cstdint>
+ #include <cstdio>
++#include <functional>
+ #include <map>
+ #include <memory>
+ #include <mutex>
+@@ -423,6 +425,82 @@
+   isolate->SetPromiseRejectCallback(callback);
+ }
+ 
++// Promise context tagging, from workerd's V8 patches. V8 takes plain
++// function pointers, so the embedder's callbacks are kept here, one of each
++// per process: setting a callback on one isolate sets it for all of them,
++// and clearing it on one isolate leaves the others calling it.
++using RustPromiseCrossContextCallback = const v8::Promise* (*)(
++    const v8::Context* context, const v8::Promise* promise,
++    const v8::Object* tag);
++using PromiseCrossContextSettle =
++    std::function<void(v8::Isolate*, v8::Local<v8::Data>, v8::Local<v8::Value>)>;
++// Takes ownership of `settle`. It cannot fail: on V8 15.8, JSPromise::Fulfill
++// and JSPromise::Reject return a Handle, not a MaybeHandle, so the patch's
++// failure path would hand their callers an empty handle. V8's header names
++// the promise being settled `reactions`.
++using RustPromiseCrossContextResolveCallback = void (*)(
++    v8::Isolate* isolate, const v8::Value* tag, const v8::Data* promise,
++    const v8::Value* argument, PromiseCrossContextSettle* settle);
++
++static std::atomic<RustPromiseCrossContextCallback>
++    rust_promise_cross_context_callback{nullptr};
++static std::atomic<RustPromiseCrossContextResolveCallback>
++    rust_promise_cross_context_resolve_callback{nullptr};
++
++static v8::MaybeLocal<v8::Promise> promise_cross_context_trampoline(
++    v8::Local<v8::Context> context, v8::Local<v8::Promise> promise,
++    v8::Local<v8::Object> tag) {
++  auto callback = rust_promise_cross_context_callback.load();
++  return ptr_to_maybe_local(callback(local_to_ptr(context),
++                                     local_to_ptr(promise), local_to_ptr(tag)));
++}
++
++static v8::Maybe<void> promise_cross_context_resolve_trampoline(
++    v8::Isolate* isolate, v8::Local<v8::Value> tag,
++    v8::Local<v8::Data> promise, v8::Local<v8::Value> argument,
++    PromiseCrossContextSettle settle) {
++  auto callback = rust_promise_cross_context_resolve_callback.load();
++  auto* owned = new PromiseCrossContextSettle(std::move(settle));
++  callback(isolate, local_to_ptr(tag), local_to_ptr(promise),
++           local_to_ptr(argument), owned);
++  return v8::JustVoid();
++}
++
++void v8__Isolate__SetPromiseCrossContextCallback(
++    v8::Isolate* isolate, RustPromiseCrossContextCallback callback) {
++  if (callback) rust_promise_cross_context_callback.store(callback);
++  isolate->SetPromiseCrossContextCallback(
++      callback ? promise_cross_context_trampoline : nullptr);
++}
++
++void v8__Isolate__SetPromiseCrossContextResolveCallback(
++    v8::Isolate* isolate, RustPromiseCrossContextResolveCallback callback) {
++  if (callback) rust_promise_cross_context_resolve_callback.store(callback);
++  isolate->SetPromiseCrossContextResolveCallback(
++      callback ? promise_cross_context_resolve_trampoline : nullptr);
++}
++
++void v8__PromiseCrossContextSettle__Call(PromiseCrossContextSettle* settle,
++                                         v8::Isolate* isolate,
++                                         const v8::Data& promise,
++                                         const v8::Value& argument) {
++  (*settle)(isolate, ptr_to_local(&promise), ptr_to_local(&argument));
++}
++
++void v8__PromiseCrossContextSettle__DELETE(PromiseCrossContextSettle* settle) {
++  delete settle;
++}
++
++v8::Isolate::PromiseContextScope* v8__Isolate__PromiseContextScope__NEW(
++    v8::Isolate* isolate, const v8::Object& tag) {
++  return new v8::Isolate::PromiseContextScope(isolate, ptr_to_local(&tag));
++}
++
++void v8__Isolate__PromiseContextScope__DELETE(
++    v8::Isolate::PromiseContextScope* scope) {
++  delete scope;
++}
++
+ void v8__Isolate__SetWasmAsyncResolvePromiseCallback(
+     v8::Isolate* isolate, v8::WasmAsyncResolvePromiseCallback callback) {
+   isolate->SetWasmAsyncResolvePromiseCallback(callback);

@@ -81,7 +81,8 @@ lists each gap in the services above.
 
 The installer and container image below are published by upstream celld and
 do not include this fork's changes. To run cellDST, build it from this
-repository with `cargo build --release -p celld`.
+repository with `nix build .#celld`: celld links a V8 with workerd's promise
+context patches, which [nix/README.md](nix/README.md) describes.
 
 The upstream installer downloads the `celld` binary (provenance is verifiable with
 `gh attestation verify`):

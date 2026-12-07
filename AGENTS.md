@@ -55,6 +55,8 @@ log, `BucketOwnership`, SQLite) on a simulated runtime, bucket, disk and peer
 network. It lives in `crates/celld/sim/` (`crates/celld/sim.rs` maps it)
 and builds only with `--cfg celld_internal_tests`, in its own target
 directory. Run it on every change to `crates/celld` or `crates/ltx`.
+celld links a V8 that Nix builds (`nix/README.md`): run cargo for it in
+`nix develop`, which points cargo at that V8.
 
 ```sh
 export RUSTFLAGS='--cfg celld_internal_tests' CARGO_TARGET_DIR=target/internal \

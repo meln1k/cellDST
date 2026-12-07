@@ -214,7 +214,11 @@ fn internals_evaluation_steps<'s>(
     let internals = internals(scope);
     let default = v8::String::new(scope, "default").unwrap();
     module.set_synthetic_module_export(scope, default, internals.into())?;
-    Some(v8::undefined(scope).into())
+    // V8 checks that the steps return a promise, resolved on success.
+    let resolver = v8::PromiseResolver::new(scope)?;
+    let undefined = v8::undefined(scope).into();
+    resolver.resolve(scope, undefined)?;
+    Some(resolver.get_promise(scope).into())
 }
 
 /// Compile a host-generated stub that imports `celld:internals` and register
