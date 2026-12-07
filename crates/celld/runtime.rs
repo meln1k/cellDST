@@ -2321,6 +2321,12 @@ async fn drive_worker(
                 entry.time_out(budget);
                 Vec::new()
             }
+            // Only Durable Object events run for an instance.
+            Wake::InstanceEnded => {
+                entry.end_with_instance();
+                abort_ops(&mut ops, &mut entry);
+                Vec::new()
+            }
             Wake::Idle => {
                 entry.stuck();
                 Vec::new()
@@ -2360,6 +2366,8 @@ enum Wake {
     CrossEntryGateChanged,
     /// Its client hung up, or shutdown forced the complete event to retire.
     Cancelled { shutdown: bool },
+    /// The Durable Object instance it ran for was aborted, reset or released.
+    InstanceEnded,
     /// It ran past the handler budget without answering.
     Expired,
     /// Nothing outstanding could ever move it.
@@ -2404,6 +2412,9 @@ async fn wake(ops: &mut Ops, entry: &mut js::InFlight, budget: Duration) -> Wake
         // this driver here rather than through `adopt`, because the turn that
         // took it belongs to another entry. See `js::adopt`.
         adopt(ops, entry.take_handed_ops());
+        if entry.io_context().take_instance_ended() {
+            return Wake::InstanceEnded;
+        }
         // A WorkerEntrypoint call is its own PendingEvent. When no referenced
         // native operation can move it, reject that call inside JavaScript.
         // An unreferenced signal listener cannot make progress and must not
@@ -3511,6 +3522,15 @@ async fn drive_cell_inner(
             }
             Wake::Expired => {
                 entry.time_out(budget);
+                slot.turn(|worker| worker.turn_retire_input_gates(&entry))
+                    .await;
+                #[cfg(celld_internal_tests)]
+                notify_gated_failure_for_test(&mut entry, &mut test_observers.gated_failure);
+                (Vec::new(), Vec::new())
+            }
+            Wake::InstanceEnded => {
+                entry.end_with_instance();
+                abort_ops(&mut ops, &mut entry);
                 slot.turn(|worker| worker.turn_retire_input_gates(&entry))
                     .await;
                 #[cfg(celld_internal_tests)]
