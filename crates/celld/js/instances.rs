@@ -228,6 +228,14 @@ impl Instances {
         self.owner_of.contains_key(&serial_of(id))
     }
 
+    /// Whether the event contexts `a` and `b` ran for one instance that still
+    /// runs. An instance takes another serial when its events fill one, so
+    /// the two can differ in serial and still share an instance.
+    pub(super) fn same_live_instance(&self, a: u64, b: u64) -> bool {
+        let owner = |id| self.owner_of.get(&serial_of(id));
+        owner(a).is_some_and(|a| owner(b) == Some(a))
+    }
+
     fn live_serial(&self, serial: u64) -> bool {
         self.owner_of.contains_key(&serial)
     }

@@ -2518,6 +2518,12 @@ impl ActorRuntimeState {
         self.instances.lock().unwrap().live(id)
     }
 
+    /// Whether the event contexts `a` and `b` ran for one instance that still
+    /// runs.
+    fn same_live_instance(&self, a: u64, b: u64) -> bool {
+        self.instances.lock().unwrap().same_live_instance(a, b)
+    }
+
     fn io_context(&self, id: u64) -> Option<Arc<IoContext>> {
         let mut contexts = self.io_contexts.lock().unwrap();
         let context = contexts.get(&id)?.upgrade();
@@ -6922,6 +6928,7 @@ ops! { OP_NAMES, install_op_functions,
         "__io_context_id" => op_io_context_id,
         "__with_input_gate_context" => op_with_input_gate_context,
         "__gate_acquire" => op_gate_acquire,
+        "__gate_may_ride" => op_gate_may_ride,
         "__gate_wait" => op_gate_wait,
         "__gate_release" => op_gate_release,
         "__timer_cancel" => op_timer_cancel,
@@ -9714,6 +9721,56 @@ fn return_gate_acquisition(
     rv.set(v8::Array::new_with_elements(scope, &values).into());
 }
 
+/// The event that drives a block's operations and owns its gate, and the
+/// claim that keeps the event whose code started the block from ending while
+/// the block runs, when that is another event; `None` refuses the block.
+fn gate_parties(scope: &mut v8::PinScope) -> Option<(Arc<IoContext>, Option<CrossEntryGateClaim>)> {
+    let owner = actor_runtime_state(scope).io_context(operation_continuation_id(scope)?)?;
+    if let Some(context) = current_reaction_io_context(scope) {
+        if Arc::ptr_eq(&context, &owner) {
+            return Some((owner, None));
+        }
+        if let Some(claim) = context.claim_cross_entry_gate() {
+            return Some((owner, Some(claim)));
+        }
+    }
+    reaction_shares_live_instance(scope, &owner).then_some((owner, None))
+}
+
+/// Whether the running reaction belongs to the live instance `driver` runs
+/// for. Code whose event has ended, or has retired and takes no more
+/// claims, still runs for its object instance, as background work the event
+/// started does. Workerd runs every request of an instance in one context,
+/// so such code takes the gate as any other: here the driver of its
+/// operations, an event of the same instance, owns the acquisition alone.
+fn reaction_shares_live_instance(scope: &mut v8::PinScope, driver: &IoContext) -> bool {
+    let (Some(origin), Some(driver)) = (reaction_continuation_id(scope), driver.continuation_id())
+    else {
+        return false;
+    };
+    actor_runtime_state(scope).same_live_instance(origin, driver)
+}
+
+/// `__gate_may_ride()` — whether the running reaction may ride a block its
+/// object already holds, by the rule `gate_parties` applies to a block of
+/// its own: its driver still takes operations, and its own event still takes
+/// claims or belongs to the driver's live instance.
+fn op_gate_may_ride(
+    scope: &mut v8::PinScope,
+    _args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let driver = operation_continuation_id(scope)
+        .and_then(|id| actor_runtime_state(scope).io_context(id))
+        .filter(|driver| driver.accepts_handed_ops());
+    let may = driver.is_some_and(|driver| {
+        current_reaction_io_context(scope).is_some_and(|context| {
+            Arc::ptr_eq(&context, &driver) || context.accepts_cross_entry_gates()
+        }) || reaction_shares_live_instance(scope, &driver)
+    });
+    rv.set(v8::Boolean::new(scope, may).into());
+}
+
 /// `__gate_acquire(scope)` — take the cell's input gate for a
 /// `blockConcurrencyWhile`, waiting if another block holds it.
 ///
@@ -9731,13 +9788,10 @@ fn op_gate_acquire(
 ) {
     let cell = args.get(0).to_rust_string_lossy(scope);
     let event = NEXT_GATE_EVENT.fetch_add(1, Ordering::Relaxed);
-    let contexts = current_reaction_io_context(scope).zip(
-        operation_continuation_id(scope).and_then(|id| actor_runtime_state(scope).io_context(id)),
-    );
-    let Some((context, owner_context)) = contexts else {
-        // A promise can retain user code after its event has retired. It must
-        // not borrow the context of whichever event happens to run the stale
-        // reaction's checkpoint.
+    let Some((owner_context, mut origin)) = gate_parties(scope) else {
+        // A promise can retain user code after its event, and its instance,
+        // have ended. It must not borrow the context of whichever event
+        // happens to run the stale reaction's checkpoint.
         let promise = rejected_promise(scope, RETIRED_INPUT_GATE);
         return_gate_acquisition(scope, rv, event, None, promise);
         return;
@@ -9791,16 +9845,6 @@ fn op_gate_acquire(
             GATE_ENGAGEMENTS.fetch_sub(1, Ordering::Relaxed);
         }
     }
-    let mut origin = if Arc::ptr_eq(&context, &owner_context) {
-        None
-    } else {
-        let Some(claim) = context.claim_cross_entry_gate() else {
-            let promise = rejected_promise(scope, RETIRED_INPUT_GATE);
-            return_gate_acquisition(scope, rv, event, None, promise);
-            return;
-        };
-        Some(claim)
-    };
     let id = match acquire_cell_gate(&owner_context, &cell, event, owner, &mut origin) {
         CellGateAcquisition::Acquired => {
             asyncrt::enqueue_io_context(async move { Ok(String::new()) })

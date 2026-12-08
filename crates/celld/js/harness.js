@@ -2187,6 +2187,8 @@ const __durableObjectRoutingError = (error) => {
 // `IoContext::makeReentryCallback`, and without it a callback the
 // block itself sent out could never come back.
 const __cellBlocks = new Map();
+// The host's refusal of a block whose event ended first (RETIRED_INPUT_GATE).
+const __RETIRED_INPUT_GATE = "the cell event ended before it could acquire an input gate";
 const __blockEnter = (scope, event, owner) => {
   let settleReady;
   let rejectReady;
@@ -2759,12 +2761,11 @@ class DurableObjectState {
       );
     if (this._blockDepth > 0) {
       // A stale reaction can run while an unrelated live block makes this
-      // actor's depth nonzero. It cannot ride that hold when either half of
-      // its retained [origin, driver] pair has already retired.
-      if (__io_context_id() === "" || __io_context_id(true) === "") {
-        return Promise.reject(new Error(
-          "the cell event ended before it could acquire an input gate",
-        ));
+      // actor's depth nonzero. It rides that hold only when it could take
+      // the gate itself: its driver still runs, and its own event does too
+      // or belongs to the same live instance (`gate_parties`).
+      if (!__gate_may_ride()) {
+        return Promise.reject(new Error(__RETIRED_INPUT_GATE));
       }
       // A nested block rides the outer hold. One the outer body starts and
       // does not await would outlive that hold, and a `transaction()`
@@ -2809,12 +2810,17 @@ class DurableObjectState {
     const next = (async () => {
       try {
         await acquired;
-        // A shutdown can retire the promise reaction while another event
-        // owns this queued acquisition. The owner still has to consume its
-        // ticket, but the retired callback must not run.
+        // The event that started the callback can retire while another
+        // event owns this queued acquisition: it shut down or ran out of
+        // budget. The owner still has to consume its ticket, but the
+        // callback must not run, and its caller must learn that it did not:
+        // a transaction that took the block's result for its own would never
+        // free its place in the object's transaction queue, and the next
+        // transaction would hold the gate while it waited for that place
+        // until the block limit reset the object.
         if (record.retired) {
           __gate_release(this._scope, event, owner, null);
-          return;
+          throw new Error(__RETIRED_INPUT_GATE);
         }
         block.holder = event;
         // A critical section that fails resets the actor, so whatever queued
