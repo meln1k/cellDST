@@ -509,6 +509,23 @@ stop each node with SIGTERM, wait for its replacement to report healthy,
 and then move to the next node. celld paces the handoffs and readiness
 itself.
 
+With `CELLD_DURABILITY=fleet`, the default, start every node at once after
+several nodes crash or lose power together, and do not wait for one to
+report healthy before you start the next. A node's acknowledged writes can
+live only on its followers' disks until its bucket upload. A restarted node
+reports healthy only after it recovers its predecessor's log, and that
+needs the followers to answer. A follower whose lease expired more than
+max(3 × `CELLD_TTL_MS`, 20 s) ago, 30 s by default, counts as gone with
+its disk, so a recovery still waiting for it then declares a bounded loss
+(`log/<node>.e<epoch>.loss.json`) of writes that its disk still holds. An
+orchestrator that starts nodes one at a time and waits for each to become
+ready causes exactly this, because each node waits on the next. On
+Kubernetes, run celld as a StatefulSet with
+`podManagementPolicy: Parallel`, not the default `OrderedReady`. With
+systemd, do not order the celld units after each other. A rolling update is
+not affected, because it stops one node at a time with SIGTERM, and a
+stopped node seals its log first.
+
 `POST /shutdown?handoff=preserve` prepares a same-node restart that keeps
 the ownership records. It cancels cold activations and uploads each
 stopped database first. If an upload fails, the next process uses normal

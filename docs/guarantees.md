@@ -218,6 +218,13 @@ Recovery has these limits:
 - A torn batch with an unacknowledged write looks like damage after an
   acknowledgement, so the loss record can report an uncertified range when no
   acknowledged write is missing.
+- Recovery takes a follower whose lease expired more than
+  max(3 × `CELLD_TTL_MS`, 20 s) ago, 30 s by default, and that does not
+  answer, for one that lost its disk. If no other follower holds the log
+  whole, recovery declares a bounded loss of the writes that follower held,
+  even when its disk still has them and it starts a moment later. After a
+  crash of several nodes, start them together, as
+  [rolling out a node](README.md#shut-down-and-roll-out-a-node) describes.
 
 A restarting node serves authenticated follower seal and tail requests before
 its own predecessor recovery completes, so nodes that restart together can
