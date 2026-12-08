@@ -182,7 +182,7 @@ fn overlapping_transactions_in_one_event_all_commit() {
     let project = tempfile::tempdir().expect("a project directory");
     std::fs::write(project.path().join("wrangler.jsonc"), WRANGLER).expect("wrangler.jsonc");
     std::fs::write(project.path().join("index.js"), WORKER).expect("index.js");
-    let (_server, port) = servers::dev(project.path());
+    let (_server, port) = servers::dev(project.path(), &[]);
     check_modes(&[port]);
 }
 

@@ -6063,6 +6063,16 @@ class CelldCronSchedule {
     // A pending retry is a deadline this cell already owes, and re-arming
     // would move it to the next occurrence and lose the tick it owes with it.
     if (this._owed !== null) return new Response(null, { status: 204 });
+    // For tests (`CELLD_TEST_CRON_FIRE_NOW`): every expression runs once now,
+    // as a tick this cell owes, instead of at the next occurrence.
+    if (__cell.cronFireNow && !this._firedNow) {
+      this._firedNow = true;
+      const now = Date.now();
+      const indices = (__cell.crons || []).map((_, index) => index);
+      this._owed = { at: now, indices, armedFor: now };
+      await this._state.storage.setAlarm(now);
+      return new Response(null, { status: 204 });
+    }
     const armed = await this._state.storage.getAlarm();
     // An alarm already due is a tick that is late, not one that is wrong.
     // Leaving it alone is what makes a fleet that was down fire the missed
@@ -6151,6 +6161,7 @@ const __cell = __celld.__cell = {
   doExports: {},
   classes: { ".cron": CelldCronSchedule },
   crons: [],
+  cronFireNow: false,
   workflows: {},
   containers: {},
   instances: {},

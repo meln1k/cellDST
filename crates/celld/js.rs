@@ -11111,8 +11111,8 @@ pub struct IoContext {
     /// cross-entry input gate adds an explicit claim that prevents this
     /// context's `InFlight` from retiring while its callback still runs.
     continuation: Option<(u64, Weak<ActorRuntimeState>)>,
-    /// Whether this is a stateless request's context, whose request ends
-    /// when it drops (`instances`).
+    /// Whether this context's event is a request of its own, a stateless
+    /// request or a cron run, which ends when the context drops (`instances`).
     request: bool,
     /// This caller's delivery order for each cell it has called. See
     /// `CallOrder` — it is here rather than in a process-wide map because
@@ -11369,12 +11369,12 @@ impl IoContext {
 
     /// The context of an event of the Durable Object `scope`.
     fn tracked(runtime_state: &Arc<ActorRuntimeState>, scope: &str) -> Arc<Self> {
-        let id = runtime_state.instances.lock().unwrap().next_event_id(scope);
+        let (id, request) = runtime_state.instances.lock().unwrap().next_event_id(scope);
         // Dynamic Worker tail reports belong only to stateless requests.
         Self::register(
             runtime_state,
             id,
-            false,
+            request,
             runtime_state.resource_limits,
             false,
         )
@@ -11447,7 +11447,7 @@ impl IoContext {
         }
     }
 
-    /// End the stateless request of this context; see
+    /// End the request of this context; see
     /// `instances::Instances::end_request`. Does nothing for another context
     /// or an ended request.
     fn end_request(&self) -> bool {

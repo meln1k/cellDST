@@ -10,9 +10,11 @@
 //! request's `IoContext`: everything below then holds for its promises, so a
 //! later request awaiting one it left pending gets an error. The context may
 //! drop on any thread, so it only queues the request; the isolate's next
-//! checkpoint ends it. Every event's context id carries a serial of its
-//! instance, so code knows its instance after its event ended. Ending an
-//! instance:
+//! checkpoint ends it. An event of the cron cell, which runs scheduled
+//! handlers, is such a request too, one that the cell's instance owns: it
+//! also ends when that instance is aborted, reset or released. Every event's
+//! context id carries a serial of its instance, so code knows its instance
+//! after its event ended. Ending an instance:
 //!
 //! - fails its events still in flight (`IoContext::end_instance`), as
 //!   workerd tears down an actor's contexts with it;
@@ -43,7 +45,7 @@
 //! patched archive (`nix/rusty-v8/promise-context-bindings.patch`).
 
 use super::{actor_runtime_state, ActorRuntimeState, IoContext};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -94,8 +96,8 @@ pub(super) struct Instances {
     /// for it.
     entered: Option<(u64, Raw)>,
     deferred: VecDeque<Deferred>,
-    /// Stateless requests that ended away from the isolate; the next
-    /// checkpoint ends their instances (`end_requests`).
+    /// Requests that ended away from the isolate; the next checkpoint ends
+    /// their instances (`end_request`).
     ending: Vec<u64>,
 }
 
@@ -109,6 +111,11 @@ struct Instance {
     /// instance, so they reject when it ends.
     followers: Vec<v8::Global<v8::PromiseResolver>>,
     prune_at: usize,
+    /// A request's cell, whose instance owns it: it ends with that
+    /// instance too.
+    cell: Option<String>,
+    /// A cell instance's requests that still run.
+    requests: Vec<u64>,
 }
 
 struct Deferred {
@@ -189,12 +196,22 @@ impl Instances {
         instance
     }
 
-    /// A context id for the next event of `scope`'s running instance.
-    pub(super) fn next_event_id(&mut self, scope: &str) -> u64 {
+    /// A context id for the next event of `scope`, and whether that event is
+    /// a request of its own, which ends when its context drops
+    /// (`end_request`). An event of the cron cell runs scheduled handlers,
+    /// which workerd runs as requests of their own: it is a request that
+    /// `scope`'s running instance owns, so it also ends with that instance.
+    /// Any other event is one of that instance's events.
+    pub(super) fn next_event_id(&mut self, scope: &str) -> (u64, bool) {
+        if celld_logic::cron::is_reserved_cell(scope) {
+            let id = self.start_request(Some(scope.to_string()));
+            self.instance(scope).requests.push(serial_of(id));
+            return (id, true);
+        }
         let instance = self.instance(scope);
         instance.events += 1;
         let serial = *instance.serials.last().expect("an instance has a serial");
-        serial << EVENT_BITS | instance.events
+        (serial << EVENT_BITS | instance.events, false)
     }
 
     /// A serial of `scope`'s running instance, which `end` takes to end it.
@@ -215,13 +232,20 @@ impl Instances {
         self.owner_of.contains_key(&serial)
     }
 
-    /// A context id for a stateless request, whose one event is an instance
-    /// of its own, as each request is an `IoContext` of its own on workerd.
+    /// A context id for a stateless request.
     pub(super) fn next_request_id(&mut self) -> u64 {
+        self.start_request(None)
+    }
+
+    /// A request, whose one event is an instance of its own, as each request
+    /// is an `IoContext` of its own on workerd, owned by `cell`'s instance
+    /// when it has one.
+    fn start_request(&mut self, cell: Option<String>) -> u64 {
         let serial = NEXT_SERIAL.fetch_add(1, Ordering::Relaxed);
         let instance = Instance {
             serials: vec![serial],
             events: 1,
+            cell,
             ..Instance::default()
         };
         self.owner_of.insert(serial, Owner::Request(serial));
@@ -229,7 +253,7 @@ impl Instances {
         serial << EVENT_BITS | 1
     }
 
-    /// The stateless request `id` has ended. Takes no isolate, so it only
+    /// The request `id` has ended. Takes no isolate, so it only
     /// queues the request: the isolate's next checkpoint ends its instance.
     /// Returns whether someone follows one of its promises, and so waits for
     /// that checkpoint. Does nothing for a cell event's id, or twice.
@@ -243,6 +267,35 @@ impl Instances {
             self.ending.push(serial);
         }
         followed
+    }
+
+    /// Remove `owner`'s running instance and the requests it owns, or
+    /// nothing when `serial` names one that has already ended.
+    fn remove(&mut self, owner: &Owner, serial: Option<u64>) -> Vec<Instance> {
+        let Some(instance) = self.by_owner.get(owner) else {
+            return Vec::new();
+        };
+        if serial.is_some_and(|serial| !instance.serials.contains(&serial)) {
+            return Vec::new();
+        }
+        let mut instance = self.by_owner.remove(owner).expect("found above");
+        // A request leaves its cell's instance.
+        if let Some(cell) = instance.cell.take() {
+            if let Some(owning) = self.by_owner.get_mut(&Owner::Cell(cell)) {
+                owning
+                    .requests
+                    .retain(|serial| !instance.serials.contains(serial));
+            }
+        }
+        let mut removed: Vec<Instance> = std::mem::take(&mut instance.requests)
+            .into_iter()
+            .filter_map(|serial| self.by_owner.remove(&Owner::Request(serial)))
+            .collect();
+        removed.push(instance);
+        for serial in removed.iter().flat_map(|instance| &instance.serials) {
+            self.owner_of.remove(serial);
+        }
+        removed
     }
 }
 
@@ -357,38 +410,32 @@ pub(super) fn perform_microtask_checkpoint(scope: &mut v8::PinScope) {
     }
 }
 
-/// End `owner`'s running instance, or nothing when `serial` names one that
-/// has already ended: its events in flight fail, its code does no more I/O,
-/// and whoever follows one of its pending promises stops waiting, with
-/// workerd's error.
+/// End `owner`'s running instance, with the requests it owns, or nothing
+/// when `serial` names one that has already ended: their events in flight
+/// fail, their code does no more I/O, and whoever follows one of their
+/// pending promises stops waiting, with workerd's error.
 pub(super) fn end(scope: &mut v8::PinScope, owner: Owner, serial: Option<u64>) {
     let state = actor_runtime_state(scope);
-    let ended = {
-        let mut instances = state.instances.lock().unwrap();
-        let Some(instance) = instances.by_owner.get(&owner) else {
-            return;
-        };
-        if serial.is_some_and(|serial| !instance.serials.contains(&serial)) {
-            return;
-        }
-        let instance = instances.by_owner.remove(&owner).expect("found above");
-        for serial in &instance.serials {
-            instances.owner_of.remove(serial);
-        }
-        instance
-    };
+    let ended = state.instances.lock().unwrap().remove(&owner, serial);
+    if ended.is_empty() {
+        return;
+    }
+    let serials: HashSet<u64> = ended
+        .iter()
+        .flat_map(|instance| instance.serials.iter().copied())
+        .collect();
     let contexts: Vec<Arc<IoContext>> = state
         .io_contexts
         .lock()
         .unwrap()
         .iter()
-        .filter(|(id, _)| ended.serials.contains(&serial_of(**id)))
+        .filter(|(id, _)| serials.contains(&serial_of(**id)))
         .filter_map(|(_, context)| context.upgrade())
         .collect();
     for context in contexts {
         context.end_instance();
     }
-    for resolver in ended.followers {
+    for resolver in ended.into_iter().flat_map(|instance| instance.followers) {
         let resolver = v8::Local::new(scope, resolver);
         reject_ended(scope, resolver);
     }
@@ -560,6 +607,47 @@ unsafe extern "C" fn defer<'s>(
 
 #[cfg(test)]
 mod tests {
+    use super::{serial_of, Instances, Owner, EVENT_BITS};
+
+    const CRON: &str = ".cron:script";
+
+    /// A run of the cron cell is a request of its own, which its cell's
+    /// instance owns: it ends on its own, and with that instance.
+    #[test]
+    fn a_cron_run_ends_on_its_own_and_with_its_cell() {
+        let mut instances = Instances::default();
+        let cell = instances.serial(CRON);
+        let (first, request) = instances.next_event_id(CRON);
+        assert!(request);
+        assert!(instances.live(first));
+        // The run ends on its own and leaves its cell's instance running.
+        assert_eq!(
+            instances
+                .remove(&Owner::Request(serial_of(first)), None)
+                .len(),
+            1
+        );
+        assert!(!instances.live(first));
+        assert!(instances.live(cell << EVENT_BITS | 1));
+        // The cell's instance ends with the run still running.
+        let (second, _) = instances.next_event_id(CRON);
+        let removed = instances.remove(&Owner::Cell(CRON.to_string()), Some(cell));
+        assert_eq!(removed.len(), 2, "the cell's instance and its run");
+        assert!(!instances.live(second));
+        assert!(instances.by_owner.is_empty() && instances.owner_of.is_empty());
+    }
+
+    /// Any other cell's events are its instance's own.
+    #[test]
+    fn an_object_event_belongs_to_its_instance() {
+        let mut instances = Instances::default();
+        let (id, request) = instances.next_event_id("Counter:a");
+        assert!(!request);
+        assert!(!instances.end_request(id));
+        instances.remove(&Owner::Cell("Counter:a".to_string()), None);
+        assert!(!instances.live(id));
+    }
+
     /// A checkpoint outside `perform_microtask_checkpoint` would leave the
     /// settlements V8 deferred during it queued, and their waiters waiting.
     /// Clippy cannot forbid the method here: the V8 adapter allows every

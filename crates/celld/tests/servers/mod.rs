@@ -65,14 +65,15 @@ fn ready(mut command: Command, port: u16) -> (Server, u16) {
 }
 
 /// `celld dev` on `project`, which bundles with esbuild, found on `PATH` or
-/// in `CELLD_ESBUILD`.
-pub fn dev(project: &Path) -> (Server, u16) {
+/// in `CELLD_ESBUILD`, with `env` set in its environment.
+pub fn dev(project: &Path, env: &[(&str, &str)]) -> (Server, u16) {
     let port = free_port();
     let mut command = Command::new(env!("CARGO_BIN_EXE_celld"));
     command
         .arg("dev")
         .arg(project)
-        .args(["--no-watch", "--port", &port.to_string()]);
+        .args(["--no-watch", "--port", &port.to_string()])
+        .envs(env.iter().copied());
     ready(command, port)
 }
 

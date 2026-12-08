@@ -157,7 +157,7 @@ fn a_parent_reset_stops_its_facets() {
     let project = tempfile::tempdir().expect("a project directory");
     std::fs::write(project.path().join("index.js"), WORKER).unwrap();
     std::fs::write(project.path().join("wrangler.jsonc"), WRANGLER).unwrap();
-    let (_server, port) = servers::dev(project.path());
+    let (_server, port) = servers::dev(project.path(), &[]);
     check(port);
 }
 

@@ -2,32 +2,34 @@
 // over a plain socket, outside the execution boundary.
 #![allow(clippy::disallowed_methods)]
 
-//! Work an aborted facet run left behind does no more I/O once its parent's
-//! replacement resumes it, as on workerd, which cancels the continuations of
-//! an ended context with a warning. A retry loop of the old run, resumed by a
-//! promise the new run settles, used to keep retrying a write to the database
-//! the abort closed, forever, inside an event of the new run that then never
-//! finished.
+//! Work whose context has ended does no more, as on workerd, which ends a
+//! request's `IoContext` with it and cancels the continuations of an ended
+//! context with a warning. Three kinds of context:
 //!
-//! A stateless request ends the same way once it is done, as each request is
-//! an `IoContext` of its own on workerd: a later request awaiting a promise
-//! it left pending gets workerd's error instead of waiting forever, and its
-//! continuations do not run.
+//! - An aborted Durable Object run. A retry loop of the old run, resumed by a
+//!   promise the new run settles, used to keep retrying a write to the
+//!   database the abort closed, forever, inside an event of the new run that
+//!   then never finished.
+//! - A stateless request (a fetch, an entrypoint RPC, a queue batch), once it
+//!   is done: a later request awaiting a promise it left pending gets
+//!   workerd's error instead of waiting forever, and its continuations do not
+//!   run.
+//! - A run of a cron trigger, the same way, against a later run.
 //!
 //! ```sh
-//! cargo test -p celld --test aborted_leftover
+//! cargo test -p celld --test ended_contexts
 //! ```
 //!
 //! The ignored test deploys through S3 and starts a production server.
 //! Supply a VersityGW v1.11.0 binary (https://github.com/versity/versitygw/releases):
 //!
 //! ```sh
-//! VERSITYGW=/path/to/versitygw cargo test -p celld --test aborted_leftover \
+//! VERSITYGW=/path/to/versitygw cargo test -p celld --test ended_contexts \
 //!   -- --ignored --nocapture
 //! ```
 //!
-//! Repeat with `CELLD_LEFTOVER_TEST_DURABILITY=fleet`, and run it on another
-//! build with `CELLD_LEFTOVER_TEST_BINARY`.
+//! Repeat with `CELLD_ENDED_TEST_DURABILITY=fleet`, and run it on another
+//! build with `CELLD_ENDED_TEST_BINARY`.
 
 use std::time::Duration;
 mod servers;
@@ -255,6 +257,55 @@ export default {
 };
 "#;
 
+/// A cron trigger whose first run leaves a promise, with a continuation,
+/// and fails, so that it is retried 4 s later. The retry settles the promise,
+/// then awaits it, and records what it saw in a Durable Object.
+const CRON_WORKER: &str = r#"
+import { DurableObject } from "cloudflare:workers";
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// Module state outlives each run in the cron cell's isolate.
+const runs = { left: null, settle: null, ran: 0, count: 0 };
+
+export class Probe extends DurableObject {
+  record(seen) { return this.ctx.storage.put("seen", seen); }
+  async seen() { return (await this.ctx.storage.get("seen")) ?? "nothing yet"; }
+}
+
+export default {
+  async scheduled(controller, env) {
+    runs.count++;
+    if (runs.count === 1) {
+      runs.left = new Promise((resolve) => { runs.settle = resolve; });
+      runs.left.then(() => { runs.ran++; });
+      throw new Error("fail, so that the trigger is retried");
+    }
+    runs.settle();
+    await sleep(50);
+    const timeout = sleep(1000).then(() => "still pending");
+    let outcome;
+    try {
+      outcome = await Promise.race([runs.left.then(() => "settled"), timeout]);
+    } catch (error) {
+      outcome = "rejected: " + error.message;
+    }
+    await env.PROBE.getByName("only").record("ran " + runs.ran + ", " + outcome);
+  },
+  async fetch(request, env) {
+    return new Response(await env.PROBE.getByName("only").seen());
+  },
+};
+"#;
+
+const CRON_WRANGLER: &str = r#"{
+  "name": "cron-ended",
+  "main": "index.js",
+  "compatibility_date": "2026-01-01",
+  "triggers": { "crons": ["* * * * *"] },
+  "durable_objects": { "bindings": [{ "name": "PROBE", "class_name": "Probe" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Probe"] }]
+}"#;
+
 const WRANGLER: &str = r#"{
   "name": "aborted-leftover",
   "main": "index.js",
@@ -371,34 +422,65 @@ fn check_requests(port: u16) {
     assert_eq!(hold.join().unwrap(), "held");
 }
 
-fn dev_server() -> (tempfile::TempDir, servers::Server, u16) {
+fn dev_server(
+    worker: &str,
+    wrangler: &str,
+    env: &[(&str, &str)],
+) -> (tempfile::TempDir, servers::Server, u16) {
     let project = tempfile::tempdir().expect("a project directory");
-    std::fs::write(project.path().join("index.js"), WORKER).unwrap();
-    std::fs::write(project.path().join("wrangler.jsonc"), WRANGLER).unwrap();
-    let (server, port) = servers::dev(project.path());
+    std::fs::write(project.path().join("index.js"), worker).unwrap();
+    std::fs::write(project.path().join("wrangler.jsonc"), wrangler).unwrap();
+    let (server, port) = servers::dev(project.path(), env);
     (project, server, port)
 }
 
 #[test]
 fn an_aborted_runs_leftover_work_does_no_io() {
-    let (_project, _server, port) = dev_server();
+    let (_project, _server, port) = dev_server(WORKER, WRANGLER, &[]);
     check(port);
 }
 
 #[test]
 fn an_ended_requests_promises_never_settle() {
-    let (_project, _server, port) = dev_server();
+    let (_project, _server, port) = dev_server(WORKER, WRANGLER, &[]);
     check_requests(port);
+}
+
+/// Each run of a cron trigger is a request of its own, as on workerd: the
+/// promise an earlier run left never settles, its continuation never runs,
+/// and a later run awaiting it gets workerd's error.
+/// `CELLD_TEST_CRON_FIRE_NOW` runs the trigger at once rather than at the
+/// next minute.
+#[test]
+fn an_ended_cron_runs_promises_never_settle() {
+    let (_project, _server, port) = dev_server(
+        CRON_WORKER,
+        CRON_WRANGLER,
+        &[("CELLD_TEST_CRON_FIRE_NOW", "1")],
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let seen = loop {
+        let seen = body(port, "/");
+        if seen != "nothing yet" || std::time::Instant::now() > deadline {
+            break seen;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    };
+    assert_eq!(
+        seen,
+        "ran 0, rejected: This promise was created by a request that has since ended, \
+         so it can never settle."
+    );
 }
 
 #[test]
 #[ignore = "requires VERSITYGW; starts a local S3 server and a production celld node"]
 fn an_aborted_runs_leftover_work_does_no_io_on_s3() {
-    let binary = std::env::var_os("CELLD_LEFTOVER_TEST_BINARY")
+    let binary = std::env::var_os("CELLD_ENDED_TEST_BINARY")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| env!("CARGO_BIN_EXE_celld").into());
     let durability =
-        std::env::var("CELLD_LEFTOVER_TEST_DURABILITY").unwrap_or_else(|_| "bucket".to_string());
+        std::env::var("CELLD_ENDED_TEST_DURABILITY").unwrap_or_else(|_| "bucket".to_string());
     let bucket = servers::Bucket::deploy("aborted-leftover", binary, WRANGLER, WORKER);
     let (_node, port) = bucket.node("leftover-test", &durability);
     eprintln!("production node, durability={durability}");
