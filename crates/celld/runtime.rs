@@ -3024,6 +3024,24 @@ fn load_cell_isolate(config: Arc<WorkerConfig>) -> anyhow::Result<Worker> {
     Worker::load_config(config).map_err(|error| error.context("cell isolate load failed"))
 }
 
+/// For tests: with `CELLD_TEST_IDLE_BARRIER=PATH`, a cell event found idle
+/// announces it in `PATH.idle` and acts on the verdict only once `PATH`
+/// exists, then announces that in `PATH.acted`, so a test can run another
+/// event's turn in between.
+#[cfg(debug_assertions)]
+async fn idle_barrier_for_test(stage: &str) {
+    let Some(barrier) = std::env::var_os("CELLD_TEST_IDLE_BARRIER") else {
+        return;
+    };
+    let barrier = std::path::PathBuf::from(barrier);
+    // A test's signal file, not node storage.
+    #[allow(clippy::disallowed_methods)]
+    let _ = std::fs::write(barrier.with_extension(stage), "");
+    while stage == "idle" && !barrier.exists() {
+        asyncrt::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 /// Drive the Worker entry in a cell's isolate.
 ///
 /// The stateless `drive` loop, with the isolate named rather than admitted:
@@ -3546,11 +3564,26 @@ async fn drive_cell_inner(
                 (Vec::new(), Vec::new())
             }
             Wake::Idle => {
-                entry.stuck();
-                slot.turn(|worker| worker.turn_retire_input_gates(&entry))
+                #[cfg(debug_assertions)]
+                idle_barrier_for_test("idle").await;
+                // Decided inside the turn: a turn between the decision and
+                // the retirement could queue a block the retirement refuses.
+                #[cfg_attr(not(celld_internal_tests), allow(unused_variables))]
+                let ended = slot
+                    .turn(|worker| {
+                        let ended = entry.end_idle();
+                        if ended {
+                            worker.turn_retire_input_gates(&entry);
+                        }
+                        ended
+                    })
                     .await;
+                #[cfg(debug_assertions)]
+                idle_barrier_for_test("acted").await;
                 #[cfg(celld_internal_tests)]
-                notify_gated_failure_for_test(&mut entry, &mut test_observers.gated_failure);
+                if ended {
+                    notify_gated_failure_for_test(&mut entry, &mut test_observers.gated_failure);
+                }
                 (Vec::new(), Vec::new())
             }
             Wake::PendingEventIdle => {

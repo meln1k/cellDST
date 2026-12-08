@@ -16,6 +16,13 @@
 //!   run.
 //! - A run of a cron trigger, the same way, against a later run.
 //!
+//! An event that ended while its instance runs is the other case: the
+//! background work it started is the instance's, and does what the
+//! instance's events do. A transaction such work began after a later event
+//! resumed it used to be refused ("the cell event ended before it could
+//! acquire an input gate"), where workerd, which runs an instance's events in
+//! one context, commits it.
+//!
 //! ```sh
 //! cargo test -p celld --test ended_contexts
 //! ```
@@ -43,6 +50,13 @@ const shared = { kick: null, attempts: 0, last: "none", writes: 0, error: "none"
 
 export class Other extends DurableObject {
   ping(value) { return "pong " + value; }
+  // A WebSocket that echoes, as a tool server does.
+  fetch() {
+    const [client, server] = Object.values(new WebSocketPair());
+    server.accept();
+    server.addEventListener("message", (event) => server.send(event.data));
+    return new Response(null, { status: 101, webSocket: client });
+  }
 }
 
 // One writer per storage, kept by the module: opening one closes the one an
@@ -126,6 +140,73 @@ export class Child extends DurableObject {
     })());
     return "looping";
   }
+  // Background work of a live instance whose event has ended, resumed by a
+  // later event of the same instance, as a tool result arriving on a
+  // WebSocket resumes an agent's generation: it commits in a transaction.
+  // With a URL, the transaction also calls it, as a tool call does.
+  armTransaction(url) {
+    const resumed = new Promise((resolve) => { shared.resume = resolve; });
+    shared.committed = "waiting";
+    shared.work = (async () => {
+      await resumed;
+      try {
+        await this.ctx.storage.transaction(async () => {
+          await this.ctx.storage.put("result", 1);
+          if (url) await fetch(url);
+        });
+        shared.committed = "committed";
+      } catch (error) {
+        shared.committed = "failed: " + error.message;
+      }
+    })();
+    return "armed";
+  }
+  resumeTransaction() { shared.resume(); return "resumed"; }
+  // The same work, armed by an event that also opens a WebSocket, as an
+  // agent opens one to its tools. The socket keeps the event's context after
+  // the event has ended and taken its last claim.
+  async armTransactionWithSocket() {
+    const response = await this.env.OTHER.getByName("tools").fetch("http://tools/", {
+      headers: { Upgrade: "websocket" },
+    });
+    response.webSocket.accept();
+    shared.socket = response.webSocket;
+    return this.armTransaction();
+  }
+  // The same work, armed by an event that never answers, so its budget
+  // retires it while the transaction waits for the gate.
+  armTransactionAndWait() {
+    this.armTransaction();
+    return new Promise(() => {});
+  }
+  // Shuts the gate for 3 s, then resumes the armed work before its block
+  // starts, so the work's transaction queues behind the block.
+  resumeBehindBlock() {
+    this.ctx.blockConcurrencyWhile(() => sleep(3000));
+    shared.resume();
+    return "resumed";
+  }
+  // The same work, kept by the event that arms it, as an agent keeps its
+  // generation: the event is idle once it answers.
+  armKeptTransaction(url) {
+    this.armTransaction(url);
+    this.ctx.waitUntil(shared.work);
+    return "armed";
+  }
+  // Resumes the work while this event holds the gate, so its transaction
+  // rides this block.
+  async resumeInsideBlock() {
+    await this.ctx.blockConcurrencyWhile(async () => {
+      shared.resume();
+      await sleep(100);
+    });
+    return "resumed";
+  }
+  async commitNext() {
+    await this.ctx.storage.transaction(async () => { await this.ctx.storage.put("next", 1); });
+    return "committed";
+  }
+  committed() { return shared.committed; }
   writes() { return String(shared.writes) + " " + shared.error; }
   kick() { shared.kick(); return "kicked"; }
   attempts() { return String(shared.attempts) + " " + shared.last; }
@@ -146,6 +227,15 @@ export class Parent extends DurableObject {
         case "/writer": return new Response(await this.facet().writer());
         case "/takeover": return new Response(await this.facet().takeOver());
         case "/writes": return new Response(await this.facet().writes());
+        case "/arm-transaction": return new Response(await this.facet().armTransaction());
+        case "/arm-transaction-with-socket": return new Response(await this.facet().armTransactionWithSocket());
+        case "/resume-transaction": return new Response(await this.facet().resumeTransaction());
+        case "/committed": return new Response(await this.facet().committed());
+        case "/arm-transaction-and-wait": return new Response(await this.facet().armTransactionAndWait());
+        case "/resume-behind-block": return new Response(await this.facet().resumeBehindBlock());
+        case "/commit-next": return new Response(await this.facet().commitNext());
+        case "/arm-kept-transaction": return new Response(await this.facet().armKeptTransaction(url.searchParams.get("url")));
+        case "/resume-inside-block": return new Response(await this.facet().resumeInsideBlock());
         case "/attempts": return new Response(await this.facet().attempts());
         case "/write": return new Response(await this.facet().write(url.searchParams.get("a")));
         case "/abort":
@@ -440,6 +530,123 @@ fn an_aborted_runs_leftover_work_does_no_io() {
     check(port);
 }
 
+/// Background work its event no longer holds commits a transaction once a
+/// later event of its instance resumes it.
+fn check_background(port: u16) {
+    assert_eq!(body(port, "/arm-transaction"), "armed");
+    assert_eq!(body(port, "/resume-transaction"), "resumed");
+    assert_eq!(settled_transaction(port), "committed");
+    // The same, when a WebSocket the ended event opened keeps its context: a
+    // context that takes no more claims does not hold the work back either.
+    assert_eq!(body(port, "/arm-transaction-with-socket"), "armed");
+    // Long enough for the arming event to end.
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(body(port, "/resume-transaction"), "resumed");
+    assert_eq!(settled_transaction(port), "committed");
+    // The same, when the work resumes inside a block another event holds:
+    // its transaction rides that block.
+    assert_eq!(body(port, "/arm-transaction"), "armed");
+    assert_eq!(body(port, "/resume-inside-block"), "resumed");
+    assert_eq!(settled_transaction(port), "committed");
+}
+
+/// How the armed work's transaction ended, waiting at most 5 s.
+fn settled_transaction(port: u16) -> String {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let committed = body(port, "/committed");
+        if committed != "waiting" || std::time::Instant::now() > deadline {
+            return committed;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[test]
+fn a_live_instances_background_work_commits_transactions() {
+    let (_project, _server, port) = dev_server(WORKER, WRANGLER, &[]);
+    check_background(port);
+}
+
+/// A transaction whose event retires while it waits for the gate rejects
+/// with the gate's refusal and gives up its place in the object's
+/// transaction queue. It used to resolve its block to nothing: the caller got
+/// a TypeError, and the next transaction held the gate while it waited for
+/// that place until the 30 s block limit reset the object.
+#[test]
+fn a_transaction_whose_event_retires_in_the_gate_queue_frees_its_place() {
+    // The event that arms the work never answers, so the handler budget is
+    // what retires it, 2 s in, while a block still holds the gate.
+    let (_project, _server, port) =
+        dev_server(WORKER, WRANGLER, &[("CELLD_HANDLER_BUDGET_S", "2")]);
+    let waiting = std::thread::spawn(move || servers::get(port, "/arm-transaction-and-wait"));
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(body(port, "/resume-behind-block"), "resumed");
+    // Any request the block holds back would run out of budget too.
+    std::thread::sleep(Duration::from_millis(3500));
+    assert_eq!(
+        settled_transaction(port),
+        "failed: the cell event ended before it could acquire an input gate"
+    );
+    // Behind a place never freed, this one would wait out its budget.
+    assert_eq!(body(port, "/commit-next"), "committed");
+    let _ = waiting.join();
+}
+
+/// An event that is idle stays alive while a later event's turn uses it to
+/// start a transaction for the work it left: the transaction commits. Such an
+/// event used to be retired regardless when the later turn ran between its
+/// idle verdict and its retirement, and the transaction was refused.
+/// `CELLD_TEST_IDLE_BARRIER` holds the idle event between the two, and a
+/// tool server the transaction calls holds the transaction open, so the
+/// retirement comes while the later event's claim is held.
+#[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "CELLD_TEST_IDLE_BARRIER exists only in builds with debug assertions"
+)]
+fn an_idle_event_whose_work_takes_the_gate_before_it_retires_commits() {
+    let barriers = tempfile::tempdir().unwrap();
+    let barrier = barriers.path().join("go");
+    let (_project, _server, port) = dev_server(
+        WORKER,
+        WRANGLER,
+        &[("CELLD_TEST_IDLE_BARRIER", barrier.to_str().unwrap())],
+    );
+    let tools = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let arm = format!(
+        "/arm-kept-transaction?url=http://127.0.0.1:{}/",
+        tools.local_addr().unwrap().port()
+    );
+    assert_eq!(body(port, &arm), "armed");
+    // The arming event has answered, and waits, found idle, at the barrier.
+    wait_for_file(&barrier.with_extension("idle"));
+    // A later event resumes the work: its transaction takes the gate, with
+    // a claim on the idle event, and calls the tool server.
+    let resuming = std::thread::spawn(move || body(port, "/resume-transaction"));
+    let (mut call, _) = tools.accept().unwrap();
+    use std::io::{Read, Write};
+    let _ = call.read(&mut [0; 4096]).unwrap();
+    // The idle event acts on its verdict while the transaction is open.
+    std::fs::write(&barrier, "").unwrap();
+    wait_for_file(&barrier.with_extension("acted"));
+    call.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+        .unwrap();
+    assert_eq!(resuming.join().unwrap(), "resumed");
+    assert_eq!(settled_transaction(port), "committed");
+}
+
+fn wait_for_file(path: &std::path::Path) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !path.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{path:?} never appeared"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 #[test]
 fn an_ended_requests_promises_never_settle() {
     let (_project, _server, port) = dev_server(WORKER, WRANGLER, &[]);
@@ -484,6 +691,7 @@ fn an_aborted_runs_leftover_work_does_no_io_on_s3() {
     let bucket = servers::Bucket::deploy("aborted-leftover", binary, WRANGLER, WORKER);
     let (_node, port) = bucket.node("leftover-test", &durability);
     eprintln!("production node, durability={durability}");
+    check_background(port);
     check(port);
     check_requests(port);
 }

@@ -101,6 +101,12 @@ impl IoContext {
         claims.activity.send_replace(activity);
     }
 
+    /// Whether this event still takes cross-entry claims.
+    pub(super) fn accepts_cross_entry_gates(&self) -> bool {
+        let claims = self.cross_entry_gates.state.lock().unwrap();
+        matches!(claims.lifecycle, CrossEntryGateLifecycle::Accepting { .. })
+    }
+
     pub(super) fn has_cross_entry_gate_claim(&self) -> bool {
         let claims = self.cross_entry_gates.state.lock().unwrap();
         matches!(
@@ -170,6 +176,21 @@ impl IoContext {
 }
 
 impl InFlight {
+    /// End an event its driver found idle, unless it has answered and a later
+    /// event's turn claimed it since the verdict, which the driver reaches
+    /// outside the isolate: as in `PreparedWait::wait`, such an event is not
+    /// idle, and its driver waits for the claim. Retiring under the claims'
+    /// lock refuses every later claim, so none slips in between. Call it in
+    /// the turn that retires the event's gate work, so no other turn can
+    /// queue a block for the event between the two.
+    pub(crate) fn end_idle(&mut self) -> bool {
+        if self.answered() && !self.context.retire_without_cross_entry_gate() {
+            return false;
+        }
+        self.stuck();
+        true
+    }
+
     /// Prepare the next wait without exposing the subscription and recheck
     /// as separately callable operations.
     pub(crate) fn prepare_cross_entry_gate_wait(&self) -> PreparedWait {
