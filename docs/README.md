@@ -548,6 +548,13 @@ release, so keep operator tooling and celld releases together.
   promptly. Until every node runs v0.6.3, a v0.6.2 node can still acquire a
   cell whose ownership record was lost and start the cell with an empty
   database. A rollback to v0.6.2 can also roll.
+- **v0.6.3-patch.2 to v0.7.0: rolling.** The bucket layout and the peer
+  protocol are unchanged, so a mixed fleet serves, and a rollback to
+  v0.6.3-patch.2 can also roll. v0.7.0 ships for x86_64 Linux only and
+  needs glibc 2.39 or later (Debian trixie, Ubuntu 24.04); the image is
+  amd64 only. A Worker that reads a request or response body over 8 MiB
+  into memory now gets a `RangeError`; raise
+  `CELLD_MAX_BUFFERED_BODY_BYTES` if it must.
 
 ## Diagnose a fleet
 
