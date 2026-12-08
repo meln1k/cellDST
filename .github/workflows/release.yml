@@ -33,7 +33,9 @@ concurrency:
 
 env:
   RUST_VERSION: 1.98.1
-  IMAGE: ghcr.io/${{ github.repository }}
+  # GHCR names are lowercase; the repository is meln1k/cellDST, and its
+  # images have been ghcr.io/meln1k/celld since before the rename.
+  IMAGE: ghcr.io/meln1k/celld
 
 jobs:
   build-celld:
