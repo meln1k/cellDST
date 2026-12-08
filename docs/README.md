@@ -572,6 +572,8 @@ release, so keep operator tooling and celld releases together.
   amd64 only. A Worker that reads a request or response body over 8 MiB
   into memory now gets a `RangeError`; raise
   `CELLD_MAX_BUFFERED_BODY_BYTES` if it must.
+- **v0.7.0 to v0.7.1: rolling.** celld changes only its version; v0.7.1 publishes
+  the container image that v0.7.0 did not. A rollback can also roll.
 
 ## Diagnose a fleet
 
