@@ -3,8 +3,26 @@
 ARG RUST_VERSION=1.98.1
 ARG CELLD_COMMIT=unknown
 
-FROM rust:${RUST_VERSION}-bookworm AS build
+# celld links a V8 with workerd's promise context patches, which Nix builds
+# (nix/README.md). Pass it as a named build context holding librusty_v8.a and
+# src_binding.rs:
+#
+#   nix build '.#rusty-v8^out,binding' --out-link /tmp/rusty-v8
+#   mkdir -p /tmp/rusty-v8-context
+#   cp -L /tmp/rusty-v8 /tmp/rusty-v8-context/librusty_v8.a
+#   cp -L /tmp/rusty-v8-binding /tmp/rusty-v8-context/src_binding.rs
+#   docker buildx build --build-context rusty-v8=/tmp/rusty-v8-context .
+#
+# Without it this stage is empty and the build fails at the v8 crate. The
+# archive compiles against nixpkgs' glibc headers, so celld links and runs on
+# glibc 2.39 or later: Debian trixie, not bookworm.
+FROM scratch AS rusty-v8
+
+FROM rust:${RUST_VERSION}-trixie AS build
 ARG TARGETARCH
+COPY --from=rusty-v8 / /rusty-v8/
+ENV RUSTY_V8_ARCHIVE=/rusty-v8/librusty_v8.a \
+    RUSTY_V8_SRC_BINDING_PATH=/rusty-v8/src_binding.rs
 # `release` for shipped artifacts; a fast-loop caller passes `lab` to skip
 # the fat-LTO relink and keep incremental state in the target cache.
 ARG CELLD_PROFILE=release
@@ -40,7 +58,7 @@ RUN --mount=type=cache,id=celld-cargo-registry,target=/usr/local/cargo/registry,
     cargo test --profile "${CELLD_PROFILE}" --locked && \
     cargo clippy --profile "${CELLD_PROFILE}" --all-targets --locked -- -D warnings
 
-FROM debian:bookworm-slim
+FROM debian:trixie-slim
 RUN apt-get update && \
     apt-get install -y --no-install-recommends ca-certificates && \
     rm -rf /var/lib/apt/lists/*

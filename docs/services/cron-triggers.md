@@ -76,6 +76,10 @@ celld logs a warning when it loads such a target.
   it runs one missed occurrence and skips the rest.
 - celld serializes the handlers for one script. It retries a failure until the
   next occurrence unless the handler calls `noRetry()`.
+- Each run is a request of its own, as on Cloudflare: a promise one run
+  leaves pending never settles, and a later run that awaits it gets an
+  error. Expressions that match the same occurrence share one run, so a
+  promise one of their handlers leaves pending can still settle in another.
 - A service-binding target cannot run its own Cron Triggers.
 
 The [Cloudflare compatibility](../cloudflare-compat.md#services) page

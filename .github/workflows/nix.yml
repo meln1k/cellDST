@@ -1,0 +1,46 @@
+name: Nix
+
+# Builds celld with Nix, against rusty_v8 158 whose V8 carries workerd's
+# promise context patches (nix/rusty-v8).
+#
+# V8 is not built here: `.#rusty-v8` fetches the archive
+# nix/rusty-v8/publish.sh uploaded to a GitHub release, and evaluation fails
+# when nix/rusty-v8/ or the `nixpkgs-v8` pin changed without republishing it.
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nix-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  celld:
+    name: celld
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v6
+      - uses: cachix/install-nix-action@v31
+      - name: Build
+        run: nix build -L .#celld
+      - name: Lint
+        run: |
+          nix develop -c cargo fmt -p celld -- --check
+          nix develop -c cargo clippy -p celld --all-targets --locked -- -D warnings
+      - name: Test
+        env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
+        run: nix develop -c cargo test -p celld --locked
+      - name: System DST
+        env:
+          RUSTFLAGS: --cfg celld_internal_tests
+          CARGO_TARGET_DIR: target/internal
+          CARGO_PROFILE_DEV_DEBUG: "0"
+        run: nix develop -c cargo test --locked -p celld --lib

@@ -2036,7 +2036,9 @@ This covers [upstream #329](https://github.com/denoland/celld/issues/329),
 which neither DST runs through V8.
 
 Requires Node 22+, curl with `--aws-sigv4`, esbuild and a MinIO binary
-(`RELEASE.2025-04-22T22-12-26Z`; not the incompatible September release):
+(`RELEASE.2025-04-22T22-12-26Z`; not the incompatible September release).
+Build celld in `nix develop`, which provides the V8 it links
+(`nix/README.md`):
 
 ```sh
 cargo build -p celld --bin celld --locked

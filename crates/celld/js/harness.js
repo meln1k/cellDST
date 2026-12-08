@@ -2720,6 +2720,9 @@ class Container {
 class DurableObjectState {
   constructor(scope) {
     this._scope = scope;
+    // Names this instance to `__instance_end`, so leftover code of an ended
+    // instance cannot end the one that replaced it.
+    this._serial = __instance_serial(scope);
     this._aborted = false;
     this.storage = new DurableObjectStorage(scope, this);
     this.facets = new DurableObjectFacets(this);
@@ -2925,6 +2928,7 @@ class DurableObjectState {
     const instance = __cell.instances[this._scope];
     if (instance && instance.__celldState === this)
       delete __cell.instances[this._scope];
+    __instance_end(this._scope, this._serial);
     // Under a stub-mediated caller (this scope is not the current
     // event) the failure breaks the actor, as Workerd joins it
     // into the on-abort promise; a direct event keeps reset-only
@@ -2943,6 +2947,9 @@ class DurableObjectState {
       ? reason.message
       : String(reason);
     this.facets._abortAll(reason instanceof Error ? reason : new Error(message));
+    // After the facets' closes are enqueued: an instance that has ended
+    // enqueues nothing more.
+    __instance_end(this._scope, this._serial);
     // Direct host-dispatched event on this actor: the uncatchable
     // terminate_execution path. Under a same-isolate stub caller,
     // termination would unwind the caller too, so break in JS.
@@ -3134,6 +3141,7 @@ __celld.__retireInputGateContext = (context) => {
     __storage_cancel_pending_puts(scope);
     if (instance !== undefined && __cell.instances[scope] === instance)
       delete __cell.instances[scope];
+    __instance_end(scope, instance?.__celldState._serial);
     for (const record of block.events.values()) {
       record.retired = true;
       record.settleReady();
@@ -4122,6 +4130,7 @@ const __actorBreak = (scope, reason) => {
 const __cellRelease = (scope) => {
   __cell.instances[scope]?.ctx?.facets?._release();
   delete __cell.instances[scope];
+  __instance_end(scope);
   delete __cell.idNames[scope];
   delete __cell.facetConfigs[scope];
   __brokenActors.delete(scope);
@@ -6054,6 +6063,16 @@ class CelldCronSchedule {
     // A pending retry is a deadline this cell already owes, and re-arming
     // would move it to the next occurrence and lose the tick it owes with it.
     if (this._owed !== null) return new Response(null, { status: 204 });
+    // For tests (`CELLD_TEST_CRON_FIRE_NOW`): every expression runs once now,
+    // as a tick this cell owes, instead of at the next occurrence.
+    if (__cell.cronFireNow && !this._firedNow) {
+      this._firedNow = true;
+      const now = Date.now();
+      const indices = (__cell.crons || []).map((_, index) => index);
+      this._owed = { at: now, indices, armedFor: now };
+      await this._state.storage.setAlarm(now);
+      return new Response(null, { status: 204 });
+    }
     const armed = await this._state.storage.getAlarm();
     // An alarm already due is a tick that is late, not one that is wrong.
     // Leaving it alone is what makes a fleet that was down fire the missed
@@ -6142,6 +6161,7 @@ const __cell = __celld.__cell = {
   doExports: {},
   classes: { ".cron": CelldCronSchedule },
   crons: [],
+  cronFireNow: false,
   workflows: {},
   containers: {},
   instances: {},

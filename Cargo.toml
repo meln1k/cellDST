@@ -158,8 +158,10 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = "2"
 urlpattern = "=0.4.2"
 # Shared isolates need v8::Locker and Send Globals:
-# denoland/rusty_v8#2044 and #2045. Both ship in 152.1.0, so this is an
-# ordinary dependency again — no path override, and no hand-built archive.
-v8 = "152.1"
+# denoland/rusty_v8#2044 and #2045, which ship since 152.1.0. The crate is
+# the published one, but its archive is not: celld links one whose V8
+# carries workerd's promise context patches, built by nix/rusty-v8 and
+# passed in RUSTY_V8_ARCHIVE (nix/README.md).
+v8 = "158.0"
 # 1.0.10 drops the emSign ECC root, whose intermediate CA keys are public.
 webpki-roots = "1.0.10"
