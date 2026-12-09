@@ -15,6 +15,13 @@ receives them as function parameters, and `globalThis` carries no
 `__`-prefixed property. A Worker Loader worker with `globalOutbound: null`
 therefore reaches the host only through the capabilities in its `env`.
 
+A storage operation reaches only the cell whose event is running. The host
+derives that cell from the active event, not from any value the script passes,
+so a Worker Loader facet cannot read or write a sibling facet's or its root
+object's database even though it runs in a shared isolate. This confines a
+facet's storage, but a fleet still runs one trusted application: see the note
+above about mutually distrusting tenants.
+
 celld depends on two external boundaries: a trusted private network protects
 the internal listener, and object storage credentials control the fleet.
 

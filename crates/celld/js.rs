@@ -830,6 +830,29 @@ fn event_context(scope: &mut v8::PinScope) -> Arc<IoContext> {
     current_reaction_io_context(scope).unwrap_or_else(current_context)
 }
 
+/// Refuse a storage op that names a cell other than the one whose event is
+/// running. The running event's storage scope is host-derived (the cell for an
+/// ordinary event, the facet for an embedded-facet event), so JavaScript
+/// cannot reach another cell's database by passing a different scope: a
+/// Worker Loader facet that overwrites its storage object's `_scope` is
+/// stopped here. When no cell event is running the op cannot be reached from
+/// application code, so the scope is left to the caller.
+fn guard_cell_scope(scope: &mut v8::PinScope, cell: &str) -> bool {
+    match current_cell_event(&event_context(scope)) {
+        Some(frame) if frame.storage != cell => {
+            let message = v8::String::new(
+                scope,
+                "storage access denied: this cell cannot reach another cell's storage",
+            )
+            .unwrap();
+            let exception = v8::Exception::error(scope, message);
+            scope.throw_exception(exception);
+            false
+        }
+        _ => true,
+    }
+}
+
 /// What one cell event's outbound effects gate against.
 #[derive(Clone)]
 struct EgressFrame {
@@ -12356,6 +12379,9 @@ fn op_alarm_set(
     _rv: v8::ReturnValue<v8::Value>,
 ) {
     let s = args.get(0).to_rust_string_lossy(scope);
+    if !guard_cell_scope(scope, &s) {
+        return;
+    }
     let at = args.get(1).number_value(scope).unwrap_or(0.0) as i64;
     let timing_started = (tracing::enabled!(target: "queue_timing", tracing::Level::DEBUG)
         && s.split_once(':')
@@ -12424,6 +12450,9 @@ fn op_alarm_get(
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
     let s = args.get(0).to_rust_string_lossy(scope);
+    if !guard_cell_scope(scope, &s) {
+        return;
+    }
     match storage::get_alarm(&s) {
         Some(at) => rv.set(v8::Number::new(scope, at as f64).into()),
         None => rv.set(v8::null(scope).into()),
@@ -12435,6 +12464,9 @@ fn op_alarm_delete(
     _rv: v8::ReturnValue<v8::Value>,
 ) {
     let s = args.get(0).to_rust_string_lossy(scope);
+    if !guard_cell_scope(scope, &s) {
+        return;
+    }
     if let Err(error) = storage::delete_alarm(&s) {
         throw_storage_error(scope, "deleteAlarm", error);
     }
