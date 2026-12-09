@@ -574,6 +574,12 @@ release, so keep operator tooling and celld releases together.
   `CELLD_MAX_BUFFERED_BODY_BYTES` if it must.
 - **v0.7.0 to v0.7.1: rolling.** celld changes only its version; v0.7.1 publishes
   the container image that v0.7.0 did not. A rollback can also roll.
+- **v0.7.1 to v0.7.2: rolling.** The bucket layout, the node lease and the
+  peer protocol are unchanged, so a mixed fleet serves, and a rollback to
+  v0.7.1 can also roll. v0.7.2 serves reads and fleet-proven writes on an
+  earlier ownership read while the node lease vouches for it, which assumes
+  the nodes' clocks agree within a third of `CELLD_TTL_MS`
+  ([guarantees](guarantees.md)).
 
 ## Diagnose a fleet
 
