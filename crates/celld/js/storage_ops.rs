@@ -14,11 +14,13 @@ pub(super) fn op_storage_get(
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
-    let scope_s = args.get(0).to_rust_string_lossy(scope);
-    let key = args.get(1).to_rust_string_lossy(scope);
+    let Some(scope_s) = event_cell(scope) else {
+        return;
+    };
+    let key = args.get(0).to_rust_string_lossy(scope);
     match storage::get_stored(&scope_s, &key) {
         Ok(Some(value)) => {
-            if let Some((value, _)) = deserialize_stored(scope, value, args.get(2)) {
+            if let Some((value, _)) = deserialize_stored(scope, value, args.get(1)) {
                 rv.set(value);
             }
         }
@@ -31,8 +33,10 @@ pub(super) fn op_storage_get_many(
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
-    let cell = args.get(0).to_rust_string_lossy(scope);
-    let keys = match storage_string_array(scope, args.get(1)) {
+    let Some(cell) = event_cell(scope) else {
+        return;
+    };
+    let keys = match storage_string_array(scope, args.get(0)) {
         Ok(keys) => keys,
         Err(error) => {
             throw_storage_error(scope, "get", error);
@@ -41,7 +45,7 @@ pub(super) fn op_storage_get_many(
     };
     match storage::get_many_stored(&cell, &keys) {
         Ok(entries) => {
-            let sentinel = args.get(2);
+            let sentinel = args.get(1);
             if let Some((map, tagged)) = storage_entries_map(scope, entries, sentinel) {
                 rv.set(if tagged {
                     wrap_stored(scope, sentinel, map.into())
@@ -58,9 +62,11 @@ pub(super) fn op_storage_put(
     args: v8::FunctionCallbackArguments,
     _rv: v8::ReturnValue<v8::Value>,
 ) {
-    let s = args.get(0).to_rust_string_lossy(scope);
-    let k = args.get(1).to_rust_string_lossy(scope);
-    let Some(value) = serialize_storage_value(scope, args.get(2)) else {
+    let Some(s) = event_cell(scope) else {
+        return;
+    };
+    let k = args.get(0).to_rust_string_lossy(scope);
+    let Some(value) = serialize_storage_value(scope, args.get(1)) else {
         return;
     };
     if let Err(error) = storage::put_serialized(&s, &k, &value) {
@@ -72,8 +78,10 @@ pub(super) fn op_storage_put_many(
     args: v8::FunctionCallbackArguments,
     _rv: v8::ReturnValue<v8::Value>,
 ) {
-    let cell = args.get(0).to_rust_string_lossy(scope);
-    let Ok(entries) = v8::Local::<v8::Array>::try_from(args.get(1)) else {
+    let Some(cell) = event_cell(scope) else {
+        return;
+    };
+    let Ok(entries) = v8::Local::<v8::Array>::try_from(args.get(0)) else {
         throw_storage_error(scope, "put", "entries must be an array");
         return;
     };
@@ -102,7 +110,7 @@ pub(super) fn op_storage_put_many(
     }
 }
 
-/// `__storage_put_serialized(cell, key, bytes)`: write pre-encoded row
+/// `__storage_put_serialized(key, bytes)`: write pre-encoded row
 /// bytes verbatim — the stored-stub envelope (or a plain clone) built by
 /// the JS storage wrapper after a plain clone failed. Never on the fast
 /// path.
@@ -111,9 +119,11 @@ pub(super) fn op_storage_put_serialized(
     args: v8::FunctionCallbackArguments,
     _rv: v8::ReturnValue<v8::Value>,
 ) {
-    let cell = args.get(0).to_rust_string_lossy(scope);
-    let key = args.get(1).to_rust_string_lossy(scope);
-    let Some(bytes) = view_bytes(args.get(2)) else {
+    let Some(cell) = event_cell(scope) else {
+        return;
+    };
+    let key = args.get(0).to_rust_string_lossy(scope);
+    let Some(bytes) = view_bytes(args.get(1)) else {
         throw_storage_error(scope, "put", "serialized row must be bytes");
         return;
     };
@@ -129,9 +139,11 @@ pub(super) fn op_storage_queue_put_serialized(
     args: v8::FunctionCallbackArguments,
     _rv: v8::ReturnValue<v8::Value>,
 ) {
-    let cell = args.get(0).to_rust_string_lossy(scope);
-    let key = args.get(1).to_rust_string_lossy(scope);
-    let Some(bytes) = view_bytes(args.get(2)) else {
+    let Some(cell) = event_cell(scope) else {
+        return;
+    };
+    let key = args.get(0).to_rust_string_lossy(scope);
+    let Some(bytes) = view_bytes(args.get(1)) else {
         throw_storage_error(scope, "put", "serialized row must be bytes");
         return;
     };
@@ -160,9 +172,11 @@ pub(super) fn op_storage_queue_put(
     args: v8::FunctionCallbackArguments,
     _rv: v8::ReturnValue<v8::Value>,
 ) {
-    let cell = args.get(0).to_rust_string_lossy(scope);
-    let key = args.get(1).to_rust_string_lossy(scope);
-    let Some(value) = serialize_storage_value(scope, args.get(2)) else {
+    let Some(cell) = event_cell(scope) else {
+        return;
+    };
+    let key = args.get(0).to_rust_string_lossy(scope);
+    let Some(value) = serialize_storage_value(scope, args.get(1)) else {
         return;
     };
     queue_serialized_puts(scope, cell, vec![(key, value)]);
@@ -173,8 +187,10 @@ pub(super) fn op_storage_queue_put_many(
     args: v8::FunctionCallbackArguments,
     _rv: v8::ReturnValue<v8::Value>,
 ) {
-    let cell = args.get(0).to_rust_string_lossy(scope);
-    let Ok(entries) = v8::Local::<v8::Array>::try_from(args.get(1)) else {
+    let Some(cell) = event_cell(scope) else {
+        return;
+    };
+    let Ok(entries) = v8::Local::<v8::Array>::try_from(args.get(0)) else {
         throw_storage_error(scope, "put", "entries must be an array");
         return;
     };
@@ -203,10 +219,12 @@ pub(super) fn op_storage_queue_put_many(
 
 pub(super) fn op_storage_flush_pending_puts(
     scope: &mut v8::PinScope,
-    args: v8::FunctionCallbackArguments,
+    _args: v8::FunctionCallbackArguments,
     _rv: v8::ReturnValue<v8::Value>,
 ) {
-    let cell = args.get(0).to_rust_string_lossy(scope);
+    let Some(cell) = event_cell(scope) else {
+        return;
+    };
     if let Err(error) = flush_pending_puts(scope, &cell) {
         throw_storage_error(scope, "put", error);
     }
@@ -249,10 +267,12 @@ fn flush_pending_puts(scope: &mut v8::PinScope, cell: &str) -> Result<(), String
 /// (denoland/celld#170).
 pub(super) fn op_storage_sync(
     scope: &mut v8::PinScope,
-    args: v8::FunctionCallbackArguments,
+    _args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
-    let cell = args.get(0).to_rust_string_lossy(scope);
+    let Some(cell) = event_cell(scope) else {
+        return;
+    };
     // A promise about durability fails closed. Without a gate channel no
     // ticket can be answered, and without a running cell event nothing says
     // which cell's writes this turn made. An egress in either state leaves
@@ -342,6 +362,10 @@ pub(super) fn op_storage_sync(
     rv.set(promise_for(scope, id));
 }
 
+/// `__storage_cancel_pending_puts(cell)`: drop a cell's queued puts. The
+/// one storage op that names its cell: the harness calls it while it resets a
+/// cell or retires an event context, which can happen outside that cell's
+/// event. It only discards writes that were never committed.
 pub(super) fn op_storage_cancel_pending_puts(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
@@ -360,8 +384,10 @@ pub(super) fn op_sql_ingest(
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
-    let cell = args.get(0).to_rust_string_lossy(scope);
-    let input = args.get(1).to_rust_string_lossy(scope);
+    let Some(cell) = event_cell(scope) else {
+        return;
+    };
+    let input = args.get(0).to_rust_string_lossy(scope);
     let out = match storage::sql_ingest(&cell, &input) {
         Ok((remainder, rows_written, statement_count)) => serde_json::json!({
             "remainder": remainder,
@@ -372,7 +398,7 @@ pub(super) fn op_sql_ingest(
     };
     rv.set(v8::String::new(scope, &out.to_string()).unwrap().into());
 }
-/// `__sql_cursor_start(cell, query, bindsJson, byteBinds)` — open a native SQL
+/// `__sql_cursor_start(query, bindsJson, byteBinds)` — open a native SQL
 /// cursor and hand back its first row.
 ///
 /// Returns a `v8::Object` with `cursorId`, `columns`, `row`, `rowsWritten` and
@@ -393,8 +419,10 @@ pub(super) fn op_sql_cursor_start(
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
-    let cell = args.get(0).to_rust_string_lossy(scope);
-    let query = args.get(1).to_rust_string_lossy(scope);
+    let Some(cell) = event_cell(scope) else {
+        return;
+    };
+    let query = args.get(0).to_rust_string_lossy(scope);
     let timing_started = (tracing::enabled!(target: "queue_timing", tracing::Level::DEBUG)
         && cell
             .split_once(':')
@@ -407,7 +435,7 @@ pub(super) fn op_sql_cursor_start(
     // and then reported a parameter-count mismatch that named nothing the
     // caller had done. Refuse the call before SQLite sees any of it.
     let json_binds: Vec<serde_json::Value> =
-        match serde_json::from_str(&args.get(2).to_rust_string_lossy(scope)) {
+        match serde_json::from_str(&args.get(1).to_rust_string_lossy(scope)) {
             Ok(binds) => binds,
             Err(error) => {
                 return loader_throw(
@@ -418,8 +446,8 @@ pub(super) fn op_sql_cursor_start(
         };
     let mut binds: Vec<rusqlite::types::Value> =
         json_binds.iter().map(storage::json_to_sql).collect();
-    if !args.get(3).is_undefined() {
-        let Ok(entries) = v8::Local::<v8::Array>::try_from(args.get(3)) else {
+    if !args.get(2).is_undefined() {
+        let Ok(entries) = v8::Local::<v8::Array>::try_from(args.get(2)) else {
             return loader_throw(scope, "sql: byte bindings must be an array");
         };
         if entries.length() as usize > binds.len() {
@@ -547,8 +575,11 @@ pub(super) fn op_sql_cursor_next(
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
+    let Some(cell) = event_cell(scope) else {
+        return;
+    };
     let cursor = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
-    match storage::sql_cursor_next(cursor) {
+    match storage::sql_cursor_next(&cell, cursor) {
         Ok((Some(row), _)) => rv.set(sql_row_to_v8(scope, row).into()),
         Ok((None, rows_written)) => rv.set(v8::Number::new(scope, rows_written as f64).into()),
         Err(error) => throw_sql_error(scope, error),
@@ -626,10 +657,12 @@ pub(super) fn op_sql_cursor_close(
 }
 pub(super) fn op_sql_database_size(
     scope: &mut v8::PinScope,
-    args: v8::FunctionCallbackArguments,
+    _args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
-    let cell = args.get(0).to_rust_string_lossy(scope);
+    let Some(cell) = event_cell(scope) else {
+        return;
+    };
     match storage::sql_database_size(&cell) {
         Ok(bytes) => rv.set(v8::Number::new(scope, bytes as f64).into()),
         Err(error) => throw_storage_error(scope, "sql.databaseSize", error),
@@ -709,10 +742,12 @@ pub(super) fn op_storage_transaction_control(
     args: v8::FunctionCallbackArguments,
     _rv: v8::ReturnValue<v8::Value>,
 ) {
-    let cell = args.get(0).to_rust_string_lossy(scope);
-    let action = args.get(1).to_rust_string_lossy(scope);
-    let nested = args.get(2).boolean_value(scope);
-    let savepoint = args.get(3).to_rust_string_lossy(scope);
+    let Some(cell) = event_cell(scope) else {
+        return;
+    };
+    let action = args.get(0).to_rust_string_lossy(scope);
+    let nested = args.get(1).boolean_value(scope);
+    let savepoint = args.get(2).to_rust_string_lossy(scope);
     let timing_started = (tracing::enabled!(target: "queue_timing", tracing::Level::DEBUG)
         && cell
             .split_once(':')
@@ -749,8 +784,10 @@ pub(super) fn op_storage_delete(
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
-    let s = args.get(0).to_rust_string_lossy(scope);
-    let k = args.get(1).to_rust_string_lossy(scope);
+    let Some(s) = event_cell(scope) else {
+        return;
+    };
+    let k = args.get(0).to_rust_string_lossy(scope);
     match storage::delete(&s, &k) {
         Ok(deleted) => rv.set(v8::Boolean::new(scope, deleted).into()),
         Err(error) => throw_storage_error(scope, "delete", error),
@@ -761,8 +798,10 @@ pub(super) fn op_storage_delete_many(
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
-    let cell = args.get(0).to_rust_string_lossy(scope);
-    let keys = match storage_string_array(scope, args.get(1)) {
+    let Some(cell) = event_cell(scope) else {
+        return;
+    };
+    let keys = match storage_string_array(scope, args.get(0)) {
         Ok(keys) => keys,
         Err(error) => {
             throw_storage_error(scope, "delete", error);
@@ -791,9 +830,11 @@ pub(super) fn op_storage_list(
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
-    let cell = args.get(0).to_rust_string_lossy(scope);
+    let Some(cell) = event_cell(scope) else {
+        return;
+    };
     let options = match serde_json::from_str::<StorageListOptions>(
-        &args.get(1).to_rust_string_lossy(scope),
+        &args.get(0).to_rust_string_lossy(scope),
     ) {
         Ok(options) => options,
         Err(error) => {
@@ -811,7 +852,7 @@ pub(super) fn op_storage_list(
         options.reverse,
     ) {
         Ok(entries) => {
-            let sentinel = args.get(2);
+            let sentinel = args.get(1);
             if let Some((map, tagged)) = storage_entries_map(scope, entries, sentinel) {
                 rv.set(if tagged {
                     wrap_stored(scope, sentinel, map.into())
@@ -829,9 +870,11 @@ pub(super) fn op_storage_sync_list_start(
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
-    let cell = args.get(0).to_rust_string_lossy(scope);
+    let Some(cell) = event_cell(scope) else {
+        return;
+    };
     let options = match serde_json::from_str::<StorageListOptions>(
-        &args.get(1).to_rust_string_lossy(scope),
+        &args.get(0).to_rust_string_lossy(scope),
     ) {
         Ok(options) => options,
         Err(error) => {
@@ -858,8 +901,11 @@ pub(super) fn op_storage_sync_list_next(
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
+    let Some(cell) = event_cell(scope) else {
+        return;
+    };
     let cursor = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
-    match storage::sync_list_next(cursor) {
+    match storage::sync_list_next(&cell, cursor) {
         Ok(Some((key, value))) => {
             let Some((decoded, _)) = deserialize_stored(scope, value, args.get(1)) else {
                 throw_storage_error(
@@ -1235,8 +1281,10 @@ pub(super) fn op_storage_delete_all(
     args: v8::FunctionCallbackArguments,
     _rv: v8::ReturnValue<v8::Value>,
 ) {
-    let cell = args.get(0).to_rust_string_lossy(scope);
-    let delete_alarm = args.get(1).boolean_value(scope);
+    let Some(cell) = event_cell(scope) else {
+        return;
+    };
+    let delete_alarm = args.get(0).boolean_value(scope);
     if let Err(error) = storage::delete_all_with_alarm(&cell, delete_alarm) {
         let message = v8::String::new(scope, &format!("deleteAll: {error}")).unwrap();
         let exception = v8::Exception::error(scope, message);

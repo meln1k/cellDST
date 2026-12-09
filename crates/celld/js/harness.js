@@ -817,7 +817,6 @@ const __fetchWebSocketUpgrade = __celld.__fetchWebSocketUpgrade =
   try {
     raw = JSON.parse(await __ws_upgrade(
       id,
-      scope,
       req.url,
       // The iterator, not the header list, unlike every other outbound
       // path. The handshake builder on the host side puts these into a
@@ -1521,18 +1520,18 @@ class SqlStorage {
     }
     const json = JSON.stringify(jsonBinds);
     return new SqlCursor(byteBinds.length === 0
-      ? __sql_cursor_start(this._scope, query, json)
-      : __sql_cursor_start(this._scope, query, json, byteBinds));
+      ? __sql_cursor_start(query, json)
+      : __sql_cursor_start(query, json, byteBinds));
   }
   ingest(input) {
     this._storage._assertTransactionActive("sql.ingest");
-    const result = JSON.parse(__sql_ingest(this._scope, String(input)));
+    const result = JSON.parse(__sql_ingest(String(input)));
     if (result.error) throw new Error("SQL error: " + result.error);
     return result;
   }
   get databaseSize() {
     this._storage._assertTransactionActive("sql.databaseSize");
-    return __sql_database_size(this._scope);
+    return __sql_database_size();
   }
   setMaxPageCountForTest(pages) {
     if (typeof __sql_set_max_page_count_for_test !== "function")
@@ -1608,7 +1607,7 @@ class SyncKvStorage {
     key = String(key);
     return __unwrapStored(__readStoredValue(
       this._storage._scope, key,
-      () => __storage_get(this._storage._scope, key,
+      () => __storage_get(key,
                           __storedSentinel),
     ));
   }
@@ -1616,21 +1615,21 @@ class SyncKvStorage {
     this._storage._assertTransactionActive("kv.put");
     key = String(key);
     try {
-      __storage_put(this._storage._scope, key, value);
+      __storage_put(key, value);
     } catch (error) {
-      __storage_put_serialized(this._storage._scope, key,
+      __storage_put_serialized(key,
                                __storedBytes(value, error));
     }
   }
   delete(key) {
     this._storage._assertTransactionActive("kv.delete");
-    return __storage_delete(this._storage._scope, String(key));
+    return __storage_delete(String(key));
   }
   list(options = {}) {
     this._storage._assertTransactionActive("kv.list");
     const generation = ++this._root._syncKvListGeneration;
     const cursor = __storage_sync_list_start(
-      this._storage._scope, JSON.stringify(options),
+      JSON.stringify(options),
     );
     return new SyncKvListIterator(
       this._root, generation, cursor,
@@ -1687,7 +1686,7 @@ class DurableObjectStorage {
     // transaction. Its promise completes without flushing a later scope.
     if (this._transactionStatus()) return false;
     if (this._state && this._state._aborted) return false;
-    __storage_flush_pending_puts(this._scope);
+    __storage_flush_pending_puts();
     return true;
   }
   async get(k) {
@@ -1699,18 +1698,18 @@ class DurableObjectStorage {
     return __readStoredValue(this._scope, key, () => {
       if (Array.isArray(k))
         return __unwrapStoredMap(
-          __storage_get_many(this._scope, k, __storedSentinel));
+          __storage_get_many(k, __storedSentinel));
       return __unwrapStored(
-        __storage_get(this._scope, k, __storedSentinel));
+        __storage_get(k, __storedSentinel));
     });
   }
   async put(k, val) {
     this._assertTransactionActive("put");
     if (typeof k === "string") {
       try {
-        __storage_queue_put(this._scope, k, val);
+        __storage_queue_put(k, val);
       } catch (error) {
-        __storage_queue_put_serialized(this._scope, k,
+        __storage_queue_put_serialized(k,
                                        __storedBytes(val, error));
       }
       await Promise.resolve();
@@ -1722,7 +1721,7 @@ class DurableObjectStorage {
     const entries =
       source.map(([key, value]) => [String(key), value]);
     try {
-      __storage_queue_put_many(this._scope, entries);
+      __storage_queue_put_many(entries);
     } catch (error) {
       // A batch with a stub entry: encode every entry first (plain
       // entries keep their native clone bytes, stub entries take
@@ -1737,7 +1736,7 @@ class DurableObjectStorage {
         }
       });
       for (const [key, bytes] of encoded)
-        __storage_queue_put_serialized(this._scope, key, bytes);
+        __storage_queue_put_serialized(key, bytes);
     }
     await Promise.resolve();
     this._flushPendingPuts();
@@ -1748,22 +1747,22 @@ class DurableObjectStorage {
     if (!this._flushPendingPuts()) return;
     if (Array.isArray(k)) {
       if (k.length === 0) return 0;
-      return __storage_delete_many(this._scope, k);
+      return __storage_delete_many(k);
     }
-    return __storage_delete(this._scope, k);
+    return __storage_delete(k);
   }
   async list(options = {}) {
     this._assertTransactionActive("list");
     if (!this._transactionControl) await Promise.resolve();
     if (!this._flushPendingPuts()) return new Map();
     return __unwrapStoredMap(__storage_list(
-      this._scope, JSON.stringify(options), __storedSentinel));
+      JSON.stringify(options), __storedSentinel));
   }
   async deleteAll() {
     this._assertTransactionActive("deleteAll");
     if (!this._transactionControl) await Promise.resolve();
     if (!this._flushPendingPuts()) return;
-    __storage_delete_all(this._scope, __cell.deleteAllDeletesAlarm);
+    __storage_delete_all(__cell.deleteAllDeletesAlarm);
   }
   // Resolves once every write this cell committed before the call is
   // proven durable, by the proof the output gate requires before it releases
@@ -1783,7 +1782,7 @@ class DurableObjectStorage {
       throw new Error(
         "storage.sync: " + this._scope + " was aborted; the object is no " +
         "longer running");
-    await __storage_sync(this._scope);
+    await __storage_sync();
   }
   async setAlarm(t) {
     this._assertTransactionActive("setAlarm");
@@ -1791,37 +1790,36 @@ class DurableObjectStorage {
     if (!this._flushPendingPuts()) return;
     if (this._state?._facetDepth > 0)
       throw new Error("Facets currently cannot set alarms.");
-    __alarm_set(this._scope, t instanceof Date ? t.getTime() : Number(t));
+    __alarm_set(t instanceof Date ? t.getTime() : Number(t));
   }
   async getAlarm() {
     this._assertTransactionActive("getAlarm");
     if (!this._transactionControl) await Promise.resolve();
     if (!this._flushPendingPuts()) return null;
-    const v = __alarm_get(this._scope);
+    const v = __alarm_get();
     return v === null ? null : v;
   }
   async deleteAlarm() {
     this._assertTransactionActive("deleteAlarm");
     if (!this._transactionControl) await Promise.resolve();
     if (!this._flushPendingPuts()) return;
-    __alarm_delete(this._scope);
+    __alarm_delete();
   }
   _transactionStart() {
     const root = this._transactionRoot;
     const savepoint = "cells_tx_" + (++root._transactionSerial);
     __storage_transaction_control(
-      this._scope, "start", this._transactionDepth > 0, savepoint,
+      "start", this._transactionDepth > 0, savepoint,
     );
     return savepoint;
   }
   _transactionCommit(savepoint) {
     __storage_transaction_control(
-      this._scope, "commit", this._transactionDepth > 0, savepoint,
+      "commit", this._transactionDepth > 0, savepoint,
     );
   }
   _transactionRollback(savepoint, explicit = false) {
     __storage_transaction_control(
-      this._scope,
       explicit ? "rollback_explicit" : "rollback",
       this._transactionDepth > 0,
       savepoint,
@@ -2325,7 +2323,7 @@ class DurableObjectFacets {
           throw new Error(
             "Pipelined property paths on facets are not supported yet.");
         return __rpcDes(await __facet_rpc(
-          loader, className, this._state._scope, record.owner, name, id,
+          loader, className, record.owner, name, id,
           propsSc, path[0], __rpcOut(args, false)));
       }),
     };
@@ -2338,7 +2336,7 @@ class DurableObjectFacets {
         const headers = JSON.stringify(req.headers.__celldHeaderList);
         const { body, streamId } = await __subrequestBody(req);
         const response = JSON.parse(await __facet_fetch(
-          loader, className, manager._state._scope, record.owner, name, id,
+          loader, className, record.owner, name, id,
           propsSc, req.url, req.method, body, headers, streamId));
         const responseBody = response.streamId !== undefined
           ? new CelldHttpBodyStream(response.streamId)
@@ -2373,7 +2371,7 @@ class DurableObjectFacets {
     record.error = reason;
     this._running.delete(name);
     const close = ([loader, className]) =>
-      __facet_abort(loader, className, this._state._scope, record.owner, name);
+      __facet_abort(loader, className, record.owner, name);
     // A loaded run closes now, not in a reaction: `ctx.abort()` terminates
     // the calling event as soon as this returns. The host runs the close on
     // its own, and the facet's next run waits for it there.
@@ -2400,7 +2398,7 @@ class DurableObjectFacets {
   delete(name) {
     name = this._validName(name);
     const barrier = this._abort(name, new Error("Facet was deleted.")).then(() =>
-      __facet_delete(this._state._scope, name));
+      __facet_delete(name));
     this._barriers.set(name, barrier);
     const clear = () => {
       if (this._barriers.get(name) === barrier) this._barriers.delete(name);
@@ -2800,7 +2798,7 @@ class DurableObjectState {
     // queue behind the first. Calling this inside the async body instead
     // costs one microtask, and an event delivered in that window walks
     // straight into the critical section.
-    const [eventText, owner, acquired] = __gate_acquire(this._scope);
+    const [eventText, owner, acquired] = __gate_acquire();
     // An empty owner is an immediate refusal. Return its already-rejected
     // promise before recording the block, because no driver exists to settle
     // native work or to repair a readiness gate installed for stale work.
@@ -2968,7 +2966,7 @@ class DurableObjectState {
   }
   _ready() { return this._gate; }
   getWebSockets(tag) {
-    return JSON.parse(__ws_list(this._scope, tag)).map((row) => __socketFromRow(row));
+    return JSON.parse(__ws_list(tag)).map((row) => __socketFromRow(row));
   }
   getTags(ws) {
     if (!(ws instanceof WebSocket) || !ws._hibernatable) {
@@ -2988,7 +2986,7 @@ class DurableObjectState {
     ws._hibernatable = true;
     if (ws._peer) ws._peer._hibernatable = true;
     ws._tags = Array.from(tags, String);
-    __ws_accept(ws._id, this._scope, JSON.stringify(ws._tags));
+    __ws_accept(ws._id, JSON.stringify(ws._tags));
     ws._flushAttachment();
     __sockets.set(ws._id, ws);
   }
@@ -3002,7 +3000,7 @@ class DurableObjectState {
   // shell -- a matched message is answered without waking this cell.
   setWebSocketAutoResponse(pair) {
     if (pair === undefined || pair === null) {
-      __ws_auto_response_set(this._scope, null, null);
+      __ws_auto_response_set(null, null);
       return;
     }
     if (!(pair instanceof WebSocketRequestResponsePair))
@@ -3025,10 +3023,10 @@ class DurableObjectState {
         `Response cannot be larger than ${max} bytes. ` +
         `A response of size ${responseSize} was provided.`,
       );
-    __ws_auto_response_set(this._scope, pair.request, pair.response);
+    __ws_auto_response_set(pair.request, pair.response);
   }
   getWebSocketAutoResponse() {
-    const pair = JSON.parse(__ws_auto_response_get(this._scope));
+    const pair = JSON.parse(__ws_auto_response_get());
     if (pair === null) return null;
     return new WebSocketRequestResponsePair(pair[0], pair[1]);
   }
@@ -5559,7 +5557,7 @@ const __dispatchTo = __celld.__dispatchTo = async (
       if (socket) {
         socket._target = target;
         if (!socket._hibernatable)
-          __ws_accept_regular(socket._id, scope);
+          __ws_accept_regular(socket._id);
         __sockets.set(socket._id, socket);
         socket._flushPending();
       }
@@ -8923,13 +8921,12 @@ const __WorkflowCell = (() => {
   class StorageTransaction {
     constructor(storage) {
       this.kv = storage.kv;
-      this._scope = storage._scope;
     }
     setAlarm(t) {
-      __alarm_set(this._scope, t instanceof Date ? t.getTime() : Number(t));
+      __alarm_set(t instanceof Date ? t.getTime() : Number(t));
     }
     deleteAlarm() {
-      __alarm_delete(this._scope);
+      __alarm_delete();
     }
   }
   const transactionSync = (storage, callback) =>
@@ -10641,7 +10638,7 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
           "SyntaxError");
       }
       __sockets.set(this._id, this);
-      const connection = __ws_connect(this._id, scope, id, JSON.stringify(requested));
+      const connection = __ws_connect(this._id, id, JSON.stringify(requested));
       __registerWaitUntil(connection);
       if (this._polled) this._startPump();
       connection.then((protocol) => {
@@ -10746,7 +10743,6 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
         __ws_bind_target(
           this._id,
           JSON.stringify(this._boundTarget),
-          __currentActorScope(),
         );
       }
       this.readyState = WebSocket.READY_STATE_OPEN;

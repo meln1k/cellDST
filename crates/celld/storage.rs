@@ -12,6 +12,7 @@
 //! `scope -> Connection` map: `open` on activate, `close` on evict. The
 //! `scope` column survives from the single-db era and still keys rows, but a
 //! db now holds exactly one cell.
+use crate::opaque_id::{IdKind, OpaqueIds};
 use anyhow::Context as _;
 use rusqlite::{Connection, OptionalExtension};
 use std::cell::RefCell;
@@ -1208,8 +1209,9 @@ pub(crate) fn delete_legacy_facet(parent: &StorageIdentity, name: &str) -> anyho
 
 static NEXT_BATCH_SAVEPOINT: AtomicU64 = AtomicU64::new(1);
 static NEXT_FACET_OPENING: AtomicU64 = AtomicU64::new(1);
-static NEXT_SYNC_LIST_CURSOR: AtomicU64 = AtomicU64::new(1);
-static NEXT_SQL_CURSOR: AtomicU64 = AtomicU64::new(1);
+/// Opaque, so a script cannot step or close a cursor it was not handed.
+static NEXT_SYNC_LIST_CURSOR: OpaqueIds = OpaqueIds::new(IdKind::ListCursor);
+static NEXT_SQL_CURSOR: OpaqueIds = OpaqueIds::new(IdKind::SqlCursor);
 
 fn with_batch_savepoint<T>(
     connection: &Connection,
@@ -2118,7 +2120,7 @@ pub(crate) fn sql_cursor_start_values(
         }
         return Ok((0, columns, row, rows_written, reused_cached_query));
     }
-    let id = NEXT_SQL_CURSOR.fetch_add(1, Ordering::Relaxed);
+    let id = NEXT_SQL_CURSOR.next();
     sql_cursors(|cursors| {
         cursors.borrow_mut().insert(
             id,
@@ -2138,11 +2140,16 @@ pub(crate) fn sql_cursor_start_values(
 /// cursor's `rowsWritten` is only final once SQLite reports DONE; `None`
 /// carries that final count. The two are returned together so a caller cannot
 /// read a mid-cursor write count that SQLite has not finished producing.
-pub fn sql_cursor_next(cursor_id: u64) -> Result<(Option<Vec<SqlValue>>, u64), String> {
+/// A cursor steps only for the cell that opened it.
+pub fn sql_cursor_next(
+    scope: &str,
+    cursor_id: u64,
+) -> Result<(Option<Vec<SqlValue>>, u64), String> {
     sql_cursors(|cursors| {
         let mut cursors = cursors.borrow_mut();
         let cursor = cursors
             .get_mut(&cursor_id)
+            .filter(|cursor| cursor.scope == scope)
             .ok_or_else(|| "SQL cursor is no longer active".to_string())?;
         if let Some(error) = sql_critical_error(&cursor.scope) {
             cursors.remove(&cursor_id);
@@ -3911,16 +3918,21 @@ pub fn sync_list_start(
         remaining: limit.unwrap_or(usize::MAX).min(i64::MAX as usize),
         reverse,
     };
-    let id = NEXT_SYNC_LIST_CURSOR.fetch_add(1, Ordering::Relaxed);
+    let id = NEXT_SYNC_LIST_CURSOR.next();
     sync_list_cursors(|cursors| cursors.borrow_mut().insert(id, cursor));
     Ok(id)
 }
 
-pub fn sync_list_next(cursor_id: u64) -> anyhow::Result<Option<(String, StoredValue)>> {
+/// A cursor steps only for the cell that opened it.
+pub fn sync_list_next(
+    scope: &str,
+    cursor_id: u64,
+) -> anyhow::Result<Option<(String, StoredValue)>> {
     sync_list_cursors(|cursors| {
         let mut cursors = cursors.borrow_mut();
         let cursor = cursors
             .get_mut(&cursor_id)
+            .filter(|cursor| cursor.scope == scope)
             .ok_or_else(|| anyhow::anyhow!("sync KV cursor was invalidated"))?;
         if cursor.remaining == 0 {
             cursors.remove(&cursor_id);
