@@ -281,6 +281,33 @@ pub struct NodeLeaseSpec {
     pub ttl_ms: u64,
 }
 
+/// What a released output's cell ownership rests on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OwnershipBasis {
+    /// An ownership read issued after the output's sample.
+    Read,
+    /// An earlier ownership read of this residency that the node lease still
+    /// vouches for. It holds only while no peer's clock runs ahead of this
+    /// node's by more than the lease's ownership margin.
+    Lease,
+}
+
+impl NodeLeaseSpec {
+    /// How often the holder renews: a third of the lease, so two renewals
+    /// can fail before it lapses.
+    pub(crate) fn renew_cadence_ms(&self) -> u64 {
+        (self.ttl_ms / 3).max(1)
+    }
+
+    /// The lease's last third. A renewal that lands inside it may come after
+    /// a peer, whose clock runs ahead by less than the margin, already read
+    /// the record as dead, so an earlier ownership read stops vouching for
+    /// later outputs.
+    pub(crate) fn ownership_margin_ms(&self) -> u64 {
+        self.ttl_ms / 3
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CasGuard {
     Absent,
@@ -1264,7 +1291,7 @@ pub enum Effect {
     Release {
         request: RequestId,
         channel: Channel,
-        result: Result<(), RequestError>,
+        result: Result<OwnershipBasis, RequestError>,
     },
     /// Complete the synchronous resident-selection decision. `None` means
     /// the executor must use the ordinary stateless Worker pool.

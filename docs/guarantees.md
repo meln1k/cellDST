@@ -160,10 +160,26 @@ locally and replicate into its superseded prefix, but it does not acknowledge.
 The check reads the record instead of a clock, so a paused process or a skewed
 clock cannot pass it.
 
-A fleet proof needs no such read. The owner sends each write to one or two other
-nodes, its followers (together, the ensemble), and every follower must fsync it.
-A takeover seals the prior node-log session before it restores, so a stale owner
-cannot complete another fleet proof.
+A fleet proof does not need its own read either. The owner sends each write to
+one or two other nodes, its followers (together, the ensemble), and every
+follower must fsync it. A takeover seals the prior node-log session before it
+restores, so a stale owner cannot complete another fleet proof.
+
+A read-only response, one that reveals no write a proof does not cover yet, and
+a write proven by the fleet, reuse their cell's last ownership read instead of
+reading the record again. They do so only while the node lease has vouched for
+that read without a gap: the lease has not entered the last third of its
+lifetime (`CELLD_TTL_MS` / 3, 3.3 s by default), and no renewal since the read
+landed inside that margin. The first such response after each activation, and
+after a renewal that landed late, still reads the record.
+
+A peer takes a cell over only after it reads the owner's lease as expired on
+its own clock, so this holds while the peers' clocks agree with the owner's
+within the margin. A clock that runs ahead by more, or a VM suspend the
+monotonic clock does not count, breaks it: a read can return state a successor
+has already replaced, and a fleet-proven write can be acknowledged after a
+successor restored without it, and so be lost. A write proven through the
+bucket always reads the record and is not affected.
 
 An unfinished SQL write cursor can return rows before SQLite commits. Outside an
 explicit transaction, the application must consume those rows before output or

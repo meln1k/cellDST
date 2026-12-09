@@ -18,341 +18,379 @@
 # core fix lands, its seeds stop failing and their lines go.
 
 # The test suite's configurations.
-10 chaos validated panic: indexed cell op 149 has no owning slot in "c1"
-3 true-clocks validated panic: indexed cell op 262 has no owning slot in "c5"
-8 true-clocks validated panic: handoffs 3 exceeds release ceiling 2
+9 chaos validated panic: handoffs 3 exceeds release ceiling 2
+19 chaos validated panic: indexed cell op 240 has no owning slot in "c1"
 
 # SimConfig::swarm, seeds 0..10000, validated.
-49 swarm validated panic: indexed cell op 127 has no owning slot in "c6"
-69 swarm validated panic: handoffs 3 exceeds release ceiling 2
-97 swarm validated panic: handoffs 3 exceeds release ceiling 2
-121 swarm validated panic: confirming cell "c2" left the owner read in Fenced
+15 swarm validated panic: handoffs 4 exceeds release ceiling 2
+28 swarm validated panic: handoffs 3 exceeds release ceiling 2
+49 swarm validated panic: indexed cell op 82 has no owning slot in "c3"
+54 swarm validated panic: indexed cell op 40 has no owning slot in "c1"
+61 swarm validated panic: handoff cell "c7" is outside the pipeline in Fenced
+128 swarm validated panic: handoffs 3 exceeds release ceiling 2
 131 swarm validated panic: handoff cell "c1" is outside the pipeline in Fenced
-133 swarm validated panic: indexed cell op 67 has no owning slot in "c5"
 143 swarm validated panic: handoffs 4 exceeds release ceiling 2
-189 swarm validated panic: indexed cell op 47 has no owning slot in "c7"
-199 swarm validated panic: indexed cell op 224 has no owning slot in "c0"
-240 swarm validated panic: indexed cell op 318 has no owning slot in "c0"
-246 swarm validated panic: handoffs 3 exceeds release ceiling 2
-247 swarm validated panic: handoffs 3 exceeds release ceiling 2
+186 swarm validated panic: handoffs 4 exceeds release ceiling 2
+204 swarm validated panic: indexed cell op 35 has no owning slot in "c4"
+223 swarm validated panic: handoffs 3 exceeds release ceiling 2
+246 swarm validated panic: confirming cell "c7" left the owner read in Inactive
+255 swarm validated panic: indexed cell op 309 has no owning slot in "c0"
+287 swarm validated panic: indexed cell op 318 has no owning slot in "c7"
+296 swarm validated panic: handoffs 4 exceeds release ceiling 2
 347 swarm validated panic: handoffs 3 exceeds release ceiling 2
-374 swarm validated panic: indexed cell op 23 has no owning slot in "c0"
-381 swarm validated panic: handoffs 3 exceeds release ceiling 2
-457 swarm validated panic: confirming cell "c0" left the owner read in Fenced
+349 swarm validated panic: handoffs 4 exceeds release ceiling 2
+412 swarm validated panic: handoff cell "c7" is outside the pipeline in Fenced
+420 swarm validated panic: handoffs 3 exceeds release ceiling 2
+447 swarm validated panic: handoffs 3 exceeds release ceiling 2
 484 swarm validated panic: handoffs 3 exceeds release ceiling 2
-512 swarm validated panic: handoffs 3 exceeds release ceiling 2
 515 swarm validated panic: handoffs 3 exceeds release ceiling 2
-612 swarm validated panic: handoffs 3 exceeds release ceiling 2
-643 swarm validated panic: indexed cell op 46 has no owning slot in "c0"
-646 swarm validated panic: confirming cell "c1" left the owner read in Fenced
-757 swarm validated panic: handoffs 3 exceeds release ceiling 2
+562 swarm validated panic: handoff cell "c5" is outside the pipeline in Fenced
+576 swarm validated panic: handoffs 3 exceeds release ceiling 2
+669 swarm validated panic: handoffs 3 exceeds release ceiling 2
+672 swarm validated panic: indexed cell op 147 has no owning slot in "c2"
+755 swarm validated panic: handoffs 3 exceeds release ceiling 2
+757 swarm validated panic: handoff cell "c7" is outside the pipeline in Fenced
+766 swarm validated panic: handoffs 3 exceeds release ceiling 2
+819 swarm validated panic: handoffs 3 exceeds release ceiling 2
 874 swarm validated panic: handoffs 3 exceeds release ceiling 2
-878 swarm validated panic: handoffs 3 exceeds release ceiling 2
-894 swarm validated panic: handoffs 3 exceeds release ceiling 2
+939 swarm validated panic: handoffs 3 exceeds release ceiling 2
 940 swarm validated panic: handoffs 3 exceeds release ceiling 2
+947 swarm validated panic: indexed cell op 206 has no owning slot in "c8"
 958 swarm validated panic: handoffs 3 exceeds release ceiling 2
 963 swarm validated panic: handoffs 3 exceeds release ceiling 2
-1011 swarm validated panic: handoffs 3 exceeds release ceiling 2
+970 swarm validated panic: handoffs 3 exceeds release ceiling 2
+1006 swarm validated panic: handoffs 3 exceeds release ceiling 2
 1070 swarm validated panic: handoffs 3 exceeds release ceiling 2
-1071 swarm validated panic: handoffs 3 exceeds release ceiling 2
-1096 swarm validated panic: handoffs 3 exceeds release ceiling 2
-1118 swarm validated panic: indexed cell op 55 has no owning slot in "c2"
-1120 swarm validated panic: handoffs 3 exceeds release ceiling 2
-1133 swarm validated panic: handoffs 3 exceeds release ceiling 2
-1152 swarm validated panic: indexed cell op 67 has no owning slot in "c1"
-1213 swarm validated panic: handoffs 3 exceeds release ceiling 2
+1087 swarm validated panic: handoffs 3 exceeds release ceiling 2
+1113 swarm validated panic: handoffs 3 exceeds release ceiling 2
+1125 swarm validated panic: indexed cell op 183 has no owning slot in "c5"
+1225 swarm validated panic: handoffs 3 exceeds release ceiling 2
+1235 swarm validated panic: handoff cell "c5" is outside the pipeline in Fenced
 1240 swarm validated panic: confirming cell "c0" left the owner read in Inactive
 1256 swarm validated panic: handoffs 3 exceeds release ceiling 2
-1293 swarm validated panic: handoffs 4 exceeds release ceiling 2
-1303 swarm validated panic: handoffs 3 exceeds release ceiling 2
-1326 swarm validated panic: handoffs 4 exceeds release ceiling 2
-1340 swarm validated panic: indexed cell op 238 has no owning slot in "c5"
-1347 swarm validated panic: handoffs 3 exceeds release ceiling 2
+1293 swarm validated panic: handoffs 3 exceeds release ceiling 2
+1305 swarm validated panic: handoff cell "c1" is outside the pipeline in Fenced
 1374 swarm validated panic: handoffs 3 exceeds release ceiling 2
 1413 swarm validated panic: handoffs 3 exceeds release ceiling 2
 1428 swarm validated panic: handoffs 3 exceeds release ceiling 2
-1499 swarm validated panic: handoff cell "c8" is outside the pipeline in Fenced
-1523 swarm validated panic: handoffs 3 exceeds release ceiling 2
-1530 swarm validated panic: indexed cell op 157 has no owning slot in "c5"
+1458 swarm validated panic: handoffs 3 exceeds release ceiling 2
+1529 swarm validated panic: handoffs 3 exceeds release ceiling 2
+1545 swarm validated panic: handoffs 3 exceeds release ceiling 2
 1561 swarm validated panic: handoffs 3 exceeds release ceiling 2
-1588 swarm validated panic: indexed cell op 189 has no owning slot in "c6"
+1571 swarm validated panic: handoffs 3 exceeds release ceiling 2
+1588 swarm validated panic: handoffs 3 exceeds release ceiling 2
 1597 swarm validated panic: handoffs 3 exceeds release ceiling 2
-1613 swarm validated panic: indexed cell op 54 has no owning slot in "c6"
-1635 swarm validated panic: confirming cell "c9" left the owner read in Inactive
+1616 swarm validated panic: handoffs 3 exceeds release ceiling 2
 1658 swarm validated panic: handoffs 3 exceeds release ceiling 2
-1680 swarm validated panic: handoffs 3 exceeds release ceiling 2
-1693 swarm validated panic: handoffs 3 exceeds release ceiling 2
-1718 swarm validated panic: handoffs 4 exceeds release ceiling 2
+1677 swarm validated panic: handoffs 3 exceeds release ceiling 2
 1733 swarm validated panic: handoffs 3 exceeds release ceiling 2
-1753 swarm validated panic: handoffs 3 exceeds release ceiling 2
-1796 swarm validated panic: handoffs 3 exceeds release ceiling 2
 1830 swarm validated panic: handoffs 3 exceeds release ceiling 2
-1928 swarm validated panic: handoffs 3 exceeds release ceiling 2
-1963 swarm validated panic: confirming cell "c3" left the owner read in Fenced
-2070 swarm validated panic: handoffs 4 exceeds release ceiling 2
-2100 swarm validated panic: handoffs 3 exceeds release ceiling 2
-2120 swarm validated panic: indexed cell op 72 has no owning slot in "c4"
-2140 swarm validated panic: handoffs 3 exceeds release ceiling 2
+1899 swarm validated panic: handoffs 3 exceeds release ceiling 2
+1992 swarm validated panic: handoffs 3 exceeds release ceiling 2
+2040 swarm validated panic: handoffs 3 exceeds release ceiling 2
+2070 swarm validated panic: handoffs 3 exceeds release ceiling 2
+2136 swarm validated panic: handoffs 3 exceeds release ceiling 2
 2141 swarm validated panic: handoffs 3 exceeds release ceiling 2
-2147 swarm validated panic: indexed cell op 50 has no owning slot in "c1"
-2161 swarm validated panic: indexed cell op 122 has no owning slot in "c8"
-2170 swarm validated panic: handoffs 3 exceeds release ceiling 2
-2226 swarm validated panic: confirming cell "c4" left the owner read in Fenced
-2365 swarm validated panic: handoffs 3 exceeds release ceiling 2
+2162 swarm validated panic: handoffs 3 exceeds release ceiling 2
+2186 swarm validated panic: handoffs 3 exceeds release ceiling 2
+2219 swarm validated panic: handoffs 3 exceeds release ceiling 2
+2305 swarm validated panic: handoffs 3 exceeds release ceiling 2
+2320 swarm validated panic: handoff cell "c0" is outside the pipeline in Fenced
+2342 swarm validated panic: handoffs 3 exceeds release ceiling 2
+2352 swarm validated panic: handoffs 3 exceeds release ceiling 2
+2375 swarm validated panic: indexed cell op 128 has no owning slot in "c6"
 2417 swarm validated panic: handoffs 3 exceeds release ceiling 2
-2430 swarm validated panic: handoffs 3 exceeds release ceiling 2
+2428 swarm validated panic: indexed cell op 135 has no owning slot in "c5"
+2447 swarm validated panic: handoffs 3 exceeds release ceiling 2
 2449 swarm validated panic: handoffs 3 exceeds release ceiling 2
-2489 swarm validated panic: handoffs 3 exceeds release ceiling 2
-2544 swarm validated panic: handoffs 3 exceeds release ceiling 2
-2601 swarm validated panic: handoffs 3 exceeds release ceiling 2
-2651 swarm validated panic: handoff cell "c2" is outside the pipeline in Fenced
-2672 swarm validated panic: indexed cell op 154 has no owning slot in "c2"
-2679 swarm validated panic: handoffs 3 exceeds release ceiling 2
-2777 swarm validated panic: handoffs 4 exceeds release ceiling 2
-2783 swarm validated panic: confirming cell "c1" left the owner read in Inactive
-2809 swarm validated panic: handoffs 3 exceeds release ceiling 2
-2882 swarm validated panic: handoffs 3 exceeds release ceiling 2
+2453 swarm validated panic: handoffs 3 exceeds release ceiling 2
+2522 swarm validated panic: handoffs 3 exceeds release ceiling 2
+2622 swarm validated panic: indexed cell op 262 has no owning slot in "c1"
+2655 swarm validated panic: confirming cell "c1" left the owner read in Fenced
+2672 swarm validated panic: indexed cell op 198 has no owning slot in "c2"
+2698 swarm validated panic: indexed cell op 122 has no owning slot in "c4"
+2740 swarm validated panic: handoffs 3 exceeds release ceiling 2
+2777 swarm validated panic: handoffs 3 exceeds release ceiling 2
+2802 swarm validated panic: confirming cell "c0" left the owner read in Inactive
+2826 swarm validated panic: handoffs 3 exceeds release ceiling 2
+2830 swarm validated panic: handoffs 3 exceeds release ceiling 2
+2883 swarm validated panic: confirming cell "c3" left the owner read in Fenced
+2887 swarm validated panic: handoffs 3 exceeds release ceiling 2
+2889 swarm validated panic: handoffs 4 exceeds release ceiling 2
+2904 swarm validated panic: handoffs 3 exceeds release ceiling 2
 2906 swarm validated panic: confirming cell "c1" left the owner read in Fenced
-2909 swarm validated panic: handoffs 3 exceeds release ceiling 2
-2928 swarm validated panic: handoff cell "c4" is outside the pipeline in Fenced
 2929 swarm validated panic: handoffs 3 exceeds release ceiling 2
 2937 swarm validated panic: handoffs 3 exceeds release ceiling 2
-3005 swarm validated panic: handoffs 3 exceeds release ceiling 2
-3021 swarm validated panic: handoff cell "c6" is outside the pipeline in Fenced
-3049 swarm validated panic: handoffs 3 exceeds release ceiling 2
-3073 swarm validated panic: handoff cell "c9" is outside the pipeline in Fenced
+2954 swarm validated panic: handoffs 3 exceeds release ceiling 2
+2968 swarm validated panic: indexed cell op 199 has no owning slot in "c2"
+3003 swarm validated panic: indexed cell op 77 has no owning slot in "c6"
+3017 swarm validated panic: indexed cell op 44 has no owning slot in "c0"
+3073 swarm validated panic: indexed cell op 62 has no owning slot in "c4"
+3074 swarm validated panic: handoffs 3 exceeds release ceiling 2
 3076 swarm validated panic: handoffs 3 exceeds release ceiling 2
-3227 swarm validated panic: confirming cell "c0" left the owner read in Inactive
-3263 swarm validated panic: confirming cell "c2" left the owner read in Fenced
-3326 swarm validated panic: confirming cell "c7" left the owner read in Fenced
-3344 swarm validated panic: handoffs 3 exceeds release ceiling 2
-3373 swarm validated panic: handoff cell "c6" is outside the pipeline in Fenced
-3379 swarm validated panic: handoffs 3 exceeds release ceiling 2
-3425 swarm validated panic: handoffs 3 exceeds release ceiling 2
-3448 swarm validated panic: confirming cell "c1" left the owner read in Fenced
-3477 swarm validated panic: handoff cell "c2" is outside the pipeline in Fenced
+3090 swarm validated panic: indexed cell op 54 has no owning slot in "c1"
+3112 swarm validated panic: indexed cell op 102 has no owning slot in "c3"
+3156 swarm validated panic: confirming cell "c5" left the owner read in Fenced
+3236 swarm validated panic: handoffs 3 exceeds release ceiling 2
+3251 swarm validated panic: handoffs 3 exceeds release ceiling 2
+3283 swarm validated panic: indexed cell op 139 has no owning slot in "c4"
+3373 swarm validated panic: handoff cell "c8" is outside the pipeline in Fenced
+3401 swarm validated panic: handoffs 3 exceeds release ceiling 2
+3473 swarm validated panic: indexed cell op 129 has no owning slot in "c7"
+3498 swarm validated panic: handoffs 3 exceeds release ceiling 2
+3502 swarm validated panic: handoffs 3 exceeds release ceiling 2
 3529 swarm validated panic: handoffs 3 exceeds release ceiling 2
+3539 swarm validated panic: handoffs 3 exceeds release ceiling 2
+3543 swarm validated panic: handoff cell "c6" is outside the pipeline in Fenced
 3550 swarm validated panic: handoffs 3 exceeds release ceiling 2
 3558 swarm validated panic: handoffs 3 exceeds release ceiling 2
-3567 swarm validated panic: handoffs 3 exceeds release ceiling 2
-3637 swarm validated panic: handoffs 4 exceeds release ceiling 2
-3664 swarm validated panic: handoffs 3 exceeds release ceiling 2
-3687 swarm validated panic: handoffs 3 exceeds release ceiling 2
+3594 swarm validated panic: handoffs 3 exceeds release ceiling 2
+3637 swarm validated panic: handoffs 3 exceeds release ceiling 2
+3638 swarm validated panic: indexed cell op 271 has no owning slot in "c4"
+3673 swarm validated panic: indexed cell op 47 has no owning slot in "c2"
+3677 swarm validated panic: handoffs 3 exceeds release ceiling 2
+3702 swarm validated panic: handoffs 3 exceeds release ceiling 2
 3703 swarm validated panic: handoffs 4 exceeds release ceiling 2
 3706 swarm validated uncovered-alarm
-3715 swarm validated panic: indexed cell op 74 has no owning slot in "c8"
-3719 swarm validated panic: handoffs 4 exceeds release ceiling 2
+3719 swarm validated panic: handoffs 3 exceeds release ceiling 2
+3735 swarm validated panic: handoffs 3 exceeds release ceiling 2
 3736 swarm validated panic: handoffs 3 exceeds release ceiling 2
-3760 swarm validated panic: handoffs 3 exceeds release ceiling 2
-3779 swarm validated panic: handoffs 3 exceeds release ceiling 2
+3757 swarm validated panic: handoffs 3 exceeds release ceiling 2
+3766 swarm validated panic: confirming cell "c3" left the owner read in Fenced
+3803 swarm validated panic: handoffs 4 exceeds release ceiling 2
 3842 swarm validated panic: handoffs 3 exceeds release ceiling 2
 3898 swarm validated panic: handoffs 3 exceeds release ceiling 2
 3906 swarm validated panic: handoffs 3 exceeds release ceiling 2
 3915 swarm validated panic: handoffs 3 exceeds release ceiling 2
-3920 swarm validated panic: indexed cell op 313 has no owning slot in "c1"
-3933 swarm validated panic: handoffs 3 exceeds release ceiling 2
-3986 swarm validated panic: handoffs 3 exceeds release ceiling 2
-3994 swarm validated panic: confirming cell "c1" left the owner read in Inactive
-4012 swarm validated panic: handoff cell "c2" is outside the pipeline in Fenced
-4148 swarm validated panic: indexed cell op 169 has no owning slot in "c3"
-4154 swarm validated panic: handoffs 3 exceeds release ceiling 2
+3920 swarm validated panic: indexed cell op 144 has no owning slot in "c5"
+3945 swarm validated panic: indexed cell op 186 has no owning slot in "c6"
+3974 swarm validated panic: confirming cell "c0" left the owner read in Fenced
+3978 swarm validated panic: handoffs 3 exceeds release ceiling 2
+4047 swarm validated panic: handoffs 3 exceeds release ceiling 2
+4063 swarm validated panic: handoffs 3 exceeds release ceiling 2
+4067 swarm validated panic: handoffs 3 exceeds release ceiling 2
+4072 swarm validated panic: handoffs 3 exceeds release ceiling 2
+4077 swarm validated panic: handoffs 3 exceeds release ceiling 2
+4091 swarm validated panic: indexed cell op 73 has no owning slot in "c0"
+4107 swarm validated panic: handoffs 3 exceeds release ceiling 2
+4134 swarm validated panic: indexed cell op 246 has no owning slot in "c6"
 4182 swarm validated panic: handoffs 3 exceeds release ceiling 2
 4205 swarm validated panic: handoffs 3 exceeds release ceiling 2
-4207 swarm validated panic: handoffs 4 exceeds release ceiling 2
-4215 swarm validated panic: handoffs 3 exceeds release ceiling 2
 4236 swarm validated panic: indexed cell op 23 has no owning slot in "c1"
-4279 swarm validated panic: handoffs 3 exceeds release ceiling 2
 4282 swarm validated panic: handoffs 3 exceeds release ceiling 2
-4299 swarm validated panic: indexed cell op 253 has no owning slot in "c1"
-4307 swarm validated panic: handoffs 3 exceeds release ceiling 2
-4349 swarm validated panic: handoffs 3 exceeds release ceiling 2
-4352 swarm validated panic: handoffs 3 exceeds release ceiling 2
+4333 swarm validated panic: handoffs 4 exceeds release ceiling 2
+4348 swarm validated panic: confirming cell "c2" left the owner read in Inactive
+4361 swarm validated panic: handoffs 3 exceeds release ceiling 2
 4368 swarm validated panic: handoffs 3 exceeds release ceiling 2
-4400 swarm validated panic: confirming cell "c0" left the owner read in Fenced
-4415 swarm validated panic: indexed cell op 54 has no owning slot in "c2"
-4421 swarm validated panic: handoffs 3 exceeds release ceiling 2
-4490 swarm validated panic: handoffs 3 exceeds release ceiling 2
-4494 swarm validated panic: indexed cell op 38 has no owning slot in "c2"
-4513 swarm validated panic: indexed cell op 145 has no owning slot in "c2"
+4374 swarm validated panic: handoffs 3 exceeds release ceiling 2
+4415 swarm validated panic: indexed cell op 135 has no owning slot in "c2"
+4425 swarm validated panic: indexed cell op 475 has no owning slot in "c5"
+4427 swarm validated panic: confirming cell "c8" left the owner read in Inactive
+4428 swarm validated panic: handoffs 3 exceeds release ceiling 2
+4432 swarm validated panic: handoffs 4 exceeds release ceiling 2
+4445 swarm validated panic: confirming cell "c0" left the owner read in Fenced
+4490 swarm validated panic: indexed cell op 50 has no owning slot in "c5"
+4502 swarm validated panic: handoffs 3 exceeds release ceiling 2
+4560 swarm validated panic: indexed cell op 108 has no owning slot in "c0"
+4614 swarm validated panic: handoffs 3 exceeds release ceiling 2
+4664 swarm validated panic: handoffs 3 exceeds release ceiling 2
 4720 swarm validated panic: handoffs 3 exceeds release ceiling 2
-4728 swarm validated panic: indexed cell op 32 has no owning slot in "c5"
-4752 swarm validated panic: handoff cell "c6" is outside the pipeline in Fenced
+4734 swarm validated panic: handoffs 3 exceeds release ceiling 2
+4752 swarm validated panic: handoff cell "c3" is outside the pipeline in Fenced
+4775 swarm validated panic: handoffs 4 exceeds release ceiling 2
+4793 swarm validated panic: handoffs 3 exceeds release ceiling 2
 4810 swarm validated panic: handoffs 3 exceeds release ceiling 2
 4814 swarm validated panic: handoffs 3 exceeds release ceiling 2
-4830 swarm validated panic: confirming cell "c3" left the owner read in Inactive
+4821 swarm validated panic: confirming cell "c1" left the owner read in Fenced
+4827 swarm validated panic: handoff cell "c3" is outside the pipeline in Fenced
+4830 swarm validated panic: handoffs 3 exceeds release ceiling 2
 4868 swarm validated panic: handoffs 3 exceeds release ceiling 2
 4891 swarm validated panic: handoffs 3 exceeds release ceiling 2
-4899 swarm validated panic: indexed cell op 326 has no owning slot in "c2"
-5010 swarm validated panic: handoffs 3 exceeds release ceiling 2
-5094 swarm validated panic: handoffs 3 exceeds release ceiling 2
-5129 swarm validated panic: indexed cell op 210 has no owning slot in "c0"
+4923 swarm validated panic: handoffs 3 exceeds release ceiling 2
+4987 swarm validated panic: handoffs 3 exceeds release ceiling 2
+5001 swarm validated panic: handoffs 4 exceeds release ceiling 2
+5013 swarm validated panic: handoffs 3 exceeds release ceiling 2
+5085 swarm validated panic: indexed cell op 149 has no owning slot in "c4"
+5109 swarm validated panic: handoffs 3 exceeds release ceiling 2
+5126 swarm validated panic: indexed cell op 70 has no owning slot in "c4"
+5158 swarm validated panic: indexed cell op 69 has no owning slot in "c4"
 5200 swarm validated panic: handoffs 3 exceeds release ceiling 2
-5205 swarm validated panic: handoff cell "c0" is outside the pipeline in Fenced
 5230 swarm validated panic: handoffs 3 exceeds release ceiling 2
-5243 swarm validated panic: confirming cell "c5" left the owner read in Fenced
-5277 swarm validated panic: handoffs 4 exceeds release ceiling 2
-5288 swarm validated panic: handoff cell "c6" is outside the pipeline in Fenced
-5352 swarm validated panic: handoffs 3 exceeds release ceiling 2
+5277 swarm validated panic: handoffs 3 exceeds release ceiling 2
+5327 swarm validated uncovered-alarm
+5353 swarm validated panic: indexed cell op 49 has no owning slot in "c0"
 5434 swarm validated panic: handoffs 3 exceeds release ceiling 2
-5442 swarm validated panic: confirming cell "c0" left the owner read in Fenced
+5445 swarm validated panic: indexed cell op 128 has no owning slot in "c3"
 5449 swarm validated panic: handoffs 4 exceeds release ceiling 2
-5459 swarm validated panic: handoffs 3 exceeds release ceiling 2
-5476 swarm validated panic: handoffs 3 exceeds release ceiling 2
-5493 swarm validated panic: confirming cell "c1" left the owner read in Fenced
-5519 swarm validated panic: confirming cell "c1" left the owner read in Fenced
-5550 swarm validated panic: handoffs 3 exceeds release ceiling 2
-5575 swarm validated panic: handoffs 3 exceeds release ceiling 2
-5605 swarm validated panic: handoffs 3 exceeds release ceiling 2
-5618 swarm validated panic: handoffs 3 exceeds release ceiling 2
-5621 swarm validated panic: handoff cell "c8" is outside the pipeline in Fenced
+5528 swarm validated panic: handoffs 3 exceeds release ceiling 2
+5546 swarm validated panic: indexed cell op 46 has no owning slot in "c4"
+5617 swarm validated panic: confirming cell "c4" left the owner read in Fenced
+5621 swarm validated panic: handoff cell "c1" is outside the pipeline in Fenced
 5627 swarm validated panic: handoffs 3 exceeds release ceiling 2
 5638 swarm validated panic: handoffs 3 exceeds release ceiling 2
 5662 swarm validated panic: handoffs 3 exceeds release ceiling 2
-5814 swarm validated panic: indexed cell op 217 has no owning slot in "c1"
+5672 swarm validated panic: handoffs 3 exceeds release ceiling 2
+5747 swarm validated panic: indexed cell op 47 has no owning slot in "c7"
+5762 swarm validated panic: handoffs 3 exceeds release ceiling 2
+5837 swarm validated panic: handoffs 3 exceeds release ceiling 2
+5852 swarm validated panic: handoffs 3 exceeds release ceiling 2
 5864 swarm validated panic: handoffs 3 exceeds release ceiling 2
 5866 swarm validated panic: handoffs 3 exceeds release ceiling 2
-5920 swarm validated panic: handoffs 3 exceeds release ceiling 2
-5957 swarm validated panic: indexed cell op 682 has no owning slot in "c5"
-5983 swarm validated panic: handoff cell "c3" is outside the pipeline in Fenced
-6065 swarm validated panic: indexed cell op 48 has no owning slot in "c2"
+5937 swarm validated panic: confirming cell "c1" left the owner read in Fenced
+5969 swarm validated panic: indexed cell op 48 has no owning slot in "c2"
+6061 swarm validated panic: handoffs 3 exceeds release ceiling 2
 6066 swarm validated panic: handoffs 3 exceeds release ceiling 2
-6100 swarm validated panic: handoffs 3 exceeds release ceiling 2
-6112 swarm validated panic: confirming cell "c2" left the owner read in Fenced
-6115 swarm validated panic: handoffs 3 exceeds release ceiling 2
-6118 swarm validated panic: handoffs 3 exceeds release ceiling 2
-6147 swarm validated panic: handoffs 3 exceeds release ceiling 2
+6147 swarm validated panic: indexed cell op 24 has no owning slot in "c8"
 6183 swarm validated panic: handoffs 3 exceeds release ceiling 2
+6186 swarm validated panic: indexed cell op 239 has no owning slot in "c6"
+6208 swarm validated panic: indexed cell op 144 has no owning slot in "c6"
 6248 swarm validated panic: confirming cell "c4" left the owner read in Fenced
-6281 swarm validated panic: handoffs 4 exceeds release ceiling 2
+6251 swarm validated panic: handoffs 3 exceeds release ceiling 2
 6308 swarm validated panic: handoff cell "c2" is outside the pipeline in Fenced
-6362 swarm validated panic: handoffs 3 exceeds release ceiling 2
-6384 swarm validated panic: confirming cell "c1" left the owner read in Inactive
-6386 swarm validated panic: handoffs 4 exceeds release ceiling 2
-6426 swarm validated panic: handoffs 3 exceeds release ceiling 2
+6329 swarm validated panic: handoffs 3 exceeds release ceiling 2
+6336 swarm validated panic: indexed cell op 135 has no owning slot in "c5"
+6340 swarm validated panic: handoffs 3 exceeds release ceiling 2
+6384 swarm validated panic: confirming cell "c2" left the owner read in Inactive
+6386 swarm validated panic: handoffs 3 exceeds release ceiling 2
+6392 swarm validated panic: handoffs 3 exceeds release ceiling 2
+6465 swarm validated panic: handoffs 3 exceeds release ceiling 2
 6486 swarm validated panic: handoffs 3 exceeds release ceiling 2
+6493 swarm validated panic: handoffs 4 exceeds release ceiling 2
 6495 swarm validated panic: handoffs 3 exceeds release ceiling 2
-6537 swarm validated panic: handoffs 3 exceeds release ceiling 2
-6586 swarm validated panic: confirming cell "c0" left the owner read in Inactive
-6608 swarm validated panic: handoffs 3 exceeds release ceiling 2
-6632 swarm validated panic: handoffs 4 exceeds release ceiling 2
+6526 swarm validated panic: handoffs 3 exceeds release ceiling 2
+6637 swarm validated panic: handoff cell "c7" is outside the pipeline in Fenced
+6668 swarm validated panic: handoffs 3 exceeds release ceiling 2
 6680 swarm validated panic: handoffs 3 exceeds release ceiling 2
-6685 swarm validated panic: handoffs 3 exceeds release ceiling 2
-6745 swarm validated panic: handoffs 3 exceeds release ceiling 2
-6777 swarm validated panic: indexed cell op 66 has no owning slot in "c1"
-6848 swarm validated panic: indexed cell op 47 has no owning slot in "c1"
+6685 swarm validated panic: handoff cell "c2" is outside the pipeline in Fenced
+6718 swarm validated panic: confirming cell "c4" left the owner read in Fenced
+6729 swarm validated panic: confirming cell "c2" left the owner read in Fenced
+6735 swarm validated panic: confirming cell "c7" left the owner read in Inactive
+6749 swarm validated panic: handoffs 3 exceeds release ceiling 2
+6752 swarm validated uncovered-alarm
+6783 swarm validated panic: handoffs 3 exceeds release ceiling 2
+6805 swarm validated panic: handoffs 3 exceeds release ceiling 2
+6813 swarm validated panic: handoffs 3 exceeds release ceiling 2
 6859 swarm validated panic: handoffs 3 exceeds release ceiling 2
+6899 swarm validated panic: handoff cell "c7" is outside the pipeline in Fenced
 6906 swarm validated panic: handoffs 3 exceeds release ceiling 2
-6921 swarm validated panic: indexed cell op 82 has no owning slot in "c0"
-6959 swarm validated panic: indexed cell op 135 has no owning slot in "c1"
+6914 swarm validated panic: indexed cell op 596 has no owning slot in "c6"
+6925 swarm validated panic: handoffs 3 exceeds release ceiling 2
+6929 swarm validated panic: indexed cell op 275 has no owning slot in "c3"
+6938 swarm validated panic: handoffs 3 exceeds release ceiling 2
+6940 swarm validated panic: indexed cell op 179 has no owning slot in "c2"
 6975 swarm validated panic: handoffs 3 exceeds release ceiling 2
-7027 swarm validated panic: handoffs 3 exceeds release ceiling 2
-7031 swarm validated panic: handoffs 3 exceeds release ceiling 2
-7080 swarm validated panic: handoffs 3 exceeds release ceiling 2
-7097 swarm validated panic: confirming cell "c1" left the owner read in Fenced
-7104 swarm validated panic: handoffs 3 exceeds release ceiling 2
+7008 swarm validated panic: handoffs 3 exceeds release ceiling 2
+7051 swarm validated panic: confirming cell "c1" left the owner read in Fenced
 7120 swarm validated panic: handoffs 3 exceeds release ceiling 2
-7176 swarm validated panic: handoffs 3 exceeds release ceiling 2
-7191 swarm validated panic: indexed cell op 58 has no owning slot in "c3"
-7214 swarm validated panic: handoffs 3 exceeds release ceiling 2
-7243 swarm validated panic: handoffs 3 exceeds release ceiling 2
+7208 swarm validated panic: handoffs 3 exceeds release ceiling 2
+7219 swarm validated panic: handoffs 3 exceeds release ceiling 2
 7281 swarm validated panic: handoffs 3 exceeds release ceiling 2
+7299 swarm validated panic: handoffs 3 exceeds release ceiling 2
 7323 swarm validated panic: handoffs 3 exceeds release ceiling 2
+7344 swarm validated panic: indexed cell op 109 has no owning slot in "c4"
 7390 swarm validated panic: handoffs 3 exceeds release ceiling 2
+7421 swarm validated panic: handoffs 3 exceeds release ceiling 2
 7467 swarm validated panic: handoffs 3 exceeds release ceiling 2
 7479 swarm validated panic: handoffs 3 exceeds release ceiling 2
-7488 swarm validated panic: indexed cell op 193 has no owning slot in "c2"
-7547 swarm validated panic: handoffs 3 exceeds release ceiling 2
-7568 swarm validated panic: indexed cell op 87 has no owning slot in "c2"
-7581 swarm validated panic: handoffs 3 exceeds release ceiling 2
+7550 swarm validated panic: handoffs 3 exceeds release ceiling 2
+7557 swarm validated panic: handoffs 3 exceeds release ceiling 2
 7584 swarm validated panic: handoffs 3 exceeds release ceiling 2
 7599 swarm validated panic: confirming cell "c3" left the owner read in Inactive
-7639 swarm validated panic: handoffs 4 exceeds release ceiling 2
-7660 swarm validated panic: confirming cell "c4" left the owner read in Fenced
-7672 swarm validated panic: handoff cell "c6" is outside the pipeline in Fenced
+7661 swarm validated panic: handoffs 3 exceeds release ceiling 2
+7672 swarm validated panic: handoff cell "c2" is outside the pipeline in Fenced
 7696 swarm validated panic: handoff cell "c0" is outside the pipeline in Fenced
 7724 swarm validated panic: confirming cell "c1" left the owner read in Inactive
-7804 swarm validated panic: handoffs 3 exceeds release ceiling 2
-7848 swarm validated panic: handoffs 3 exceeds release ceiling 2
-7889 swarm validated panic: handoffs 3 exceeds release ceiling 2
-7930 swarm validated panic: handoffs 3 exceeds release ceiling 2
-7964 swarm validated panic: confirming cell "c4" left the owner read in Fenced
-7997 swarm validated panic: handoff cell "c6" is outside the pipeline in Fenced
-7999 swarm validated panic: handoffs 3 exceeds release ceiling 2
-8034 swarm validated panic: handoffs 3 exceeds release ceiling 2
-8041 swarm validated panic: handoffs 3 exceeds release ceiling 2
-8086 swarm validated panic: confirming cell "c3" left the owner read in Fenced
+7733 swarm validated panic: confirming cell "c2" left the owner read in Fenced
+7746 swarm validated panic: handoffs 4 exceeds release ceiling 2
+7777 swarm validated panic: handoffs 3 exceeds release ceiling 2
+7802 swarm validated panic: handoffs 3 exceeds release ceiling 2
+7850 swarm validated panic: handoffs 3 exceeds release ceiling 2
+7890 swarm validated panic: indexed cell op 82 has no owning slot in "c5"
+7910 swarm validated panic: handoffs 3 exceeds release ceiling 2
+7997 swarm validated panic: handoff cell "c7" is outside the pipeline in Fenced
+8019 swarm validated panic: handoffs 3 exceeds release ceiling 2
+8037 swarm validated panic: handoffs 3 exceeds release ceiling 2
+8051 swarm validated panic: handoffs 3 exceeds release ceiling 2
+8061 swarm validated panic: confirming cell "c6" left the owner read in Inactive
 8095 swarm validated panic: handoffs 3 exceeds release ceiling 2
-8100 swarm validated panic: confirming cell "c7" left the owner read in Fenced
+8144 swarm validated panic: handoffs 3 exceeds release ceiling 2
+8145 swarm validated panic: handoffs 3 exceeds release ceiling 2
 8147 swarm validated panic: handoffs 3 exceeds release ceiling 2
-8186 swarm validated panic: handoffs 3 exceeds release ceiling 2
+8158 swarm validated panic: handoffs 3 exceeds release ceiling 2
 8193 swarm validated panic: handoffs 3 exceeds release ceiling 2
-8243 swarm validated panic: handoffs 3 exceeds release ceiling 2
-8269 swarm validated panic: handoffs 3 exceeds release ceiling 2
+8212 swarm validated panic: handoffs 3 exceeds release ceiling 2
+8232 swarm validated panic: handoffs 3 exceeds release ceiling 2
+8241 swarm validated panic: handoffs 3 exceeds release ceiling 2
+8275 swarm validated panic: handoffs 3 exceeds release ceiling 2
 8286 swarm validated panic: handoffs 3 exceeds release ceiling 2
+8292 swarm validated panic: indexed cell op 128 has no owning slot in "c1"
 8313 swarm validated panic: handoffs 3 exceeds release ceiling 2
-8341 swarm validated panic: handoffs 3 exceeds release ceiling 2
+8359 swarm validated panic: handoffs 3 exceeds release ceiling 2
 8378 swarm validated panic: handoffs 3 exceeds release ceiling 2
 8460 swarm validated panic: handoffs 3 exceeds release ceiling 2
-8482 swarm validated panic: indexed cell op 402 has no owning slot in "c0"
-8513 swarm validated panic: confirming cell "c4" left the owner read in Inactive
-8515 swarm validated panic: handoffs 3 exceeds release ceiling 2
+8480 swarm validated panic: handoffs 3 exceeds release ceiling 2
+8507 swarm validated panic: handoffs 3 exceeds release ceiling 2
 8525 swarm validated panic: handoffs 3 exceeds release ceiling 2
 8541 swarm validated panic: handoffs 3 exceeds release ceiling 2
+8555 swarm validated panic: indexed cell op 102 has no owning slot in "c3"
 8557 swarm validated panic: handoffs 3 exceeds release ceiling 2
-8570 swarm validated panic: confirming cell "c1" left the owner read in Fenced
-8590 swarm validated panic: handoffs 3 exceeds release ceiling 2
-8614 swarm validated panic: confirming cell "c6" left the owner read in Fenced
-8676 swarm validated panic: indexed cell op 165 has no owning slot in "c3"
-8700 swarm validated panic: handoffs 3 exceeds release ceiling 2
+8655 swarm validated panic: confirming cell "c6" left the owner read in Inactive
 8726 swarm validated panic: handoffs 4 exceeds release ceiling 2
 8727 swarm validated panic: handoffs 3 exceeds release ceiling 2
 8736 swarm validated panic: handoffs 3 exceeds release ceiling 2
-8739 swarm validated panic: handoff cell "c7" is outside the pipeline in Fenced
-8761 swarm validated panic: handoffs 3 exceeds release ceiling 2
-8780 swarm validated panic: handoffs 3 exceeds release ceiling 2
-8845 swarm validated panic: indexed cell op 74 has no owning slot in "c8"
-8890 swarm validated panic: handoffs 3 exceeds release ceiling 2
-8904 swarm validated panic: handoffs 3 exceeds release ceiling 2
-8905 swarm validated panic: confirming cell "c6" left the owner read in Fenced
+8783 swarm validated panic: handoffs 3 exceeds release ceiling 2
+8816 swarm validated panic: handoffs 3 exceeds release ceiling 2
+8885 swarm validated panic: handoffs 3 exceeds release ceiling 2
+8905 swarm validated panic: indexed cell op 66 has no owning slot in "c8"
+8916 swarm validated panic: confirming cell "c1" left the owner read in Fenced
+8919 swarm validated panic: handoffs 3 exceeds release ceiling 2
 8958 swarm validated panic: handoffs 3 exceeds release ceiling 2
 8968 swarm validated panic: handoffs 4 exceeds release ceiling 2
-8984 swarm validated panic: indexed cell op 160 has no owning slot in "c3"
 8990 swarm validated panic: handoffs 4 exceeds release ceiling 2
-9002 swarm validated panic: handoffs 3 exceeds release ceiling 2
-9033 swarm validated panic: handoffs 4 exceeds release ceiling 2
+9022 swarm validated panic: handoffs 3 exceeds release ceiling 2
 9041 swarm validated panic: handoffs 3 exceeds release ceiling 2
-9068 swarm validated panic: handoff cell "c1" is outside the pipeline in Fenced
+9044 swarm validated panic: handoffs 3 exceeds release ceiling 2
+9067 swarm validated panic: handoffs 3 exceeds release ceiling 2
+9068 swarm validated panic: handoff cell "c3" is outside the pipeline in Fenced
+9106 swarm validated panic: handoffs 4 exceeds release ceiling 2
 9107 swarm validated panic: handoffs 4 exceeds release ceiling 2
-9134 swarm validated panic: handoffs 3 exceeds release ceiling 2
-9137 swarm validated panic: indexed cell op 90 has no owning slot in "c7"
+9123 swarm validated panic: handoffs 3 exceeds release ceiling 2
 9146 swarm validated panic: handoffs 3 exceeds release ceiling 2
-9156 swarm validated uncovered-alarm
+9152 swarm validated panic: handoffs 3 exceeds release ceiling 2
+9156 swarm validated panic: handoffs 3 exceeds release ceiling 2
 9163 swarm validated panic: handoffs 3 exceeds release ceiling 2
-9221 swarm validated panic: indexed cell op 91 has no owning slot in "c7"
+9183 swarm validated panic: confirming cell "c1" left the owner read in Inactive
+9199 swarm validated panic: confirming cell "c5" left the owner read in Inactive
+9217 swarm validated panic: handoffs 3 exceeds release ceiling 2
 9230 swarm validated panic: handoffs 3 exceeds release ceiling 2
-9236 swarm validated panic: confirming cell "c3" left the owner read in Fenced
+9236 swarm validated panic: confirming cell "c4" left the owner read in Fenced
 9268 swarm validated panic: handoffs 3 exceeds release ceiling 2
 9281 swarm validated panic: handoffs 3 exceeds release ceiling 2
-9324 swarm validated panic: handoffs 3 exceeds release ceiling 2
+9344 swarm validated panic: handoffs 3 exceeds release ceiling 2
+9351 swarm validated panic: confirming cell "c2" left the owner read in Fenced
+9362 swarm validated panic: handoffs 3 exceeds release ceiling 2
 9366 swarm validated panic: handoffs 3 exceeds release ceiling 2
-9368 swarm validated panic: handoffs 3 exceeds release ceiling 2
-9379 swarm validated panic: indexed cell op 76 has no owning slot in "c1"
-9553 swarm validated panic: handoff cell "c6" is outside the pipeline in Fenced
-9583 swarm validated panic: handoffs 4 exceeds release ceiling 2
+9405 swarm validated panic: handoffs 3 exceeds release ceiling 2
+9438 swarm validated panic: handoffs 3 exceeds release ceiling 2
+9444 swarm validated panic: handoffs 4 exceeds release ceiling 2
+9511 swarm validated panic: indexed cell op 145 has no owning slot in "c1"
+9532 swarm validated panic: indexed cell op 96 has no owning slot in "c4"
+9539 swarm validated panic: handoffs 3 exceeds release ceiling 2
 9585 swarm validated panic: handoffs 3 exceeds release ceiling 2
-9592 swarm validated panic: handoffs 3 exceeds release ceiling 2
 9621 swarm validated panic: handoffs 3 exceeds release ceiling 2
-9622 swarm validated panic: handoffs 3 exceeds release ceiling 2
-9630 swarm validated panic: handoffs 3 exceeds release ceiling 2
 9650 swarm validated panic: handoffs 3 exceeds release ceiling 2
-9687 swarm validated panic: indexed cell op 126 has no owning slot in "c3"
+9666 swarm validated panic: handoffs 3 exceeds release ceiling 2
+9697 swarm validated panic: confirming cell "c5" left the owner read in Fenced
+9706 swarm validated panic: confirming cell "c7" left the owner read in Inactive
 9720 swarm validated panic: handoffs 3 exceeds release ceiling 2
-9736 swarm validated panic: indexed cell op 39 has no owning slot in "c5"
+9791 swarm validated panic: handoffs 3 exceeds release ceiling 2
 9817 swarm validated panic: handoffs 3 exceeds release ceiling 2
-9841 swarm validated panic: handoffs 3 exceeds release ceiling 2
-9857 swarm validated panic: handoffs 3 exceeds release ceiling 2
-9997 swarm validated panic: confirming cell "c6" left the owner read in Inactive
+9822 swarm validated panic: indexed cell op 133 has no owning slot in "c0"
+9829 swarm validated panic: handoffs 3 exceeds release ceiling 2
+9867 swarm validated panic: handoff cell "c6" is outside the pipeline in Fenced
+9914 swarm validated panic: handoffs 3 exceeds release ceiling 2
 
 # SimConfig::swarm, seeds 0..10000, unvalidated.
 3706 swarm unvalidated uncovered-alarm
-9156 swarm unvalidated uncovered-alarm
+5327 swarm unvalidated uncovered-alarm
+6752 swarm unvalidated uncovered-alarm

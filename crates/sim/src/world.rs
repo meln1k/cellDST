@@ -552,6 +552,7 @@ impl World {
         let core = core_config(&config);
         let store = Store::new(config.mutation);
         let cell_names = (0..config.cells).map(|c| format!("c{c}")).collect();
+        let checker = Checker::new(config.faults.clocks_can_disagree());
         Self {
             seed,
             config,
@@ -581,7 +582,7 @@ impl World {
             call_rng,
             chances,
             background_rng,
-            checker: Checker::default(),
+            checker,
             stats: Stats::default(),
             coverage: Coverage::new(),
             probes: [0; Probe::COUNT],
@@ -805,8 +806,10 @@ impl World {
             self.stats.events += 1;
             let before = self.phases(node);
             let confirmed = self.ownership_confirmations(node);
+            // A gate settles proven on an ownership read, or, for a
+            // fleet-proven write, on the read its node lease still vouches for.
             let verified = match &event {
-                Event::OwnershipVerified { op, .. } => Some(*op),
+                Event::OwnershipVerified { op, .. } | Event::DurableReached { op, .. } => Some(*op),
                 _ => None,
             };
             let who = self.who(node);
@@ -844,11 +847,18 @@ impl World {
         self.judge_stopped(node);
     }
 
-    /// How many ownership reads the core on `node` has confirmed.
+    /// How many gates the core on `node` settled proven on ownership: by
+    /// a confirming read, or by a vouched read for a fleet-proven write.
     fn ownership_confirmations(&self, node: usize) -> u64 {
         (self.machines[node].proc().state.probes())
-            .find(|(probe, _)| *probe == Probe::GateOwnershipConfirmed)
-            .map_or(0, |(_, times)| times)
+            .filter(|(probe, _)| {
+                matches!(
+                    probe,
+                    Probe::GateOwnershipConfirmed | Probe::GateWriteUsesLeasedOwnership
+                )
+            })
+            .map(|(_, times)| times)
+            .sum()
     }
 
     /// Every cell's phase on the process on `node`.

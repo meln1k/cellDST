@@ -42,6 +42,15 @@ probes! {
     GateReadUsesProven,
     /// A read finds no open durability barrier on its cell.
     GateReadNoBarrier,
+    /// A read with no barrier to trail is released on an earlier ownership
+    /// read the node lease still vouches for.
+    GateReadUsesLeasedOwnership,
+    /// A fleet-proven write is released on an earlier ownership read the
+    /// node lease still vouches for.
+    GateWriteUsesLeasedOwnership,
+    /// A node-lease renewal landed inside the prior lease's ownership
+    /// margin, so earlier ownership reads stop vouching for later outputs.
+    LeaseRenewedInsideMargin,
     /// A fleet durability proof advances a gate to ownership verification.
     GateProvenByFleet,
     /// An ownership read confirmed this gate's exact node and epoch.

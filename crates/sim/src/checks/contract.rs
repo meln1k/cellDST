@@ -710,7 +710,9 @@ impl Ops {
 #[cfg(test)]
 mod tests {
     use celld_logic::wake::AlarmSnapshot;
-    use celld_logic::{Channel, EvictSuccess, Failure, HaltReason, RestoreSpec, WorkerRoute};
+    use celld_logic::{
+        Channel, EvictSuccess, Failure, HaltReason, OwnershipBasis, RestoreSpec, WorkerRoute,
+    };
 
     use super::super::ledger::tests::Books;
     use super::*;
@@ -753,7 +755,7 @@ mod tests {
         Effect::Release {
             request,
             channel: Channel::Response,
-            result: Ok(()),
+            result: Ok(OwnershipBasis::Read),
         }
     }
 

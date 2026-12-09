@@ -159,9 +159,11 @@ Half of the swarm seeds run the fleet posture (`CELLD_DURABILITY=fleet`,
 - Each process leads a log with up to two followers on other machines.
   Each commit ships to them, and once both have confirmed it, the output gate
   checks the exact cell owner before releasing the response. Clean and
-  already-proven outputs also need a fresh owner read after their sample;
-  samples arriving after a read was issued cannot share its result. A failed
-  or missing owner read refuses output, including during a bucket outage.
+  already-proven outputs also need a fresh owner read after their sample,
+  unless an earlier read of the residency still holds under the node lease
+  (below); samples arriving after a read was issued cannot share its
+  result. A failed or missing owner read refuses output, including during
+  a bucket outage.
   This output-authority candidate is not yet accepted: the broader seeded
   comparisons, fleet recovery and production delayed-egress gates remain open.
   Every 2 s the
@@ -984,6 +986,70 @@ closed store dependency, including each stream chunk. Adversarial seeds
 simulator call latencies, not production request percentiles or outage
 probabilities; production latency, throughput and cost remain unmeasured.
 
+#### Ownership reads under the node lease (2026-12-09)
+
+In production every gated output paid one `own.json` GET, about 70 ms
+against R2 EU, while the cell's own work took 1–2 ms. A gate whose read
+confirms this node at this epoch now records it as the cell's ownership
+proof, with `State::lease_continuity` at the gate's opening. A read-only
+output with no barrier to trail, and a write whose covering proof came
+from the fleet, release on that proof without a read of their own while
+`lease_vouches_for_ownership` holds: the node lease is outside its last
+third on both clocks, and no renewal since landed inside that margin (each
+such renewal bumps `lease_continuity`). Any phase change drops the proof.
+A bucket-proven write still reads. Probes `GateReadUsesLeasedOwnership`,
+`GateWriteUsesLeasedOwnership` and `LeaseRenewedInsideMargin` mark the
+branches; 100 swarm seeds take each (100, 48 and 60 seeds).
+
+This trades the read's independence from clocks for its round trip. A peer
+whose wall clock runs ahead by more than the margin, or a suspend the
+monotonic clock does not count, can take the cell while the old owner still
+believes its lease. Each `Effect::Release` names what its ownership rests
+on (`OwnershipBasis::Read` or `Lease`), and the oracle judges a release the
+core made on the lease apart: in a run with skewed, stepped, slowed or
+suspended clocks its stale read, late acknowledgement or lost write is
+watched, as
+**leased-stale-read**, **leased-late-ack** and **leased-lost-write**. Every
+other one still fails as **stale-read**, **late-ack** and **lost-write**,
+and no clock-true run excuses anything.
+
+Over swarm seeds 0..10000, 27 seeds per mode hit **leased-stale-read**;
+none hit **leased-late-ack** or **leased-lost-write**, and none fails a
+safety kind. Over 2,000 swarm seeds with true clocks and reads on the lease
+(before writes joined), 437,614 lease releases and 3,068 late renewals
+produced no stale read. Every changed list line was replayed against the
+build before it: 460 validated and 30 unvalidated against v0.7.1 for reads,
+and 207 validated and 1 unvalidated against the read-only candidate for
+writes. Each first diverges where the older core issued `VerifyOwnership`
+and the newer one releases on the lease, or settles the alarm gate or
+unpins the request that release would have. Suite seeds chaos 9, 10 and 19
+and true-clocks 3 and 8 diverge the same way. The list now has 367
+validated / 3 unvalidated swarm failures, all of known kinds; unvalidated
+8186 no longer fails `uncovered-alarm`.
+
+The schedules moved, so several witnesses changed seeds: paged restore
+975, 3197, 4184; uncovered re-arm 25; resume failure 8, 132; log recovery
+given up 107, 470; alarm cancels eviction 70, 235; wake during handoff 549;
+walk-down recut 19; and, in the system DST, a fold declaring its loss 186,
+792, and a lost record repaired without its gap 6177, 6783.
+
+A 100k swarm sweep (seeds 0..100000) against v0.7.1 found no new failure
+kind in either mode: validated 3,549 failing seeds against 3,328, all of
+kinds v0.7.1 also fails; unvalidated 22 against 23. **leased-stale-read**
+hit 278 seeds validated and 286 unvalidated. **superseded-read**, which
+v0.7.1 never hits, hit 435 seeds validated, every one with skewed, stepped
+or suspended clocks. `DormantKeptUnrestored`, which v0.7.1 takes in a few
+seeds per 100k (22651 is one), was taken by none, nor by 100k slow-starts
+seeds or 50k drain seeds scanned for it. Its seed witness (21530) gave way
+to the core test in `crates/logic/tests/drain.rs`, which builds the
+unrestored claim from events rather than waiting for a schedule to reach
+it.
+
+Against a delayed S3 fake (two nodes, fleet, 50 ms per request), one
+Durable Object read call went from 54.2 ms to 0.9 ms at the median, three
+from 161.3 ms to 1.7 ms, and a write call from 56.5 ms to 2.7 ms; 40 writes
+made one owner GET, the residency's first.
+
 ### Historical pinned-main failures
 
 The following descriptions and sweep counts record the baseline and
@@ -1343,8 +1409,9 @@ later, after it had applied; the drain released epoch 2 and n0 opened epoch
 keeps its record as one whose restore failed does (`Cell::keeps_record`,
 probe `DormantKeptUnrestored`) until a restore here succeeds. The branch is
 rare: 1 seed in 100,000 swarm seeds takes it besides 138032, and in both
-modes every failing line of those 100,000 is the same as the parent's. The
-suite runs swarm 138032.
+modes every failing line of those 100,000 is the same as the parent's.
+`crates/logic/tests/drain.rs` drives the core through that sequence
+directly, so the branch is covered however the swarm's schedules move.
 
 A failed alarm handler's re-arm hid a newer alarm from eviction. A handler
 that fails, or outlives its operation deadline, re-arms the alarm it fired

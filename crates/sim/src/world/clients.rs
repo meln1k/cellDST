@@ -19,7 +19,9 @@
 use celld_logic::routing::{Attempt, Dispatcher};
 use std::collections::VecDeque;
 
-use celld_logic::{Channel, Epoch, Event, RequestError, RequestId, Route, WebSocketId};
+use celld_logic::{
+    Channel, Epoch, Event, OwnershipBasis, RequestError, RequestId, Route, WebSocketId,
+};
 
 use super::faults::Partition;
 use super::{alarms, Item, Pending, Time, Work, World, OPERATION_DEADLINE_MS};
@@ -213,8 +215,9 @@ pub(super) enum ArmGate {
     /// entry landed.
     Open,
     /// The wake entry write is in flight. `released`: the output gate has
-    /// already let the response go, so it leaves once the write settles.
-    Pending { released: bool },
+    /// already let the response go, on this basis, so it leaves once the
+    /// write settles.
+    Pending { released: Option<OwnershipBasis> },
     /// The wake entry write failed, so a success fails too.
     Failed,
 }
@@ -711,7 +714,7 @@ impl World {
                         self.alarm_written(node, &cell, epoch, committed.0, ahead_ms, gate);
                     if gated {
                         let req = self.machines[node].proc_mut().client_mut(request).unwrap();
-                        req.arm_gate = ArmGate::Pending { released: false };
+                        req.arm_gate = ArmGate::Pending { released: None };
                     }
                     let alarm = self.reported(alarm);
                     self.deliver(node, 0, alarms::observed(&cell, alarm, false));
@@ -745,7 +748,7 @@ impl World {
         req.answered = true;
         if req.error && self.config.mutation == Some(Mutation::ErrorsBypassGate) {
             let req = self.machines[node].proc_mut().take_client(request).unwrap();
-            self.error_answered(node, req);
+            self.error_answered(node, req, OwnershipBasis::Read);
             return self.activity_done(node, request, &cell);
         }
         if req.upgrade {
@@ -772,7 +775,7 @@ impl World {
         node: usize,
         request: RequestId,
         channel: Channel,
-        result: Result<(), RequestError>,
+        result: Result<OwnershipBasis, RequestError>,
     ) {
         if channel == Channel::Fetch {
             if self.config.mutation == Some(Mutation::LostFetchRelease) {
@@ -783,10 +786,12 @@ impl World {
         assert_eq!(channel, Channel::Response, "handlers answer or fetch");
         let p = self.machines[node].proc_mut();
         if let Some(req) = p.client_mut(request) {
-            if result.is_ok() && matches!(req.arm_gate, ArmGate::Pending { .. }) {
+            if let (Ok(basis), ArmGate::Pending { .. }) = (result, req.arm_gate) {
                 // The arm gate still holds it: it goes once the wake entry
                 // write settles.
-                req.arm_gate = ArmGate::Pending { released: true };
+                req.arm_gate = ArmGate::Pending {
+                    released: Some(basis),
+                };
                 return;
             }
         }
@@ -796,9 +801,9 @@ impl World {
         match (result, req.error, req.arm_gate) {
             // An error goes out after the arm gate whether it landed or not
             // (`fail_with_arm_gates`).
-            (Ok(()), true, _) => self.error_answered(node, req),
-            (Ok(()), false, ArmGate::Open) if self.ops.contains_key(&req.op) => {
-                self.answered(node, req)
+            (Ok(basis), true, _) => self.error_answered(node, req, basis),
+            (Ok(basis), false, ArmGate::Open) if self.ops.contains_key(&req.op) => {
+                self.answered(node, req, basis)
             }
             // Refused, failed by its arm gate, or released to a client that
             // already gave up when its connection died: either way nobody
@@ -808,7 +813,7 @@ impl World {
     }
 
     /// The handler's answer reaches its client: the request succeeded.
-    fn answered(&mut self, node: usize, req: Req) {
+    fn answered(&mut self, node: usize, req: Req, basis: OwnershipBasis) {
         let epoch = req.epoch.expect("only a routed request answers");
         if req.committed.is_some() {
             self.stats.acked_writes += 1;
@@ -821,6 +826,7 @@ impl World {
             committed: req.committed,
             seen: req.seen,
             sent_at: req.sent_at,
+            leased: basis == OwnershipBasis::Lease,
         };
         self.checker
             .response_released(self.t, &self.store, &who, &reveal);
@@ -834,7 +840,7 @@ impl World {
     /// The handler's error reaches its client: the request failed, and
     /// the message revealed everything the handler saw, its own write too.
     /// Unacknowledged, that write is judged like anything else it read.
-    fn error_answered(&mut self, node: usize, req: Req) {
+    fn error_answered(&mut self, node: usize, req: Req, basis: OwnershipBasis) {
         if self.ops.contains_key(&req.op) {
             self.stats.errors += 1;
             let reveal = Reveal {
@@ -843,6 +849,7 @@ impl World {
                 committed: None,
                 seen: req.seen,
                 sent_at: req.sent_at,
+                leased: basis == OwnershipBasis::Lease,
             };
             let who = self.who(node);
             self.checker
@@ -857,14 +864,17 @@ impl World {
         let Some(req) = self.machines[node].proc_mut().client_mut(request) else {
             return;
         };
-        let released = req.arm_gate == ArmGate::Pending { released: true };
+        let released = match req.arm_gate {
+            ArmGate::Pending { released } => released,
+            _ => None,
+        };
         req.arm_gate = if landed {
             ArmGate::Open
         } else {
             ArmGate::Failed
         };
-        if released {
-            self.release(node, request, Channel::Response, Ok(()));
+        if let Some(basis) = released {
+            self.release(node, request, Channel::Response, Ok(basis));
         }
     }
 

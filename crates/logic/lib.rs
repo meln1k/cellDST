@@ -397,6 +397,9 @@ struct Barrier {
     cell: CellId,
     epoch: Epoch,
     phase: GatePhase,
+    /// `State::lease_continuity` when the gate opened, before any read it
+    /// issues. A confirming read caches its proof only under this count.
+    continuity: u64,
     /// Read-only outputs that finished after this write committed but before
     /// its durability proof completed. They reveal the same state, so they
     /// share the write's verdict -- one proof, one verdict, however many
@@ -435,6 +438,12 @@ struct Cell {
     /// begins, because positions belong to one runtime's connection, and a
     /// proof at another epoch covers nothing here.
     proven_position: Option<(Epoch, u64)>,
+    /// The `State::lease_continuity` a gate opened under whose ownership
+    /// read named this node at this residency's epoch. While the node lease
+    /// has held without a gap since, no peer can have taken the cell, so a
+    /// read-only output needs no read of its own. `set_phase` clears it on
+    /// every phase change, so it always belongs to the current residency.
+    ownership_proof: Option<u64>,
     /// Failed dead-owner log recovery cycles in the current episode.
     /// Reset when a recovery succeeds or the episode fails its cap, so
     /// a later episode starts with the full budget.
@@ -588,6 +597,17 @@ struct HeldNodeLease {
     timer_generation: u64,
 }
 
+impl HeldNodeLease {
+    /// Whether this lease is still outside its ownership margin, on both
+    /// the monotonic and the wall clock (`lease_vouches_for_ownership`).
+    fn vouches(&self, now_ms: u64, now_mono_ms: u64) -> bool {
+        let margin = self.spec.ownership_margin_ms();
+        let trusted_ms = self.spec.ttl_ms - margin;
+        now_mono_ms.saturating_sub(self.last_ok_mono_ms) < trusted_ms
+            && now_ms < self.record.expires_ms.saturating_sub(margin)
+    }
+}
+
 #[derive(Clone, Debug)]
 struct PendingNodeLease {
     spec: NodeLeaseSpec,
@@ -644,6 +664,7 @@ impl Default for Cell {
         Self {
             phase: Phase::Inactive,
             proven_position: None,
+            ownership_proof: None,
             owner_log_recovery_attempts: 0,
             quiescing: false,
             requests: BTreeSet::new(),
@@ -760,6 +781,13 @@ pub struct State {
     /// evicted under the gate, and keeps a later write of the same request able
     /// to open one. See `activity_finished`.
     gate_pinned: BTreeSet<RequestId>,
+    /// Counts the node-lease renewals that landed after the prior lease had
+    /// entered its ownership margin (`lease_vouches_for_ownership`). A peer
+    /// whose clock ran ahead by less than the margin may have judged the
+    /// lease dead before such a renewal landed, so an ownership read made
+    /// before it vouches for nothing after it. Each gate and each cached
+    /// ownership proof records the count it began under.
+    lease_continuity: u64,
     /// Last resident selected for top-level Worker execution. Cell IDs are
     /// ordered, so this is enough to replay a fair round-robin without shell
     /// atomics or registry iteration order leaking into behavior.
@@ -928,6 +956,7 @@ impl State {
             admitted_gate_cells: BTreeMap::new(),
             barriers: BTreeMap::new(),
             gate_pinned: BTreeSet::new(),
+            lease_continuity: 0,
             worker_cursor: None,
             activity: ActivitySnapshot::default(),
             activation_waiters: VecDeque::new(),
@@ -991,16 +1020,40 @@ impl State {
         if !self.config.require_node_lease {
             return !self.fenced;
         }
-        let fresh = |held: &HeldNodeLease| {
+        self.active_lease().is_some_and(|held| {
             self.now_mono_ms.saturating_sub(held.last_ok_mono_ms) < held.spec.ttl_ms
-        };
+        })
+    }
+
+    /// The lease authority stands on: the one held, or, while a renewal is
+    /// in flight, the prior one it renews.
+    fn active_lease(&self) -> Option<&HeldNodeLease> {
         match &self.node_authority {
-            NodeAuthority::Held(held) => fresh(held),
+            NodeAuthority::Held(held) => Some(held),
             NodeAuthority::Reading { pending, .. } | NodeAuthority::Writing { pending, .. } => {
-                pending.prior.as_ref().is_some_and(fresh)
+                pending.prior.as_ref()
             }
-            _ => false,
+            _ => None,
         }
+    }
+
+    /// Whether the node lease still vouches for an earlier ownership read.
+    ///
+    /// A peer takes a cell over only after a fresh read of this node's lease
+    /// shows it expired on the peer's own clock. So while every lease this
+    /// node published has been renewed before entering its last third (the
+    /// margin), and the current one has not entered it, a peer whose clock
+    /// runs ahead of this node's by less than the margin cannot have taken
+    /// any cell: an ownership read made since still holds. A larger clock
+    /// error, or a VM suspend the monotonic clock does not count, breaks
+    /// this: a read-only output can then reveal superseded state, and a
+    /// fleet-proven write be acknowledged into an epoch a successor already
+    /// restored without it. Bucket-proven writes never rely on it. Without
+    /// a required node lease nothing bounds a takeover, so nothing vouches.
+    pub(crate) fn lease_vouches_for_ownership(&self) -> bool {
+        self.config.require_node_lease
+            && !self.fenced
+            && (self.active_lease()).is_some_and(|held| held.vouches(self.now_ms, self.now_mono_ms))
     }
 
     /// Whether output gate `op` is still open.
@@ -2429,7 +2482,7 @@ impl State {
             .next_timer_generation
             .checked_add(1)
             .expect("timer generation exhausted");
-        let retry_after = (spec.ttl_ms / 3).max(1);
+        let retry_after = spec.renew_cadence_ms();
         effects.push(Effect::ScheduleTimer {
             timer: Timer::NodeLeaseRenew { generation },
             at_mono_ms: self.now_mono_ms.saturating_add(retry_after),
@@ -2470,6 +2523,15 @@ impl State {
                 {
                     self.fence_node(HaltReason::NodeLeaseExpired, effects);
                     return;
+                }
+                // Landed in time to keep authority, but inside the prior
+                // lease's ownership margin: a peer whose clock is ahead by
+                // less than the margin may already have read the old record
+                // as dead and be taking cells. Earlier ownership reads stop
+                // vouching for later outputs.
+                if !prior.vouches(self.now_ms, now_mono_ms) {
+                    self.probe(Probe::LeaseRenewedInsideMargin);
+                    self.lease_continuity += 1;
                 }
             }
             // An initial acquisition that lands expired never became
@@ -2519,7 +2581,7 @@ impl State {
         let renew_after = if std::mem::take(&mut self.nudge_pending) {
             1
         } else {
-            (spec.ttl_ms / 3).max(1)
+            spec.renew_cadence_ms()
         };
         effects.push(Effect::ScheduleTimer {
             timer: Timer::NodeLeaseRenew { generation },
@@ -2575,7 +2637,7 @@ impl State {
             // fenced in the same second.
             let authority_deadline = prior.last_ok_mono_ms.saturating_add(prior.spec.ttl_ms);
             let remaining = authority_deadline.saturating_sub(now_mono_ms);
-            let cadence = (prior.spec.ttl_ms / 3).max(1);
+            let cadence = prior.spec.renew_cadence_ms();
             if cadence <= remaining / 2 {
                 cadence
             } else {
@@ -2919,7 +2981,7 @@ impl State {
         // durable, so the client must not be told it succeeded.
         if self.barriers.contains_key(&op) {
             self.probe(Probe::GateDeadline);
-            self.settle_gate(op, false, effects);
+            self.settle_gate(op, None, effects);
             return;
         }
         // A peek, not a take: each arm below re-enters the op's own
@@ -3079,14 +3141,7 @@ impl State {
             }
             return;
         }
-        let active = match &self.node_authority {
-            NodeAuthority::Held(held) => Some(held.clone()),
-            NodeAuthority::Reading { pending, .. } | NodeAuthority::Writing { pending, .. } => {
-                pending.prior.clone()
-            }
-            _ => None,
-        };
-        let Some(held) = active else {
+        let Some(held) = self.active_lease().cloned() else {
             return;
         };
         // A VM suspension can advance wall time while its monotonic clock is
@@ -7315,6 +7370,10 @@ fn set_phase(occupied: &mut usize, cell: &mut Cell, phase: Phase) {
     if matches!(&phase, Phase::Resident { .. }) {
         cell.proven_position = None;
     }
+    // Only an unbroken residency keeps an ownership proof. A stop, a release
+    // or a handoff can rewrite the record, so any phase change drops it and
+    // the next read-only output reads the record again.
+    cell.ownership_proof = None;
     // A swap lives on exactly these phases. Any other change — an eviction
     // that won the race, a fence, a failed start — ends it, and the cell
     // picks the current generation on its next activation instead.

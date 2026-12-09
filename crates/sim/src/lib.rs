@@ -626,6 +626,16 @@ fn drawn(seed: u64, salt: u64) -> Option<Rng> {
 }
 
 impl Faults {
+    /// Whether these faults let clocks disagree by more than a lease's
+    /// ownership margin: skewed, stepped, slowed or suspended. A read the
+    /// core released on its lease may then be stale (`docs/guarantees.md`).
+    pub fn clocks_can_disagree(&self) -> bool {
+        self.max_skew_ms > 0
+            || self.clock_steps > 0.0
+            || self.suspend_probability > 0.0
+            || self.slow_mono_clock
+    }
+
     /// A fault mix for one swarm seed: each fault on in about half the
     /// seeds, at a drawn strength. Pauses and partitions last up to three
     /// lease lifetimes, long enough for a peer to take cells over.

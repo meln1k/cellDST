@@ -3931,7 +3931,10 @@ impl Actor {
             Effect::VerifyOwnership { op, cell, epoch } => {
                 // Verify the exact cell owner after this gate's samples and
                 // required durability proofs. A node lease and a previously
-                // proven position do not establish current cell ownership.
+                // proven position do not establish current cell ownership;
+                // the core alone decides when a read or a fleet-proven write
+                // may reuse an earlier answer under the lease, and then asks
+                // for none.
                 // This GET authorizes only those immutable samples: physical
                 // delivery may follow a concurrent takeover, and any later
                 // sample needs another GET, not this delayed completion.
@@ -3998,8 +4001,10 @@ impl Actor {
                     | Channel::Tcp
                     | Channel::Queue
                     | Channel::Sync => {
+                        // The shell releases on either basis alike: what the
+                        // ownership rests on is the core's concern.
                         if let Some(reply) = self.gated_responses.remove(&held) {
-                            let _ = reply.send(result);
+                            let _ = reply.send(result.map(|_| ()));
                         }
                     }
                 }
