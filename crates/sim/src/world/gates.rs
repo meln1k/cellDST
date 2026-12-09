@@ -7,7 +7,7 @@
 //!
 //! When the gate lets one go, the oracle judges what it revealed.
 
-use celld_logic::{Channel, Epoch, Event, RequestError, RequestId, Route};
+use celld_logic::{Channel, Epoch, Event, OwnershipBasis, RequestError, RequestId, Route};
 
 use super::{Pending, Time, Work, World};
 use crate::checks::Reveal;
@@ -95,6 +95,7 @@ impl World {
                 committed,
                 seen: egress.seen,
                 sent_at,
+                leased: false,
             },
             position: egress.position,
             observed: egress.observed,
@@ -151,11 +152,12 @@ impl World {
         &mut self,
         node: usize,
         request: RequestId,
-        result: Result<(), RequestError>,
+        result: Result<OwnershipBasis, RequestError>,
     ) {
-        let Some(gate) = self.machines[node].proc_mut().take_gate(request) else {
+        let Some(mut gate) = self.machines[node].proc_mut().take_gate(request) else {
             return;
         };
+        gate.reveal.leased = result == Ok(OwnershipBasis::Lease);
         if result.is_ok() {
             self.stats.effects += 1;
             let who = self.who(node);

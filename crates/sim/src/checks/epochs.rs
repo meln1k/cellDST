@@ -100,6 +100,7 @@ mod tests {
             committed: None,
             seen: Vec::new(),
             sent_at,
+            leased: false,
         };
         let store = Store::new(None);
         // Sent before the claim that superseded its epoch: in flight.

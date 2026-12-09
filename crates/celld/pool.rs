@@ -673,15 +673,16 @@ impl Pool {
     /// which is the whole reason `celld_logic::isolate::retire` exists —
     /// and, until this existed, the reason it was dead code hiding a leak.
     ///
-    /// Retire at most one isolate. Stateless pools use this paced maintenance
-    /// so a quiet interval does not discard every warm compiled Worker.
+    /// Retire at most one isolate, and never the last live one (`retire`'s
+    /// `keep_live`). Stateless pools use this paced maintenance so a quiet
+    /// interval does not discard every warm compiled Worker.
     pub fn reap(&self) {
         // Maintenance runs on a Tokio worker. Skip this pass when a blocking
         // cell start is compiling an isolate instead of blocking the worker.
         let Ok(_maintenance) = self.maintenance.try_write() else {
             return;
         };
-        self.retire_one();
+        self.retire_one(1);
         self.free_retired();
     }
 
@@ -717,7 +718,7 @@ impl Pool {
             );
             return;
         };
-        while self.retire_one() {}
+        while self.retire_one(0) {}
         self.free_retired();
     }
 
@@ -748,8 +749,9 @@ impl Pool {
             .all(|slot| slot.worker.try_lock().is_ok_and(|worker| worker.is_none()))
     }
 
-    fn retire_one(&self) -> bool {
-        let Some(id) = celld_logic::isolate::retire(&self.load()) else {
+    /// Retire one isolate, never leaving fewer than `keep_live` live.
+    fn retire_one(&self, keep_live: usize) -> bool {
+        let Some(id) = celld_logic::isolate::retire(&self.load(), keep_live) else {
             return false;
         };
         let slot = self.get(id);
@@ -846,3 +848,35 @@ const _: fn() = || {
     assert_send_sync::<Slot>();
     assert_send_sync::<Affiliation>();
 };
+
+#[cfg(all(test, not(celld_internal_tests)))]
+mod tests {
+    use super::*;
+    use crate::js::{Worker, WorkerConfig, WorkerConfigOptions};
+
+    #[test]
+    fn a_quiet_reap_keeps_the_last_live_isolate() {
+        crate::asyncrt::test_runtime().block_on(async {
+            crate::js::Engine::init();
+            let config = Arc::new(WorkerConfig::new(WorkerConfigOptions::for_test(
+                "export default { fetch() { return new Response('ok'); } };",
+                "reap-test",
+            )));
+            let pool = Pool::new(
+                crate::runtime::pool_limits(),
+                std::time::Duration::from_millis(10),
+                Box::new(move || Worker::load_config(config.clone())),
+            );
+            // A burst grew the pool to two isolates, and both are idle.
+            pool.grow(None).unwrap();
+            pool.grow(None).unwrap();
+            assert_eq!(pool.live(), 2);
+            // The first quiet pass gives the burst's isolate back; no later
+            // one takes the last, which the next request would rebuild.
+            for _ in 0..3 {
+                pool.reap();
+                assert_eq!(pool.live(), 1);
+            }
+        });
+    }
+}
