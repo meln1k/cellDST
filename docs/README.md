@@ -580,6 +580,10 @@ release, so keep operator tooling and celld releases together.
   earlier ownership read while the node lease vouches for it, which assumes
   the nodes' clocks agree within a third of `CELLD_TTL_MS`
   ([guarantees](guarantees.md)).
+- **v0.7.2 to v0.7.3: rolling.** The bucket layout, the node lease and the
+  peer protocol are unchanged, so a mixed fleet serves, and a rollback to
+  v0.7.2 can also roll. v0.7.3 confines each Durable Object operation to the
+  cell whose event is running ([security](security.md)).
 
 ## Diagnose a fleet
 
