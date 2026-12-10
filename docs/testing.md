@@ -1142,7 +1142,9 @@ unindexed `ReleaseOwner` op, swarms 735 and 1677 to a restarted node
 confirming its ownership, swarm 5409 to a background alarm write after an
 eviction's proof. Witnesses moved: paged restore 2348, 3197, 5566; uncovered
 re-arm 31; failed start 7, 30; wake during handoff 3172; alarm cancels
-eviction 11, 70; walk-down recut 39.
+eviction 11, 70; walk-down recut 39; and, in the system DST, a fold
+declaring its loss 323, 709, and a lost record repaired without its gap
+1879, 6830, the lowest of 0..13000.
 
 A 100k swarm sweep (seeds 0..100000, on 100 shards of the K3s burst
 machines) against `4301afe`, before the lease-proof cap of #63, found no new failure kind in either mode:
