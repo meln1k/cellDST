@@ -1,5 +1,3 @@
-// Copyright 2026 Deno Land Inc. Apache-2.0 license.
-
 //! Ids that JavaScript holds as handles and cannot predict.
 //!
 //! An op that takes a socket or cursor id from JavaScript acts on whatever
