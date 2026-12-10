@@ -253,7 +253,7 @@ fn alarm_wakes_wait_for_an_inflight_balancing_handoff() {
     // ReadingOwner, so the real completion was dropped and its database
     // stayed open beside the cell's later epochs.
     {
-        let seed = 549;
+        let seed = 1688;
         let outcome = run(seed, &swarm_before(seed, Added::SlowStarts));
         assert!(outcome.passed(), "seed {seed}: {outcome:?}");
         assert!(
@@ -275,9 +275,9 @@ fn alarm_wakes_wait_for_an_inflight_balancing_handoff() {
 fn a_resume_that_cannot_reuse_its_database_fails_and_restores_later() {
     // After a clean reload a node claims a cell to resume its database in
     // place, and reusing the file fails (8: n0, c3 at epoch 3, t=12548;
-    // and 132). The core fails the resume's callers and settles the
+    // and 190). The core fails the resume's callers and settles the
     // resume; the next claim restores from the bucket.
-    for seed in [8, 132] {
+    for seed in [8, 190] {
         let outcome = run(seed, &swarm_before(seed, Added::RecoveryLimits));
         assert!(outcome.passed(), "{seed}: {:?}", outcome.violations);
         let failed = outcome.probes[celld_logic::Probe::ResumeFailed as usize];
@@ -288,9 +288,9 @@ fn a_resume_that_cannot_reuse_its_database_fails_and_restores_later() {
 #[test]
 fn an_activation_gives_up_after_its_last_failed_log_recovery() {
     // With a low recovery limit, a dead owner's log recoveries fail as
-    // often as the limit allows (107, 470). The core gives up on the
+    // often as the limit allows (356, 470). The core gives up on the
     // activation and fails its callers, and a later request starts over.
-    for seed in [107, 470] {
+    for seed in [356, 470] {
         let outcome = run(seed, &SimConfig::swarm(seed));
         assert!(outcome.passed(), "{seed}: {:?}", outcome.violations);
         let gave_up = outcome.probes[celld_logic::Probe::LogRecoveryGaveUp as usize];
@@ -302,9 +302,9 @@ fn an_activation_gives_up_after_its_last_failed_log_recovery() {
 fn a_background_alarm_write_cancels_an_eviction_proof() {
     // A request's handler leaves a background task that re-arms the alarm
     // after the request ended, while the cell's eviction proves it durable
-    // (70, 235). The alarm is not covered, so the core cancels the
+    // (70, 147). The alarm is not covered, so the core cancels the
     // eviction and keeps the cell.
-    for seed in [70, 235] {
+    for seed in [70, 147] {
         let outcome = run(seed, &SimConfig::swarm(seed));
         assert!(outcome.passed(), "{seed}: {:?}", outcome.violations);
         let cancelled = outcome.probes[celld_logic::Probe::AlarmCancelledEviction as usize];

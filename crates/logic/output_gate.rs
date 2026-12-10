@@ -79,8 +79,9 @@ impl State {
     /// - every sample needs an ownership read issued after its proof, unless
     ///   it is read-only or fleet-proven, an earlier read of this residency
     ///   named this node at this epoch, and the node lease has vouched for
-    ///   that read without a gap since (`lease_vouches_for_ownership`). A
-    ///   node lease alone is not proof of cell ownership.
+    ///   that read without a gap since (`lease_vouches_for_ownership`), for
+    ///   less than `OWNERSHIP_PROOF_MAX_AGE_MS`. A node lease alone is not
+    ///   proof of cell ownership.
     ///
     /// A write opens its own barrier and waits for a proof that covers its
     /// position. A read-only output that observed a committed write no
@@ -242,7 +243,10 @@ impl State {
                 cell: cell.clone(),
                 epoch,
                 phase,
-                continuity: self.lease_continuity,
+                opened: LeaseStamp {
+                    continuity: self.lease_continuity,
+                    at_mono_ms: self.now_mono_ms,
+                },
                 followers: Vec::new(),
             },
         );
@@ -321,12 +325,13 @@ impl State {
 
     /// Whether an earlier ownership read of this residency, at `epoch`, still
     /// covers a sample taken now, read-only or fleet-proven: the node lease
-    /// has vouched for it without a gap since the gate that made it opened.
+    /// vouches, and so does the read's stamp (`LeaseStamp::vouches`).
     fn ownership_vouched(&self, cell: &CellId, epoch: Epoch) -> bool {
         self.lease_vouches_for_ownership()
             && (self.cells.get(cell)).is_some_and(|record| {
                 matches!(record.phase, Phase::Resident { epoch: resident } if resident == epoch)
-                    && record.ownership_proof == Some(self.lease_continuity)
+                    && (record.ownership_proof)
+                        .is_some_and(|proof| proof.vouches(self.lease_continuity, self.now_mono_ms))
             })
     }
 
@@ -450,12 +455,14 @@ impl State {
             if let GatePhase::VerifyingWrite { position } = gate.phase {
                 self.note_proven(&gate.cell, gate.epoch, position);
             }
-            // A gate settles proven only on an ownership read that named
-            // this node at this epoch, its own or one the lease vouches for,
-            // so a later output may reuse it under the gate's continuity.
+            // A gate settled on its own ownership read, which named this node
+            // at this epoch, becomes the cell's proof. One settled on the
+            // lease read nothing, so the proof it rested on keeps its stamp.
             if let Some(record) = self.cells.get_mut(&gate.cell) {
-                if matches!(record.phase, Phase::Resident { epoch } if epoch == gate.epoch) {
-                    record.ownership_proof = Some(gate.continuity);
+                if basis == OwnershipBasis::Read
+                    && matches!(record.phase, Phase::Resident { epoch } if epoch == gate.epoch)
+                {
+                    record.ownership_proof = Some(gate.opened);
                 }
             }
             Ok(basis)
