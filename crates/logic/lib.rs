@@ -32,6 +32,7 @@ pub mod pressure;
 mod probe;
 pub mod queue;
 pub mod rebalance;
+mod remote_route;
 pub mod restore;
 pub mod routing;
 pub mod schedule;
@@ -43,6 +44,10 @@ mod types;
 #[cfg(feature = "ledger")]
 pub use ledger::{Ledger, LedgerBarrier, LedgerCell};
 pub use probe::Probe;
+use remote_route::{
+    lease_names_owner, owner_route, retire_route_refresh_op, route_refresh, CachedNodeLease,
+};
+pub use remote_route::{RemoteCache, RemoteLeaseDeadline, RouteRefresh};
 pub use types::*;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -131,61 +136,6 @@ pub struct Claim {
 /// read plus a write, and a store answering ambiguously three times running is
 /// not about to start answering.
 pub const MAX_ACQUIRE_RECONCILES: u32 = 3;
-
-/// The two local upper bounds on reusing an observed remote lease.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct RemoteLeaseDeadline {
-    expires_ms: u64,
-    expires_mono_ms: u64,
-}
-
-impl RemoteLeaseDeadline {
-    fn observed(expires_ms: u64, issued_mono_ms: u64, received_ms: u64) -> Self {
-        Self {
-            expires_ms,
-            // The read starts before its response samples wall time. Pairing
-            // that wall sample with the earlier monotonic instant can only
-            // shorten reuse. Using the core's latest monotonic observation
-            // could instead extend a delayed snapshot beyond its expiry.
-            expires_mono_ms: issued_mono_ms.saturating_add(expires_ms.saturating_sub(received_ms)),
-        }
-    }
-
-    fn live(self, now_ms: u64, now_mono_ms: u64) -> bool {
-        now_ms < self.expires_ms && now_mono_ms < self.expires_mono_ms
-    }
-}
-
-/// The evidence that permits another request to reuse a remote route.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RemoteCache {
-    /// The node lease observed while resolving this cell's foreign owner.
-    OwnerLease(RemoteLeaseDeadline),
-    /// An epoch-zero placement hint, not evidence of cell ownership.
-    CapacitySample {
-        sampled_ms: u64,
-        deadline: RemoteLeaseDeadline,
-    },
-    /// An adoption response carries no lease. Resolve the next request.
-    Uncached,
-}
-
-impl RemoteCache {
-    fn reusable(self, now_ms: u64, now_mono_ms: u64) -> bool {
-        match self {
-            Self::OwnerLease(deadline) | Self::CapacitySample { deadline, .. } => {
-                deadline.live(now_ms, now_mono_ms)
-            }
-            Self::Uncached => false,
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-struct CachedNodeLease {
-    record: NodeLeaseRecord,
-    deadline: RemoteLeaseDeadline,
-}
 
 /// Phases map onto the Durable Objects lifecycle states where Cloudflare has
 /// a name for them:
@@ -2137,6 +2087,7 @@ impl State {
     }
 
     fn admit_or_queue_activation(&mut self, id: &str, cell: &mut Cell, effects: &mut Vec<Effect>) {
+        retire_route_refresh_op(&mut self.cell_ops, cell);
         if self.activation_permits.contains(id) {
             self.begin_cold_route(id, cell, effects);
         } else if self.activation_permits.len() < self.config.max_activations {
@@ -3071,6 +3022,7 @@ impl State {
             Some(Phase::Acquiring { .. }) => Some(Probe::ClaimDeadline),
             Some(Phase::ReconcilingAcquire { .. }) => Some(Probe::ReconcileDeadline),
             Some(Phase::EnsuringDurability { .. }) => Some(Probe::EvictionDeadline),
+            Some(Phase::Remote { .. }) => Some(Probe::RouteRefreshDeadline),
             _ => None,
         };
         if let Some(probe) = probe {
@@ -3112,6 +3064,9 @@ impl State {
             Some(Phase::EnsuringDurability { .. }) => {
                 self.durability_checked(op, Err(EvictFailure::DurabilityTimeout), effects)
             }
+            // A background refresh holds nobody back; its route lapses at
+            // its own deadline whether or not the read ever answers.
+            Some(Phase::Remote { .. }) => self.route_refresh_expired(op),
             _ => {}
         }
     }
@@ -3822,15 +3777,18 @@ impl State {
                 epoch,
                 peer_protocol,
                 cache,
-            } if cache.reusable(self.now_ms, self.now_mono_ms) => effects.push(Effect::Complete {
-                request,
-                result: Ok(Route::Remote {
-                    node: node.clone(),
-                    addr: addr.clone(),
-                    epoch: *epoch,
-                    peer_protocol: *peer_protocol,
-                }),
-            }),
+            } if cache.reusable(self.now_ms, self.now_mono_ms) => {
+                effects.push(Effect::Complete {
+                    request,
+                    result: Ok(Route::Remote {
+                        node: node.clone(),
+                        addr: addr.clone(),
+                        epoch: *epoch,
+                        peer_protocol: *peer_protocol,
+                    }),
+                });
+                self.refresh_route_ahead(&id, &mut cell, effects);
+            }
             Phase::Fenced => effects.push(Effect::Complete {
                 request,
                 result: Err(RequestError::NodeFenced),
@@ -4189,6 +4147,7 @@ impl State {
                     if current == op
             )
         }) else {
+            self.route_refresh_owner_read(op, now_ms, result, effects);
             return;
         };
         let mut cell = self.cells.remove(&id).expect("cell found above");
@@ -4325,12 +4284,7 @@ impl State {
             }
             Ok(Some(record)) => {
                 let owner = record.node.clone().expect("foreign owner checked above");
-                let cached = self
-                    .node_lease_cache
-                    .get(&owner)
-                    .filter(|lease| lease.deadline.live(self.now_ms, self.now_mono_ms))
-                    .cloned();
-                if let Some(lease) = cached {
+                if let Some(lease) = self.cached_node_lease(&owner) {
                     self.apply_node_lease_result(
                         &id,
                         &mut cell,
@@ -4394,6 +4348,7 @@ impl State {
         let Some(id) = self.take_cell_op(op, |cell| {
             matches!(cell.phase, Phase::ReadingNodeLease { op: current, .. } if current == op)
         }) else {
+            self.route_refresh_lease_read(op, now_ms, result);
             return;
         };
         let mut cell = self.cells.remove(&id).expect("cell found above");
@@ -4409,25 +4364,10 @@ impl State {
         let record = record.clone();
         let issued_ms = *issued_ms;
         let issued_mono_ms = *issued_mono_ms;
+        let owner = (record.node.clone()).expect("only a foreign owner's lease is read");
         let result = result.map(|lease| {
-            lease.map(|record| CachedNodeLease {
-                deadline: RemoteLeaseDeadline::observed(
-                    record.expires_ms,
-                    issued_mono_ms,
-                    now_ms.max(self.now_ms),
-                ),
-                record,
-            })
+            lease.map(|lease| self.observe_node_lease(&owner, issued_mono_ms, now_ms, lease))
         });
-        if let Ok(Some(lease)) = &result {
-            if record.node.as_deref() == Some(lease.record.node.as_str())
-                && lease.deadline.live(self.now_ms, self.now_mono_ms)
-                && !lease.record.addr.is_empty()
-            {
-                self.node_lease_cache
-                    .insert(lease.record.node.clone(), lease.clone());
-            }
-        }
         self.apply_node_lease_result(&id, &mut cell, record, issued_ms, result, effects);
         self.cells.insert(id, cell);
     }
@@ -4589,12 +4529,12 @@ impl State {
         result: Result<Option<CachedNodeLease>, Failure>,
         effects: &mut Vec<Effect>,
     ) {
+        let names_owner = |lease: &NodeLeaseRecord| {
+            (record.node.as_deref()).is_some_and(|owner| lease_names_owner(owner, issued_ms, lease))
+        };
         match result {
             Ok(Some(CachedNodeLease { record: lease, .. }))
-                if lease.expires_ms > issued_ms
-                    && !lease.addr.is_empty()
-                    && record.node.as_deref() == Some(lease.node.as_str())
-                    && lease.peer_protocol != self.config.peer_protocol =>
+                if names_owner(&lease) && lease.peer_protocol != self.config.peer_protocol =>
             {
                 set_phase(&mut self.occupied, cell, Phase::Inactive);
                 self.finish_requests(id, cell, Err(RequestError::PeerIncompatible), effects);
@@ -4602,36 +4542,19 @@ impl State {
             Ok(Some(CachedNodeLease {
                 record: lease,
                 deadline,
-            })) if lease.expires_ms > issued_ms
-                && !lease.addr.is_empty()
-                && record.node.as_deref() == Some(lease.node.as_str())
-                && lease.peer_protocol == self.config.peer_protocol =>
-            {
-                let node = lease.node;
-                let addr = lease.addr;
-                let epoch = record.epoch;
+            })) if names_owner(&lease) && lease.peer_protocol == self.config.peer_protocol => {
+                let route = Route::Remote {
+                    node: lease.node.clone(),
+                    addr: lease.addr.clone(),
+                    epoch: record.epoch,
+                    peer_protocol: lease.peer_protocol,
+                };
                 set_phase(
                     &mut self.occupied,
                     cell,
-                    Phase::Remote {
-                        node: node.clone(),
-                        addr: addr.clone(),
-                        epoch,
-                        peer_protocol: lease.peer_protocol,
-                        cache: RemoteCache::OwnerLease(deadline),
-                    },
+                    owner_route(lease, record.epoch, deadline),
                 );
-                self.finish_requests(
-                    id,
-                    cell,
-                    Ok(Route::Remote {
-                        node,
-                        addr,
-                        epoch,
-                        peer_protocol: lease.peer_protocol,
-                    }),
-                    effects,
-                );
+                self.finish_requests(id, cell, Ok(route), effects);
             }
             Ok(lease) => {
                 if self.refuse_new_ownership_during_drain(id, cell, record.node.as_deref(), effects)
@@ -6877,6 +6800,7 @@ impl State {
                 ..
             } if current == node && *current_epoch == epoch
         ) {
+            retire_route_refresh_op(&mut self.cell_ops, cell);
             set_phase(&mut self.occupied, cell, Phase::Inactive);
         }
     }
@@ -7437,6 +7361,8 @@ fn phase_op(phase: &Phase) -> Option<OpId> {
         | Phase::EnsuringDurability { op, .. }
         | Phase::Cleaning { op, .. }
         | Phase::Adopting { op, .. } => Some(*op),
+        // A remote route's background refresh (`remote_route`).
+        Phase::Remote { .. } => route_refresh(phase).and_then(RouteRefresh::op),
         _ => None,
     }
 }

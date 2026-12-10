@@ -440,7 +440,7 @@ values are sampled every second.
 | `activation_waiting`, `restoring` | Cold activations that wait for or hold a permit |
 | `owned_cells`, `occupied`, `shedding` | Ownership, residency, and pressure shedding |
 | `handed_off`, `rebalanced`, `rebalance_failed` | Cells given to peers, the part balancing moved, and the balancing moves no peer took |
-| `remote_route_refreshes` | Cached routes that expired and started a new lookup. Normal lease renewal increases it |
+| `remote_route_refreshes` | Cached routes that expired and started a new lookup in front of a request. A route in steady use is refreshed in the background before it expires, so this grows only for routes used rarely or whose owner changed |
 | `allocator` | Rust allocator bytes: `allocated_bytes`, `resident_bytes`, `mapped_bytes`, `retained_bytes`. V8 heaps are not included |
 | `libc_malloc` | Linux only: `in_use_bytes` and `free_bytes` of the C allocator that SQLite and V8 use |
 | `deployment.isolates`, `deployment.draining` | Per Worker script (`cells`, `stateless`, `services`): `live`, `live_empty`, `retiring`, `freed`, `heap_bytes`, `external_bytes` |
