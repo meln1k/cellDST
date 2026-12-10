@@ -389,7 +389,13 @@ impl std::fmt::Display for LeaseCasError {
 /// keeps a loss to one stderr line and no bucket request per retry. It
 /// stays below the default 25 s no-progress window of a shutdown handoff and
 /// the default 60 s wake scan, so the repair lands well within either.
+///
+/// It also outlasts, twice over, the time an owner's earlier ownership read
+/// may vouch for its outputs (`celld_logic::OWNERSHIP_PROOF_MAX_AGE_MS`). An
+/// owner that read the record before the loss reads it again before the
+/// repair lands, finds it gone, and acknowledges nothing more at its epoch.
 pub(crate) const LOST_RECORD_RECHECK_MS: u64 = 10_000;
+const _: () = assert!(LOST_RECORD_RECHECK_MS >= 2 * celld_logic::OWNERSHIP_PROOF_MAX_AGE_MS);
 
 /// How far above the newest epoch with LTX the repair of a lost record
 /// releases the cell. A claim writes the record before any LTX, so epochs up

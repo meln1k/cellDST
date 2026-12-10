@@ -150,6 +150,7 @@ fn reset_test_fail(state: &mut State, op: OpId, ownership: bool, failure: Failur
                 op,
                 result: Ok(20),
                 source: ProofSource::Bucket,
+                now_mono_ms: 10,
             },
         );
         assert!(effects
@@ -170,6 +171,7 @@ fn reset_test_fail(state: &mut State, op: OpId, ownership: bool, failure: Failur
                 op,
                 result: Err(failure),
                 source: ProofSource::Fleet,
+                now_mono_ms: 10,
             },
         )
     }
@@ -259,7 +261,8 @@ fn reset_closes_sockets_and_rejects_late_registration_and_output() {
                         Event::DurableReached {
                             op: gate,
                             result: Ok(20),
-                            source: ProofSource::Fleet
+                            source: ProofSource::Fleet,
+                            now_mono_ms: 10,
                         }
                     )
                     .is_empty());
@@ -385,7 +388,8 @@ fn reset_retires_inflight_alarm_without_consuming_its_durable_wake() {
                         Event::DurableReached {
                             op,
                             result: Ok(21),
-                            source: ProofSource::Fleet
+                            source: ProofSource::Fleet,
+                            now_mono_ms: 12,
                         }
                     )
                     .is_empty());
@@ -500,6 +504,7 @@ fn successful_proof_keeps_sockets_and_settles_alarm_once() {
             op: gate,
             result: Ok(21),
             source: ProofSource::Fleet,
+            now_mono_ms: 11,
         },
     );
     assert!(effects
@@ -533,7 +538,8 @@ fn successful_proof_keeps_sockets_and_settles_alarm_once() {
         Event::DurableReached {
             op: gate,
             result: Ok(21),
-            source: ProofSource::Fleet
+            source: ProofSource::Fleet,
+            now_mono_ms: 11,
         }
     )
     .is_empty());

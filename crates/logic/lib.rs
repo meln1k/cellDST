@@ -397,14 +397,34 @@ struct Barrier {
     cell: CellId,
     epoch: Epoch,
     phase: GatePhase,
-    /// `State::lease_continuity` when the gate opened, before any read it
-    /// issues. A confirming read caches its proof only under this count.
-    continuity: u64,
+    /// When the gate opened, before any read it issues. A confirming read
+    /// becomes the cell's ownership proof under this stamp.
+    opened: LeaseStamp,
     /// Read-only outputs that finished after this write committed but before
     /// its durability proof completed. They reveal the same state, so they
     /// share the write's verdict -- one proof, one verdict, however many
     /// channels are waiting on it.
     followers: Vec<Held>,
+}
+
+/// The lease continuity and monotonic instant an ownership read is dated
+/// by: those of the gate that issued it, taken before the read, so the read
+/// is never younger than its stamp.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LeaseStamp {
+    continuity: u64,
+    at_mono_ms: u64,
+}
+
+impl LeaseStamp {
+    /// Whether a read under this stamp still covers a sample taken at
+    /// `now_mono_ms`: no late renewal since (`State::lease_continuity` is
+    /// still `continuity`), and younger than `OWNERSHIP_PROOF_MAX_AGE_MS`.
+    /// The node lease must also vouch (`lease_vouches_for_ownership`).
+    fn vouches(&self, continuity: u64, now_mono_ms: u64) -> bool {
+        self.continuity == continuity
+            && now_mono_ms.saturating_sub(self.at_mono_ms) < OWNERSHIP_PROOF_MAX_AGE_MS
+    }
 }
 
 /// One withheld output: which request raised it, and which way it leaves.
@@ -438,12 +458,12 @@ struct Cell {
     /// begins, because positions belong to one runtime's connection, and a
     /// proof at another epoch covers nothing here.
     proven_position: Option<(Epoch, u64)>,
-    /// The `State::lease_continuity` a gate opened under whose ownership
-    /// read named this node at this residency's epoch. While the node lease
-    /// has held without a gap since, no peer can have taken the cell, so a
-    /// read-only output needs no read of its own. `set_phase` clears it on
-    /// every phase change, so it always belongs to the current residency.
-    ownership_proof: Option<u64>,
+    /// The stamp of the last ownership read that named this node at this
+    /// residency's epoch. While it vouches (`LeaseStamp::vouches`), a
+    /// read-only or fleet-proven output needs no read of its own.
+    /// `set_phase` clears it on every phase change, so it always belongs to
+    /// the current residency.
+    ownership_proof: Option<LeaseStamp>,
     /// Failed dead-owner log recovery cycles in the current episode.
     /// Reset when a recovery succeeds or the episode fails its cap, so
     /// a later episode starts with the full budget.
@@ -7011,6 +7031,7 @@ fn event_mono_ms(event: &Event) -> Option<u64> {
         | Event::WebSocketRequestAt { now_mono_ms, .. }
         | Event::GateRequestAt { now_mono_ms, .. }
         | Event::OwnershipVerified { now_mono_ms, .. }
+        | Event::DurableReached { now_mono_ms, .. }
         | Event::OutputAt { now_mono_ms, .. }
         | Event::WakeHintAt { now_mono_ms, .. }
         | Event::TimerFired { now_mono_ms, .. }
@@ -7118,9 +7139,9 @@ pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
             epoch,
             ..
         } => state.output(request, channel, position, observed, epoch, &mut effects),
-        Event::DurableReached { op, result, source } => {
-            state.durable_reached(op, result, source, &mut effects)
-        }
+        Event::DurableReached {
+            op, result, source, ..
+        } => state.durable_reached(op, result, source, &mut effects),
         Event::OwnershipVerified { op, result, .. } => {
             state.ownership_verified(op, result, &mut effects)
         }

@@ -125,13 +125,15 @@ cell resolves as any cell owned by that node does. If the node is live, it
 claims the next epoch itself and folds its own undrained tail before it
 restores. If its lease has run out, a peer recovers its node log and then takes
 the cell over. Until then, the node's runtime at its older epoch acknowledges
-nothing more: every output gate ends with a read of the record, which names
-another epoch, so the write fails and the node writes `celld output gate` to
-stderr. LTX written before celld named owners carries no name; the repair then
-writes a released record, which names no node, and a write that was only in a
-node log can be lost. A new cell can keep its first writes in a node bundle
-under `log/` until the tiering path drains them, so a loss before that drain,
-with no LTX yet, starts the cell empty.
+nothing more: an output gate reuses an ownership read for at most 5 seconds
+(below), half the 10-second hold, so the owner reads the record again before
+the repair lands. That read finds it missing or at another epoch, so the write
+fails and the node writes `celld output gate` to stderr. LTX written before
+celld named owners carries no name; the repair then writes a released record,
+which names no node, and a write that was only in a node log can be lost. A new
+cell can keep its first writes in a node bundle under `log/` until the tiering
+path drains them, so a loss before that drain, with no LTX yet, starts the cell
+empty.
 
 ### The epoch prefix
 
@@ -169,9 +171,11 @@ A read-only response, one that reveals no write a proof does not cover yet, and
 a write proven by the fleet, reuse their cell's last ownership read instead of
 reading the record again. They do so only while the node lease has vouched for
 that read without a gap: the lease has not entered the last third of its
-lifetime (`CELLD_TTL_MS` / 3, 3.3 s by default), and no renewal since the read
-landed inside that margin. The first such response after each activation, and
-after a renewal that landed late, still reads the record.
+lifetime (`CELLD_TTL_MS` / 3, 3.3 s by default), no renewal since the read
+landed inside that margin, and the read is less than 5 seconds old. The first
+such response after each activation, after a renewal that landed late, and
+every 5 seconds on a busy cell, still reads the record. The age limit covers a
+lost record, which a peer repairs without waiting for the owner's lease.
 
 A peer takes a cell over only after it reads the owner's lease as expired on
 its own clock, so this holds while the peers' clocks agree with the owner's

@@ -1050,6 +1050,72 @@ Durable Object read call went from 54.2 ms to 0.9 ms at the median, three
 from 161.3 ms to 1.7 ms, and a write call from 56.5 ms to 2.7 ms; 40 writes
 made one owner GET, the residency's first.
 
+#### Ownership reads age out (2026-12-09)
+
+The lease rules out a takeover, not a lost record. In fleet seed 73 with
+the **lost-record** extra, n2 owned `do:c4` at epoch 1 and read its record
+at 10.97 s; the operator deleted it at 11.14 s, and after its 10 s hold
+n0 repaired it at 26.69 s naming n2 at epoch 1048577. n2's lease never
+lapsed, so it went on releasing every output of `do:c4` on that one read
+until a bucket-proven write read the record at 30.2 s: 14 writes failed
+**ack-unowned**. The lost-record repair counted on each output gate ending
+with a read of the record, which the lease-vouched release had dropped.
+Seeds 0..400 with the extra failed two seeds this way, 73 and 334 (n0 at
+epoch 1 after n2's repair, six writes), and swarm-config seed 123 of an
+unpushed branch with epoch GC and every extra failed it too.
+
+An ownership proof now vouches only for `OWNERSHIP_PROOF_MAX_AGE_MS`
+(5 s) from the opening of the gate that read it, half the repair's hold
+(`LOST_RECORD_RECHECK_MS`, which a const assertion keeps at least twice
+the age). A gate that settles on the lease leaves the proof's age as it
+was. No probe is new: the age narrows the `GateReadUsesLeasedOwnership` and
+`GateWriteUsesLeasedOwnership` branches. The core test
+`an_ownership_read_stops_vouching_once_it_is_older_than_its_max_age` fails
+without the age check. Seeds 0..400 with the extra now fail none, and
+**read-unowned** went from 17 hits to none. **declared-loss** is not this
+bug: 15 seeds and 540 lost values before, 17 and 544 after. Seed 123 on
+that branch passes with the fix.
+
+The age, and #61's lease margin, are judged at the instant a fleet proof
+lands, so `Event::DurableReached` carries `now_mono_ms`, which shells set
+with `Event::stamp_delivery` as for `OwnershipVerified`. Without it the
+core judged a fleet proof at the last event that carried a clock: a
+quiet node whose followers took seconds to fsync released on a read older
+than the age, by up to a renewal period (`CELLD_TTL_MS` / 3), and on a
+lease already inside its margin. The same core test fails without the
+stamp: a write sampled at 5,199 whose proof lands at 5,200 must read.
+The stamp moved 14 validated list lines, all of known kinds. Thirteen first
+diverge at an operation deadline set a few milliseconds later, as the core
+clock now advances on the proof. In seed 5756 n0's lease, last renewed at
+1,807,498,547 with a 1,334 ms trusted window, vouched at the previous
+event's clock (…880) but not at the proof's own (…881), so n0 reads the
+record where the older core released. The witness of an alarm cancelling
+an eviction moved from 235 to 147.
+
+The schedules moved. Every changed list line first diverges where the
+older core released a fleet-proven output or settled an alarm gate on the
+lease and this one issues `VerifyOwnership`: 157 validated lines (74 new
+or changed, 83 gone) and one unvalidated (8367 now fails
+**uncovered-alarm**), all of known kinds, which left 352 validated / 4
+unvalidated swarm failures; with the stamp the list has 354 / 4. New
+witnesses: resume failure 8, 190; log recovery given up 356, 470; wake
+during handoff 1688, the lowest
+seed that takes it. `EarlyAck` was caught in system seeds 0..8 by seed
+5 alone; it now looks at 0..16, where 10, 12 and 13 catch it.
+
+A 100k swarm sweep (seeds 0..100000), with the age and the stamp, against
+#61 found no new failure or watched kind in either mode: validated 3,550
+failing seeds against 3,549, unvalidated 25 against 22, all of kinds #61
+also fails. **leased-stale-read** hit 258 seeds against 278 validated, and
+**superseded-read** 419 against 435.
+
+In `tools/s3bench` against #61 (three nodes, two rounds), churn and the
+default hot workload cost the same requests in both postures: neither
+keeps a cell busy for 5 s. A hot cell with 8 writers × 1,500 fleet writes,
+about 23 s of writes, made 32 owner GETs per run against none, 3 per 1,000
+writes, with the same latency (p50 12 ms). Each time the proof ages out,
+every writer then in flight reads the record, about eight at once.
+
 ### Historical pinned-main failures
 
 The following descriptions and sweep counts record the baseline and

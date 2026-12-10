@@ -292,6 +292,18 @@ pub enum OwnershipBasis {
     Lease,
 }
 
+/// How long, on the monotonic clock from the opening of the gate that read
+/// it, an ownership read may vouch for later outputs (`OwnershipBasis::Lease`).
+///
+/// The lease rules out a takeover, but not a lost record: a lifecycle rule
+/// can delete `own.json` while this node holds the cell, and a peer then
+/// repairs it at another epoch without waiting for this node's lease. The
+/// repairing node first refuses the cell for its hold (celld's
+/// `LOST_RECORD_RECHECK_MS`, twice this) from a read that found the record
+/// missing, so a read this node made before the loss stops vouching before
+/// the repair lands, and the next output reads the record and finds it gone.
+pub const OWNERSHIP_PROOF_MAX_AGE_MS: u64 = 5_000;
+
 impl NodeLeaseSpec {
     /// How often the holder renews: a third of the lease, so two renewals
     /// can fail before it lapses.
@@ -717,11 +729,17 @@ pub enum Event {
     ///
     /// `source` says which mechanism proved recoverability. Neither mechanism
     /// proves current cell ownership: a fresh ownership read follows both
-    /// before any output covered by this gate is revealed.
+    /// before any output covered by this gate is revealed, unless a fleet
+    /// proof may reuse an earlier read the node lease still vouches for.
+    ///
+    /// `now_mono_ms` is the instant the core acts on the proof, set as for
+    /// `OwnershipVerified` with [`Event::stamp_delivery`]: that reuse is
+    /// judged at that instant, not at the last event that carried a clock.
     DurableReached {
         op: OpId,
         result: Result<u64, Failure>,
         source: ProofSource,
+        now_mono_ms: u64,
     },
     /// The ownership record still names this node at this epoch
     /// (`Ok`), or does not, or could not be read.
@@ -927,10 +945,14 @@ pub enum Event {
 impl Event {
     /// Stamp the instant the core acts on an event whose answer can go stale
     /// between completing and being acted on. A shell calls this as it hands
-    /// each completed effect to the core. Only an ownership answer is judged
-    /// at that instant; every other event keeps the instant it was built at.
+    /// each completed effect to the core. Only an ownership answer and a
+    /// durability proof are judged at that instant; every other event keeps
+    /// the instant it was built at.
     pub fn stamp_delivery(&mut self, now_mono_ms: u64) {
         if let Event::OwnershipVerified {
+            now_mono_ms: at, ..
+        }
+        | Event::DurableReached {
             now_mono_ms: at, ..
         } = self
         {

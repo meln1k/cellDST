@@ -540,6 +540,7 @@ impl World {
             op,
             result: Ok(durable),
             source,
+            ..
         } = event
         {
             if let Some((_, _, position, _, proved_by)) = alarms.proving.get_mut(op) {

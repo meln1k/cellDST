@@ -439,7 +439,9 @@ pub(super) fn stamp(event: &mut Event, wall: u64, mono: u64) {
         | Event::GateRequestAt { now_mono_ms, .. }
         | Event::GenerationChanged { now_mono_ms, .. }
         | Event::WakeHintAt { now_mono_ms, .. } => *now_mono_ms = mono,
-        Event::OwnershipVerified { .. } => event.stamp_delivery(mono),
+        Event::OwnershipVerified { .. } | Event::DurableReached { .. } => {
+            event.stamp_delivery(mono)
+        }
         Event::OwnerRead { now_ms, .. } | Event::NodeLeaseRead { now_ms, .. } => *now_ms = wall,
         // Stamped where it is built: the core judges a capacity sample at
         // the instant the bucket took it, not when the answer arrives.
@@ -453,7 +455,6 @@ pub(super) fn stamp(event: &mut Event, wall: u64, mono: u64) {
         | Event::Cancel { .. }
         | Event::ActivityFinished { .. }
         | Event::Output { .. }
-        | Event::DurableReached { .. }
         | Event::WebSocketOpened { .. }
         | Event::WebSocketClosed { .. }
         | Event::WakeHint { .. }

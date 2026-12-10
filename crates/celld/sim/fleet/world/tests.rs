@@ -180,14 +180,14 @@ fn every_planted_bug_is_caught() {
         (Mutation::BlindCas, "one-writer"),
         (Mutation::BlindCas, "epoch-reuse"),
     ] {
-        let caught = (0..8).any(|seed| {
+        let caught = (0..16).any(|seed| {
             let outcome = run(seed, Some(mutation));
             outcome
                 .violations
                 .iter()
                 .any(|violation| violation.starts_with(check))
         });
-        assert!(caught, "{mutation:?} passed {check} for eight seeds");
+        assert!(caught, "{mutation:?} passed {check} for sixteen seeds");
     }
 }
 

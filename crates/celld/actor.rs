@@ -3918,13 +3918,20 @@ impl Actor {
                                     (Err(Failure::Ambiguous), celld_logic::ProofSource::Bucket)
                                 }
                             };
-                        CompletedEffect::plain(Event::DurableReached { op, result, source })
+                        // Restamped when the core takes it (`Event::stamp_delivery`).
+                        CompletedEffect::plain(Event::DurableReached {
+                            op,
+                            result,
+                            source,
+                            now_mono_ms: crate::asyncrt::mono_ms(),
+                        })
                     });
                 } else {
                     immediate.push_back(Event::DurableReached {
                         op,
                         result: Ok(position),
                         source: celld_logic::ProofSource::Fleet,
+                        now_mono_ms: crate::asyncrt::mono_ms(),
                     });
                 }
             }
