@@ -15,6 +15,21 @@ receives them as function parameters, and `globalThis` carries no
 `__`-prefixed property. A Worker Loader worker with `globalOutbound: null`
 therefore reaches the host only through the capabilities in its `env`.
 
+A Durable Object operation reaches only the cell whose event is running:
+storage, SQL, alarms, facets, the input gate that `blockConcurrencyWhile`
+takes, and hibernatable WebSockets (`getWebSockets`, `acceptWebSocket`,
+`setWebSocketAutoResponse`). The host takes that cell from
+the active event; none of these operations accepts a cell from the script.
+WebSocket, SQL cursor and list cursor ids are opaque: a script can send on,
+close, step or read only the handles the host gave it, never one it counts
+its way to. A Worker Loader facet therefore cannot reach another facet's or
+its root object's database, facets or sockets.
+
+This confines a cell's state, not its code. Facets of one loaded Worker share
+that Worker's globals, so they are one trust domain; give code you do not
+trust a loaded Worker of its own. A fleet still runs one trusted application:
+see the note above about mutually distrusting tenants.
+
 celld depends on two external boundaries: a trusted private network protects
 the internal listener, and object storage credentials control the fleet.
 
