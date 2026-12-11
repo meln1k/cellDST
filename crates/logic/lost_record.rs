@@ -53,15 +53,21 @@ impl State {
     }
 
     /// A read found the record missing beside LTX whose newest epoch is
-    /// `newest`. The first such read begins the hold; one after the hold, of
-    /// a cell still waiting on that read, repairs the record. Any other read
-    /// fails as a refused one does.
+    /// `newest`. The first such read begins the hold, and so does one that
+    /// finds other LTX than the hold's; one after the hold, of a cell still
+    /// waiting on that read, repairs the record. Any other read fails as a
+    /// refused one does.
     pub(crate) fn owner_lost(&mut self, op: OpId, newest: Epoch, effects: &mut Vec<Effect>) {
         let now = self.now_mono_ms;
         let Some(id) = self.cell_ops.get(&op).cloned() else {
             return;
         };
-        if !self.lost_records.contains_key(&id) {
+        // A hold is forgotten only when this node reads a record, which it
+        // may never do while a peer repairs: it refuses the cell without a
+        // read. Newer LTX than the hold's means the record came back, a
+        // claim past it shipped, and the record was lost again, so the old
+        // owner may have read it moments ago: hold the cell anew.
+        if (self.lost_records.get(&id)).is_none_or(|hold| hold.newest != newest) {
             self.probe(Probe::LostRecordHeld);
             let due_mono_ms = now + LOST_RECORD_HOLD_MS;
             (self.lost_records).insert(

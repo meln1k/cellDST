@@ -1245,6 +1245,24 @@ the first read that finds a record lost (6.9 s), which the core now hears
 as `OwnerLost` instead of a failed `OwnerRead`. A held cell's request then
 fails without a store round trip, and a repair takes two more.
 
+Seed 95939's bug moved with the hold, and the new trajectories no longer
+reach it, so the core test `a_second_loss_after_a_peers_repair_is_held_again`
+reproduces it: a node holds a loss and refuses the cell without reading it,
+a peer repairs, claims past the repair, ships and loses the record again,
+and the node, its hold ended, repaired at once. A hold now records the
+newest epoch with LTX it began at, and a loss with other LTX begins a new
+hold.
+
+A 100k sweep against #66 (b3d8d06) found no new failure kind:
+validated 3,412 failing seeds against 3,399, unvalidated 30 against 28.
+The 359 seeds that fail only after the change all draw the fault, each
+to a kind #66 also fails. **answer-after-repair** went from 1 seed to
+none and **leased-answer-after-repair** from 5 hits to none, in both
+modes. The one new watched hit, **resumed-superseded** in swarm 63154,
+is main's: 61d5455 hits it the same way, c1 never loses its record, and
+#66's fault had moved the seed off that path. `known-failures.txt` is
+unchanged by the fix.
+
 ### Historical pinned-main failures
 
 The following descriptions and sweep counts record the baseline and

@@ -82,3 +82,23 @@ fn a_lost_record_is_held_then_repaired_above_its_newest_epoch() {
     let effects = on_event(&mut state, Event::OwnerRepaired { op, result: Ok(()) });
     assert!(owner_read(&effects).is_some(), "{effects:?}");
 }
+
+#[test]
+fn a_second_loss_after_a_peers_repair_is_held_again() {
+    let mut state = State::new("a", config());
+    finds_lost(&mut state, 1, 3, 100);
+    refused(&mut state, 2, 5_000);
+    // Meanwhile a peer repaired the record, claimed past it, shipped, and
+    // the record was lost again. This node never read a record between the
+    // two losses, so it still has its first hold, which has ended.
+    let second = 3 + LOST_RECORD_EPOCH_GAP + 1;
+    let at = 100 + LOST_RECORD_HOLD_MS + 5_000;
+    let effects = finds_lost(&mut state, 3, second, at);
+    assert_eq!(repair(&effects), None, "a new loss is held: {effects:?}");
+    assert!(failed(&effects, 3), "{effects:?}");
+    refused(&mut state, 4, at + LOST_RECORD_HOLD_MS - 1);
+
+    let effects = finds_lost(&mut state, 5, second, at + LOST_RECORD_HOLD_MS);
+    let repaired = repair(&effects).map(|(_, newest, epoch)| (newest, epoch));
+    assert_eq!(repaired, Some((second, second + LOST_RECORD_EPOCH_GAP)));
+}
