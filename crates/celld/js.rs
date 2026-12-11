@@ -3853,6 +3853,11 @@ impl InFlight {
     /// isolate lives. A request that drives itself has to purge them on its
     /// own way out.
     pub fn abandon(&mut self) {
+        drop(self.abandon_resolvers());
+    }
+
+    /// `abandon`, handing back the resolvers of the promises it gives up.
+    fn abandon_resolvers(&mut self) -> Vec<v8::Global<v8::PromiseResolver>> {
         self.context.seal_wait_until();
         self.io_context_ops.clear();
         self.unrefed_ops.clear();
@@ -3863,15 +3868,14 @@ impl InFlight {
         // the driver would have to keep re-checking on its way out.
         let handed = self.context.close_handed_ops();
         if self.ops.is_empty() && handed.is_empty() {
-            return;
+            return Vec::new();
         }
         let mut promises = self.runtime_state.promises.lock().unwrap();
-        for id in self.ops.drain() {
-            promises.remove(&id);
-        }
-        for (id, _, _) in handed {
-            promises.remove(&id);
-        }
+        self.ops
+            .drain()
+            .chain(handed.into_iter().map(|(id, _, _)| id))
+            .filter_map(|id| promises.remove(&id))
+            .collect()
     }
 
     /// The context whose mailbox carries the ops other turns enqueued for
@@ -5733,7 +5737,20 @@ fn cancel(tc: &mut v8::PinScope, entry: &mut InFlight, shutdown: bool) {
     // Not at shutdown: nothing will run the block to its end, so its gate is
     // given up instead.
     if shutdown || !entry.keeps_native_ops_after_disconnect() {
-        entry.abandon();
+        let resolvers = entry.abandon_resolvers();
+        // Another request of a stateless Worker can await a promise this one
+        // started, such as a shared load in a module-scope map. Forgetting
+        // the resolver left that request hanging until its budget, so reject
+        // the promise: the awaiting request sees the failure (#317).
+        if entry.scope.is_none() {
+            for resolver in resolvers {
+                let message =
+                    v8::String::new(tc, "The request that started this operation was cancelled")
+                        .unwrap();
+                let error = v8::Exception::error(tc, message);
+                v8::Local::new(tc, resolver).reject(tc, error);
+            }
+        }
     }
 }
 

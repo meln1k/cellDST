@@ -30,6 +30,11 @@ fn free_port() -> u16 {
 /// timeout is longer than the 30 s `blockConcurrencyWhile()` limit, so a
 /// request that waits on it shows its rejection.
 pub fn get(port: u16, path: &str) -> Option<(u16, String)> {
+    get_within(port, path, Duration::from_secs(90))
+}
+
+/// [`get`], whose client gives up and closes the connection after `timeout`.
+pub fn get_within(port: u16, path: &str, timeout: Duration) -> Option<(u16, String)> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -38,7 +43,7 @@ pub fn get(port: u16, path: &str) -> Option<(u16, String)> {
             // Decode chunked peer-forwarded responses through the HTTP client.
             let response = reqwest::Client::new()
                 .get(format!("http://127.0.0.1:{port}{path}"))
-                .timeout(Duration::from_secs(90))
+                .timeout(timeout)
                 .send()
                 .await
                 .ok()?;
