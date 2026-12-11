@@ -623,18 +623,18 @@ pub(super) fn op_ws_accept(
     _rv: v8::ReturnValue<v8::Value>,
 ) {
     let id = args
-        .get(0)
+        .get(1)
         .to_integer(scope)
         .map(|n| n.value() as u64)
         .unwrap_or(0);
-    let Some(cell) = event_cell(scope) else {
+    let Some(cell) = event_cell(scope, &args) else {
         return;
     };
     // Tags are how `state.getWebSockets(tag)` finds this socket again after a
     // hibernation, so a silent default accepted the socket untagged and the
     // Worker could not address it by tag; only a bare `getWebSockets()` still
     // returned it.
-    let tags: Vec<String> = match serde_json::from_str(&args.get(1).to_rust_string_lossy(scope)) {
+    let tags: Vec<String> = match serde_json::from_str(&args.get(2).to_rust_string_lossy(scope)) {
         Ok(tags) => tags,
         Err(error) => {
             return loader_throw(
@@ -680,11 +680,11 @@ pub(super) fn op_ws_accept_regular(
     _rv: v8::ReturnValue<v8::Value>,
 ) {
     let id = args
-        .get(0)
+        .get(1)
         .to_integer(scope)
         .map(|n| n.value() as u64)
         .unwrap_or(0);
-    let Some(cell) = event_cell(scope) else {
+    let Some(cell) = event_cell(scope, &args) else {
         return;
     };
     let inserted = {
@@ -716,10 +716,10 @@ pub(super) fn op_ws_list(
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
-    let Some(cell) = event_cell(scope) else {
+    let Some(cell) = event_cell(scope, &args) else {
         return;
     };
-    let tag = args.get(0);
+    let tag = args.get(1);
     let tag = if tag.is_undefined() || tag.is_null() {
         None
     } else {
@@ -775,16 +775,16 @@ pub(super) fn op_ws_auto_response_set(
     args: v8::FunctionCallbackArguments,
     _rv: v8::ReturnValue<v8::Value>,
 ) {
-    let Some(cell) = event_cell(scope) else {
+    let Some(cell) = event_cell(scope, &args) else {
         return;
     };
-    let request = args.get(0);
+    let request = args.get(1);
     if request.is_null() || request.is_undefined() {
         ws_auto_responses().lock().unwrap().remove(&cell);
         return;
     }
     let request = request.to_rust_string_lossy(scope);
-    let response = args.get(1).to_rust_string_lossy(scope);
+    let response = args.get(2).to_rust_string_lossy(scope);
     ws_auto_responses()
         .lock()
         .unwrap()
@@ -792,10 +792,10 @@ pub(super) fn op_ws_auto_response_set(
 }
 pub(super) fn op_ws_auto_response_get(
     scope: &mut v8::PinScope,
-    _args: v8::FunctionCallbackArguments,
+    args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
-    let Some(cell) = event_cell(scope) else {
+    let Some(cell) = event_cell(scope, &args) else {
         return;
     };
     let pair = ws_auto_responses().lock().unwrap().get(&cell).cloned();

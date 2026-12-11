@@ -19,7 +19,11 @@ A Durable Object operation reaches only the cell whose event is running:
 storage, SQL, alarms, facets, the input gate that `blockConcurrencyWhile`
 takes, and hibernatable WebSockets (`getWebSockets`, `acceptWebSocket`,
 `setWebSocketAutoResponse`). The host takes that cell from
-the active event; none of these operations accepts a cell from the script.
+the active event. Each of these operations also names the cell of the handle
+it was called through, and the host only checks that name: a handle made for
+another cell, such as one a facet's aborted run left in a module global or
+one another object stashed there, is refused, never run against the active
+event's cell or the one it names.
 WebSocket, SQL cursor and list cursor ids are opaque: a script can send on,
 close, step or read only the handles the host gave it, never one it counts
 its way to. A Worker Loader facet therefore cannot reach another facet's or
