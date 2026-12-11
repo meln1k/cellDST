@@ -167,8 +167,9 @@ pub struct Store {
     claims: BTreeMap<String, (String, u64)>,
     /// Cell → (owner node, epoch, etag).
     owners: BTreeMap<String, (Option<String>, Epoch, u64)>,
-    /// The epoch of each owner record lost and not yet repaired.
-    lost: BTreeMap<String, Epoch>,
+    /// Each owner record lost and not yet repaired: the node it named and
+    /// its epoch.
+    lost: BTreeMap<String, (Option<String>, Epoch)>,
     /// One prefix per cell epoch. A deleted prefix keeps its entry, empty and
     /// without its marker, so a late upload lands above the same cut.
     prefixes: BTreeMap<(String, Epoch), Prefix>,
@@ -463,7 +464,7 @@ impl Store {
     /// Returns what it named.
     pub fn lose_owner(&mut self, cell: &str) -> Option<(Option<String>, Epoch)> {
         let (node, epoch, _) = self.owners.remove(cell)?;
-        self.lost.insert(cell.to_string(), epoch);
+        self.lost.insert(cell.to_string(), (node.clone(), epoch));
         Some((node, epoch))
     }
 
@@ -472,9 +473,13 @@ impl Store {
         self.lost.contains_key(cell)
     }
 
-    /// The epoch `cell`'s owner record holds, or held when it was lost.
-    pub fn recorded_epoch(&self, cell: &str) -> Option<Epoch> {
-        (self.owners.get(cell).map(|(_, epoch, _)| *epoch)).or_else(|| self.lost.get(cell).copied())
+    /// For a judge: who `cell`'s owner record names and at which epoch, or
+    /// named when it was lost. A lost record still says who owns the cell
+    /// until a repair replaces it; only a read in the bucket misses it
+    /// (`Store::bucket_owner`).
+    pub fn recorded_owner(&self, cell: &str) -> Option<(Option<&str>, Epoch)> {
+        self.bucket_owner(cell)
+            .or_else(|| (self.lost.get(cell)).map(|(node, epoch)| (node.as_deref(), *epoch)))
     }
 
     /// Whether a listing of `cell`'s LTX finds any object.
@@ -943,8 +948,10 @@ impl Store {
         due
     }
 
-    /// Who the bucket's owner record names for `cell`, and at which epoch.
-    pub fn owner(&self, cell: &str) -> Option<(Option<&str>, Epoch)> {
+    /// Who the bucket's owner record names for `cell`, and at which epoch,
+    /// as a read of the record finds it now: `None` once it is lost. For a
+    /// shell's request; a judge asks `Store::recorded_owner`.
+    pub fn bucket_owner(&self, cell: &str) -> Option<(Option<&str>, Epoch)> {
         self.owners
             .get(cell)
             .map(|(node, epoch, _)| (node.as_deref(), *epoch))

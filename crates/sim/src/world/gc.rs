@@ -145,7 +145,7 @@ impl World {
             }
             GcCall::ReadOwner { delete } => {
                 let name = &self.machines[node].name;
-                if self.store.owner(&cell) != Some((Some(name.as_str()), epoch)) {
+                if self.store.bucket_owner(&cell) != Some((Some(name.as_str()), epoch)) {
                     return Work::Nothing;
                 }
                 GcWork::Delete {

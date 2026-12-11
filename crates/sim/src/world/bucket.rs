@@ -446,7 +446,7 @@ impl World {
             } => {
                 let prior = self
                     .store
-                    .owner(&cell)
+                    .bucket_owner(&cell)
                     .and_then(|(owner, _)| owner.map(str::to_string));
                 let outcome = match self.claims_over_lost_record(&cell, &guard) {
                     true => CasOutcome::Rejected,
@@ -454,7 +454,7 @@ impl World {
                 };
                 // The oracle believes the bucket, not the answer: a claim
                 // is the epoch the record names this node at afterwards.
-                let installed = match self.store.owner(&cell) {
+                let installed = match self.store.bucket_owner(&cell) {
                     Some((Some(owner), epoch)) if owner == name => Some(epoch),
                     _ => None,
                 };

@@ -25,6 +25,8 @@ mod contract;
 mod epochs;
 mod ledger;
 
+use epochs::Installed;
+
 /// One broken property, with when it broke.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Violation {
@@ -104,11 +106,9 @@ pub struct Checker {
     lineages: BTreeMap<(String, Epoch), Vec<Vec<WriteId>>>,
     /// The newest epoch the bucket ever recorded for each cell.
     newest_epoch: BTreeMap<String, Epoch>,
-    /// When the bucket first applied a claim of each cell epoch.
-    claimed_at: BTreeMap<(String, Epoch), u64>,
-    /// Every repair of a lost record a shell wrote: (cell, epoch, the node
-    /// it names), and when.
-    repaired_at: BTreeMap<(String, Epoch), (u64, Option<String>)>,
+    /// What first installed each cell epoch in the record, and when: a
+    /// claim, or a shell's repair of a lost record (`epochs.rs`).
+    installed: BTreeMap<(String, Epoch), Installed>,
     /// The process that first restored each cell epoch.
     restorers: BTreeMap<(String, Epoch), String>,
     /// Each process's core, as its shell has seen it (`contract.rs`).
@@ -985,8 +985,7 @@ impl Checker {
             let subject = format!("{who} {cell} {epoch}");
             self.broken_unless_leased(t, excused, kinds, subject, detail);
         }
-        self.superseded_read(t, who, cell, epoch, sent_at);
-        self.answer_after_repair(t, who, cell, epoch, sent_at, *leased);
+        self.superseded_read(t, who, cell, epoch, sent_at, *leased);
         if let Some((write, position)) = committed {
             let durable_since = self
                 .durable_at

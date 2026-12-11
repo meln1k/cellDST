@@ -1263,6 +1263,18 @@ is main's: 61d5455 hits it the same way, c1 never loses its record, and
 #66's fault had moved the seed off that path. `known-failures.txt` is
 unchanged by the fix.
 
+Two of the checker's seams around a lost record were narrowed after a
+review of #66. The checker keeps one record of what installed each cell
+epoch, a claim or a repair, and one scan judges an answer against the
+later ones: **answer-after-repair** when a repair is among them,
+**superseded-read** otherwise, no longer both. The store answers a shell's
+read of the record with `Store::bucket_owner`, which misses a lost record
+as a GET does, and a judge with `Store::recorded_owner`, which still names
+the lost record's owner. The clean-reload judge (**resumed-superseded**)
+read the first and would have taken a resume under a lost record for a
+superseded one; it reads the second now. Seeds 0..3000 print the same
+lines as before.
+
 ### Historical pinned-main failures
 
 The following descriptions and sweep counts record the baseline and

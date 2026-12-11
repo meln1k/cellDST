@@ -249,7 +249,10 @@ impl World {
     /// epoch superseded gives up nothing: its entries were rightly retired.
     /// A lost record still counts the epoch it held.
     pub(super) fn alarm_uncovered(&self, node: usize, cell: &str, epoch: Epoch) -> bool {
-        let current = self.store.recorded_epoch(cell).is_none_or(|e| e <= epoch);
+        let current = self
+            .store
+            .recorded_owner(cell)
+            .is_none_or(|(_, e)| e <= epoch);
         current
             && self
                 .seen(node, cell, epoch)
@@ -362,7 +365,8 @@ impl World {
         let unproven = self.config.mutation == Some(Mutation::RetireUnproven);
         let durable =
             unproven || (current && self.durable_here(node, cell, epoch) as u64 >= source.position);
-        let owned = unproven || self.store.owner(cell) == Some((Some(m.name.as_str()), epoch));
+        let owned =
+            unproven || self.store.bucket_owner(cell) == Some((Some(m.name.as_str()), epoch));
         (current && durable && owned).then_some(Retirement {
             id: source.id,
             at_ms: alarm.at_ms(),

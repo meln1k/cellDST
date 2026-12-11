@@ -36,7 +36,7 @@ impl World {
             return;
         }
         let owned: Vec<String> = (self.cell_names.iter())
-            .filter(|cell| match self.store.owner(cell) {
+            .filter(|cell| match self.store.bucket_owner(cell) {
                 Some((Some(_), epoch)) => self.store.newest_ltx_epoch(cell) == Some(epoch),
                 _ => false,
             })

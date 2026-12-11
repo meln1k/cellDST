@@ -288,7 +288,7 @@ impl World {
                 live,
                 refresh,
             } => {
-                let owner = self.store.owner(&cell).and_then(|(owner, _)| owner);
+                let owner = self.store.bucket_owner(&cell).and_then(|(owner, _)| owner);
                 let hint = owner == Some(me.as_str())
                     || live.is_some_and(|live| {
                         let owner_live = owner.is_some_and(|owner| live.contains(owner));
