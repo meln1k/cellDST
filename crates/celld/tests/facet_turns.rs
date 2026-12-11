@@ -28,7 +28,7 @@ fn a_facet_call_takes_its_turns_off_the_driver() {
     for file in ["index.js", "wrangler.jsonc"] {
         std::fs::copy(example.join(file), project.path().join(file)).expect("the facets example");
     }
-    let server = DevServer::start(project.path(), 128);
+    let server = DevServer::start(project.path(), 128, &[]);
 
     // Each call counts once in the facet's own storage.
     for count in 0..3 {
