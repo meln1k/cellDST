@@ -215,6 +215,15 @@ probes! {
     /// A successor's adoption outlived its deadline.
     AdoptDeadline,
 
+    // Lost owner records.
+    /// A read found a cell's owner record lost beside its LTX, and the core
+    /// began holding the cell.
+    LostRecordHeld,
+    /// A held cell's cold route was refused without a read.
+    LostRecordRefused,
+    /// A read after the hold asked the shell to repair the record.
+    LostRecordRepaired,
+
     // The node lease.
     /// The first lease write failed, and the core retries it.
     InitialLeaseFailed,

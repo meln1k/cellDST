@@ -308,9 +308,6 @@ struct Process {
     /// Successful reads retained only by `ReuseOwnershipProof`. A process
     /// restart drops the cache, just as it drops every other shell handle.
     ownership_proofs: BTreeSet<(String, Epoch)>,
-    /// Each cell whose owner record this process found lost, and the
-    /// instant on its monotonic clock its hold ends (`lost_record.rs`).
-    lost_records: BTreeMap<String, u64>,
     /// The runtime registry: cells this process serves, at which epoch.
     published: BTreeMap<String, Epoch>,
     /// What each request id this process minted stands for.
@@ -361,7 +358,6 @@ impl Process {
             tails: BTreeMap::new(),
             node_proof_ms: 0,
             ownership_proofs: BTreeSet::new(),
-            lost_records: BTreeMap::new(),
             published: BTreeMap::new(),
             pending: BTreeMap::new(),
             shutdown: None,

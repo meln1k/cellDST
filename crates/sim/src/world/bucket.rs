@@ -59,6 +59,13 @@ pub(super) enum StoreReq {
         op: OpId,
         cell: String,
     },
+    /// Write a lost record at `epoch`, naming the uploader of `newest`.
+    RepairOwner {
+        op: OpId,
+        cell: String,
+        newest: Epoch,
+        epoch: Epoch,
+    },
     /// Another node's lease, to judge whether the owner it names is live.
     ReadLease {
         op: OpId,
@@ -303,6 +310,10 @@ impl World {
                 now_ms: 0,
                 result: Err(failure),
             }),
+            StoreReq::RepairOwner { op, .. } => core(Event::OwnerRepaired {
+                op: *op,
+                result: Err(failure),
+            }),
             StoreReq::ReadLease { op, .. } => core(Event::NodeLeaseRead {
                 op: *op,
                 now_ms: 0,
@@ -405,11 +416,16 @@ impl World {
                     false => core(event),
                 }
             }
-            StoreReq::ReadOwner { op, cell } => core(Event::OwnerRead {
+            StoreReq::ReadOwner { op, cell } => core(self.read_owner(node, op, &cell)),
+            StoreReq::RepairOwner {
                 op,
-                now_ms: 0,
-                result: self.read_owner_for_claim(node, inc, &cell),
-            }),
+                cell,
+                newest,
+                epoch,
+            } => {
+                self.repair_owner(node, &cell, newest, epoch);
+                core(Event::OwnerRepaired { op, result: Ok(()) })
+            }
             StoreReq::ReadCapacityPeers { op } => core(Event::CapacityPeersRead {
                 op,
                 // The core judges the sample at the instant it was taken.

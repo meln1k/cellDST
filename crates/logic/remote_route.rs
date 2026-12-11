@@ -238,6 +238,14 @@ impl State {
         if *refresh != RouteRefresh::Idle || !deadline.due_for_refresh(now_mono_ms) {
             return;
         }
+        // A held cell's route lapses rather than read a lost record again.
+        if self
+            .lost_records
+            .get(id)
+            .is_some_and(|hold| now_mono_ms < hold.due_mono_ms)
+        {
+            return;
+        }
         let op = self.cell_op(id);
         *refresh = RouteRefresh::ReadingOwner { op };
         self.probe(Probe::RouteRefreshStarted);
@@ -278,6 +286,9 @@ impl State {
         let Some(id) = self.take_route_refresh(op) else {
             return;
         };
+        if matches!(result, Ok(Some(_))) {
+            self.forget_lost_record(&id);
+        }
         let Phase::Remote { node, epoch, .. } = &self.cells[&id].phase else {
             unreachable!("take_route_refresh checked the phase")
         };

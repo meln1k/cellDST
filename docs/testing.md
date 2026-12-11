@@ -1066,7 +1066,7 @@ unpushed branch with epoch GC and every extra failed it too.
 
 An ownership proof now vouches only for `OWNERSHIP_PROOF_MAX_AGE_MS`
 (5 s) from the opening of the gate that read it, half the repair's hold
-(`LOST_RECORD_RECHECK_MS`, which a const assertion keeps at least twice
+(`LOST_RECORD_HOLD_MS`, which a const assertion keeps at least twice
 the age). A gate that settles on the lease leaves the proof's age as it
 was. No probe is new: the age narrows the `GateReadUsesLeasedOwnership` and
 `GateWriteUsesLeasedOwnership` branches. The core test
@@ -1222,6 +1222,28 @@ at 5.1 s, 5754 at 5.9 s); the list has 347 validated / 6 unvalidated swarm
 failures. Two witnesses run without the fault (`Added::LostRecords`): the
 paged restore's 2348, 3197, 5566 and an alarm cancelling an eviction, 11
 and 70.
+
+#### The lost-record hold in the core (2026-12-11)
+
+The hold and the repair decision moved from celld's `ownership_store.rs`
+into the core (`crates/logic/lost_record.rs`), so the core DST runs the
+code production runs instead of a copy in its shell. A read that finds the
+record missing beside LTX answers `Event::OwnerLost` with the newest epoch
+that has LTX; the core holds the cell for `LOST_RECORD_HOLD_MS`, refusing
+its cold routes without a read and skipping its route refreshes, then asks
+for `Effect::RepairOwner` at `LOST_RECORD_EPOCH_GAP` above that epoch and
+reads the record again once `Event::OwnerRepaired` lands. The shells, the
+core DST's and celld's, only read and write the bucket. The probes
+`LostRecordHeld`, `LostRecordRefused` and `LostRecordRepaired` mark the
+three branches; seeds 0..60 take each. The planted bug `RepairWithoutHold`
+is now a shell that repairs behind the core and answers the read with the
+repaired record.
+
+Seeds without the fault keep their trace hash: all 101 of seeds 0..200
+that do not draw it. Of the 99 that do, 61 changed. Swarm 100 diverges at
+the first read that finds a record lost (6.9 s), which the core now hears
+as `OwnerLost` instead of a failed `OwnerRead`. A held cell's request then
+fails without a store round trip, and a repair takes two more.
 
 ### Historical pinned-main failures
 
@@ -1796,8 +1818,8 @@ extra existed. The extras so far:
 
 - **lost-record**: someone outside the fleet deletes the owner record of a
   cell that has LTX in the bucket, as a lifecycle rule can. celld repairs
-  it itself (`read_owner_for_claim`, `docs/guarantees.md`): after a 10 s
-  refusal, a node writes a record 2^20 epochs above the newest epoch with
+  it itself (the core's `lost_record.rs`, `docs/guarantees.md`): after a
+  10 s refusal, a node writes a record 2^20 epochs above the newest epoch with
   LTX, naming that epoch's owner from the LTX object's `celld-owner`
   metadata, and the liveness check needs every cell served again.
   Watched: **claim-over-lost-record** (no node
@@ -1854,9 +1876,10 @@ extra existed. The extras so far:
   the record is lost at 10.5 s; n1 repaired it at 30.9 s and claimed epoch
   1048578 from the bucket, where `k5.18` was not yet; it was in n0's log,
   which n1 recovered at 40.1 s. Now the repair names n0, n0 claims epoch
-  1048578 itself with its own tail, and the seed passes. The tally does not see
-  this extra: the refusal is in the shell (`read_owner_for_claim`), and the
-  core gets the failed owner read it already got from store faults.
+  1048578 itself with its own tail, and the seed passes. The tally counts the
+  hold's probes, `LostRecordHeld`, `LostRecordRefused` and
+  `LostRecordRepaired`, and the `OwnerLost`, `OwnerRepaired` and
+  `RepairOwner` events and effect.
 
 - **drain**: an operator stops one to three nodes gracefully while the
   clients run, as a rolling restart does with SIGTERM; half the runs with

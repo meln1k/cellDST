@@ -26,6 +26,7 @@ pub mod kv;
 mod ledger;
 pub mod log_evict;
 pub mod log_tier;
+mod lost_record;
 mod output_gate;
 pub mod peer;
 pub mod pressure;
@@ -758,6 +759,10 @@ pub struct State {
     /// before it vouches for nothing after it. Each gate and each cached
     /// ownership proof records the count it began under.
     lease_continuity: u64,
+    /// Cells whose owner record this node found lost (`lost_record.rs`).
+    lost_records: BTreeMap<CellId, lost_record::LostHold>,
+    /// Cold routes of held cells, refused at the end of this step.
+    held_reads: Vec<OpId>,
     /// Last resident selected for top-level Worker execution. Cell IDs are
     /// ordered, so this is enough to replay a fair round-robin without shell
     /// atomics or registry iteration order leaking into behavior.
@@ -927,6 +932,8 @@ impl State {
             barriers: BTreeMap::new(),
             gate_pinned: BTreeSet::new(),
             lease_continuity: 0,
+            lost_records: BTreeMap::new(),
+            held_reads: Vec::new(),
             worker_cursor: None,
             activity: ActivitySnapshot::default(),
             activation_waiters: VecDeque::new(),
@@ -2080,6 +2087,10 @@ impl State {
         debug_assert!(self.activation_permits.contains(id));
         let op = self.cell_op(id);
         set_phase(&mut self.occupied, cell, Phase::ReadingOwner { op });
+        if self.lost_record_held(id) {
+            self.hold_read(op);
+            return;
+        }
         effects.push(Effect::ReadOwner {
             op,
             cell: id.to_string(),
@@ -2101,6 +2112,18 @@ impl State {
     }
 
     fn pump_activations(&mut self, effects: &mut Vec<Effect>) {
+        // A held cell's read is refused here, once it is back among the
+        // cells, and frees its permit for the next waiter.
+        loop {
+            self.settle_held_reads(effects);
+            self.pump_activation_permits(effects);
+            if self.held_reads.is_empty() {
+                break;
+            }
+        }
+    }
+
+    fn pump_activation_permits(&mut self, effects: &mut Vec<Effect>) {
         self.activation_permits.retain(|id| {
             self.cells
                 .get(id)
@@ -2905,6 +2928,7 @@ impl State {
                 // discard late success and let another request duplicate it.
                 Effect::Restore { .. } => None,
                 Effect::ReadOwner { op, .. }
+                | Effect::RepairOwner { op, .. }
                 | Effect::ReadNodeLease { op, .. }
                 | Effect::RecoverNodeLog { op, .. }
                 | Effect::ReadCapacityPeers { op, .. }
@@ -4150,6 +4174,9 @@ impl State {
             self.route_refresh_owner_read(op, now_ms, result, effects);
             return;
         };
+        if matches!(result, Ok(Some(_))) {
+            self.forget_lost_record(&id);
+        }
         let mut cell = self.cells.remove(&id).expect("cell found above");
         if std::mem::take(&mut cell.confirming) {
             self.settle_confirmation(&id);
@@ -6956,6 +6983,7 @@ fn event_mono_ms(event: &Event) -> Option<u64> {
         | Event::GateRequestAt { now_mono_ms, .. }
         | Event::OwnershipVerified { now_mono_ms, .. }
         | Event::DurableReached { now_mono_ms, .. }
+        | Event::OwnerLost { now_mono_ms, .. }
         | Event::OutputAt { now_mono_ms, .. }
         | Event::WakeHintAt { now_mono_ms, .. }
         | Event::TimerFired { now_mono_ms, .. }
@@ -7116,6 +7144,8 @@ pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
         Event::OwnerRead { op, now_ms, result } => {
             state.owner_read(op, now_ms, result, &mut effects)
         }
+        Event::OwnerLost { op, newest, .. } => state.owner_lost(op, newest, &mut effects),
+        Event::OwnerRepaired { op, result } => state.owner_repaired(op, result, &mut effects),
         Event::NodeLeaseRead { op, now_ms, result } => {
             state.node_lease_read(op, now_ms, result, &mut effects)
         }

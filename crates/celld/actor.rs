@@ -10,7 +10,7 @@ use crate::machine::{
     random_process_generation, DEFAULT_MAX_OUTBOUND_WEBSOCKETS,
     DEFAULT_OWNER_LOG_RECOVERY_ATTEMPTS, DEFAULT_OWNER_LOG_RECOVERY_BACKOFF_MS,
 };
-use crate::ownership_store::{now_ms, BucketOwnership, ClaimRead, LeaseCasError};
+use crate::ownership_store::{now_ms, BucketOwnership, LeaseCasError, OwnerRead};
 use crate::peer_auth::{self, PeerAuth};
 use crate::runtime::RuntimeManager;
 use anyhow::Context as _;
@@ -207,7 +207,7 @@ fn ownership_read_failed(error: anyhow::Error) -> Failure {
 impl Ownership {
     /// Read the record as it is stored. A missing record here means only that
     /// no record exists now, so this read must not decide a claim; the core
-    /// reads through [`Self::read_owner_for_claim`].
+    /// reads through [`Self::read_owner_for_core`].
     pub(crate) async fn read_owner(&self, cell: &str) -> Result<Option<OwnerRecord>, Failure> {
         match self {
             Self::Memory(memory) => Ok(memory.lock().await.owners.get(cell).cloned()),
@@ -216,22 +216,28 @@ impl Ownership {
     }
 
     /// Read the record for the core, which claims epoch one as a fresh cell
-    /// when the record is missing.
-    pub(crate) async fn read_owner_for_claim(
-        &self,
-        cell: &str,
-    ) -> Result<Option<OwnerRecord>, Failure> {
+    /// when the record is missing, so a record lost beside LTX is answered
+    /// as lost.
+    pub(crate) async fn read_owner_for_core(&self, cell: &str) -> Result<OwnerRead, Failure> {
         match self {
             // Memory ownership runs without replication, so it never has LTX.
-            Self::Memory(_) => self.read_owner(cell).await,
-            Self::Bucket(bucket) => match bucket
-                .read_owner_for_claim(cell)
-                .await
-                .map_err(ownership_read_failed)?
-            {
-                ClaimRead::Record(record) => Ok(record),
-                ClaimRead::Refused => Err(Failure::Definite),
-            },
+            Self::Memory(_) => self.read_owner(cell).await.map(OwnerRead::Record),
+            Self::Bucket(bucket) => {
+                (bucket.read_owner_for_core(cell).await).map_err(ownership_read_failed)
+            }
+        }
+    }
+
+    /// Repair a lost record (`Effect::RepairOwner`).
+    async fn repair_owner(&self, cell: &str, newest: u64, epoch: u64) -> Result<(), Failure> {
+        match self {
+            Self::Memory(_) => Ok(()),
+            Self::Bucket(bucket) => {
+                (bucket.repair_lost_record(cell, newest, epoch).await).map_err(|error| {
+                    eprintln!("celld ownership record repair failed for {cell}: {error:#}");
+                    Failure::Definite
+                })
+            }
         }
     }
 
@@ -3328,13 +3334,38 @@ impl Actor {
                 let timing_cell = cell.clone();
                 out.spawn_scoped(async move {
                     let started = crate::asyncrt::mono_ms();
-                    let result = ownership.read_owner_for_claim(&cell).await;
-                    CompletedEffect::timed(
-                        Event::OwnerRead {
+                    let read = |result| Event::OwnerRead {
+                        op,
+                        now_ms: now_ms(),
+                        result,
+                    };
+                    let event = match ownership.read_owner_for_core(&cell).await {
+                        Ok(OwnerRead::Record(record)) => read(Ok(record)),
+                        Ok(OwnerRead::Lost(newest)) => Event::OwnerLost {
                             op,
-                            now_ms: now_ms(),
-                            result,
+                            newest,
+                            // Stamped when the core takes it.
+                            now_mono_ms: 0,
                         },
+                        Err(failure) => read(Err(failure)),
+                    };
+                    CompletedEffect::timed(event, timing_cell, RouteStage::OwnershipRead, started)
+                });
+            }
+            Effect::RepairOwner {
+                op,
+                cell,
+                newest,
+                epoch,
+            } => {
+                self.route_effect_started(&cell);
+                let ownership = self.ownership.clone();
+                let timing_cell = cell.clone();
+                out.spawn_scoped(async move {
+                    let started = crate::asyncrt::mono_ms();
+                    let result = ownership.repair_owner(&cell, newest, epoch).await;
+                    CompletedEffect::timed(
+                        Event::OwnerRepaired { op, result },
                         timing_cell,
                         RouteStage::OwnershipRead,
                         started,

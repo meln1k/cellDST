@@ -138,7 +138,7 @@ pub(super) fn check(
                     epoch: wire["epoch"].as_u64().unwrap_or_default(),
                 };
                 let history = records.entry(cell.to_string()).or_default();
-                // The repair of a lost record (`read_owner_for_claim`): a
+                // The repair of a lost record (`Effect::RepairOwner`): a
                 // node writes a record, naming the epoch's owner or none,
                 // while the loss is open. The only claim that can land on a
                 // missing record is a first one, at epoch 1 for its writer,

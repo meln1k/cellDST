@@ -299,11 +299,27 @@ pub enum OwnershipBasis {
 /// The lease rules out a takeover, but not a lost record: a lifecycle rule
 /// can delete `own.json` while this node holds the cell, and a peer then
 /// repairs it at another epoch without waiting for this node's lease. The
-/// repairing node first refuses the cell for its hold (celld's
-/// `LOST_RECORD_RECHECK_MS`, twice this) from a read that found the record
+/// repairing node first refuses the cell for its hold
+/// ([`LOST_RECORD_HOLD_MS`], twice this) from a read that found the record
 /// missing, so a read this node made before the loss stops vouching before
 /// the repair lands, and the next output reads the record and finds it gone.
 pub const OWNERSHIP_PROOF_MAX_AGE_MS: u64 = 5_000;
+
+/// How long a node refuses a cell whose owner record it found lost before it
+/// repairs the record ([`Effect::RepairOwner`]). A held cell is refused
+/// without a bucket request, so a due alarm retrying its wake every 100 ms
+/// costs nothing. It outlasts, twice over, the time an owner's earlier
+/// ownership read may vouch for its outputs, so an owner that read the record
+/// before the loss reads it again before the repair lands.
+pub const LOST_RECORD_HOLD_MS: u64 = 10_000;
+const _: () = assert!(LOST_RECORD_HOLD_MS >= 2 * OWNERSHIP_PROOF_MAX_AGE_MS);
+
+/// How far above the newest epoch with LTX a repair of a lost record writes
+/// it. A claim writes the record before any LTX, so epochs up to the lost
+/// record's may have run without shipping; each one is a claim since the
+/// last upload. Releasing far above it means no later claim runs an epoch
+/// that ran before, as long as the lost epoch had shipped.
+pub const LOST_RECORD_EPOCH_GAP: Epoch = 1 << 20;
 
 impl NodeLeaseSpec {
     /// How often the holder renews: a third of the lease, so two renewals
@@ -810,6 +826,23 @@ pub enum Event {
         now_ms: u64,
         result: Result<Option<OwnerRecord>, Failure>,
     },
+    /// The record a [`Effect::ReadOwner`] read is missing, but the bucket
+    /// holds LTX for the cell, the newest under epoch `newest`: something
+    /// outside the fleet deleted it. A claim at epoch one would start the
+    /// cell empty beside its chain, so the core holds the cell
+    /// ([`LOST_RECORD_HOLD_MS`]) and then repairs the record. A shell sets
+    /// `now_mono_ms` with [`Event::stamp_delivery`].
+    OwnerLost {
+        op: OpId,
+        newest: Epoch,
+        now_mono_ms: u64,
+    },
+    /// A [`Effect::RepairOwner`] completed. `Ok` whether it wrote the record
+    /// or found one already there; the core reads the record next either way.
+    OwnerRepaired {
+        op: OpId,
+        result: Result<(), Failure>,
+    },
     NodeLogRecovered {
         op: OpId,
         result: Result<(), Failure>,
@@ -954,6 +987,9 @@ impl Event {
             now_mono_ms: at, ..
         }
         | Event::DurableReached {
+            now_mono_ms: at, ..
+        }
+        | Event::OwnerLost {
             now_mono_ms: at, ..
         } = self
         {
@@ -1125,6 +1161,17 @@ pub enum Effect {
     ReadOwner {
         op: OpId,
         cell: CellId,
+    },
+    /// Repair a lost owner record (`Event::OwnerLost`): write it at `epoch`,
+    /// only if no record exists, naming the node that owned epoch `newest`
+    /// as the `celld-owner` metadata of its LTX says, or no node when the
+    /// metadata is missing or the prefix is gone. Completes with
+    /// `Event::OwnerRepaired`.
+    RepairOwner {
+        op: OpId,
+        cell: CellId,
+        newest: Epoch,
+        epoch: Epoch,
     },
     ReadNodeLease {
         op: OpId,

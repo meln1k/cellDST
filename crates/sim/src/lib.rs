@@ -283,10 +283,10 @@ pub enum Mutation {
     /// alarm, so the alarm fires again and its call goes out twice. Caught
     /// by `alarm-call-repeated`.
     KeepConsumedAlarm,
-    /// The shell repairs a lost owner record at the first claim read that
-    /// finds it gone, without celld's hold, while the old owner's last
-    /// ownership read may still vouch for its outputs. Caught by
-    /// `answer-after-repair`.
+    /// The shell repairs a lost owner record at the first read that finds it
+    /// gone and answers the read with it, so the core never holds the cell,
+    /// while the old owner's last ownership read may still vouch for its
+    /// outputs. Caught by `answer-after-repair`.
     RepairWithoutHold,
 }
 
@@ -435,9 +435,9 @@ pub struct Faults {
     pub reuse_failures: f64,
     /// Someone outside the fleet deletes the owner record of a cell, as a
     /// lifecycle rule can, once the record's epoch has LTX in the bucket.
-    /// The shell holds a lost record, then repairs it as celld does
-    /// (`read_owner_for_claim` in `ownership_store.rs`). Only in the chaos
-    /// window.
+    /// A read then answers `Event::OwnerLost`, and the core holds the cell
+    /// and repairs the record (`lost_record.rs` in `celld_logic`). Only in
+    /// the chaos window.
     pub lost_records: f64,
 }
 

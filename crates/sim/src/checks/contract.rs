@@ -133,6 +133,8 @@ impl Core {
             | Event::WakeHint { .. }
             | Event::WakeHintAt { .. }
             | Event::OwnerRead { .. }
+            | Event::OwnerLost { .. }
+            | Event::OwnerRepaired { .. }
             | Event::NodeLogRecovered { .. }
             | Event::NudgeNodeLease { .. }
             | Event::NodeLeaseRead { .. }
@@ -277,6 +279,7 @@ impl Core {
             | Effect::CasNodeLease { .. }
             | Effect::ReadLocalCells
             | Effect::ReadOwner { .. }
+            | Effect::RepairOwner { .. }
             | Effect::ReadNodeLease { .. }
             | Effect::RecoverNodeLog { .. }
             | Effect::ReadCapacityPeers { .. }
@@ -310,6 +313,7 @@ fn issued_op(effect: &Effect) -> Option<OpId> {
         Effect::ReadSelfNodeLease { op }
         | Effect::CasNodeLease { op, .. }
         | Effect::ReadOwner { op, .. }
+        | Effect::RepairOwner { op, .. }
         | Effect::ReadNodeLease { op, .. }
         | Effect::RecoverNodeLog { op, .. }
         | Effect::ReadCapacityPeers { op, .. }

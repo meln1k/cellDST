@@ -496,19 +496,27 @@ impl Store {
             .map(|((_, epoch), prefix)| (epoch, prefix))
     }
 
-    /// `repair_lost_record` in `ownership_store.rs`: write a record `gap`
-    /// epochs above the newest epoch with LTX, naming the node that
-    /// uploaded it, only if no record exists. Returns what it wrote.
-    pub fn repair_owner(&mut self, cell: &str, gap: Epoch) -> Option<(Option<String>, Epoch)> {
+    /// `repair_lost_record` in `ownership_store.rs`: write a record at
+    /// `epoch`, naming the node that uploaded epoch `newest` (none once its
+    /// prefix is gone), only if no record exists. Returns the owner it
+    /// wrote.
+    pub fn repair_owner(
+        &mut self,
+        cell: &str,
+        newest: Epoch,
+        epoch: Epoch,
+    ) -> Option<Option<String>> {
         if self.owners.contains_key(cell) {
             return None;
         }
-        let (newest, prefix) = self.newest_ltx(cell)?;
-        let (owner, epoch) = (prefix.owner.clone(), newest.saturating_add(gap));
+        let key = (cell.to_string(), newest);
+        let owner = (self.prefixes.get(&key))
+            .filter(|prefix| prefix.listed())
+            .and_then(|prefix| prefix.owner.clone());
         let etag = self.etag();
         (self.owners).insert(cell.to_string(), (owner.clone(), epoch, etag));
         self.lost.remove(cell);
-        Some((owner, epoch))
+        Some(owner)
     }
 
     /// `release_owner` in `ownership_store.rs`: if `node` still owns the
