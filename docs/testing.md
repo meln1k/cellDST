@@ -1167,6 +1167,62 @@ every 7 to 10 s for 158 ms before the change, an `own.json` GET and then a
 node-lease GET; after it, only the first, cold request did, and
 `remote_route_refreshes` stayed 0.
 
+#### Lost owner records in the core DST (2026-12-10)
+
+The core DST could not lose an owner record, so #61's bug, which only the
+system DST's **lost-record** extra found, would have passed every core
+sweep. `Faults::lost_records`, drawn in half the swarm seeds from a stream
+of its own, deletes the record of a cell whose record names an epoch with
+LTX. The shell repairs it as celld does (`world/lost_record.rs`): each
+process refuses the cell for 10 s from the first claim read that finds it
+lost, then writes a record 2^20 above the newest epoch with LTX, naming
+that epoch's uploader. A first claim lists LTX again before it writes, as
+celld does since seed 119056, so it never lands over a lost record.
+
+**answer-after-repair** is enforced: no request sent after a repair is
+answered from an epoch below it. A read released on the lease in a run
+with faulty clocks is watched as **leased-answer-after-repair**, as
+**stale-read** is. The planted bug `RepairWithoutHold` repairs at the first
+claim read, while the owner's last ownership read may still vouch for its
+outputs, and the check catches it.
+
+The fault first took any record of a cell with LTX. A 100k sweep then
+failed 97 seeds on new kinds, 95 of them in two ways the repair does not
+cover, both with a lost record whose epoch had shipped nothing yet: it
+named the owner of the newest LTX, not the record's (swarm 326:
+**lost-write** and **stale-read**, n0's fleet-acknowledged write at epoch 5
+lost to n1, owner of epoch 1), or a second loss before the epoch claimed
+past the first repair shipped landed the repair below it (swarm 7854:
+**epoch-reused**). Covering them would cost a PUT on every activation, so
+they are accepted edge cases (`docs/guarantees.md`), and the fault takes
+only records whose epoch has LTX. The other two were the harness's: a
+crash judge that read a lost record as no supersession (78548), and a
+probe window shorter than a lost record's hold (97567). The probe now
+waits a hold longer for a cell whose record is lost, and a route to the
+node a repaired record names counts as a route to an owner.
+
+Without the fault a seed runs as before: the 47 of seeds 0..100 that do
+not draw it kept their trace hash. A 100k sweep against main at #64 found
+one new failure kind: validated 3,399 failing seeds against 3,545,
+unvalidated 28 against 25, every other one of a kind main also fails.
+**answer-after-repair** broke in one seed in both modes, 95939, a bug in
+celld's hold, not the accepted edge cases: c1's record was lost at 4.8 s,
+and n2 found the loss at 6.5 s and began its hold. n0 repaired the record
+at 16.0 s while n2 still refused c1 without a read, so n2 never saw a
+record and kept its hold. n0 claimed epoch 1048578, shipped, and lost the
+record again at 16.47 s; n2's hold had ended, so it took the new loss for
+the old one and repaired at 16.66 s, 188 ms later, while n0's last
+ownership read still vouched for its answers until 17.9 s. A hold is
+forgotten only when its own node reads a record, so it outlives a peer's
+repair. The fix moves the hold into the core. **leased-answer-after-repair**
+hit 5 seeds, each a second loss in a run with faulty clocks.
+`known-failures.txt` changed for 101 seeds, every one a seed that lost a
+record, each first diverging at the loss and to a known kind (swarm 303
+at 5.1 s, 5754 at 5.9 s); the list has 347 validated / 6 unvalidated swarm
+failures. Two witnesses run without the fault (`Added::LostRecords`): the
+paged restore's 2348, 3197, 5566 and an alarm cancelling an eviction, 11
+and 70.
+
 ### Historical pinned-main failures
 
 The following descriptions and sweep counts record the baseline and
@@ -2272,6 +2328,11 @@ a crash/recovery test.
 A fleet at its resident limit has no space for a lost node's cells, so losing
 multiple nodes degrades service. We test recovery with and without reserve
 capacity to measure this limit.
+
+A lost owner record whose epoch had shipped no LTX yet can be repaired with
+the wrong owner or below the lost epoch (`docs/guarantees.md`). Covering it
+would cost a PUT on every activation, so it is accepted, and the core DST's
+**lost-record** fault takes only records whose epoch has LTX.
 
 Report a schedule that breaks a guarantee, an untested fault, or a measurement
 that you cannot reproduce in the

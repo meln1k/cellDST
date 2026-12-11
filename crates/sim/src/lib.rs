@@ -283,10 +283,15 @@ pub enum Mutation {
     /// alarm, so the alarm fires again and its call goes out twice. Caught
     /// by `alarm-call-repeated`.
     KeepConsumedAlarm,
+    /// The shell repairs a lost owner record at the first claim read that
+    /// finds it gone, without celld's hold, while the old owner's last
+    /// ownership read may still vouch for its outputs. Caught by
+    /// `answer-after-repair`.
+    RepairWithoutHold,
 }
 
 impl Mutation {
-    pub const ALL: [Mutation; 38] = [
+    pub const ALL: [Mutation; 39] = [
         Mutation::IgnoreCasGuard,
         Mutation::PhantomClaim,
         Mutation::SkipPublish,
@@ -325,6 +330,7 @@ impl Mutation {
         Mutation::AlarmClockAhead,
         Mutation::LostFetchRelease,
         Mutation::KeepConsumedAlarm,
+        Mutation::RepairWithoutHold,
     ];
 }
 
@@ -427,6 +433,12 @@ pub struct Faults {
     /// production's `restore_cell` renames and opens that file, and either
     /// can fail. The file stays where it was. Only in the chaos window.
     pub reuse_failures: f64,
+    /// Someone outside the fleet deletes the owner record of a cell, as a
+    /// lifecycle rule can, once the record's epoch has LTX in the bucket.
+    /// The shell holds a lost record, then repairs it as celld does
+    /// (`read_owner_for_claim` in `ownership_store.rs`). Only in the chaos
+    /// window.
+    pub lost_records: f64,
 }
 
 impl SimConfig {
@@ -574,6 +586,10 @@ impl SimConfig {
         if let Some(mut reusing) = drawn(seed, 0x5245_5553_4500_0000) {
             faults.reuse_failures = *reusing.pick(&[0.1, 0.5]).unwrap();
         }
+        // Lost owner records.
+        if let Some(mut losing) = drawn(seed, 0x4c4f_5354_0000_0000) {
+            faults.lost_records = *losing.pick(&[2.0, 6.0]).unwrap();
+        }
         // A low log recovery limit: an operator's setting.
         let log_recovery_attempts = drawn(seed, 0x5245_434f_5600_0000)
             .map_or(240, |mut recovering| *recovering.pick(&[1, 3]).unwrap());
@@ -678,6 +694,7 @@ impl Faults {
             max_slow_start_ms: 0,
             publish_failures: 0.0,
             reuse_failures: 0.0,
+            lost_records: 0.0,
         }
     }
 }
@@ -742,6 +759,9 @@ pub struct Stats {
     pub stops_abandoned: u64,
     /// Memory surges a process took.
     pub surges: u64,
+    /// Owner records lost, and lost records a shell repaired.
+    pub lost_records: u64,
+    pub repaired_records: u64,
     /// Drains that claimed the drain token, drains that gave up waiting
     /// for it, and processes whose readiness opened.
     pub drain_claims: u64,

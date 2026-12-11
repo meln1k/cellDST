@@ -44,6 +44,7 @@ mod handoff;
 mod isolates;
 mod judges;
 mod liveness;
+mod lost_record;
 mod node_log;
 mod operator;
 mod process;
@@ -132,6 +133,8 @@ enum Item {
     Gray,
     /// A process's memory surges.
     Surge,
+    /// Someone outside the fleet deletes an owner record.
+    LoseRecord,
     /// The next fault of this kind.
     Fault(Fault),
     /// The next act of this kind.
@@ -305,6 +308,9 @@ struct Process {
     /// Successful reads retained only by `ReuseOwnershipProof`. A process
     /// restart drops the cache, just as it drops every other shell handle.
     ownership_proofs: BTreeSet<(String, Epoch)>,
+    /// Each cell whose owner record this process found lost, and the
+    /// instant on its monotonic clock its hold ends (`lost_record.rs`).
+    lost_records: BTreeMap<String, u64>,
     /// The runtime registry: cells this process serves, at which epoch.
     published: BTreeMap<String, Epoch>,
     /// What each request id this process minted stands for.
@@ -355,6 +361,7 @@ impl Process {
             tails: BTreeMap::new(),
             node_proof_ms: 0,
             ownership_proofs: BTreeSet::new(),
+            lost_records: BTreeMap::new(),
             published: BTreeMap::new(),
             pending: BTreeMap::new(),
             shutdown: None,
@@ -506,6 +513,8 @@ pub struct World {
     /// Which starts, publishes and reuses fail or are slow.
     chances: faults::Chances,
     background_rng: Rng,
+    /// When owner records are lost, and which.
+    lost_rng: Rng,
     checker: Checker,
     stats: Stats,
     hash: Fnv,
@@ -545,6 +554,7 @@ impl World {
         let call_rng = master.fork();
         let chances = faults::Chances::new(&config.faults, &mut master);
         let background_rng = master.fork();
+        let lost_rng = master.fork();
         let skew = config.faults.max_skew_ms;
         let machines = (0..config.nodes)
             .map(|index| Machine::new(index, fault_rng.range(0, 2 * skew) as i64 - skew as i64))
@@ -582,6 +592,7 @@ impl World {
             call_rng,
             chances,
             background_rng,
+            lost_rng,
             checker,
             stats: Stats::default(),
             coverage: Coverage::new(),
@@ -668,6 +679,7 @@ impl World {
         }
         self.start_clients();
         self.start_faults();
+        self.start_lost_records();
         self.start_operator();
         self.start_liveness();
         while let Some(((t, _), item)) = self.agenda.pop_first() {
@@ -728,6 +740,7 @@ impl World {
             Item::Fault(fault) => self.fault(fault),
             Item::Gray => self.gray(),
             Item::Surge => self.surge(),
+            Item::LoseRecord => self.lose_record(),
             Item::Operator(act) => self.operator(act),
             Item::Restart { node } => self.restart(node),
             Item::BootRecover {

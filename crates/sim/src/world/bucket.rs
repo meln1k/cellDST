@@ -221,7 +221,8 @@ impl World {
     ) {
         self.checker.upload_applied(self.t, writer, cell, epoch);
         let at_ms = WALL_EPOCH_MS + self.t;
-        self.store.put(cell, epoch, content, at_ms);
+        let owner = writer.split('#').next().unwrap_or(writer);
+        self.store.put(cell, epoch, content, at_ms, owner);
         self.checker.bucket_holds(self.t, cell, epoch, content);
         self.judge_discoverable(cell);
     }
@@ -407,7 +408,7 @@ impl World {
             StoreReq::ReadOwner { op, cell } => core(Event::OwnerRead {
                 op,
                 now_ms: 0,
-                result: Ok(self.store.read_owner(&cell)),
+                result: self.read_owner_for_claim(node, inc, &cell),
             }),
             StoreReq::ReadCapacityPeers { op } => core(Event::CapacityPeersRead {
                 op,
@@ -431,7 +432,10 @@ impl World {
                     .store
                     .owner(&cell)
                     .and_then(|(owner, _)| owner.map(str::to_string));
-                let outcome = self.store.cas_owner(&cell, &guard, epoch, &name);
+                let outcome = match self.claims_over_lost_record(&cell, &guard) {
+                    true => CasOutcome::Rejected,
+                    false => self.store.cas_owner(&cell, &guard, epoch, &name),
+                };
                 // The oracle believes the bucket, not the answer: a claim
                 // is the epoch the record names this node at afterwards.
                 let installed = match self.store.owner(&cell) {
@@ -495,7 +499,8 @@ impl World {
                 chain,
             } => {
                 self.checker.upload_applied(self.t, &sender, &cell, epoch);
-                (self.store).put_marker(&cell, epoch, &chain, WALL_EPOCH_MS + self.t);
+                let owner = sender.split('#').next().unwrap_or(&sender);
+                (self.store).put_marker(&cell, epoch, &chain, WALL_EPOCH_MS + self.t, owner);
                 self.checker
                     .bucket_holds(self.t, &cell, epoch, &chain.writes);
                 self.judge_discoverable(&cell);

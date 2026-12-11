@@ -247,8 +247,9 @@ impl World {
     /// Whether `cell`'s runtime at `epoch` holds an armed alarm that no
     /// wake entry in the bucket comes due for by its time. A runtime a newer
     /// epoch superseded gives up nothing: its entries were rightly retired.
+    /// A lost record still counts the epoch it held.
     pub(super) fn alarm_uncovered(&self, node: usize, cell: &str, epoch: Epoch) -> bool {
-        let current = self.store.owner(cell).is_none_or(|(_, e)| e <= epoch);
+        let current = self.store.recorded_epoch(cell).is_none_or(|e| e <= epoch);
         current
             && self
                 .seen(node, cell, epoch)
