@@ -3508,7 +3508,16 @@ async fn drive_cell_inner(
         notify_gated_failure_for_test(&mut entry, &mut test_observers.gated_failure);
     }
 
-    while !entry.finished() {
+    use js::input_gate_lifecycle::CellProgress;
+    loop {
+        match entry.cell_progress() {
+            CellProgress::Finished => break,
+            CellProgress::Adopt(handed) => {
+                adopt(&mut ops, handed);
+                continue;
+            }
+            CellProgress::Wait => {}
+        }
         let (started, moves) = match wake_with_cross_entry_gate(&mut ops, &mut entry, budget).await
         {
             Wake::Op(op, result) => {
@@ -3569,13 +3578,13 @@ async fn drive_cell_inner(
                 // Decided inside the turn: a turn between the decision and
                 // the retirement could queue a block the retirement refuses.
                 #[cfg_attr(not(celld_internal_tests), allow(unused_variables))]
-                let ended = slot
+                let (ended, handed) = slot
                     .turn(|worker| {
-                        let ended = entry.end_idle();
+                        let (ended, handed) = entry.end_idle();
                         if ended {
                             worker.turn_retire_input_gates(&entry);
                         }
-                        ended
+                        (ended, handed)
                     })
                     .await;
                 #[cfg(debug_assertions)]
@@ -3584,7 +3593,7 @@ async fn drive_cell_inner(
                 if ended {
                     notify_gated_failure_for_test(&mut entry, &mut test_observers.gated_failure);
                 }
-                (Vec::new(), Vec::new())
+                (handed, Vec::new())
             }
             Wake::PendingEventIdle => {
                 slot.turn(|worker| {

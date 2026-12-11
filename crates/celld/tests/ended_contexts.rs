@@ -42,7 +42,7 @@ use std::time::Duration;
 mod servers;
 
 const WORKER: &str = r#"
-import { DurableObject } from "cloudflare:workers";
+import { DurableObject, waitUntil } from "cloudflare:workers";
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 // Shared by every run of the facet: the module outlives an aborted run.
@@ -102,6 +102,25 @@ export class Child extends DurableObject {
     await this.ctx.storage.put("taken", true);
     return "took over, " + await this.env.OTHER.getByName("other").ping(3);
   }
+  armTimer() {
+    const released = new Promise((resolve) => { this.resumeTimer = resolve; });
+    this.ctx.waitUntil((async () => {
+      await released;
+      this.timerState = "scheduled";
+      await sleep(10);
+      // The timer can fire even if the driver sealed the event too early.
+      // Imported waitUntil throws outside an active event.
+      try {
+        waitUntil(Promise.resolve());
+        this.timerState = "extended";
+      } catch (error) {
+        this.timerState = error.message;
+      }
+    })());
+    return "armed";
+  }
+  startTimer() { this.resumeTimer(); return "resumed"; }
+  timerStatus() { return this.timerState; }
   // Starts work that waits for a later call, then retries a write every
   // 200 ms until it lands, as a spend recorder does.
   arm() {
@@ -146,13 +165,21 @@ export class Child extends DurableObject {
   // With a URL, the transaction also calls it, as a tool call does.
   armTransaction(url) {
     const resumed = new Promise((resolve) => { shared.resume = resolve; });
+    // Register outside the transaction so this timer belongs to the
+    // arming event, not the later event driving the transaction.
+    let startTimer;
+    const timer = url && new Promise(resolve => { startTimer = resolve; }).then(() => sleep(10));
     shared.committed = "waiting";
     shared.work = (async () => {
       await resumed;
       try {
         await this.ctx.storage.transaction(async () => {
           await this.ctx.storage.put("result", 1);
-          if (url) await fetch(url);
+          if (url) {
+            await fetch(url);
+            startTimer();
+            await Promise.race([timer, sleep(2000).then(() => { throw new Error("timer starved"); })]);
+          }
         });
         shared.committed = "committed";
       } catch (error) {
@@ -221,6 +248,9 @@ export class Parent extends DurableObject {
     const url = new URL(request.url);
     try {
       switch (url.pathname) {
+        case "/arm-timer": return new Response(await this.facet().armTimer());
+        case "/start-timer": return new Response(await this.facet().startTimer());
+        case "/timer-status": return new Response(await this.facet().timerStatus());
         case "/arm": return new Response(await this.facet().arm());
         case "/kick": return new Response(await this.facet().kick());
         case "/loop": return new Response(await this.facet().loop());
@@ -593,6 +623,14 @@ fn a_transaction_whose_event_retires_in_the_gate_queue_frees_its_place() {
     let _ = waiting.join();
 }
 
+fn idle_server(barrier: &std::path::Path) -> (tempfile::TempDir, servers::Server, u16) {
+    dev_server(
+        WORKER,
+        WRANGLER,
+        &[("CELLD_TEST_IDLE_BARRIER", barrier.to_str().unwrap())],
+    )
+}
+
 /// An event that is idle stays alive while a later event's turn uses it to
 /// start a transaction for the work it left: the transaction commits. Such an
 /// event used to be retired regardless when the later turn ran between its
@@ -605,14 +643,10 @@ fn a_transaction_whose_event_retires_in_the_gate_queue_frees_its_place() {
     not(debug_assertions),
     ignore = "CELLD_TEST_IDLE_BARRIER exists only in builds with debug assertions"
 )]
-fn an_idle_event_whose_work_takes_the_gate_before_it_retires_commits() {
+fn an_idle_event_drives_a_timer_its_cross_entry_transaction_awaits() {
     let barriers = tempfile::tempdir().unwrap();
     let barrier = barriers.path().join("go");
-    let (_project, _server, port) = dev_server(
-        WORKER,
-        WRANGLER,
-        &[("CELLD_TEST_IDLE_BARRIER", barrier.to_str().unwrap())],
-    );
+    let (_project, _server, port) = idle_server(&barrier);
     let tools = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let arm = format!(
         "/arm-kept-transaction?url=http://127.0.0.1:{}/",
@@ -630,10 +664,34 @@ fn an_idle_event_whose_work_takes_the_gate_before_it_retires_commits() {
     // The idle event acts on its verdict while the transaction is open.
     std::fs::write(&barrier, "").unwrap();
     wait_for_file(&barrier.with_extension("acted"));
+    // Only now let the transaction schedule work on the idle driver.
     call.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
         .unwrap();
     assert_eq!(resuming.join().unwrap(), "resumed");
     assert_eq!(settled_transaction(port), "committed");
+}
+
+#[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "CELLD_TEST_IDLE_BARRIER exists only in builds with debug assertions"
+)]
+fn an_idle_event_keeps_wait_until_open_for_a_handed_timer() {
+    let barriers = tempfile::tempdir().unwrap();
+    let barrier = barriers.path().join("go");
+    let (_project, _server, port) = idle_server(&barrier);
+    assert_eq!(body(port, "/arm-timer"), "armed");
+    wait_for_file(&barrier.with_extension("idle"));
+    // The second turn resumes the first event's work after its driver
+    // observed an empty op set, before the driver acts on that observation.
+    assert_eq!(body(port, "/start-timer"), "resumed");
+    assert_eq!(body(port, "/timer-status"), "scheduled");
+    std::fs::write(&barrier, "").unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while body(port, "/timer-status") == "scheduled" && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(body(port, "/timer-status"), "extended");
 }
 
 fn wait_for_file(path: &std::path::Path) {
