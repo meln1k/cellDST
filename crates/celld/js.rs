@@ -833,18 +833,29 @@ fn event_context(scope: &mut v8::PinScope) -> Arc<IoContext> {
 /// The cell a Durable Object op acts on (storage, SQL, alarms, facets,
 /// hibernatable WebSockets and the input gate): the one whose event is
 /// running, the cell for an ordinary event and the facet for a facet's event.
-/// The host recorded it when the event started, so no op takes a cell from
-/// JavaScript, and a Worker Loader facet cannot reach another cell's state by
-/// naming it. Outside a cell event there is no cell, and the op throws.
-fn event_cell(scope: &mut v8::PinScope) -> Option<String> {
-    if let Some(frame) = current_cell_event(&event_context(scope)) {
-        return Some(frame.storage);
-    }
-    let message = v8::String::new(
-        scope,
-        "Durable Object state is available only inside a Durable Object event",
-    )
-    .unwrap();
+/// The host recorded it when the event started, so a Worker Loader facet
+/// cannot reach another cell's state by naming it.
+///
+/// Every such op takes, as its first argument, the cell of the handle it was
+/// called through, and this only checks it: a handle of another cell is
+/// refused, never served from the running one. One a facet's aborted run left
+/// in a module global (each run has a cell of its own), or one another object
+/// stashed, would otherwise write into the running cell, and its transaction
+/// would take the running cell's input gate and release its own. Outside a
+/// cell event there is no cell, and the op throws.
+fn event_cell(scope: &mut v8::PinScope, args: &v8::FunctionCallbackArguments) -> Option<String> {
+    let claimed = args.get(0).to_rust_string_lossy(scope);
+    let refusal = match current_cell_event(&event_context(scope)) {
+        Some(frame) if frame.storage == claimed => return Some(claimed),
+        // workerd's wording.
+        Some(_) => {
+            "Cannot perform I/O on behalf of a different Durable Object. This handle \
+             belongs to another object, or to a facet run that was aborted, not to \
+             the one running this event."
+        }
+        None => "Durable Object state is available only inside a Durable Object event",
+    };
+    let message = v8::String::new(scope, refusal).unwrap();
     let exception = v8::Exception::error(scope, message);
     scope.throw_exception(exception);
     None
@@ -6803,9 +6814,11 @@ fn call_op_patch(
 // Every op below is reachable from application code, including a Worker
 // Loader's less-trusted Worker, so an op must not take from JavaScript a name
 // it trusts. An op that acts on a Durable Object takes its cell from the
-// running event (`event_cell`), and a handle a script holds is an opaque id
-// (`crate::opaque_id`). An op may take a cell from JavaScript only when one of
-// these holds, and its entry below says which:
+// running event (`event_cell`): its first argument is the cell of the handle
+// it was called through, which `event_cell` only checks against the running
+// event's and never acts on. A handle a script holds is an opaque id
+// (`crate::opaque_id`). Any other op may take a cell from JavaScript only when
+// one of these holds, and its entry below says which:
 //
 // - isolate: it touches only state of the calling isolate, and a loaded Worker
 //   runs in an isolate of its own (`pool::Slot`), so the most a script reaches
@@ -8487,22 +8500,22 @@ fn op_facet_rpc(
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
-    let loader = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
-    let class_name = args.get(1).to_rust_string_lossy(scope);
-    let Some(parent_scope) = event_cell(scope) else {
+    let loader = args.get(1).integer_value(scope).unwrap_or(0).max(0) as u64;
+    let class_name = args.get(2).to_rust_string_lossy(scope);
+    let Some(parent_scope) = event_cell(scope, &args) else {
         return;
     };
-    let owner = args.get(2).to_rust_string_lossy(scope);
-    let name = args.get(3).to_rust_string_lossy(scope);
-    let Some(id_sc) = view_bytes(args.get(4)) else {
+    let owner = args.get(3).to_rust_string_lossy(scope);
+    let name = args.get(4).to_rust_string_lossy(scope);
+    let Some(id_sc) = view_bytes(args.get(5)) else {
         return loader_throw(scope, "facet identity is not a typed array");
     };
-    let props_sc = match loader_props_bytes(args.get(5)) {
+    let props_sc = match loader_props_bytes(args.get(6)) {
         Ok(props) => props,
         Err(error) => return loader_throw(scope, &error),
     };
-    let method = args.get(6).to_rust_string_lossy(scope);
-    let call_args = view_bytes(args.get(7)).unwrap_or_default();
+    let method = args.get(7).to_rust_string_lossy(scope);
+    let call_args = view_bytes(args.get(8)).unwrap_or_default();
     let parent = match storage::storage_identity(&parent_scope) {
         Ok(Some(parent)) => parent,
         Ok(None) => {
@@ -8571,33 +8584,33 @@ fn op_facet_fetch(
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
-    let loader = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
-    let class_name = args.get(1).to_rust_string_lossy(scope);
-    let Some(parent_scope) = event_cell(scope) else {
+    let loader = args.get(1).integer_value(scope).unwrap_or(0).max(0) as u64;
+    let class_name = args.get(2).to_rust_string_lossy(scope);
+    let Some(parent_scope) = event_cell(scope, &args) else {
         return;
     };
-    let owner = args.get(2).to_rust_string_lossy(scope);
-    let name = args.get(3).to_rust_string_lossy(scope);
-    let Some(id_sc) = view_bytes(args.get(4)) else {
+    let owner = args.get(3).to_rust_string_lossy(scope);
+    let name = args.get(4).to_rust_string_lossy(scope);
+    let Some(id_sc) = view_bytes(args.get(5)) else {
         return loader_throw(scope, "facet identity is not a typed array");
     };
-    let props_sc = match loader_props_bytes(args.get(5)) {
+    let props_sc = match loader_props_bytes(args.get(6)) {
         Ok(props) => props,
         Err(error) => return loader_throw(scope, &error),
     };
-    let url = args.get(6).to_rust_string_lossy(scope);
-    let method = args.get(7).to_rust_string_lossy(scope);
-    let stream_arg = args.get(10);
+    let url = args.get(7).to_rust_string_lossy(scope);
+    let method = args.get(8).to_rust_string_lossy(scope);
+    let stream_arg = args.get(11);
     let body = if stream_arg.is_number() {
         RequestBody::Stream(stream_arg.number_value(scope).unwrap_or(0.0) as u64)
     } else {
-        let Some(bytes) = view_bytes(args.get(8)) else {
+        let Some(bytes) = view_bytes(args.get(9)) else {
             return loader_throw(scope, "facet: the request body is not a typed array");
         };
         RequestBody::Bytes(bytes.into())
     };
     let headers: Vec<(String, String)> =
-        match serde_json::from_str(&args.get(9).to_rust_string_lossy(scope)) {
+        match serde_json::from_str(&args.get(10).to_rust_string_lossy(scope)) {
             Ok(headers) => headers,
             Err(error) => return loader_throw(scope, &format!("facet headers: {error}")),
         };
@@ -8701,7 +8714,7 @@ async fn close_ended(mut close: FacetClose) -> Result<(), String> {
     }
 }
 
-/// `__facet_abort(loader, className, parentScope, owner, name)`.
+/// `__facet_abort(cell, loader, className, owner, name)`.
 ///
 /// The close runs on a task of its own, not as an op of the calling event:
 /// `ctx.abort()` terminates that event, and `ctx.facets.abort()` lets it end,
@@ -8711,13 +8724,13 @@ fn op_facet_abort(
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
-    let loader = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
-    let class_name = args.get(1).to_rust_string_lossy(scope);
-    let Some(parent_scope) = event_cell(scope) else {
+    let loader = args.get(1).integer_value(scope).unwrap_or(0).max(0) as u64;
+    let class_name = args.get(2).to_rust_string_lossy(scope);
+    let Some(parent_scope) = event_cell(scope, &args) else {
         return;
     };
-    let owner = args.get(2).to_rust_string_lossy(scope);
-    let name = args.get(3).to_rust_string_lossy(scope);
+    let owner = args.get(3).to_rust_string_lossy(scope);
+    let name = args.get(4).to_rust_string_lossy(scope);
     let host = FacetHost::of(loader);
     let facet_scope = facet_scope(&class_name, &parent_scope, &owner, &name);
     // The root that recorded the facet, and the facet's place below it. A
@@ -8804,10 +8817,10 @@ fn op_facet_delete(
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
-    let Some(parent_scope) = event_cell(scope) else {
+    let Some(parent_scope) = event_cell(scope, &args) else {
         return;
     };
-    let name = args.get(0).to_rust_string_lossy(scope);
+    let name = args.get(1).to_rust_string_lossy(scope);
     let parent = match storage::storage_identity(&parent_scope) {
         Ok(Some(parent)) => parent,
         Ok(None) => {
@@ -9818,7 +9831,7 @@ fn op_gate_may_ride(
     rv.set(v8::Boolean::new(scope, may).into());
 }
 
-/// `__gate_acquire()` — take the running cell's input gate for a
+/// `__gate_acquire(cell)` — take the running cell's input gate for a
 /// `blockConcurrencyWhile`, waiting if another block holds it.
 ///
 /// Answers a promise of the event id, not the id itself. It was synchronous,
@@ -9830,10 +9843,10 @@ fn op_gate_may_ride(
 /// so two blocks can meet and the second must queue.
 fn op_gate_acquire(
     scope: &mut v8::PinScope,
-    _args: v8::FunctionCallbackArguments,
+    args: v8::FunctionCallbackArguments,
     rv: v8::ReturnValue<v8::Value>,
 ) {
-    let Some(cell) = event_cell(scope) else {
+    let Some(cell) = event_cell(scope, &args) else {
         return;
     };
     let event = NEXT_GATE_EVENT.fetch_add(1, Ordering::Relaxed);
@@ -12404,10 +12417,10 @@ fn op_alarm_set(
     args: v8::FunctionCallbackArguments,
     _rv: v8::ReturnValue<v8::Value>,
 ) {
-    let Some(s) = event_cell(scope) else {
+    let Some(s) = event_cell(scope, &args) else {
         return;
     };
-    let at = args.get(0).number_value(scope).unwrap_or(0.0) as i64;
+    let at = args.get(1).number_value(scope).unwrap_or(0.0) as i64;
     let timing_started = (tracing::enabled!(target: "queue_timing", tracing::Level::DEBUG)
         && s.split_once(':')
             .is_some_and(|(class, _)| class == crate::deploy::QUEUE_CLASS))
@@ -12471,10 +12484,10 @@ fn op_queue_alarm_set_wait(
 }
 fn op_alarm_get(
     scope: &mut v8::PinScope,
-    _args: v8::FunctionCallbackArguments,
+    args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
-    let Some(s) = event_cell(scope) else {
+    let Some(s) = event_cell(scope, &args) else {
         return;
     };
     match storage::get_alarm(&s) {
@@ -12484,10 +12497,10 @@ fn op_alarm_get(
 }
 fn op_alarm_delete(
     scope: &mut v8::PinScope,
-    _args: v8::FunctionCallbackArguments,
+    args: v8::FunctionCallbackArguments,
     _rv: v8::ReturnValue<v8::Value>,
 ) {
-    let Some(s) = event_cell(scope) else {
+    let Some(s) = event_cell(scope, &args) else {
         return;
     };
     if let Err(error) = storage::delete_alarm(&s) {

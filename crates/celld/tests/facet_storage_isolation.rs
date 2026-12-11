@@ -14,6 +14,10 @@
 //! from a loaded Worker of its own, to read and send on the sibling's
 //! WebSockets.
 //!
+//! The same rule refuses a handle the application itself carried to the wrong
+//! cell: one a facet's aborted run left in a module global, or one another
+//! object stashed.
+//!
 //! `celld dev` bundles with esbuild, found on `PATH` or in `CELLD_ESBUILD`:
 //!
 //! ```sh
@@ -273,4 +277,115 @@ fn a_facet_cannot_reach_another_tenants_sockets() {
         ["echo ping"],
         "the attacker sent on the victim's socket"
     );
+}
+
+const STALE_WRANGLER: &str = r#"{
+  "name": "stale-handles",
+  "main": "index.js",
+  "compatibility_date": "2026-01-01",
+  "durable_objects": { "bindings": [
+    { "name": "RUN", "class_name": "Run" },
+    { "name": "PLAIN", "class_name": "Plain" }
+  ] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Run", "Task", "Plain"] }]
+}
+"#;
+
+const STALE_INDEX: &str = r#"import { DurableObject } from "cloudflare:workers";
+
+// Module state outlives an object instance, as an application's cache does.
+const stash = new Map();
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const settled = (promise) => Promise.race([
+  promise.then((value) => "ok " + value, (error) => "refused " + error.message),
+  sleep(5000).then(() => "hung"),
+]);
+
+export class Task extends DurableObject {
+  async advance() {
+    const old = stash.get("task");
+    stash.set("task", this.ctx.storage);
+    if (old === undefined) {
+      await this.ctx.storage.put("n", 1);
+      return "first";
+    }
+    // The handle the aborted instance left behind, then the new one's own.
+    const stale = await settled(old.transaction(async (tx) => { await tx.put("stale", 1); return 1; }));
+    const again = await settled(old.transaction(async (tx) => { await tx.get("n"); return 2; }));
+    const own = await settled(this.ctx.storage.transaction(async (tx) => { await tx.put("n", 2); return 3; }));
+    return JSON.stringify({ stale, again, own, written: (await this.ctx.storage.get("stale")) ?? null });
+  }
+}
+
+export class Run extends DurableObject {
+  async fetch(request) {
+    if (new URL(request.url).pathname === "/evict") {
+      this.ctx.abort(new Error("evicted"));
+    }
+    return new Response(await this.ctx.facets.get("task", () => ({ class: this.ctx.exports.Task })).advance());
+  }
+}
+
+export class Plain extends DurableObject {
+  async fetch(request) {
+    switch (new URL(request.url).pathname) {
+      case "/stash": stash.set("plain", this.ctx.storage); return new Response("stashed");
+      case "/write": return new Response(await settled(stash.get("plain").put("k", this.ctx.id.name)));
+      default: return new Response(String(await this.ctx.storage.get("k")));
+    }
+  }
+}
+
+export default {
+  fetch(request, env) {
+    const object = new URL(request.url).searchParams.get("object");
+    return object === null ? env.RUN.getByName("run").fetch(request)
+      : env.PLAIN.getByName(object).fetch(request);
+  },
+};
+"#;
+
+/// A storage handle belongs to the cell it was made for. One an aborted facet
+/// run left in module state, or one another object stashed, is refused: it
+/// must not act on the cell of the event that happens to run it, where its
+/// transaction took that cell's input gate and never gave it back.
+#[test]
+fn a_storage_handle_of_another_cell_is_refused() {
+    let project = tempfile::tempdir().expect("a project directory");
+    std::fs::write(project.path().join("wrangler.jsonc"), STALE_WRANGLER).expect("write wrangler");
+    std::fs::write(project.path().join("index.js"), STALE_INDEX).expect("write index");
+    let server = DevServer::start(project.path(), 128);
+    let get = |path: &str| {
+        let response = server
+            .request(path, b"Connection: close\r\n")
+            .expect("celld still listens");
+        response
+            .split_once("\r\n\r\n")
+            .map_or(response.clone(), |(_, body)| body.to_string())
+    };
+    let refused = "refused Cannot perform I/O on behalf of a different Durable Object";
+
+    assert_eq!(get("/"), "first");
+    // `ctx.abort()` ends the calling event, so the request gets no answer
+    // of its own.
+    get("/evict");
+    let after = get("/");
+    let after: serde_json::Value =
+        serde_json::from_str(&after).unwrap_or_else(|_| panic!("{after}"));
+    for field in ["stale", "again"] {
+        let outcome = after[field].as_str().unwrap_or_default();
+        assert!(outcome.starts_with(refused), "{field}: {after}");
+    }
+    assert_eq!(after["own"], "ok 3", "{after}");
+    assert_eq!(after["written"], serde_json::Value::Null, "{after}");
+    // The facet still serves: nothing holds its input gate.
+    let next: serde_json::Value = serde_json::from_str(&get("/")).expect("JSON");
+    assert_eq!(next["own"], "ok 3", "{next}");
+
+    // B, writing through A's handle, writes to neither object.
+    assert_eq!(get("/stash?object=a"), "stashed");
+    let write = get("/write?object=b");
+    assert!(write.starts_with(refused), "{write}");
+    assert_eq!(get("/read?object=a"), "undefined");
+    assert_eq!(get("/read?object=b"), "undefined");
 }
