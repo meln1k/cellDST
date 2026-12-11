@@ -49,8 +49,9 @@ pub struct ActivitySnapshot {
     /// cell stayed unowned and its next request re-reads ownership.
     pub rebalance_failed: u64,
     /// Cached owner or capacity routes retired after an observed lease
-    /// deadline. Counts one per retirement, including healthy renewals;
-    /// lease-less adoption replies and explicit invalidations do not count.
+    /// deadline in front of a request. A route in steady use is refreshed
+    /// in the background before then and does not count; lease-less
+    /// adoption replies and explicit invalidations do not count either.
     pub remote_route_refreshes: u64,
 }
 

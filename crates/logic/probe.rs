@@ -137,6 +137,17 @@ probes! {
     /// The read that settles an ambiguous claim outlived its deadline.
     ReconcileDeadline,
 
+    // Remote route refresh-ahead.
+    /// A request in a remote route's last third started its background
+    /// re-resolve.
+    RouteRefreshStarted,
+    /// A background re-resolve proved the route again and extended it.
+    RouteRefreshExtended,
+    /// A background re-resolve could not extend the route, which lapses.
+    RouteRefreshSpent,
+    /// A background re-resolve read outlived its deadline.
+    RouteRefreshDeadline,
+
     // Capacity placement.
     /// A newer advisory sample made a previously refused peer eligible again.
     CapacityRefusalRefreshed,

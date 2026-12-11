@@ -1116,6 +1116,57 @@ about 23 s of writes, made 32 owner GETs per run against none, 3 per 1,000
 writes, with the same latency (p50 12 ms). Each time the proof ages out,
 every writer then in flight reads the record, about eight at once.
 
+#### Remote routes refreshed ahead of their lease (2026-12-10)
+
+A remote route lapses with the owner's node lease it observed, and so does
+the cached node lease, so every lease period the first request a non-owner
+forwarded waited for `own.json` and then the owner's lease: two sequential
+bucket reads (`crates/logic/remote_route.rs`). A request in the route's last
+third now starts both reads in the background and still takes the cached
+route. Only the same owner at the same epoch, with a live lease outside its
+own last third, extends the route; anything else leaves it to lapse at its
+old deadline. The refresh is the route's phase op, so a phase change that
+leaves the route retires it. Probes `RouteRefreshStarted`,
+`RouteRefreshExtended`, `RouteRefreshSpent` and `RouteRefreshDeadline` mark
+the branches. Swarm seeds 0..300 take the first three 25,943, 21,240 and
+2,978 times; a refresh outlives its deadline more rarely, in 67 of the 100
+shards of 1,000 seeds of the sweep below.
+
+The added reads move every schedule. In 0..10000 the list went from 354 to
+360 validated swarm failures and kept 4 unvalidated ones (5327, 6752 and
+8367 pass; 5409, 6772 and 8801 now fail **uncovered-alarm**), all of known
+kinds; chaos 9 and 19 now pass, and chaos 17 and true-clocks 2 stop on
+`exceeds release ceiling`. Sampled seeds trace to their documented bugs:
+chaos 17 to a drain begun with an eviction in flight, swarm 287 to n0's
+unindexed `ReleaseOwner` op, swarms 735 and 1677 to a restarted node
+confirming its ownership, swarm 5409 to a background alarm write after an
+eviction's proof. Witnesses moved: paged restore 2348, 3197, 5566; uncovered
+re-arm 31; failed start 7, 30; wake during handoff 3172; alarm cancels
+eviction 11, 70; walk-down recut 39; and, in the system DST, a fold
+declaring its loss 323, 709, and a lost record repaired without its gap
+1879, 6830, the lowest of 0..13000.
+
+A 100k swarm sweep (seeds 0..100000, on 100 shards of the K3s burst
+machines) against `4301afe`, before the lease-proof cap of #63, found no new failure kind in either mode:
+validated 3,541 failing seeds against 3,549, unvalidated 25 against 22. Two
+seeds, 29357 and 34741, fail **alarm-not-fired** with **liveness**, which
+the base build does not combine in this range: in each a node's memory
+walk-down wedged (**memory-not-relieved**; `ShedStoppedFutile` 51 and 65
+times), so its cells were never served and their alarms never fired.
+**bundle-deleted-uncovered** fired once, in 25863, which passes and
+declares a loss of 14 writes, like the four untraced hits of the
+1,000,000-seed sweep. **resumed-superseded** fired once, in 63154: n1
+paused 5.4 s with its resume claim of c0 at epoch 4 in flight, n0 took the
+cell over at epoch 5, and on waking n1 took the late `Applied` and issued
+the resume's `Restore` in the step that halted it on `NodeLeaseExpired`.
+c0 never had a remote route there.
+
+Against a delayed S3 fake (two nodes, fleet, 75 ms per request), a cell on
+one node called every 250 ms through the other stalled one request in
+every 7 to 10 s for 158 ms before the change, an `own.json` GET and then a
+node-lease GET; after it, only the first, cold request did, and
+`remote_route_refreshes` stayed 0.
+
 ### Historical pinned-main failures
 
 The following descriptions and sweep counts record the baseline and

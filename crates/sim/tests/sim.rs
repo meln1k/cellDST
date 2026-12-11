@@ -172,10 +172,10 @@ fn a_restore_links_only_the_epoch_a_paged_epoch_continued() {
     // the paged epoch restored. A restore that linked it on the cut alone
     // opened writes no database ever held in that order (swarm 240955).
     // Fresh output ownership reads, the core clock advancing on a late
-    // ownership answer, and reads released on the node lease changed older
-    // witnesses' schedules. These still exercise the source check, not
-    // just a restore.
-    for seed in [975, 3_197, 4_184] {
+    // ownership answer, reads released on the node lease and remote routes
+    // refreshed ahead of their lease changed older witnesses' schedules.
+    // These still exercise the source check, not just a restore.
+    for seed in [2_348, 3_197, 5_566] {
         let outcome = run(seed, &swarm_before(seed, Added::SlowStarts));
         assert!(outcome.passed(), "seed {seed}: {:?}", outcome.violations);
         assert!(outcome.stats.paged > 0, "seed {seed} paged no restore");
@@ -194,7 +194,7 @@ fn a_failed_alarm_handler_keeps_a_newer_uncovered_alarm_from_eviction() {
     // cell for later. The deadline re-arms the fired alarm; marked covered, the cell
     // was evicted with the newer alarm in its database and no wake entry
     // for it.
-    let seed = 25;
+    let seed = 31;
     let outcome = run(seed, &swarm_before(seed, Added::SlowStarts));
     assert!(outcome.passed(), "{:?}", outcome.violations);
     let rearmed = outcome.probes[celld_logic::Probe::AlarmRearmedOverUncovered as usize];
@@ -209,9 +209,9 @@ fn a_failed_start_closes_the_database_its_restore_opened() {
     // A runtime fails to start after its restore. Parked dormant with that
     // database open, the cell's next epoch opened beside it: the leaked
     // replica held its memory for good (30: the node shed forever and c2
-    // was never served) and a restart listed both epochs (84: c2 queued
-    // twice).
-    for seed in [30, 84] {
+    // was never served) and a restart listed both epochs, queueing the
+    // cell twice.
+    for seed in [7, 30] {
         let outcome = run(seed, &swarm_before(seed, Added::SlowStarts));
         assert!(outcome.passed(), "{seed}: {:?}", outcome.violations);
         let failed = outcome.probes[celld_logic::Probe::StartFailed as usize];
@@ -253,7 +253,7 @@ fn alarm_wakes_wait_for_an_inflight_balancing_handoff() {
     // ReadingOwner, so the real completion was dropped and its database
     // stayed open beside the cell's later epochs.
     {
-        let seed = 1688;
+        let seed = 3_172;
         let outcome = run(seed, &swarm_before(seed, Added::SlowStarts));
         assert!(outcome.passed(), "seed {seed}: {outcome:?}");
         assert!(
@@ -302,9 +302,9 @@ fn an_activation_gives_up_after_its_last_failed_log_recovery() {
 fn a_background_alarm_write_cancels_an_eviction_proof() {
     // A request's handler leaves a background task that re-arms the alarm
     // after the request ended, while the cell's eviction proves it durable
-    // (70, 147). The alarm is not covered, so the core cancels the
+    // (11, 70). The alarm is not covered, so the core cancels the
     // eviction and keeps the cell.
-    for seed in [70, 147] {
+    for seed in [11, 70] {
         let outcome = run(seed, &SimConfig::swarm(seed));
         assert!(outcome.passed(), "{seed}: {:?}", outcome.violations);
         let cancelled = outcome.probes[celld_logic::Probe::AlarmCancelledEviction as usize];
@@ -321,7 +321,7 @@ fn a_walk_down_recuts_when_an_activating_cell_lands_after_its_cut() {
     // cell, the claimed cell's memory lands, and the next sample reads flat. The futility stop
     // took that for zero yield and held the latch for good, one eviction
     // short of the resume line, so the evicted cell was never served.
-    let seed = 19;
+    let seed = 39;
     let outcome = run(seed, &swarm_before(seed, Added::SlowStarts));
     assert!(outcome.passed(), "{:?}", outcome.violations);
     let recut = outcome.probes[celld_logic::Probe::ShedRecutAfterActivationLanded as usize];

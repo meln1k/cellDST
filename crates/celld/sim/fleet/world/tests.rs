@@ -240,8 +240,8 @@ fn a_lost_owner_record_is_refused_until_repaired() {
     // Without its gap the repair releases the cell at the newest epoch with
     // LTX, and an epoch that shipped nothing is given out again. Few seeds
     // reach that; these are from a lost-record sweep with the mutation
-    // (`CELLD_SIM_MUTATION=ungapped-repair`), seeds 3000..13000.
-    for seed in [6177, 6783] {
+    // (`CELLD_SIM_MUTATION=ungapped-repair`), seeds 0..13000.
+    for seed in [1_879, 6_830] {
         let outcome = run_in(seed, None, options);
         assert!(
             outcome.violations.is_empty(),
@@ -389,7 +389,7 @@ fn a_fold_whose_followers_lost_the_tail_declares_the_loss() {
         epoch_gc: true,
         ..Posture::Fleet.into()
     };
-    for seed in [186, 792] {
+    for seed in [323, 709] {
         let outcome = run_in(seed, None, options);
         assert!(
             outcome.violations.is_empty(),

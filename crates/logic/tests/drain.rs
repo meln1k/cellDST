@@ -1,23 +1,7 @@
 use celld_logic::*;
 
-fn config() -> Config {
-    Config {
-        max_resident: 2,
-        max_activations: 2,
-        max_evictions: 1,
-        max_releases: 1,
-        max_outbound_websockets: 32,
-        ownership_on_evict: OwnershipOnEvict::Release,
-        require_node_lease: false,
-        peer_protocol: 1,
-        operation_deadline_ms: Some(15_000),
-        owner_log_recovery_backoff_ms: 1_000,
-        owner_log_recovery_attempts: 240,
-        alarm_resident_ms: 1_000,
-        idle_evict_ms: None,
-        pressure: pressure::PressureConfig::default(),
-    }
-}
+mod common;
+use common::config;
 
 /// The op of the one effect of `effects` that `pick` matches.
 fn op(effects: &[Effect], pick: impl Fn(&Effect) -> Option<OpId>) -> OpId {

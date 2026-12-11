@@ -312,11 +312,14 @@ so a request is safe even before the fence runs.
 
 An ingress checks a cached remote route against the observed lease deadline on
 each new request and rereads ownership at the deadline, even if the old owner
-holds connections open. Recovery still needs the bucket and the required durable
-data. A draining ingress can forward to a live remote owner but refuses new
-ownership of an unowned cell or one with an expired owner. The ingress does not
-replay a request already sent to the old owner, because the handler can have
-committed a write; the caller can cancel it.
+holds connections open. A request in the route's last third starts that reread
+in the background and still takes the cached route; only a reread that finds the
+same owner at the same epoch, with a live lease, replaces the route, and nothing
+reuses a route past its observed deadline. Recovery still needs the bucket and
+the required durable data. A draining ingress can forward to a live remote owner
+but refuses new ownership of an unowned cell or one with an expired owner. The
+ingress does not replay a request already sent to the old owner, because the
+handler can have committed a write; the caller can cancel it.
 
 A fenced node logs a line starting with `SELF-FENCE:` and exits with code 3.
 Other internal failures share the prefix and code; the line names the cause:
