@@ -449,6 +449,12 @@ pub(super) fn inject_crons(scope: &mut v8::PinScope, crons: &[String]) -> Result
     }
     let key = v8::String::new(scope, "crons").unwrap();
     cell.set(scope, key.into(), list.into());
+    // For tests: with `CELLD_TEST_CRON_FIRE_NOW` set, the cron cell runs every
+    // expression once as soon as it is armed, instead of at the next minute.
+    let fire_now = std::env::var_os("CELLD_TEST_CRON_FIRE_NOW").is_some();
+    let key = v8::String::new(scope, "cronFireNow").unwrap();
+    let value = v8::Boolean::new(scope, fire_now);
+    cell.set(scope, key.into(), value.into());
     Ok(())
 }
 

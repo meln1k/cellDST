@@ -817,7 +817,6 @@ const __fetchWebSocketUpgrade = __celld.__fetchWebSocketUpgrade =
   try {
     raw = JSON.parse(await __ws_upgrade(
       id,
-      scope,
       req.url,
       // The iterator, not the header list, unlike every other outbound
       // path. The handshake builder on the host side puts these into a
@@ -1378,7 +1377,8 @@ class SqlCursor {
   // `res` is what `__sql_cursor_start` returns: V8 values throughout, with the
   // first row already stepped. A failing query throws out of the op, so there
   // is no in-band error field to test here.
-  constructor(res) {
+  constructor(scope, res) {
+    this._scope = scope;
     this.columns = res.columns;
     this.rowsWritten = Number(res.rowsWritten || 0);
     this.reusedCachedQueryForTest = Boolean(res.reusedCachedQuery);
@@ -1412,7 +1412,7 @@ class SqlCursor {
     // row -- the error belongs to the call after it, not to this one.
     let result;
     try {
-      result = __sql_cursor_next(this._cursorId);
+      result = __sql_cursor_next(this._scope, this._cursorId);
     } catch (error) {
       this._deferredError = error;
       this._prefetched = null;
@@ -1520,7 +1520,7 @@ class SqlStorage {
       }
     }
     const json = JSON.stringify(jsonBinds);
-    return new SqlCursor(byteBinds.length === 0
+    return new SqlCursor(this._scope, byteBinds.length === 0
       ? __sql_cursor_start(this._scope, query, json)
       : __sql_cursor_start(this._scope, query, json, byteBinds));
   }
@@ -1592,7 +1592,7 @@ class SyncKvListIterator {
       );
     }
     const value =
-      __storage_sync_list_next(this._cursor, __storedSentinel);
+      __storage_sync_list_next(this._root._scope, this._cursor, __storedSentinel);
     if (value === null) return { done: true, value: undefined };
     value[1] = __unwrapStored(value[1]);
     return { done: false, value };
@@ -1629,8 +1629,8 @@ class SyncKvStorage {
   list(options = {}) {
     this._storage._assertTransactionActive("kv.list");
     const generation = ++this._root._syncKvListGeneration;
-    const cursor = __storage_sync_list_start(
-      this._storage._scope, JSON.stringify(options),
+    const cursor = __storage_sync_list_start(this._storage._scope,
+      JSON.stringify(options),
     );
     return new SyncKvListIterator(
       this._root, generation, cursor,
@@ -1756,8 +1756,8 @@ class DurableObjectStorage {
     this._assertTransactionActive("list");
     if (!this._transactionControl) await Promise.resolve();
     if (!this._flushPendingPuts()) return new Map();
-    return __unwrapStoredMap(__storage_list(
-      this._scope, JSON.stringify(options), __storedSentinel));
+    return __unwrapStoredMap(__storage_list(this._scope,
+      JSON.stringify(options), __storedSentinel));
   }
   async deleteAll() {
     this._assertTransactionActive("deleteAll");
@@ -1809,19 +1809,18 @@ class DurableObjectStorage {
   _transactionStart() {
     const root = this._transactionRoot;
     const savepoint = "cells_tx_" + (++root._transactionSerial);
-    __storage_transaction_control(
-      this._scope, "start", this._transactionDepth > 0, savepoint,
+    __storage_transaction_control(this._scope,
+      "start", this._transactionDepth > 0, savepoint,
     );
     return savepoint;
   }
   _transactionCommit(savepoint) {
-    __storage_transaction_control(
-      this._scope, "commit", this._transactionDepth > 0, savepoint,
+    __storage_transaction_control(this._scope,
+      "commit", this._transactionDepth > 0, savepoint,
     );
   }
   _transactionRollback(savepoint, explicit = false) {
-    __storage_transaction_control(
-      this._scope,
+    __storage_transaction_control(this._scope,
       explicit ? "rollback_explicit" : "rollback",
       this._transactionDepth > 0,
       savepoint,
@@ -2187,6 +2186,8 @@ const __durableObjectRoutingError = (error) => {
 // `IoContext::makeReentryCallback`, and without it a callback the
 // block itself sent out could never come back.
 const __cellBlocks = new Map();
+// The host's refusal of a block whose event ended first (RETIRED_INPUT_GATE).
+const __RETIRED_INPUT_GATE = "the cell event ended before it could acquire an input gate";
 const __blockEnter = (scope, event, owner) => {
   let settleReady;
   let rejectReady;
@@ -2322,8 +2323,8 @@ class DurableObjectFacets {
         if (path.length !== 1)
           throw new Error(
             "Pipelined property paths on facets are not supported yet.");
-        return __rpcDes(await __facet_rpc(
-          loader, className, this._state._scope, record.owner, name, id,
+        return __rpcDes(await __facet_rpc(this._state._scope,
+          loader, className, record.owner, name, id,
           propsSc, path[0], __rpcOut(args, false)));
       }),
     };
@@ -2335,8 +2336,8 @@ class DurableObjectFacets {
         const req = new Request(input, init);
         const headers = JSON.stringify(req.headers.__celldHeaderList);
         const { body, streamId } = await __subrequestBody(req);
-        const response = JSON.parse(await __facet_fetch(
-          loader, className, manager._state._scope, record.owner, name, id,
+        const response = JSON.parse(await __facet_fetch(manager._state._scope,
+          loader, className, record.owner, name, id,
           propsSc, req.url, req.method, body, headers, streamId));
         const responseBody = response.streamId !== undefined
           ? new CelldHttpBodyStream(response.streamId)
@@ -2371,7 +2372,7 @@ class DurableObjectFacets {
     record.error = reason;
     this._running.delete(name);
     const close = ([loader, className]) =>
-      __facet_abort(loader, className, this._state._scope, record.owner, name);
+      __facet_abort(this._state._scope, loader, className, record.owner, name);
     // A loaded run closes now, not in a reaction: `ctx.abort()` terminates
     // the calling event as soon as this returns. The host runs the close on
     // its own, and the facet's next run waits for it there.
@@ -2720,6 +2721,9 @@ class Container {
 class DurableObjectState {
   constructor(scope) {
     this._scope = scope;
+    // Names this instance to `__instance_end`, so leftover code of an ended
+    // instance cannot end the one that replaced it.
+    this._serial = __instance_serial(scope);
     this._aborted = false;
     this.storage = new DurableObjectStorage(scope, this);
     this.facets = new DurableObjectFacets(this);
@@ -2756,12 +2760,11 @@ class DurableObjectState {
       );
     if (this._blockDepth > 0) {
       // A stale reaction can run while an unrelated live block makes this
-      // actor's depth nonzero. It cannot ride that hold when either half of
-      // its retained [origin, driver] pair has already retired.
-      if (__io_context_id() === "" || __io_context_id(true) === "") {
-        return Promise.reject(new Error(
-          "the cell event ended before it could acquire an input gate",
-        ));
+      // actor's depth nonzero. It rides that hold only when it could take
+      // the gate itself: its driver still runs, and its own event does too
+      // or belongs to the same live instance (`gate_parties`).
+      if (!__gate_may_ride()) {
+        return Promise.reject(new Error(__RETIRED_INPUT_GATE));
       }
       // A nested block rides the outer hold. One the outer body starts and
       // does not await would outlive that hold, and a `transaction()`
@@ -2806,12 +2809,17 @@ class DurableObjectState {
     const next = (async () => {
       try {
         await acquired;
-        // A shutdown can retire the promise reaction while another event
-        // owns this queued acquisition. The owner still has to consume its
-        // ticket, but the retired callback must not run.
+        // The event that started the callback can retire while another
+        // event owns this queued acquisition: it shut down or ran out of
+        // budget. The owner still has to consume its ticket, but the
+        // callback must not run, and its caller must learn that it did not:
+        // a transaction that took the block's result for its own would never
+        // free its place in the object's transaction queue, and the next
+        // transaction would hold the gate while it waited for that place
+        // until the block limit reset the object.
         if (record.retired) {
           __gate_release(this._scope, event, owner, null);
-          return;
+          throw new Error(__RETIRED_INPUT_GATE);
         }
         block.holder = event;
         // A critical section that fails resets the actor, so whatever queued
@@ -2925,6 +2933,7 @@ class DurableObjectState {
     const instance = __cell.instances[this._scope];
     if (instance && instance.__celldState === this)
       delete __cell.instances[this._scope];
+    __instance_end(this._scope, this._serial);
     // Under a stub-mediated caller (this scope is not the current
     // event) the failure breaks the actor, as Workerd joins it
     // into the on-abort promise; a direct event keeps reset-only
@@ -2943,6 +2952,9 @@ class DurableObjectState {
       ? reason.message
       : String(reason);
     this.facets._abortAll(reason instanceof Error ? reason : new Error(message));
+    // After the facets' closes are enqueued: an instance that has ended
+    // enqueues nothing more.
+    __instance_end(this._scope, this._serial);
     // Direct host-dispatched event on this actor: the uncatchable
     // terminate_execution path. Under a same-isolate stub caller,
     // termination would unwind the caller too, so break in JS.
@@ -2975,7 +2987,7 @@ class DurableObjectState {
     ws._hibernatable = true;
     if (ws._peer) ws._peer._hibernatable = true;
     ws._tags = Array.from(tags, String);
-    __ws_accept(ws._id, this._scope, JSON.stringify(ws._tags));
+    __ws_accept(this._scope, ws._id, JSON.stringify(ws._tags));
     ws._flushAttachment();
     __sockets.set(ws._id, ws);
   }
@@ -3134,6 +3146,7 @@ __celld.__retireInputGateContext = (context) => {
     __storage_cancel_pending_puts(scope);
     if (instance !== undefined && __cell.instances[scope] === instance)
       delete __cell.instances[scope];
+    __instance_end(scope, instance?.__celldState._serial);
     for (const record of block.events.values()) {
       record.retired = true;
       record.settleReady();
@@ -4122,6 +4135,7 @@ const __actorBreak = (scope, reason) => {
 const __cellRelease = (scope) => {
   __cell.instances[scope]?.ctx?.facets?._release();
   delete __cell.instances[scope];
+  __instance_end(scope);
   delete __cell.idNames[scope];
   delete __cell.facetConfigs[scope];
   __brokenActors.delete(scope);
@@ -5544,7 +5558,7 @@ const __dispatchTo = __celld.__dispatchTo = async (
       if (socket) {
         socket._target = target;
         if (!socket._hibernatable)
-          __ws_accept_regular(socket._id, scope);
+          __ws_accept_regular(scope, socket._id);
         __sockets.set(socket._id, socket);
         socket._flushPending();
       }
@@ -6054,6 +6068,16 @@ class CelldCronSchedule {
     // A pending retry is a deadline this cell already owes, and re-arming
     // would move it to the next occurrence and lose the tick it owes with it.
     if (this._owed !== null) return new Response(null, { status: 204 });
+    // For tests (`CELLD_TEST_CRON_FIRE_NOW`): every expression runs once now,
+    // as a tick this cell owes, instead of at the next occurrence.
+    if (__cell.cronFireNow && !this._firedNow) {
+      this._firedNow = true;
+      const now = Date.now();
+      const indices = (__cell.crons || []).map((_, index) => index);
+      this._owed = { at: now, indices, armedFor: now };
+      await this._state.storage.setAlarm(now);
+      return new Response(null, { status: 204 });
+    }
     const armed = await this._state.storage.getAlarm();
     // An alarm already due is a tick that is late, not one that is wrong.
     // Leaving it alone is what makes a fleet that was down fire the missed
@@ -6142,6 +6166,7 @@ const __cell = __celld.__cell = {
   doExports: {},
   classes: { ".cron": CelldCronSchedule },
   crons: [],
+  cronFireNow: false,
   workflows: {},
   containers: {},
   instances: {},
@@ -8896,8 +8921,8 @@ const __wfMakeStep = (driver) => {
 const __WorkflowCell = (() => {
   class StorageTransaction {
     constructor(storage) {
-      this.kv = storage.kv;
       this._scope = storage._scope;
+      this.kv = storage.kv;
     }
     setAlarm(t) {
       __alarm_set(this._scope, t instanceof Date ? t.getTime() : Number(t));
@@ -10615,7 +10640,7 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
           "SyntaxError");
       }
       __sockets.set(this._id, this);
-      const connection = __ws_connect(this._id, scope, id, JSON.stringify(requested));
+      const connection = __ws_connect(this._id, id, JSON.stringify(requested));
       __registerWaitUntil(connection);
       if (this._polled) this._startPump();
       connection.then((protocol) => {
@@ -10720,7 +10745,6 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
         __ws_bind_target(
           this._id,
           JSON.stringify(this._boundTarget),
-          __currentActorScope(),
         );
       }
       this.readyState = WebSocket.READY_STATE_OPEN;

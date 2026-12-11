@@ -26,12 +26,14 @@ pub mod kv;
 mod ledger;
 pub mod log_evict;
 pub mod log_tier;
+mod lost_record;
 mod output_gate;
 pub mod peer;
 pub mod pressure;
 mod probe;
 pub mod queue;
 pub mod rebalance;
+mod remote_route;
 pub mod restore;
 pub mod routing;
 pub mod schedule;
@@ -43,6 +45,10 @@ mod types;
 #[cfg(feature = "ledger")]
 pub use ledger::{Ledger, LedgerBarrier, LedgerCell};
 pub use probe::Probe;
+use remote_route::{
+    lease_names_owner, owner_route, retire_route_refresh_op, route_refresh, CachedNodeLease,
+};
+pub use remote_route::{RemoteCache, RemoteLeaseDeadline, RouteRefresh};
 pub use types::*;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -131,61 +137,6 @@ pub struct Claim {
 /// read plus a write, and a store answering ambiguously three times running is
 /// not about to start answering.
 pub const MAX_ACQUIRE_RECONCILES: u32 = 3;
-
-/// The two local upper bounds on reusing an observed remote lease.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct RemoteLeaseDeadline {
-    expires_ms: u64,
-    expires_mono_ms: u64,
-}
-
-impl RemoteLeaseDeadline {
-    fn observed(expires_ms: u64, issued_mono_ms: u64, received_ms: u64) -> Self {
-        Self {
-            expires_ms,
-            // The read starts before its response samples wall time. Pairing
-            // that wall sample with the earlier monotonic instant can only
-            // shorten reuse. Using the core's latest monotonic observation
-            // could instead extend a delayed snapshot beyond its expiry.
-            expires_mono_ms: issued_mono_ms.saturating_add(expires_ms.saturating_sub(received_ms)),
-        }
-    }
-
-    fn live(self, now_ms: u64, now_mono_ms: u64) -> bool {
-        now_ms < self.expires_ms && now_mono_ms < self.expires_mono_ms
-    }
-}
-
-/// The evidence that permits another request to reuse a remote route.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RemoteCache {
-    /// The node lease observed while resolving this cell's foreign owner.
-    OwnerLease(RemoteLeaseDeadline),
-    /// An epoch-zero placement hint, not evidence of cell ownership.
-    CapacitySample {
-        sampled_ms: u64,
-        deadline: RemoteLeaseDeadline,
-    },
-    /// An adoption response carries no lease. Resolve the next request.
-    Uncached,
-}
-
-impl RemoteCache {
-    fn reusable(self, now_ms: u64, now_mono_ms: u64) -> bool {
-        match self {
-            Self::OwnerLease(deadline) | Self::CapacitySample { deadline, .. } => {
-                deadline.live(now_ms, now_mono_ms)
-            }
-            Self::Uncached => false,
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-struct CachedNodeLease {
-    record: NodeLeaseRecord,
-    deadline: RemoteLeaseDeadline,
-}
 
 /// Phases map onto the Durable Objects lifecycle states where Cloudflare has
 /// a name for them:
@@ -397,11 +348,34 @@ struct Barrier {
     cell: CellId,
     epoch: Epoch,
     phase: GatePhase,
+    /// When the gate opened, before any read it issues. A confirming read
+    /// becomes the cell's ownership proof under this stamp.
+    opened: LeaseStamp,
     /// Read-only outputs that finished after this write committed but before
     /// its durability proof completed. They reveal the same state, so they
     /// share the write's verdict -- one proof, one verdict, however many
     /// channels are waiting on it.
     followers: Vec<Held>,
+}
+
+/// The lease continuity and monotonic instant an ownership read is dated
+/// by: those of the gate that issued it, taken before the read, so the read
+/// is never younger than its stamp.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LeaseStamp {
+    continuity: u64,
+    at_mono_ms: u64,
+}
+
+impl LeaseStamp {
+    /// Whether a read under this stamp still covers a sample taken at
+    /// `now_mono_ms`: no late renewal since (`State::lease_continuity` is
+    /// still `continuity`), and younger than `OWNERSHIP_PROOF_MAX_AGE_MS`.
+    /// The node lease must also vouch (`lease_vouches_for_ownership`).
+    fn vouches(&self, continuity: u64, now_mono_ms: u64) -> bool {
+        self.continuity == continuity
+            && now_mono_ms.saturating_sub(self.at_mono_ms) < OWNERSHIP_PROOF_MAX_AGE_MS
+    }
 }
 
 /// One withheld output: which request raised it, and which way it leaves.
@@ -435,6 +409,12 @@ struct Cell {
     /// begins, because positions belong to one runtime's connection, and a
     /// proof at another epoch covers nothing here.
     proven_position: Option<(Epoch, u64)>,
+    /// The stamp of the last ownership read that named this node at this
+    /// residency's epoch. While it vouches (`LeaseStamp::vouches`), a
+    /// read-only or fleet-proven output needs no read of its own.
+    /// `set_phase` clears it on every phase change, so it always belongs to
+    /// the current residency.
+    ownership_proof: Option<LeaseStamp>,
     /// Failed dead-owner log recovery cycles in the current episode.
     /// Reset when a recovery succeeds or the episode fails its cap, so
     /// a later episode starts with the full budget.
@@ -588,6 +568,17 @@ struct HeldNodeLease {
     timer_generation: u64,
 }
 
+impl HeldNodeLease {
+    /// Whether this lease is still outside its ownership margin, on both
+    /// the monotonic and the wall clock (`lease_vouches_for_ownership`).
+    fn vouches(&self, now_ms: u64, now_mono_ms: u64) -> bool {
+        let margin = self.spec.ownership_margin_ms();
+        let trusted_ms = self.spec.ttl_ms - margin;
+        now_mono_ms.saturating_sub(self.last_ok_mono_ms) < trusted_ms
+            && now_ms < self.record.expires_ms.saturating_sub(margin)
+    }
+}
+
 #[derive(Clone, Debug)]
 struct PendingNodeLease {
     spec: NodeLeaseSpec,
@@ -644,6 +635,7 @@ impl Default for Cell {
         Self {
             phase: Phase::Inactive,
             proven_position: None,
+            ownership_proof: None,
             owner_log_recovery_attempts: 0,
             quiescing: false,
             requests: BTreeSet::new(),
@@ -760,6 +752,15 @@ pub struct State {
     /// evicted under the gate, and keeps a later write of the same request able
     /// to open one. See `activity_finished`.
     gate_pinned: BTreeSet<RequestId>,
+    /// Counts the node-lease renewals that landed after the prior lease had
+    /// entered its ownership margin (`lease_vouches_for_ownership`). A peer
+    /// whose clock ran ahead by less than the margin may have judged the
+    /// lease dead before such a renewal landed, so an ownership read made
+    /// before it vouches for nothing after it. Each gate and each cached
+    /// ownership proof records the count it began under.
+    lease_continuity: u64,
+    /// Cells whose owner record this node found lost (`lost_record.rs`).
+    lost_records: BTreeMap<CellId, lost_record::LostHold>,
     /// Last resident selected for top-level Worker execution. Cell IDs are
     /// ordered, so this is enough to replay a fair round-robin without shell
     /// atomics or registry iteration order leaking into behavior.
@@ -928,6 +929,8 @@ impl State {
             admitted_gate_cells: BTreeMap::new(),
             barriers: BTreeMap::new(),
             gate_pinned: BTreeSet::new(),
+            lease_continuity: 0,
+            lost_records: BTreeMap::new(),
             worker_cursor: None,
             activity: ActivitySnapshot::default(),
             activation_waiters: VecDeque::new(),
@@ -991,16 +994,40 @@ impl State {
         if !self.config.require_node_lease {
             return !self.fenced;
         }
-        let fresh = |held: &HeldNodeLease| {
+        self.active_lease().is_some_and(|held| {
             self.now_mono_ms.saturating_sub(held.last_ok_mono_ms) < held.spec.ttl_ms
-        };
+        })
+    }
+
+    /// The lease authority stands on: the one held, or, while a renewal is
+    /// in flight, the prior one it renews.
+    fn active_lease(&self) -> Option<&HeldNodeLease> {
         match &self.node_authority {
-            NodeAuthority::Held(held) => fresh(held),
+            NodeAuthority::Held(held) => Some(held),
             NodeAuthority::Reading { pending, .. } | NodeAuthority::Writing { pending, .. } => {
-                pending.prior.as_ref().is_some_and(fresh)
+                pending.prior.as_ref()
             }
-            _ => false,
+            _ => None,
         }
+    }
+
+    /// Whether the node lease still vouches for an earlier ownership read.
+    ///
+    /// A peer takes a cell over only after a fresh read of this node's lease
+    /// shows it expired on the peer's own clock. So while every lease this
+    /// node published has been renewed before entering its last third (the
+    /// margin), and the current one has not entered it, a peer whose clock
+    /// runs ahead of this node's by less than the margin cannot have taken
+    /// any cell: an ownership read made since still holds. A larger clock
+    /// error, or a VM suspend the monotonic clock does not count, breaks
+    /// this: a read-only output can then reveal superseded state, and a
+    /// fleet-proven write be acknowledged into an epoch a successor already
+    /// restored without it. Bucket-proven writes never rely on it. Without
+    /// a required node lease nothing bounds a takeover, so nothing vouches.
+    pub(crate) fn lease_vouches_for_ownership(&self) -> bool {
+        self.config.require_node_lease
+            && !self.fenced
+            && (self.active_lease()).is_some_and(|held| held.vouches(self.now_ms, self.now_mono_ms))
     }
 
     /// Whether output gate `op` is still open.
@@ -2055,6 +2082,10 @@ impl State {
 
     fn begin_cold_route(&mut self, id: &str, cell: &mut Cell, effects: &mut Vec<Effect>) {
         debug_assert!(self.activation_permits.contains(id));
+        if self.lost_record_held(id) {
+            self.refuse_held(id, cell, effects);
+            return;
+        }
         let op = self.cell_op(id);
         set_phase(&mut self.occupied, cell, Phase::ReadingOwner { op });
         effects.push(Effect::ReadOwner {
@@ -2064,6 +2095,7 @@ impl State {
     }
 
     fn admit_or_queue_activation(&mut self, id: &str, cell: &mut Cell, effects: &mut Vec<Effect>) {
+        retire_route_refresh_op(&mut self.cell_ops, cell);
         if self.activation_permits.contains(id) {
             self.begin_cold_route(id, cell, effects);
         } else if self.activation_permits.len() < self.config.max_activations {
@@ -2139,13 +2171,15 @@ impl State {
             self.resuming = false;
             return;
         }
+        // Every cell joins the set before any is admitted: a held cell is
+        // refused at admission, and must not empty the set early.
+        (self.resuming_cells).extend(cells.iter().map(|local| local.id.clone()));
         for local in cells {
             let mut cell = Cell {
                 resume_demand: true,
                 resume_epoch: Some(local.epoch),
                 ..Cell::default()
             };
-            self.resuming_cells.insert(local.id.clone());
             self.admit_or_queue_activation(&local.id, &mut cell, effects);
             self.cells.insert(local.id, cell);
         }
@@ -2172,15 +2206,19 @@ impl State {
         };
         cells.sort();
         cells.dedup();
+        // One cell per id, the first listed, as the cell it admits.
+        cells.dedup_by(|later, first| later.id == first.id);
+        cells.retain(|local| {
+            !self.cells.contains_key(&local.id) && !self.confirming_cells.contains(&local.id)
+        });
+        // Every cell joins the set before any is admitted: a held cell is
+        // refused at admission, and must not empty the set early.
+        (self.confirming_cells).extend(cells.iter().map(|local| local.id.clone()));
         for local in cells {
-            if self.cells.contains_key(&local.id) || self.confirming_cells.contains(&local.id) {
-                continue;
-            }
             let mut cell = Cell {
                 confirming: true,
                 ..Cell::default()
             };
-            self.confirming_cells.insert(local.id.clone());
             self.admit_or_queue_activation(&local.id, &mut cell, effects);
             self.cells.insert(local.id, cell);
         }
@@ -2429,7 +2467,7 @@ impl State {
             .next_timer_generation
             .checked_add(1)
             .expect("timer generation exhausted");
-        let retry_after = (spec.ttl_ms / 3).max(1);
+        let retry_after = spec.renew_cadence_ms();
         effects.push(Effect::ScheduleTimer {
             timer: Timer::NodeLeaseRenew { generation },
             at_mono_ms: self.now_mono_ms.saturating_add(retry_after),
@@ -2470,6 +2508,15 @@ impl State {
                 {
                     self.fence_node(HaltReason::NodeLeaseExpired, effects);
                     return;
+                }
+                // Landed in time to keep authority, but inside the prior
+                // lease's ownership margin: a peer whose clock is ahead by
+                // less than the margin may already have read the old record
+                // as dead and be taking cells. Earlier ownership reads stop
+                // vouching for later outputs.
+                if !prior.vouches(self.now_ms, now_mono_ms) {
+                    self.probe(Probe::LeaseRenewedInsideMargin);
+                    self.lease_continuity += 1;
                 }
             }
             // An initial acquisition that lands expired never became
@@ -2519,7 +2566,7 @@ impl State {
         let renew_after = if std::mem::take(&mut self.nudge_pending) {
             1
         } else {
-            (spec.ttl_ms / 3).max(1)
+            spec.renew_cadence_ms()
         };
         effects.push(Effect::ScheduleTimer {
             timer: Timer::NodeLeaseRenew { generation },
@@ -2575,7 +2622,7 @@ impl State {
             // fenced in the same second.
             let authority_deadline = prior.last_ok_mono_ms.saturating_add(prior.spec.ttl_ms);
             let remaining = authority_deadline.saturating_sub(now_mono_ms);
-            let cadence = (prior.spec.ttl_ms / 3).max(1);
+            let cadence = prior.spec.renew_cadence_ms();
             if cadence <= remaining / 2 {
                 cadence
             } else {
@@ -2872,6 +2919,7 @@ impl State {
                 // discard late success and let another request duplicate it.
                 Effect::Restore { .. } => None,
                 Effect::ReadOwner { op, .. }
+                | Effect::RepairOwner { op, .. }
                 | Effect::ReadNodeLease { op, .. }
                 | Effect::RecoverNodeLog { op, .. }
                 | Effect::ReadCapacityPeers { op, .. }
@@ -2919,7 +2967,7 @@ impl State {
         // durable, so the client must not be told it succeeded.
         if self.barriers.contains_key(&op) {
             self.probe(Probe::GateDeadline);
-            self.settle_gate(op, false, effects);
+            self.settle_gate(op, None, effects);
             return;
         }
         // A peek, not a take: each arm below re-enters the op's own
@@ -2989,6 +3037,7 @@ impl State {
             Some(Phase::Acquiring { .. }) => Some(Probe::ClaimDeadline),
             Some(Phase::ReconcilingAcquire { .. }) => Some(Probe::ReconcileDeadline),
             Some(Phase::EnsuringDurability { .. }) => Some(Probe::EvictionDeadline),
+            Some(Phase::Remote { .. }) => Some(Probe::RouteRefreshDeadline),
             _ => None,
         };
         if let Some(probe) = probe {
@@ -3030,6 +3079,9 @@ impl State {
             Some(Phase::EnsuringDurability { .. }) => {
                 self.durability_checked(op, Err(EvictFailure::DurabilityTimeout), effects)
             }
+            // A background refresh holds nobody back; its route lapses at
+            // its own deadline whether or not the read ever answers.
+            Some(Phase::Remote { .. }) => self.route_refresh_expired(op),
             _ => {}
         }
     }
@@ -3079,14 +3131,7 @@ impl State {
             }
             return;
         }
-        let active = match &self.node_authority {
-            NodeAuthority::Held(held) => Some(held.clone()),
-            NodeAuthority::Reading { pending, .. } | NodeAuthority::Writing { pending, .. } => {
-                pending.prior.clone()
-            }
-            _ => None,
-        };
-        let Some(held) = active else {
+        let Some(held) = self.active_lease().cloned() else {
             return;
         };
         // A VM suspension can advance wall time while its monotonic clock is
@@ -3747,15 +3792,18 @@ impl State {
                 epoch,
                 peer_protocol,
                 cache,
-            } if cache.reusable(self.now_ms, self.now_mono_ms) => effects.push(Effect::Complete {
-                request,
-                result: Ok(Route::Remote {
-                    node: node.clone(),
-                    addr: addr.clone(),
-                    epoch: *epoch,
-                    peer_protocol: *peer_protocol,
-                }),
-            }),
+            } if cache.reusable(self.now_ms, self.now_mono_ms) => {
+                effects.push(Effect::Complete {
+                    request,
+                    result: Ok(Route::Remote {
+                        node: node.clone(),
+                        addr: addr.clone(),
+                        epoch: *epoch,
+                        peer_protocol: *peer_protocol,
+                    }),
+                });
+                self.refresh_route_ahead(&id, &mut cell, effects);
+            }
             Phase::Fenced => effects.push(Effect::Complete {
                 request,
                 result: Err(RequestError::NodeFenced),
@@ -4114,11 +4162,34 @@ impl State {
                     if current == op
             )
         }) else {
+            self.route_refresh_owner_read(op, now_ms, result, effects);
             return;
         };
+        // Any answer but a lost record ends what loss this node saw.
+        if result.is_ok() {
+            self.forget_lost_record(&id);
+        }
         let mut cell = self.cells.remove(&id).expect("cell found above");
+        let reconciling = self.resolve_owner_read(&id, &mut cell, now_ms, result, effects);
+        self.cells.insert(id, cell);
+        if reconciling {
+            self.pump_capacity(effects);
+        }
+    }
+
+    /// What a read of `id`'s record, `result`, does to the cell, taken out
+    /// of the map. Returns whether a claim was being reconciled, so the
+    /// caller pumps capacity once the cell is back.
+    fn resolve_owner_read(
+        &mut self,
+        id: &str,
+        cell: &mut Cell,
+        now_ms: u64,
+        result: Result<Option<OwnerRecord>, Failure>,
+        effects: &mut Vec<Effect>,
+    ) -> bool {
         if std::mem::take(&mut cell.confirming) {
-            self.settle_confirmation(&id);
+            self.settle_confirmation(id);
             if cell.requests.is_empty() && !cell.alarm_wake {
                 // Nobody wants the cell: record what the store says and
                 // stop. A record that still names this node leaves the cell
@@ -4133,9 +4204,8 @@ impl State {
                     }
                     _ => Phase::Inactive,
                 };
-                set_phase(&mut self.occupied, &mut cell, phase);
-                self.cells.insert(id, cell);
-                return;
+                set_phase(&mut self.occupied, cell, phase);
+                return false;
             }
         }
         let reconciling_claim = match &cell.phase {
@@ -4176,7 +4246,7 @@ impl State {
                         .as_ref()
                         .is_some_and(|claim| claim.takeover),
                     resume_local: (reconciling_claim.as_ref())
-                        .is_some_and(|claim| self.resumes_local(&cell, claim)),
+                        .is_some_and(|claim| self.resumes_local(cell, claim)),
                     // The ambiguous acquire applied after all, so the prior
                     // owner it displaced is the one the claim carried — the
                     // takeover interlock must see it exactly as if the CAS
@@ -4195,13 +4265,13 @@ impl State {
                 if ownership_only {
                     set_phase(
                         &mut self.occupied,
-                        &mut cell,
+                        cell,
                         Phase::Dormant { epoch: spec.epoch },
                     );
                 } else {
                     self.activate_or_wait(
-                        &id,
-                        &mut cell,
+                        id,
+                        cell,
                         Activation::Restore(spec),
                         WhenFull::ShedToAdmit,
                         effects,
@@ -4209,15 +4279,13 @@ impl State {
                 }
             }
             Ok(Some(record)) if record.node.as_deref() == Some(self.node.as_str()) => {
-                let Some(epoch) = self.next_writer_epoch(&id, &mut cell, record.epoch, effects)
-                else {
-                    self.cells.insert(id, cell);
-                    return;
+                let Some(epoch) = self.next_writer_epoch(id, cell, record.epoch, effects) else {
+                    return false;
                 };
                 let prior = record.node.clone();
                 self.activate_or_wait(
-                    &id,
-                    &mut cell,
+                    id,
+                    cell,
                     Activation::Claim(Claim {
                         guard: CasGuard::Match(record.etag),
                         epoch,
@@ -4230,14 +4298,12 @@ impl State {
                 );
             }
             Ok(Some(record)) if record.node.is_none() => {
-                let Some(epoch) = self.next_writer_epoch(&id, &mut cell, record.epoch, effects)
-                else {
-                    self.cells.insert(id, cell);
-                    return;
+                let Some(epoch) = self.next_writer_epoch(id, cell, record.epoch, effects) else {
+                    return false;
                 };
                 self.place_unowned(
-                    &id,
-                    &mut cell,
+                    id,
+                    cell,
                     Claim {
                         guard: CasGuard::Match(record.etag),
                         epoch,
@@ -4250,15 +4316,10 @@ impl State {
             }
             Ok(Some(record)) => {
                 let owner = record.node.clone().expect("foreign owner checked above");
-                let cached = self
-                    .node_lease_cache
-                    .get(&owner)
-                    .filter(|lease| lease.deadline.live(self.now_ms, self.now_mono_ms))
-                    .cloned();
-                if let Some(lease) = cached {
+                if let Some(lease) = self.cached_node_lease(&owner) {
                     self.apply_node_lease_result(
-                        &id,
-                        &mut cell,
+                        id,
+                        cell,
                         record,
                         now_ms,
                         Ok(Some(lease)),
@@ -4266,10 +4327,10 @@ impl State {
                     );
                 } else {
                     self.node_lease_cache.remove(&owner);
-                    let next = self.cell_op(&id);
+                    let next = self.cell_op(id);
                     set_phase(
                         &mut self.occupied,
-                        &mut cell,
+                        cell,
                         Phase::ReadingNodeLease {
                             op: next,
                             owner: record,
@@ -4279,15 +4340,15 @@ impl State {
                     );
                     effects.push(Effect::ReadNodeLease {
                         op: next,
-                        cell: id.clone(),
+                        cell: id.to_string(),
                         owner,
                     });
                 }
             }
             Ok(None) => {
                 self.place_unowned(
-                    &id,
-                    &mut cell,
+                    id,
+                    cell,
                     Claim {
                         guard: CasGuard::Absent,
                         epoch: 1,
@@ -4299,14 +4360,11 @@ impl State {
                 );
             }
             Err(_) => {
-                set_phase(&mut self.occupied, &mut cell, Phase::Inactive);
-                self.finish_requests(&id, &mut cell, Err(RequestError::ResolveFailed), effects);
+                set_phase(&mut self.occupied, cell, Phase::Inactive);
+                self.finish_requests(id, cell, Err(RequestError::ResolveFailed), effects);
             }
         }
-        self.cells.insert(id, cell);
-        if reconciling_claim.is_some() {
-            self.pump_capacity(effects);
-        }
+        reconciling_claim.is_some()
     }
 
     fn node_lease_read(
@@ -4319,6 +4377,7 @@ impl State {
         let Some(id) = self.take_cell_op(op, |cell| {
             matches!(cell.phase, Phase::ReadingNodeLease { op: current, .. } if current == op)
         }) else {
+            self.route_refresh_lease_read(op, now_ms, result);
             return;
         };
         let mut cell = self.cells.remove(&id).expect("cell found above");
@@ -4334,25 +4393,10 @@ impl State {
         let record = record.clone();
         let issued_ms = *issued_ms;
         let issued_mono_ms = *issued_mono_ms;
+        let owner = (record.node.clone()).expect("only a foreign owner's lease is read");
         let result = result.map(|lease| {
-            lease.map(|record| CachedNodeLease {
-                deadline: RemoteLeaseDeadline::observed(
-                    record.expires_ms,
-                    issued_mono_ms,
-                    now_ms.max(self.now_ms),
-                ),
-                record,
-            })
+            lease.map(|lease| self.observe_node_lease(&owner, issued_mono_ms, now_ms, lease))
         });
-        if let Ok(Some(lease)) = &result {
-            if record.node.as_deref() == Some(lease.record.node.as_str())
-                && lease.deadline.live(self.now_ms, self.now_mono_ms)
-                && !lease.record.addr.is_empty()
-            {
-                self.node_lease_cache
-                    .insert(lease.record.node.clone(), lease.clone());
-            }
-        }
         self.apply_node_lease_result(&id, &mut cell, record, issued_ms, result, effects);
         self.cells.insert(id, cell);
     }
@@ -4514,12 +4558,12 @@ impl State {
         result: Result<Option<CachedNodeLease>, Failure>,
         effects: &mut Vec<Effect>,
     ) {
+        let names_owner = |lease: &NodeLeaseRecord| {
+            (record.node.as_deref()).is_some_and(|owner| lease_names_owner(owner, issued_ms, lease))
+        };
         match result {
             Ok(Some(CachedNodeLease { record: lease, .. }))
-                if lease.expires_ms > issued_ms
-                    && !lease.addr.is_empty()
-                    && record.node.as_deref() == Some(lease.node.as_str())
-                    && lease.peer_protocol != self.config.peer_protocol =>
+                if names_owner(&lease) && lease.peer_protocol != self.config.peer_protocol =>
             {
                 set_phase(&mut self.occupied, cell, Phase::Inactive);
                 self.finish_requests(id, cell, Err(RequestError::PeerIncompatible), effects);
@@ -4527,36 +4571,19 @@ impl State {
             Ok(Some(CachedNodeLease {
                 record: lease,
                 deadline,
-            })) if lease.expires_ms > issued_ms
-                && !lease.addr.is_empty()
-                && record.node.as_deref() == Some(lease.node.as_str())
-                && lease.peer_protocol == self.config.peer_protocol =>
-            {
-                let node = lease.node;
-                let addr = lease.addr;
-                let epoch = record.epoch;
+            })) if names_owner(&lease) && lease.peer_protocol == self.config.peer_protocol => {
+                let route = Route::Remote {
+                    node: lease.node.clone(),
+                    addr: lease.addr.clone(),
+                    epoch: record.epoch,
+                    peer_protocol: lease.peer_protocol,
+                };
                 set_phase(
                     &mut self.occupied,
                     cell,
-                    Phase::Remote {
-                        node: node.clone(),
-                        addr: addr.clone(),
-                        epoch,
-                        peer_protocol: lease.peer_protocol,
-                        cache: RemoteCache::OwnerLease(deadline),
-                    },
+                    owner_route(lease, record.epoch, deadline),
                 );
-                self.finish_requests(
-                    id,
-                    cell,
-                    Ok(Route::Remote {
-                        node,
-                        addr,
-                        epoch,
-                        peer_protocol: lease.peer_protocol,
-                    }),
-                    effects,
-                );
+                self.finish_requests(id, cell, Ok(route), effects);
             }
             Ok(lease) => {
                 if self.refuse_new_ownership_during_drain(id, cell, record.node.as_deref(), effects)
@@ -6802,6 +6829,7 @@ impl State {
                 ..
             } if current == node && *current_epoch == epoch
         ) {
+            retire_route_refresh_op(&mut self.cell_ops, cell);
             set_phase(&mut self.occupied, cell, Phase::Inactive);
         }
     }
@@ -6956,6 +6984,8 @@ fn event_mono_ms(event: &Event) -> Option<u64> {
         | Event::WebSocketRequestAt { now_mono_ms, .. }
         | Event::GateRequestAt { now_mono_ms, .. }
         | Event::OwnershipVerified { now_mono_ms, .. }
+        | Event::DurableReached { now_mono_ms, .. }
+        | Event::OwnerLost { now_mono_ms, .. }
         | Event::OutputAt { now_mono_ms, .. }
         | Event::WakeHintAt { now_mono_ms, .. }
         | Event::TimerFired { now_mono_ms, .. }
@@ -7063,9 +7093,9 @@ pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
             epoch,
             ..
         } => state.output(request, channel, position, observed, epoch, &mut effects),
-        Event::DurableReached { op, result, source } => {
-            state.durable_reached(op, result, source, &mut effects)
-        }
+        Event::DurableReached {
+            op, result, source, ..
+        } => state.durable_reached(op, result, source, &mut effects),
         Event::OwnershipVerified { op, result, .. } => {
             state.ownership_verified(op, result, &mut effects)
         }
@@ -7116,6 +7146,8 @@ pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
         Event::OwnerRead { op, now_ms, result } => {
             state.owner_read(op, now_ms, result, &mut effects)
         }
+        Event::OwnerLost { op, newest, .. } => state.owner_lost(op, newest, &mut effects),
+        Event::OwnerRepaired { op, result } => state.owner_repaired(op, result, &mut effects),
         Event::NodeLeaseRead { op, now_ms, result } => {
             state.node_lease_read(op, now_ms, result, &mut effects)
         }
@@ -7315,6 +7347,10 @@ fn set_phase(occupied: &mut usize, cell: &mut Cell, phase: Phase) {
     if matches!(&phase, Phase::Resident { .. }) {
         cell.proven_position = None;
     }
+    // Only an unbroken residency keeps an ownership proof. A stop, a release
+    // or a handoff can rewrite the record, so any phase change drops it and
+    // the next read-only output reads the record again.
+    cell.ownership_proof = None;
     // A swap lives on exactly these phases. Any other change — an eviction
     // that won the race, a fence, a failed start — ends it, and the cell
     // picks the current generation on its next activation instead.
@@ -7357,6 +7393,8 @@ fn phase_op(phase: &Phase) -> Option<OpId> {
         | Phase::EnsuringDurability { op, .. }
         | Phase::Cleaning { op, .. }
         | Phase::Adopting { op, .. } => Some(*op),
+        // A remote route's background refresh (`remote_route`).
+        Phase::Remote { .. } => route_refresh(phase).and_then(RouteRefresh::op),
         _ => None,
     }
 }

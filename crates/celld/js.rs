@@ -830,6 +830,37 @@ fn event_context(scope: &mut v8::PinScope) -> Arc<IoContext> {
     current_reaction_io_context(scope).unwrap_or_else(current_context)
 }
 
+/// The cell a Durable Object op acts on (storage, SQL, alarms, facets,
+/// hibernatable WebSockets and the input gate): the one whose event is
+/// running, the cell for an ordinary event and the facet for a facet's event.
+/// The host recorded it when the event started, so a Worker Loader facet
+/// cannot reach another cell's state by naming it.
+///
+/// Every such op takes, as its first argument, the cell of the handle it was
+/// called through, and this only checks it: a handle of another cell is
+/// refused, never served from the running one. One a facet's aborted run left
+/// in a module global (each run has a cell of its own), or one another object
+/// stashed, would otherwise write into the running cell, and its transaction
+/// would take the running cell's input gate and release its own. Outside a
+/// cell event there is no cell, and the op throws.
+fn event_cell(scope: &mut v8::PinScope, args: &v8::FunctionCallbackArguments) -> Option<String> {
+    let claimed = args.get(0).to_rust_string_lossy(scope);
+    let refusal = match current_cell_event(&event_context(scope)) {
+        Some(frame) if frame.storage == claimed => return Some(claimed),
+        // workerd's wording.
+        Some(_) => {
+            "Cannot perform I/O on behalf of a different Durable Object. This handle \
+             belongs to another object, or to a facet run that was aborted, not to \
+             the one running this event."
+        }
+        None => "Durable Object state is available only inside a Durable Object event",
+    };
+    let message = v8::String::new(scope, refusal).unwrap();
+    let exception = v8::Exception::error(scope, message);
+    scope.throw_exception(exception);
+    None
+}
+
 /// What one cell event's outbound effects gate against.
 #[derive(Clone)]
 struct EgressFrame {
@@ -1047,19 +1078,6 @@ async fn gated_channel_send<T>(
 /// belongs to a cell and cells share isolates.
 static CELL_GATES: OnceLock<Mutex<HashMap<String, CellGate>>> = OnceLock::new();
 static NEXT_GATE_EVENT: AtomicU64 = AtomicU64::new(1);
-// Cell gates are process-wide, so their owner ids must not repeat in another
-// isolate. A per-isolate sequence can make one event appear to own another
-// isolate's gate and keep the wrong event alive.
-static NEXT_IO_CONTEXT_ID: AtomicU64 = AtomicU64::new(0);
-
-fn allocate_io_context_id() -> u64 {
-    NEXT_IO_CONTEXT_ID
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-            current.checked_add(1)
-        })
-        .unwrap_or_else(|_| panic!("the process exhausted its IoContext ids"))
-        + 1
-}
 
 /// One cell's input gate, with the event that holds it and the events queued
 /// to take it, named by the continuation id of their `IoContext`.
@@ -2442,6 +2460,9 @@ struct ActorRuntimeState {
     termination: std::sync::Mutex<Option<ExecutionTermination>>,
     pending_puts: std::sync::Mutex<PendingPuts>,
     io_contexts: std::sync::Mutex<HashMap<u64, Weak<IoContext>>>,
+    /// The Durable Object instances and stateless requests running now, and
+    /// their promises.
+    instances: Mutex<instances::Instances>,
     /// WebSocket captures that received a frame in the current isolate turn.
     /// Weak references record every continuation context without extending
     /// an event's lifetime merely to flush its output.
@@ -2522,6 +2543,18 @@ fn advance_io_time(scope: &mut v8::PinScope) -> i64 {
 }
 
 impl ActorRuntimeState {
+    /// Whether the Durable Object instance the event context `id` ran for
+    /// still runs.
+    fn instance_live(&self, id: u64) -> bool {
+        self.instances.lock().unwrap().live(id)
+    }
+
+    /// Whether the event contexts `a` and `b` ran for one instance that still
+    /// runs.
+    fn same_live_instance(&self, a: u64, b: u64) -> bool {
+        self.instances.lock().unwrap().same_live_instance(a, b)
+    }
+
     fn io_context(&self, id: u64) -> Option<Arc<IoContext>> {
         let mut contexts = self.io_contexts.lock().unwrap();
         let context = contexts.get(&id)?.upgrade();
@@ -3735,6 +3768,17 @@ impl InFlight {
         self.context.seal_wait_until();
     }
 
+    /// The Durable Object instance this event ran for ended
+    /// (`IoContext::take_instance_ended`): fail the event if it has not
+    /// answered, and drop its `waitUntil` work, as workerd tears an actor's
+    /// contexts down with it. The caller drops its ops.
+    pub fn end_with_instance(&mut self) {
+        self.fail(anyhow!(instances::CONTEXT_ENDED));
+        self.background = None;
+        self.completed_cell_event = false;
+        self.context.seal_wait_until();
+    }
+
     /// Whether a nested `WorkerEntrypoint` call is still pending. When no
     /// native operation can resume JavaScript, the call itself must reject;
     /// failing the enclosing event would prevent its caller from catching the
@@ -3807,6 +3851,13 @@ impl InFlight {
 
     pub fn request_id(&self) -> Option<RequestId> {
         self.request_id
+    }
+
+    /// End this stateless request (`IoContext::end_request`): whether
+    /// another request follows one of its promises, so that
+    /// `Worker::turn_end_request` must stop it.
+    pub(crate) fn end_request(&self) -> bool {
+        self.context.end_request()
     }
 
     /// The request is over and its remaining ops are being dropped. Purge
@@ -4036,12 +4087,15 @@ fn install_io_context<'s>(
     let trace = cped_trace(scope);
     let token: v8::Local<v8::Value> = v8::BigInt::new_from_u64(scope, *id).into();
     set_cped(scope, frame, trace, token);
+    instances::enter(scope, Some(*id));
     Some(previous)
 }
 
 fn restore_io_context(scope: &mut v8::PinScope, previous: Option<v8::Local<v8::Value>>) {
     if let Some(previous) = previous {
         scope.set_continuation_preserved_embedder_data(previous);
+        let id = reaction_continuation_id(scope);
+        instances::enter(scope, id);
     }
 }
 
@@ -4081,6 +4135,20 @@ fn operation_continuation_id(scope: &mut v8::PinScope) -> Option<u64> {
     continuation_context_id(scope, 1)
 }
 
+/// The event an op belongs to: its continuation's driver, or, when the code
+/// that started it belongs to a Durable Object instance that has ended, that
+/// code's own event, so that `adopt` drops the op.
+fn operation_owner(scope: &mut v8::PinScope) -> Option<u64> {
+    let driver = operation_continuation_id(scope)?;
+    if !cped_io_context(scope).is_array() {
+        return Some(driver);
+    }
+    match reaction_continuation_id(scope) {
+        Some(origin) if !actor_runtime_state(scope).instance_live(origin) => Some(origin),
+        _ => Some(driver),
+    }
+}
+
 /// Enter a critical section with its gate owner and operation driver bound
 /// together. Only the callback's continuations inherit the pair; restoring
 /// the previous slot leaves the caller's subsequent work with its own event.
@@ -4118,10 +4186,11 @@ fn op_with_input_gate_context(
 /// Resolve the exact tracked reaction, or use the active context when this
 /// isolate does not track reactions at all.
 ///
-/// Cell events always install a token. A token that no longer resolves names
-/// a retired event and must not borrow another event's ambient context.
-/// Stateless requests install no token, so their current turn remains the
-/// only context that can own a synchronous operation such as `process.exit`.
+/// Cell events and stateless requests install a token. A token that no longer
+/// resolves names a retired event and must not borrow another event's ambient
+/// context. A context made with `IoContext::new` installs none, so its
+/// current turn remains the only context that can own a synchronous
+/// operation such as `process.exit`.
 fn current_reaction_or_untracked_io_context(scope: &mut v8::PinScope) -> Option<Arc<IoContext>> {
     if cped_io_context(scope).is_undefined() {
         return Some(current_context());
@@ -4212,23 +4281,35 @@ impl Worker {
 
         advance_io_time(tc);
         let previous = install_trace(tc, trace.as_ref());
-        let invocation_limits = match &job {
+        let (invocation_limits, tail_reporting) = match &job {
             crate::WorkerJob::Fetch {
+                invocation_limits,
+                tail_report,
+                ..
+            } => (*invocation_limits, tail_report.is_some()),
+            crate::WorkerJob::Rpc {
                 invocation_limits, ..
-            }
-            | crate::WorkerJob::Rpc {
-                invocation_limits, ..
-            } => *invocation_limits,
-            crate::WorkerJob::Queue { .. } => None,
+            } => (*invocation_limits, false),
+            crate::WorkerJob::Queue { .. } => (None, false),
         };
         let initial_limits =
             effective_resource_limits(inner.runtime_state.resource_limits, invocation_limits);
+        // The report sender is the invocation-level authority. The
+        // isolate-level option also applies to RPC and cell events, but those
+        // events have no report to consume retained logs, so enabling capture
+        // for them only holds records until their IoContext retires.
+        debug_assert!(
+            !tail_reporting || inner.runtime_state.tail_reporting,
+            "a tail report reached a Worker that was loaded without tails",
+        );
+        let request = IoContext::stateless(&inner.runtime_state, initial_limits, tail_reporting);
+        let previous_io_context = install_io_context(tc, &request);
         let declared_ms = initial_limits.and_then(|limits| limits.cpu_ms);
         let cpu_watchdog = inner.cpu_watchdog(
             declared_ms.map(|milliseconds| Duration::from_millis(u64::from(milliseconds))),
             declared_ms,
         );
-        let begun = begin(tc, realm.fetch, job);
+        let begun = begin(tc, realm.fetch, job, request);
         drop(cpu_watchdog);
         let out = match begun {
             Begun::Running(mut entry) => {
@@ -4257,6 +4338,7 @@ impl Worker {
             }
             Begun::Nothing => (None, Vec::new()),
         };
+        restore_io_context(tc, previous_io_context);
         restore_trace(tc, previous);
         out
     }
@@ -4316,6 +4398,25 @@ impl Worker {
         entry.context.force_retire_cross_entry_gates();
         let _ = abandon_context_input_gates(&entry.context);
         self.turn_retire_input_gate_context(entry);
+    }
+
+    /// Run the checkpoint that ends a stateless request another request
+    /// follows a promise of: those followers reject now, as workerd's do,
+    /// rather than at whichever turn the isolate runs next. Their reactions'
+    /// ops go to their own events; this request's are dropped.
+    pub(crate) fn turn_end_request(&mut self, entry: &mut InFlight) {
+        let Some(inner) = self.inner.as_mut() else {
+            return;
+        };
+        let (mut locker, _cells) = inner.lock();
+        v8::scope!(let hs, &mut *locker);
+        let realm = inner.realm(hs);
+        let context = realm.context;
+        let cs = &mut v8::ContextScope::new(hs, context);
+        let tc = std::pin::pin!(v8::TryCatch::new(cs));
+        let tc = &mut tc.init();
+        instances::perform_microtask_checkpoint(tc);
+        drop(adopt(entry));
     }
 
     /// Enforce the host-side invariant when an ordinarily completed event
@@ -4425,14 +4526,14 @@ fn finish_turn(tc: &mut v8::PinScope, entry: &mut InFlight) -> Vec<Op> {
     {
         let _cpu_watchdog = cpu_watchdog_for_context(tc, &entry.context);
         settle(tc, entry);
-        tc.perform_microtask_checkpoint();
+        instances::perform_microtask_checkpoint(tc);
         // V8 schedules FinalizationRegistry cleanup as a foreground task,
         // not a microtask. Without driving that queue, collected loader
         // lifetimes never release their host registry entries. Run one task
         // per turn under the same CPU watchdog, so cleanup cannot monopolize
         // the isolate by continually scheduling more foreground work.
         v8::Platform::pump_message_loop(&v8::V8::get_current_platform(), tc, false);
-        tc.perform_microtask_checkpoint();
+        instances::perform_microtask_checkpoint(tc);
     }
     if let Err(error) = finish_cpu_turn(tc, entry) {
         let error = take_execution_termination_in_context(tc, Some(&entry.context))
@@ -4493,7 +4594,19 @@ fn adopt(entry: &mut InFlight) -> Vec<Op> {
     let spawns = asyncrt::drain_spawns();
     let mine = entry.context.continuation_id();
     let mut ops = Vec::with_capacity(spawns.len());
+    let mut cancelled = false;
     for (id, future, lifetime, owner) in spawns {
+        // Code of an ended Durable Object instance does no more I/O: its op
+        // goes with its resolver, so the code never resumes, as workerd
+        // cancels the continuations of an ended context.
+        if owner
+            .or(mine)
+            .is_some_and(|owner| !entry.runtime_state.instance_live(owner))
+        {
+            entry.runtime_state.promises.lock().unwrap().remove(&id);
+            cancelled = true;
+            continue;
+        }
         let future = match owner.filter(|owner| Some(*owner) != mine) {
             Some(owner) => match entry.hand_op(owner, id, future, lifetime) {
                 Ok(()) => continue,
@@ -4503,6 +4616,9 @@ fn adopt(entry: &mut InFlight) -> Vec<Op> {
         };
         entry.own_op(id, lifetime);
         ops.push((id, future));
+    }
+    if cancelled {
+        instances::warn_cancelled(&entry.context);
     }
     ops
 }
@@ -4534,32 +4650,25 @@ fn begin<'s>(
     tc: &mut v8::PinScope<'s, '_>,
     fetch: v8::Local<'s, v8::Function>,
     job: crate::WorkerJob,
+    context: Arc<IoContext>,
 ) -> Begun {
     let job = match job {
         crate::WorkerJob::Rpc {
             entrypoint,
             operation,
             props,
-            invocation_limits,
             reply,
+            ..
         } => {
-            return begin_entrypoint_rpc(
-                tc,
-                &entrypoint,
-                operation,
-                props,
-                invocation_limits,
-                reply,
-            );
+            return begin_entrypoint_rpc(tc, context, &entrypoint, operation, props, reply);
         }
         crate::WorkerJob::Queue { batch, reply, .. } => {
-            return begin_queue(tc, batch, reply);
+            return begin_queue(tc, context, batch, reply);
         }
         job => job,
     };
     let crate::WorkerJob::Fetch {
         entrypoint,
-        invocation_limits,
         url,
         method,
         body,
@@ -4573,19 +4682,6 @@ fn begin<'s>(
         return Begun::Nothing;
     };
     let runtime_state = actor_runtime_state(tc);
-    let tail_reporting = tail_report.is_some();
-    debug_assert!(
-        !tail_reporting || runtime_state.tail_reporting,
-        "a tail report reached a Worker that was loaded without tails",
-    );
-    // The report sender is the invocation-level authority. The isolate-level
-    // option also applies to RPC and cell events, but those events have no
-    // report to consume retained logs, so enabling capture for them only
-    // holds records until their IoContext retires.
-    let context = IoContext::with_options(
-        effective_resource_limits(runtime_state.resource_limits, invocation_limits),
-        tail_reporting,
-    );
     if let Some(stream_id) = body.stream_id() {
         context.own_body_stream(stream_id);
     }
@@ -4625,7 +4721,7 @@ fn begin<'s>(
     };
     match promise {
         Ok((promise, active_request_id)) => {
-            tc.perform_microtask_checkpoint();
+            instances::perform_microtask_checkpoint(tc);
             let entry = InFlight {
                 runtime_state,
                 promise: v8::Global::new(tc, promise),
@@ -4674,16 +4770,13 @@ fn begin<'s>(
 /// needed a thread of its own and why `WorkerPool` outlived the fetch path.
 fn begin_entrypoint_rpc(
     tc: &mut v8::PinScope,
+    context: Arc<IoContext>,
     entrypoint: &str,
     operation: crate::WorkerRpcOperation,
     props: Vec<u8>,
-    invocation_limits: Option<ResourceLimits>,
     reply: tokio::sync::oneshot::Sender<Result<Vec<u8>>>,
 ) -> Begun {
-    let context = IoContext::with_resource_limits(effective_resource_limits(
-        actor_runtime_state(tc).resource_limits,
-        invocation_limits,
-    ));
+    let runtime_state = actor_runtime_state(tc);
     let guard = CurrentGuard::enter(context.clone());
     context.begin_cpu_turn();
     let started = (|| {
@@ -4719,9 +4812,9 @@ fn begin_entrypoint_rpc(
     let event_started = Instant::now();
     match started {
         Ok(promise) => {
-            tc.perform_microtask_checkpoint();
+            instances::perform_microtask_checkpoint(tc);
             let entry = InFlight {
-                runtime_state: actor_runtime_state(tc),
+                runtime_state,
                 promise: v8::Global::new(tc, promise),
                 context,
                 scope: None,
@@ -4936,10 +5029,11 @@ fn queue_batch_value<'s>(
 /// into V8, and only the small settlement record crosses back out.
 fn begin_queue(
     tc: &mut v8::PinScope,
+    context: Arc<IoContext>,
     batch: QueueBatch,
     reply: tokio::sync::oneshot::Sender<Result<QueueDispatchResult>>,
 ) -> Begun {
-    let context = IoContext::with_resource_limits(actor_runtime_state(tc).resource_limits);
+    let runtime_state = actor_runtime_state(tc);
     let guard = CurrentGuard::enter(context.clone());
     context.begin_cpu_turn();
     let started = (|| {
@@ -4958,9 +5052,9 @@ fn begin_queue(
     })();
     match started {
         Ok(promise) => {
-            tc.perform_microtask_checkpoint();
+            instances::perform_microtask_checkpoint(tc);
             let entry = InFlight {
-                runtime_state: actor_runtime_state(tc),
+                runtime_state,
                 promise: v8::Global::new(tc, promise),
                 context,
                 scope: None,
@@ -5100,7 +5194,7 @@ fn start_cell_event<'s>(
     call: impl FnOnce(&mut v8::PinScope<'s, '_>) -> Result<v8::Local<'s, v8::Value>>,
 ) -> Begun {
     let runtime_state = actor_runtime_state(tc);
-    let context = IoContext::tracked(&runtime_state);
+    let context = IoContext::tracked(&runtime_state, scope);
     if let Some(stream_id) = body_stream_id {
         context.own_body_stream(stream_id);
     }
@@ -5135,7 +5229,7 @@ fn start_cell_event<'s>(
     })();
     match started {
         Ok(promise) => {
-            tc.perform_microtask_checkpoint();
+            instances::perform_microtask_checkpoint(tc);
             if capture_frames {
                 ws_capture_set_promise(&context, v8::Global::new(tc, promise));
             }
@@ -5599,7 +5693,7 @@ fn deliver(
     entry.unrefed_ops.remove(&op);
     let guard = CurrentGuard::enter(entry.context.clone());
     resolve_res(tc, op, res);
-    tc.perform_microtask_checkpoint();
+    instances::perform_microtask_checkpoint(tc);
     drop(guard);
 }
 
@@ -5868,6 +5962,7 @@ impl Worker {
             tree: OnceLock::new(),
         }));
         isolate.add_near_heap_limit_callback(near_heap_limit, heap_limit_state_ptr);
+        instances::install(&mut isolate);
         let (context, fetch) = {
             v8::scope!(let hs, &mut isolate);
             let context = v8::Context::new(hs, Default::default());
@@ -6479,7 +6574,7 @@ macro_rules! ops {
                     let before = asyncrt::spawn_count();
                     $op(scope, args, rv);
                     if asyncrt::spawn_count() != before {
-                        if let Some(owner) = operation_continuation_id(scope) {
+                        if let Some(owner) = operation_owner(scope) {
                             asyncrt::attribute_spawns(before, owner);
                         }
                     }
@@ -6731,6 +6826,27 @@ fn call_op_patch(
     true
 }
 
+// Every op below is reachable from application code, including a Worker
+// Loader's less-trusted Worker, so an op must not take from JavaScript a name
+// it trusts. An op that acts on a Durable Object takes its cell from the
+// running event (`event_cell`): its first argument is the cell of the handle
+// it was called through, which `event_cell` only checks against the running
+// event's and never acts on. A handle a script holds is an opaque id
+// (`crate::opaque_id`). Any other op may take a cell from JavaScript only when
+// one of these holds, and its entry below says which:
+//
+// - isolate: it touches only state of the calling isolate, and a loaded Worker
+//   runs in an isolate of its own (`pool::Slot`), so the most a script reaches
+//   is its own Worker's cells;
+// - internal: only harness code calls it with a cell the host handed in, and
+//   application code never holds the object that calls it;
+// - harmless: whatever cell it names, it only waits or reads nothing private.
+//
+// `__storage_cancel_pending_puts`, `__instance_serial`, `__instance_end`,
+// `__actor_abort`, `__gate_release`: isolate. `__queue_alarm_set_wait`,
+// `__d1_run`: internal (the Queue and D1 adapters). `__container_*`: internal
+// (a loaded Worker gets no `ctx.container`). `__gate_wait`: harmless, it waits
+// for a gate to open.
 ops! { OP_NAMES, install_op_functions,
         "__heap_limit_excessively_exceeded" =>
             op_heap_limit_excessively_exceeded,
@@ -6798,6 +6914,8 @@ ops! { OP_NAMES, install_op_functions,
         "__storage_sync" => storage_ops::op_storage_sync,
         "__storage_cancel_pending_puts" => storage_ops::op_storage_cancel_pending_puts,
         "__actor_abort" => op_actor_abort,
+        "__instance_serial" => op_instance_serial,
+        "__instance_end" => op_instance_end,
         "__cron_plan" => op_cron_plan,
         "__kv_blob" => op_kv_blob,
         "__process_exit" => op_process_exit,
@@ -6877,6 +6995,7 @@ ops! { OP_NAMES, install_op_functions,
         "__io_context_id" => op_io_context_id,
         "__with_input_gate_context" => op_with_input_gate_context,
         "__gate_acquire" => op_gate_acquire,
+        "__gate_may_ride" => op_gate_may_ride,
         "__gate_wait" => op_gate_wait,
         "__gate_release" => op_gate_release,
         "__timer_cancel" => op_timer_cancel,
@@ -8396,9 +8515,11 @@ fn op_facet_rpc(
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
-    let loader = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
-    let class_name = args.get(1).to_rust_string_lossy(scope);
-    let parent_scope = args.get(2).to_rust_string_lossy(scope);
+    let loader = args.get(1).integer_value(scope).unwrap_or(0).max(0) as u64;
+    let class_name = args.get(2).to_rust_string_lossy(scope);
+    let Some(parent_scope) = event_cell(scope, &args) else {
+        return;
+    };
     let owner = args.get(3).to_rust_string_lossy(scope);
     let name = args.get(4).to_rust_string_lossy(scope);
     let Some(id_sc) = view_bytes(args.get(5)) else {
@@ -8415,7 +8536,7 @@ fn op_facet_rpc(
         Ok(None) => {
             return loader_throw(
                 scope,
-                "facets are available only inside a Durable Object event",
+                "facets are available only to a Durable Object with storage",
             )
         }
         Err(error) => return loader_throw(scope, &error.to_string()),
@@ -8478,9 +8599,11 @@ fn op_facet_fetch(
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
-    let loader = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
-    let class_name = args.get(1).to_rust_string_lossy(scope);
-    let parent_scope = args.get(2).to_rust_string_lossy(scope);
+    let loader = args.get(1).integer_value(scope).unwrap_or(0).max(0) as u64;
+    let class_name = args.get(2).to_rust_string_lossy(scope);
+    let Some(parent_scope) = event_cell(scope, &args) else {
+        return;
+    };
     let owner = args.get(3).to_rust_string_lossy(scope);
     let name = args.get(4).to_rust_string_lossy(scope);
     let Some(id_sc) = view_bytes(args.get(5)) else {
@@ -8518,7 +8641,7 @@ fn op_facet_fetch(
         Ok(None) => {
             return loader_throw(
                 scope,
-                "facets are available only inside a Durable Object event",
+                "facets are available only to a Durable Object with storage",
             )
         }
         Err(error) => return loader_throw(scope, &error.to_string()),
@@ -8606,7 +8729,7 @@ async fn close_ended(mut close: FacetClose) -> Result<(), String> {
     }
 }
 
-/// `__facet_abort(loader, className, parentScope, owner, name)`.
+/// `__facet_abort(cell, loader, className, owner, name)`.
 ///
 /// The close runs on a task of its own, not as an op of the calling event:
 /// `ctx.abort()` terminates that event, and `ctx.facets.abort()` lets it end,
@@ -8616,9 +8739,11 @@ fn op_facet_abort(
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
-    let loader = args.get(0).integer_value(scope).unwrap_or(0).max(0) as u64;
-    let class_name = args.get(1).to_rust_string_lossy(scope);
-    let parent_scope = args.get(2).to_rust_string_lossy(scope);
+    let loader = args.get(1).integer_value(scope).unwrap_or(0).max(0) as u64;
+    let class_name = args.get(2).to_rust_string_lossy(scope);
+    let Some(parent_scope) = event_cell(scope, &args) else {
+        return;
+    };
     let owner = args.get(3).to_rust_string_lossy(scope);
     let name = args.get(4).to_rust_string_lossy(scope);
     let host = FacetHost::of(loader);
@@ -8707,14 +8832,16 @@ fn op_facet_delete(
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
-    let parent_scope = args.get(0).to_rust_string_lossy(scope);
+    let Some(parent_scope) = event_cell(scope, &args) else {
+        return;
+    };
     let name = args.get(1).to_rust_string_lossy(scope);
     let parent = match storage::storage_identity(&parent_scope) {
         Ok(Some(parent)) => parent,
         Ok(None) => {
             return loader_throw(
                 scope,
-                "facets are available only inside a Durable Object event",
+                "facets are available only to a Durable Object with storage",
             )
         }
         Err(error) => return loader_throw(scope, &error.to_string()),
@@ -9669,7 +9796,57 @@ fn return_gate_acquisition(
     rv.set(v8::Array::new_with_elements(scope, &values).into());
 }
 
-/// `__gate_acquire(scope)` — take the cell's input gate for a
+/// The event that drives a block's operations and owns its gate, and the
+/// claim that keeps the event whose code started the block from ending while
+/// the block runs, when that is another event; `None` refuses the block.
+fn gate_parties(scope: &mut v8::PinScope) -> Option<(Arc<IoContext>, Option<CrossEntryGateClaim>)> {
+    let owner = actor_runtime_state(scope).io_context(operation_continuation_id(scope)?)?;
+    if let Some(context) = current_reaction_io_context(scope) {
+        if Arc::ptr_eq(&context, &owner) {
+            return Some((owner, None));
+        }
+        if let Some(claim) = context.claim_cross_entry_gate() {
+            return Some((owner, Some(claim)));
+        }
+    }
+    reaction_shares_live_instance(scope, &owner).then_some((owner, None))
+}
+
+/// Whether the running reaction belongs to the live instance `driver` runs
+/// for. Code whose event has ended, or has retired and takes no more
+/// claims, still runs for its object instance, as background work the event
+/// started does. Workerd runs every request of an instance in one context,
+/// so such code takes the gate as any other: here the driver of its
+/// operations, an event of the same instance, owns the acquisition alone.
+fn reaction_shares_live_instance(scope: &mut v8::PinScope, driver: &IoContext) -> bool {
+    let (Some(origin), Some(driver)) = (reaction_continuation_id(scope), driver.continuation_id())
+    else {
+        return false;
+    };
+    actor_runtime_state(scope).same_live_instance(origin, driver)
+}
+
+/// `__gate_may_ride()` — whether the running reaction may ride a block its
+/// object already holds, by the rule `gate_parties` applies to a block of
+/// its own: its driver still takes operations, and its own event still takes
+/// claims or belongs to the driver's live instance.
+fn op_gate_may_ride(
+    scope: &mut v8::PinScope,
+    _args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let driver = operation_continuation_id(scope)
+        .and_then(|id| actor_runtime_state(scope).io_context(id))
+        .filter(|driver| driver.accepts_handed_ops());
+    let may = driver.is_some_and(|driver| {
+        current_reaction_io_context(scope).is_some_and(|context| {
+            Arc::ptr_eq(&context, &driver) || context.accepts_cross_entry_gates()
+        }) || reaction_shares_live_instance(scope, &driver)
+    });
+    rv.set(v8::Boolean::new(scope, may).into());
+}
+
+/// `__gate_acquire(cell)` — take the running cell's input gate for a
 /// `blockConcurrencyWhile`, waiting if another block holds it.
 ///
 /// Answers a promise of the event id, not the id itself. It was synchronous,
@@ -9684,15 +9861,14 @@ fn op_gate_acquire(
     args: v8::FunctionCallbackArguments,
     rv: v8::ReturnValue<v8::Value>,
 ) {
-    let cell = args.get(0).to_rust_string_lossy(scope);
+    let Some(cell) = event_cell(scope, &args) else {
+        return;
+    };
     let event = NEXT_GATE_EVENT.fetch_add(1, Ordering::Relaxed);
-    let contexts = current_reaction_io_context(scope).zip(
-        operation_continuation_id(scope).and_then(|id| actor_runtime_state(scope).io_context(id)),
-    );
-    let Some((context, owner_context)) = contexts else {
-        // A promise can retain user code after its event has retired. It must
-        // not borrow the context of whichever event happens to run the stale
-        // reaction's checkpoint.
+    let Some((owner_context, mut origin)) = gate_parties(scope) else {
+        // A promise can retain user code after its event, and its instance,
+        // have ended. It must not borrow the context of whichever event
+        // happens to run the stale reaction's checkpoint.
         let promise = rejected_promise(scope, RETIRED_INPUT_GATE);
         return_gate_acquisition(scope, rv, event, None, promise);
         return;
@@ -9746,16 +9922,6 @@ fn op_gate_acquire(
             GATE_ENGAGEMENTS.fetch_sub(1, Ordering::Relaxed);
         }
     }
-    let mut origin = if Arc::ptr_eq(&context, &owner_context) {
-        None
-    } else {
-        let Some(claim) = context.claim_cross_entry_gate() else {
-            let promise = rejected_promise(scope, RETIRED_INPUT_GATE);
-            return_gate_acquisition(scope, rv, event, None, promise);
-            return;
-        };
-        Some(claim)
-    };
     let id = match acquire_cell_gate(&owner_context, &cell, event, owner, &mut origin) {
         CellGateAcquisition::Acquired => {
             asyncrt::enqueue_io_context(async move { Ok(String::new()) })
@@ -10068,6 +10234,7 @@ fn webcrypto_return_bytes(
 mod container;
 mod crypto;
 mod html_rewriter;
+mod instances;
 mod tcp;
 #[cfg(celld_internal_tests)]
 pub use tcp::test_extra_tls_root;
@@ -10095,6 +10262,41 @@ fn op_actor_abort(
         context_id: context.continuation_id(),
     });
     scope.terminate_execution();
+}
+
+/// `__instance_serial(scope)`: a serial of `scope`'s running Durable Object
+/// instance, which its state keeps to end it with `__instance_end`.
+fn op_instance_serial(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let cell = args.get(0).to_rust_string_lossy(scope);
+    let serial = actor_runtime_state(scope)
+        .instances
+        .lock()
+        .unwrap()
+        .serial(&cell);
+    // Serials stay below 2^40, which a double holds exactly.
+    rv.set(v8::Number::new(scope, serial as f64).into());
+}
+
+/// `__instance_end(scope, serial)`: `scope`'s Durable Object instance was
+/// aborted, reset or released (`instances::end`). With a serial, only the
+/// instance that holds it ends: an ended instance's leftover code cannot end
+/// its replacement.
+fn op_instance_end(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let cell = args.get(0).to_rust_string_lossy(scope);
+    let serial = args.get(1);
+    let serial = (!serial.is_undefined())
+        .then(|| serial.number_value(scope))
+        .flatten()
+        .map(|serial| serial as u64);
+    instances::end(scope, instances::Owner::Cell(cell), serial);
 }
 
 fn op_process_exit(
@@ -11030,6 +11232,9 @@ pub struct IoContext {
     /// cross-entry input gate adds an explicit claim that prevents this
     /// context's `InFlight` from retiring while its callback still runs.
     continuation: Option<(u64, Weak<ActorRuntimeState>)>,
+    /// Whether this context's event is a request of its own, a stateless
+    /// request or a cron run, which ends when the context drops (`instances`).
+    request: bool,
     /// This caller's delivery order for each cell it has called. See
     /// `CallOrder` — it is here rather than in a process-wide map because
     /// nothing outside this caller ever reads it.
@@ -11120,6 +11325,9 @@ pub struct IoContext {
     /// Wakes this event's driver when `handed` grows or a pending entrypoint
     /// starts. Both changes can make the driver's current wait obsolete.
     handed_wake: tokio::sync::Notify,
+    /// Set when the Durable Object instance this event runs for ends, until
+    /// its driver takes it and fails the event (`instances::end`).
+    instance_ended: AtomicBool,
     /// IDs of nested `WorkerEntrypoint` calls that have not settled. The
     /// driver consumes these IDs only when the request has no native work, so
     /// it can reject the calls instead of timing out the enclosing event.
@@ -11277,21 +11485,60 @@ impl IoContext {
     #[allow(clippy::new_ret_no_self, clippy::new_without_default)]
     #[doc(hidden)]
     pub fn new() -> Arc<Self> {
-        Self::with_resource_limits(None)
+        Arc::new(Self::build(None, false, None, false))
     }
 
-    fn with_resource_limits(limits: Option<ResourceLimits>) -> Arc<Self> {
-        Self::with_options(limits, false)
+    /// The context of an event of the Durable Object `scope`.
+    fn tracked(runtime_state: &Arc<ActorRuntimeState>, scope: &str) -> Arc<Self> {
+        let (id, request) = runtime_state.instances.lock().unwrap().next_event_id(scope);
+        // Dynamic Worker tail reports belong only to stateless requests.
+        Self::register(
+            runtime_state,
+            id,
+            request,
+            runtime_state.resource_limits,
+            false,
+        )
     }
 
-    #[cfg(all(test, celld_internal_tests))]
-    fn with_tail_reporting(tail_reporting: bool) -> Arc<Self> {
-        Self::with_options(None, tail_reporting)
+    /// The context of a stateless request: a fetch, an entrypoint RPC or a
+    /// queue batch. The request is an instance of its own, which ends when
+    /// this context drops (`instances`).
+    fn stateless(
+        runtime_state: &Arc<ActorRuntimeState>,
+        limits: Option<ResourceLimits>,
+        tail_reporting: bool,
+    ) -> Arc<Self> {
+        let id = runtime_state.instances.lock().unwrap().next_request_id();
+        Self::register(runtime_state, id, true, limits, tail_reporting)
     }
 
-    fn with_options(limits: Option<ResourceLimits>, tail_reporting: bool) -> Arc<Self> {
-        Arc::new(Self {
-            continuation: None,
+    fn register(
+        runtime_state: &Arc<ActorRuntimeState>,
+        id: u64,
+        request: bool,
+        limits: Option<ResourceLimits>,
+        tail_reporting: bool,
+    ) -> Arc<Self> {
+        let continuation = Some((id, Arc::downgrade(runtime_state)));
+        let context = Arc::new(Self::build(continuation, request, limits, tail_reporting));
+        runtime_state
+            .io_contexts
+            .lock()
+            .unwrap()
+            .insert(id, Arc::downgrade(&context));
+        context
+    }
+
+    fn build(
+        continuation: Option<(u64, Weak<ActorRuntimeState>)>,
+        request: bool,
+        limits: Option<ResourceLimits>,
+        tail_reporting: bool,
+    ) -> Self {
+        Self {
+            continuation,
+            request,
             call_chains: Mutex::new(CallChains::default()),
             events: Mutex::new(IoEventState::default()),
             vfs: OnceLock::new(),
@@ -11306,6 +11553,7 @@ impl IoContext {
             handed: Mutex::new(Some(Vec::new())),
             handed_len: AtomicUsize::new(0),
             handed_wake: tokio::sync::Notify::new(),
+            instance_ended: AtomicBool::new(false),
             pending_events: Mutex::new(HashSet::new()),
             subrequest_limit: limits.and_then(|limits| limits.sub_requests),
             subrequests: AtomicUsize::new(0),
@@ -11317,51 +11565,19 @@ impl IoContext {
             cpu_turn: Mutex::new(None),
             tail_reporting,
             tail_logs: Mutex::new(TailLogCapture::default()),
-        })
+        }
     }
 
-    fn tracked(runtime_state: &Arc<ActorRuntimeState>) -> Arc<Self> {
-        let id = allocate_io_context_id();
-        let context = Arc::new(Self {
-            continuation: Some((id, Arc::downgrade(runtime_state))),
-            call_chains: Mutex::new(CallChains::default()),
-            events: Mutex::new(IoEventState::default()),
-            vfs: OnceLock::new(),
-            sockets: Mutex::new(Vec::new()),
-            rewriters: Mutex::new(Vec::new()),
-            tcp_sockets: Mutex::new(Vec::new()),
-            input_gates: Mutex::new(InputGateClaims::default()),
-            cross_entry_gates: CrossEntryGateClaims::default(),
-            body_streams: Mutex::new(HashMap::new()),
-            ws_capture: Mutex::new(Vec::new()),
-            egress: Mutex::new(Vec::new()),
-            handed: Mutex::new(Some(Vec::new())),
-            handed_len: AtomicUsize::new(0),
-            handed_wake: tokio::sync::Notify::new(),
-            pending_events: Mutex::new(HashSet::new()),
-            subrequest_limit: runtime_state
-                .resource_limits
-                .and_then(|limits| limits.sub_requests),
-            subrequests: AtomicUsize::new(0),
-            redirect_client: OnceLock::new(),
-            cpu_limit_nanos: runtime_state
-                .resource_limits
-                .and_then(|limits| limits.cpu_ms)
-                .map(|milliseconds| u64::from(milliseconds).saturating_mul(1_000_000)),
-            cpu_used_nanos: AtomicU64::new(0),
-            cpu_turn: Mutex::new(None),
-            // Tracked contexts drive cell and RPC events. Dynamic Worker tail
-            // reports currently belong only to fetch jobs, whose untracked
-            // context is constructed from the report sender in `begin`.
-            tail_reporting: false,
-            tail_logs: Mutex::new(TailLogCapture::default()),
-        });
+    /// End the request of this context; see
+    /// `instances::Instances::end_request`. Does nothing for another context
+    /// or an ended request.
+    fn end_request(&self) -> bool {
+        let (true, Some((id, runtime_state))) = (self.request, &self.continuation) else {
+            return false;
+        };
         runtime_state
-            .io_contexts
-            .lock()
-            .unwrap()
-            .insert(id, Arc::downgrade(&context));
-        context
+            .upgrade()
+            .is_some_and(|state| state.instances.lock().unwrap().end_request(*id))
     }
 
     /// Take an op that another event's turn enqueued for this event.
@@ -11437,6 +11653,18 @@ impl IoContext {
     /// state has to stay consistent with the queue.
     pub(crate) async fn handed_ready(&self) {
         self.handed_wake.notified().await;
+    }
+
+    /// This event's Durable Object instance ended: wake its driver, which
+    /// fails it.
+    fn end_instance(&self) {
+        self.instance_ended.store(true, Ordering::Release);
+        self.handed_wake.notify_one();
+    }
+
+    /// Whether this event's Durable Object instance ended since the last ask.
+    pub(crate) fn take_instance_ended(&self) -> bool {
+        self.instance_ended.swap(false, Ordering::AcqRel)
     }
 
     /// Hand this event's driver everything a foreign turn left for it.
@@ -11698,7 +11926,7 @@ pub struct IoContextRegistryForTest(Arc<ActorRuntimeState>);
 impl IoContextRegistryForTest {
     #[doc(hidden)]
     pub fn track(&self) -> (u64, Arc<IoContext>) {
-        let context = IoContext::tracked(&self.0);
+        let context = IoContext::tracked(&self.0, "Test:test");
         let id = context
             .continuation
             .as_ref()
@@ -11783,6 +12011,9 @@ impl Drop for IoContext {
                 runtime_state.io_contexts.lock().unwrap().remove(id);
             }
         }
+        // A request whose driver ended it already, or never had one, as one
+        // that threw before it could suspend.
+        self.end_request();
         if let Some(payload) = first_panic {
             if already_panicking {
                 std::mem::forget(payload);
@@ -12213,7 +12444,9 @@ fn op_alarm_set(
     args: v8::FunctionCallbackArguments,
     _rv: v8::ReturnValue<v8::Value>,
 ) {
-    let s = args.get(0).to_rust_string_lossy(scope);
+    let Some(s) = event_cell(scope, &args) else {
+        return;
+    };
     let at = args.get(1).number_value(scope).unwrap_or(0.0) as i64;
     let timing_started = (tracing::enabled!(target: "queue_timing", tracing::Level::DEBUG)
         && s.split_once(':')
@@ -12281,7 +12514,9 @@ fn op_alarm_get(
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
-    let s = args.get(0).to_rust_string_lossy(scope);
+    let Some(s) = event_cell(scope, &args) else {
+        return;
+    };
     match storage::get_alarm(&s) {
         Some(at) => rv.set(v8::Number::new(scope, at as f64).into()),
         None => rv.set(v8::null(scope).into()),
@@ -12292,7 +12527,9 @@ fn op_alarm_delete(
     args: v8::FunctionCallbackArguments,
     _rv: v8::ReturnValue<v8::Value>,
 ) {
-    let s = args.get(0).to_rust_string_lossy(scope);
+    let Some(s) = event_cell(scope, &args) else {
+        return;
+    };
     if let Err(error) = storage::delete_alarm(&s) {
         throw_storage_error(scope, "deleteAlarm", error);
     }

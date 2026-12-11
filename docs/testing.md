@@ -159,9 +159,11 @@ Half of the swarm seeds run the fleet posture (`CELLD_DURABILITY=fleet`,
 - Each process leads a log with up to two followers on other machines.
   Each commit ships to them, and once both have confirmed it, the output gate
   checks the exact cell owner before releasing the response. Clean and
-  already-proven outputs also need a fresh owner read after their sample;
-  samples arriving after a read was issued cannot share its result. A failed
-  or missing owner read refuses output, including during a bucket outage.
+  already-proven outputs also need a fresh owner read after their sample,
+  unless an earlier read of the residency still holds under the node lease
+  (below); samples arriving after a read was issued cannot share its
+  result. A failed or missing owner read refuses output, including during
+  a bucket outage.
   This output-authority candidate is not yet accepted: the broader seeded
   comparisons, fleet recovery and production delayed-egress gates remain open.
   Every 2 s the
@@ -984,6 +986,350 @@ closed store dependency, including each stream chunk. Adversarial seeds
 simulator call latencies, not production request percentiles or outage
 probabilities; production latency, throughput and cost remain unmeasured.
 
+#### Ownership reads under the node lease (2026-12-09)
+
+In production every gated output paid one `own.json` GET, about 70 ms
+against R2 EU, while the cell's own work took 1–2 ms. A gate whose read
+confirms this node at this epoch now records it as the cell's ownership
+proof, with `State::lease_continuity` at the gate's opening. A read-only
+output with no barrier to trail, and a write whose covering proof came
+from the fleet, release on that proof without a read of their own while
+`lease_vouches_for_ownership` holds: the node lease is outside its last
+third on both clocks, and no renewal since landed inside that margin (each
+such renewal bumps `lease_continuity`). Any phase change drops the proof.
+A bucket-proven write still reads. Probes `GateReadUsesLeasedOwnership`,
+`GateWriteUsesLeasedOwnership` and `LeaseRenewedInsideMargin` mark the
+branches; 100 swarm seeds take each (100, 48 and 60 seeds).
+
+This trades the read's independence from clocks for its round trip. A peer
+whose wall clock runs ahead by more than the margin, or a suspend the
+monotonic clock does not count, can take the cell while the old owner still
+believes its lease. Each `Effect::Release` names what its ownership rests
+on (`OwnershipBasis::Read` or `Lease`), and the oracle judges a release the
+core made on the lease apart: in a run with skewed, stepped, slowed or
+suspended clocks its stale read, late acknowledgement or lost write is
+watched, as
+**leased-stale-read**, **leased-late-ack** and **leased-lost-write**. Every
+other one still fails as **stale-read**, **late-ack** and **lost-write**,
+and no clock-true run excuses anything.
+
+Over swarm seeds 0..10000, 27 seeds per mode hit **leased-stale-read**;
+none hit **leased-late-ack** or **leased-lost-write**, and none fails a
+safety kind. Over 2,000 swarm seeds with true clocks and reads on the lease
+(before writes joined), 437,614 lease releases and 3,068 late renewals
+produced no stale read. Every changed list line was replayed against the
+build before it: 460 validated and 30 unvalidated against v0.7.1 for reads,
+and 207 validated and 1 unvalidated against the read-only candidate for
+writes. Each first diverges where the older core issued `VerifyOwnership`
+and the newer one releases on the lease, or settles the alarm gate or
+unpins the request that release would have. Suite seeds chaos 9, 10 and 19
+and true-clocks 3 and 8 diverge the same way. The list now has 367
+validated / 3 unvalidated swarm failures, all of known kinds; unvalidated
+8186 no longer fails `uncovered-alarm`.
+
+The schedules moved, so several witnesses changed seeds: paged restore
+975, 3197, 4184; uncovered re-arm 25; resume failure 8, 132; log recovery
+given up 107, 470; alarm cancels eviction 70, 235; wake during handoff 549;
+walk-down recut 19; and, in the system DST, a fold declaring its loss 186,
+792, and a lost record repaired without its gap 6177, 6783.
+
+A 100k swarm sweep (seeds 0..100000) against v0.7.1 found no new failure
+kind in either mode: validated 3,549 failing seeds against 3,328, all of
+kinds v0.7.1 also fails; unvalidated 22 against 23. **leased-stale-read**
+hit 278 seeds validated and 286 unvalidated. **superseded-read**, which
+v0.7.1 never hits, hit 435 seeds validated, every one with skewed, stepped
+or suspended clocks. `DormantKeptUnrestored`, which v0.7.1 takes in a few
+seeds per 100k (22651 is one), was taken by none, nor by 100k slow-starts
+seeds or 50k drain seeds scanned for it. Its seed witness (21530) gave way
+to the core test in `crates/logic/tests/drain.rs`, which builds the
+unrestored claim from events rather than waiting for a schedule to reach
+it.
+
+Against a delayed S3 fake (two nodes, fleet, 50 ms per request), one
+Durable Object read call went from 54.2 ms to 0.9 ms at the median, three
+from 161.3 ms to 1.7 ms, and a write call from 56.5 ms to 2.7 ms; 40 writes
+made one owner GET, the residency's first.
+
+#### Ownership reads age out (2026-12-09)
+
+The lease rules out a takeover, not a lost record. In fleet seed 73 with
+the **lost-record** extra, n2 owned `do:c4` at epoch 1 and read its record
+at 10.97 s; the operator deleted it at 11.14 s, and after its 10 s hold
+n0 repaired it at 26.69 s naming n2 at epoch 1048577. n2's lease never
+lapsed, so it went on releasing every output of `do:c4` on that one read
+until a bucket-proven write read the record at 30.2 s: 14 writes failed
+**ack-unowned**. The lost-record repair counted on each output gate ending
+with a read of the record, which the lease-vouched release had dropped.
+Seeds 0..400 with the extra failed two seeds this way, 73 and 334 (n0 at
+epoch 1 after n2's repair, six writes), and swarm-config seed 123 of an
+unpushed branch with epoch GC and every extra failed it too.
+
+An ownership proof now vouches only for `OWNERSHIP_PROOF_MAX_AGE_MS`
+(5 s) from the opening of the gate that read it, half the repair's hold
+(`LOST_RECORD_HOLD_MS`, which a const assertion keeps at least twice
+the age). A gate that settles on the lease leaves the proof's age as it
+was. No probe is new: the age narrows the `GateReadUsesLeasedOwnership` and
+`GateWriteUsesLeasedOwnership` branches. The core test
+`an_ownership_read_stops_vouching_once_it_is_older_than_its_max_age` fails
+without the age check. Seeds 0..400 with the extra now fail none, and
+**read-unowned** went from 17 hits to none. **declared-loss** is not this
+bug: 15 seeds and 540 lost values before, 17 and 544 after. Seed 123 on
+that branch passes with the fix.
+
+The age, and #61's lease margin, are judged at the instant a fleet proof
+lands, so `Event::DurableReached` carries `now_mono_ms`, which shells set
+with `Event::stamp_delivery` as for `OwnershipVerified`. Without it the
+core judged a fleet proof at the last event that carried a clock: a
+quiet node whose followers took seconds to fsync released on a read older
+than the age, by up to a renewal period (`CELLD_TTL_MS` / 3), and on a
+lease already inside its margin. The same core test fails without the
+stamp: a write sampled at 5,199 whose proof lands at 5,200 must read.
+The stamp moved 14 validated list lines, all of known kinds. Thirteen first
+diverge at an operation deadline set a few milliseconds later, as the core
+clock now advances on the proof. In seed 5756 n0's lease, last renewed at
+1,807,498,547 with a 1,334 ms trusted window, vouched at the previous
+event's clock (…880) but not at the proof's own (…881), so n0 reads the
+record where the older core released. The witness of an alarm cancelling
+an eviction moved from 235 to 147.
+
+The schedules moved. Every changed list line first diverges where the
+older core released a fleet-proven output or settled an alarm gate on the
+lease and this one issues `VerifyOwnership`: 157 validated lines (74 new
+or changed, 83 gone) and one unvalidated (8367 now fails
+**uncovered-alarm**), all of known kinds, which left 352 validated / 4
+unvalidated swarm failures; with the stamp the list has 354 / 4. New
+witnesses: resume failure 8, 190; log recovery given up 356, 470; wake
+during handoff 1688, the lowest
+seed that takes it. `EarlyAck` was caught in system seeds 0..8 by seed
+5 alone; it now looks at 0..16, where 10, 12 and 13 catch it.
+
+A 100k swarm sweep (seeds 0..100000), with the age and the stamp, against
+#61 found no new failure or watched kind in either mode: validated 3,550
+failing seeds against 3,549, unvalidated 25 against 22, all of kinds #61
+also fails. **leased-stale-read** hit 258 seeds against 278 validated, and
+**superseded-read** 419 against 435.
+
+In `tools/s3bench` against #61 (three nodes, two rounds), churn and the
+default hot workload cost the same requests in both postures: neither
+keeps a cell busy for 5 s. A hot cell with 8 writers × 1,500 fleet writes,
+about 23 s of writes, made 32 owner GETs per run against none, 3 per 1,000
+writes, with the same latency (p50 12 ms). Each time the proof ages out,
+every writer then in flight reads the record, about eight at once.
+
+#### Remote routes refreshed ahead of their lease (2026-12-10)
+
+A remote route lapses with the owner's node lease it observed, and so does
+the cached node lease, so every lease period the first request a non-owner
+forwarded waited for `own.json` and then the owner's lease: two sequential
+bucket reads (`crates/logic/remote_route.rs`). A request in the route's last
+third now starts both reads in the background and still takes the cached
+route. Only the same owner at the same epoch, with a live lease outside its
+own last third, extends the route; anything else leaves it to lapse at its
+old deadline. The refresh is the route's phase op, so a phase change that
+leaves the route retires it. Probes `RouteRefreshStarted`,
+`RouteRefreshExtended`, `RouteRefreshSpent` and `RouteRefreshDeadline` mark
+the branches. Swarm seeds 0..300 take the first three 25,943, 21,240 and
+2,978 times; a refresh outlives its deadline more rarely, in 67 of the 100
+shards of 1,000 seeds of the sweep below.
+
+The added reads move every schedule. In 0..10000 the list went from 354 to
+360 validated swarm failures and kept 4 unvalidated ones (5327, 6752 and
+8367 pass; 5409, 6772 and 8801 now fail **uncovered-alarm**), all of known
+kinds; chaos 9 and 19 now pass, and chaos 17 and true-clocks 2 stop on
+`exceeds release ceiling`. Sampled seeds trace to their documented bugs:
+chaos 17 to a drain begun with an eviction in flight, swarm 287 to n0's
+unindexed `ReleaseOwner` op, swarms 735 and 1677 to a restarted node
+confirming its ownership, swarm 5409 to a background alarm write after an
+eviction's proof. Witnesses moved: paged restore 2348, 3197, 5566; uncovered
+re-arm 31; failed start 7, 30; wake during handoff 3172; alarm cancels
+eviction 11, 70; walk-down recut 39; and, in the system DST, a fold
+declaring its loss 323, 709, and a lost record repaired without its gap
+1879, 6830, the lowest of 0..13000.
+
+A 100k swarm sweep (seeds 0..100000, on 100 shards of the K3s burst
+machines) against `4301afe`, before the lease-proof cap of #63, found no new failure kind in either mode:
+validated 3,541 failing seeds against 3,549, unvalidated 25 against 22. Two
+seeds, 29357 and 34741, fail **alarm-not-fired** with **liveness**, which
+the base build does not combine in this range: in each a node's memory
+walk-down wedged (**memory-not-relieved**; `ShedStoppedFutile` 51 and 65
+times), so its cells were never served and their alarms never fired.
+**bundle-deleted-uncovered** fired once, in 25863, which passes and
+declares a loss of 14 writes, like the four untraced hits of the
+1,000,000-seed sweep. **resumed-superseded** fired once, in 63154: n1
+paused 5.4 s with its resume claim of c0 at epoch 4 in flight, n0 took the
+cell over at epoch 5, and on waking n1 took the late `Applied` and issued
+the resume's `Restore` in the step that halted it on `NodeLeaseExpired`.
+c0 never had a remote route there.
+
+Against a delayed S3 fake (two nodes, fleet, 75 ms per request), a cell on
+one node called every 250 ms through the other stalled one request in
+every 7 to 10 s for 158 ms before the change, an `own.json` GET and then a
+node-lease GET; after it, only the first, cold request did, and
+`remote_route_refreshes` stayed 0.
+
+#### Lost owner records in the core DST (2026-12-10)
+
+The core DST could not lose an owner record, so #61's bug, which only the
+system DST's **lost-record** extra found, would have passed every core
+sweep. `Faults::lost_records`, drawn in half the swarm seeds from a stream
+of its own, deletes the record of a cell whose record names an epoch with
+LTX. The shell repairs it as celld does (`world/lost_record.rs`): each
+process refuses the cell for 10 s from the first claim read that finds it
+lost, then writes a record 2^20 above the newest epoch with LTX, naming
+that epoch's uploader. A first claim lists LTX again before it writes, as
+celld does since seed 119056, so it never lands over a lost record.
+
+**answer-after-repair** is enforced: no request sent after a repair is
+answered from an epoch below it. A read released on the lease in a run
+with faulty clocks is watched as **leased-answer-after-repair**, as
+**stale-read** is. The planted bug `RepairWithoutHold` repairs at the first
+claim read, while the owner's last ownership read may still vouch for its
+outputs, and the check catches it.
+
+The fault first took any record of a cell with LTX. A 100k sweep then
+failed 97 seeds on new kinds, 95 of them in two ways the repair does not
+cover, both with a lost record whose epoch had shipped nothing yet: it
+named the owner of the newest LTX, not the record's (swarm 326:
+**lost-write** and **stale-read**, n0's fleet-acknowledged write at epoch 5
+lost to n1, owner of epoch 1), or a second loss before the epoch claimed
+past the first repair shipped landed the repair below it (swarm 7854:
+**epoch-reused**). Covering them would cost a PUT on every activation, so
+they are accepted edge cases (`docs/guarantees.md`), and the fault takes
+only records whose epoch has LTX. The other two were the harness's: a
+crash judge that read a lost record as no supersession (78548), and a
+probe window shorter than a lost record's hold (97567). The probe now
+waits a hold longer for a cell whose record is lost, and a route to the
+node a repaired record names counts as a route to an owner.
+
+Without the fault a seed runs as before: the 47 of seeds 0..100 that do
+not draw it kept their trace hash. A 100k sweep against main at #64 found
+one new failure kind: validated 3,399 failing seeds against 3,545,
+unvalidated 28 against 25, every other one of a kind main also fails.
+**answer-after-repair** broke in one seed in both modes, 95939, a bug in
+celld's hold, not the accepted edge cases: c1's record was lost at 4.8 s,
+and n2 found the loss at 6.5 s and began its hold. n0 repaired the record
+at 16.0 s while n2 still refused c1 without a read, so n2 never saw a
+record and kept its hold. n0 claimed epoch 1048578, shipped, and lost the
+record again at 16.47 s; n2's hold had ended, so it took the new loss for
+the old one and repaired at 16.66 s, 188 ms later, while n0's last
+ownership read still vouched for its answers until 17.9 s. A hold is
+forgotten only when its own node reads a record, so it outlives a peer's
+repair. The fix moves the hold into the core. **leased-answer-after-repair**
+hit 5 seeds, each a second loss in a run with faulty clocks.
+`known-failures.txt` changed for 101 seeds, every one a seed that lost a
+record, each first diverging at the loss and to a known kind (swarm 303
+at 5.1 s, 5754 at 5.9 s); the list has 347 validated / 6 unvalidated swarm
+failures. Two witnesses run without the fault (`Added::LostRecords`): the
+paged restore's 2348, 3197, 5566 and an alarm cancelling an eviction, 11
+and 70.
+
+#### The lost-record hold in the core (2026-12-11)
+
+The hold and the repair decision moved from celld's `ownership_store.rs`
+into the core (`crates/logic/lost_record.rs`), so the core DST runs the
+code production runs instead of a copy in its shell. A read that finds the
+record missing beside LTX answers `Event::OwnerLost` with the newest epoch
+that has LTX; the core holds the cell for `LOST_RECORD_HOLD_MS`, refusing
+its cold routes without a read and skipping its route refreshes, then asks
+for `Effect::RepairOwner` at `LOST_RECORD_EPOCH_GAP` above that epoch and
+reads the record again once `Event::OwnerRepaired` lands. The shells, the
+core DST's and celld's, only read and write the bucket. The probes
+`LostRecordHeld`, `LostRecordRefused` and `LostRecordRepaired` mark the
+three branches; seeds 0..60 take each. The planted bug `RepairWithoutHold`
+is now a shell that repairs behind the core and answers the read with the
+repaired record.
+
+Seeds without the fault keep their trace hash: all 101 of seeds 0..200
+that do not draw it. Of the 99 that do, 61 changed. Swarm 100 diverges at
+the first read that finds a record lost (6.9 s), which the core now hears
+as `OwnerLost` instead of a failed `OwnerRead`. A held cell's request then
+fails without a store round trip, and a repair takes two more.
+
+Seed 95939's bug moved with the hold, and the new trajectories no longer
+reach it, so the core test `a_second_loss_after_a_peers_repair_is_held_again`
+reproduces it: a node holds a loss and refuses the cell without reading it,
+a peer repairs, claims past the repair, ships and loses the record again,
+and the node, its hold ended, repaired at once. A hold now records the
+newest epoch with LTX it began at, and a loss with other LTX begins a new
+hold.
+
+The sweeps cannot guard that fix: undone, it broke no seed of 0..1500.
+A configuration that loses the records of two cells 20 times a minute
+does: undone, 6 of its seeds 0..300 broke **answer-after-repair**, and
+with it none of 0..1000 did. The suite runs three of those seeds
+(`a_record_lost_again_after_a_peers_repair_is_held_again`), and the probe
+`LostRecordLostAgain` checks that each still takes the branch that holds
+the cell anew. Swarm seeds 0..2000 take it in 6 seeds.
+
+A 100k sweep against #66 (b3d8d06) found no new failure kind:
+validated 3,412 failing seeds against 3,399, unvalidated 30 against 28.
+The 359 seeds that fail only after the change all draw the fault, each
+to a kind #66 also fails. **answer-after-repair** went from 1 seed to
+none and **leased-answer-after-repair** from 5 hits to none, in both
+modes. The one new watched hit, **resumed-superseded** in swarm 63154,
+is main's: 61d5455 hits it the same way, c1 never loses its record, and
+#66's fault had moved the seed off that path. `known-failures.txt` is
+unchanged by the fix.
+
+Two of the checker's seams around a lost record were narrowed after a
+review of #66. The checker keeps one record of what installed each cell
+epoch, a claim or a repair, and one scan judges an answer against the
+later ones: **answer-after-repair** when a repair is among them,
+**superseded-read** otherwise, no longer both. The store answers a shell's
+read of the record with `Store::bucket_owner`, which misses a lost record
+as a GET does, and a judge with `Store::recorded_owner`, which still names
+the lost record's owner. The clean-reload judge (**resumed-superseded**)
+read the first and would have taken a resume under a lost record for a
+superseded one; it reads the second now. Seeds 0..3000 print the same
+lines as before.
+
+The rest of that review changed what the fault and the store model. The
+fault took only records naming a node, though a lifecycle rule deletes a
+released one as readily, and the system DST's extra already does; it now
+takes any record whose epoch has LTX, and a released one is repaired
+naming the node that released it (swarm 63, 133, 181 each lose one). A
+prefix's owner is the node that uploaded into it last, the metadata of
+the largest key, which celld's repair reads; the move into the core had
+made celld read the first key, and reads the largest again. The two
+differ only in an epoch two writers shared. A prefix always has an owner,
+since the sim writes no LTX without the name. A 100k sweep against the
+change before it found no new failure or watched kind: validated 3,399
+failing seeds against 3,412, unvalidated 27 against 30. The 103 seeds
+that fail only after it all draw the fault, and `known-failures.txt`
+changed for 30 seeds, all of them seeds that lose a record; it has 349
+validated / 3 unvalidated swarm failures.
+
+The counts above are per commit; #67's squashed diff of the list adds
+them up, 92 seeds in all, each one a seed that loses a record. Three of
+them stopped failing **uncovered-alarm** at the move into the core, in
+both modes: 4801, 8702 and 8751. Each diverges at the first read that
+finds a record lost, now `OwnerLost` (4801 at 4.2 s after c7's loss at
+3.8 s; 8702 at 19.2 s after c4's at 19.0 s; 8751 at 4.8 s after c4's at
+3.8 s), and #66 failed each later, on a cell whose record was never lost
+(c0 at 8.6 s, c5 at 24.1 s, c0 at 34.1 s). The bug is still there; the
+seeds no longer reach it.
+
+#### A held cell refused at admission (2026-12-11)
+
+A held cell took an activation permit and an operation, entered
+`ReadingOwner`, and waited in a queue that `pump_activations` drained at
+the end of the step with a failed read. It is now refused before it takes
+either: `begin_cold_route` gives the permit back and resolves the cell as
+a failed read of its record does (`resolve_owner_read`, which
+`owner_read` now calls too). The startup loops that confirm or resume
+local cells register every cell before admitting any, so a refusal cannot
+empty their set early, and a confirmation admits one cell per id, as the
+old loop did by skipping an id already in the map. A hold now also ends
+on a read that finds no record at all, so a cell that lost its LTX keeps
+none. Seeds without the fault keep their trace hashes (101 of 0..200).
+The 61 fault seeds of 0..200 whose hash changed run the same events and
+effects in the same order: a refused cell no longer takes an operation
+id, so later ids shift, and with ids masked every trace line matches.
+A 100k sweep against #67 (1af5d08) found the same failing seeds in both
+modes, 3,399 validated and 27 unvalidated, and the same watched hits.
+`known-failures.txt` changed in four lines, 347, 1173, 7259 and 9511,
+each only in the op id its panic names.
+
 ### Historical pinned-main failures
 
 The following descriptions and sweep counts record the baseline and
@@ -1343,8 +1689,9 @@ later, after it had applied; the drain released epoch 2 and n0 opened epoch
 keeps its record as one whose restore failed does (`Cell::keeps_record`,
 probe `DormantKeptUnrestored`) until a restore here succeeds. The branch is
 rare: 1 seed in 100,000 swarm seeds takes it besides 138032, and in both
-modes every failing line of those 100,000 is the same as the parent's. The
-suite runs swarm 138032.
+modes every failing line of those 100,000 is the same as the parent's.
+`crates/logic/tests/drain.rs` drives the core through that sequence
+directly, so the branch is covered however the swarm's schedules move.
 
 A failed alarm handler's re-arm hid a newer alarm from eviction. A handler
 that fails, or outlives its operation deadline, re-arms the alarm it fired
@@ -1556,8 +1903,8 @@ extra existed. The extras so far:
 
 - **lost-record**: someone outside the fleet deletes the owner record of a
   cell that has LTX in the bucket, as a lifecycle rule can. celld repairs
-  it itself (`read_owner_for_claim`, `docs/guarantees.md`): after a 10 s
-  refusal, a node writes a record 2^20 epochs above the newest epoch with
+  it itself (the core's `lost_record.rs`, `docs/guarantees.md`): after a
+  10 s refusal, a node writes a record 2^20 epochs above the newest epoch with
   LTX, naming that epoch's owner from the LTX object's `celld-owner`
   metadata, and the liveness check needs every cell served again.
   Watched: **claim-over-lost-record** (no node
@@ -1614,9 +1961,10 @@ extra existed. The extras so far:
   the record is lost at 10.5 s; n1 repaired it at 30.9 s and claimed epoch
   1048578 from the bucket, where `k5.18` was not yet; it was in n0's log,
   which n1 recovered at 40.1 s. Now the repair names n0, n0 claims epoch
-  1048578 itself with its own tail, and the seed passes. The tally does not see
-  this extra: the refusal is in the shell (`read_owner_for_claim`), and the
-  core gets the failed owner read it already got from store faults.
+  1048578 itself with its own tail, and the seed passes. The tally counts the
+  hold's probes, `LostRecordHeld`, `LostRecordRefused` and
+  `LostRecordRepaired`, and the `OwnerLost`, `OwnerRepaired` and
+  `RepairOwner` events and effect.
 
 - **drain**: an operator stops one to three nodes gracefully while the
   clients run, as a rolling restart does with SIGTERM; half the runs with
@@ -2036,7 +2384,9 @@ This covers [upstream #329](https://github.com/denoland/celld/issues/329),
 which neither DST runs through V8.
 
 Requires Node 22+, curl with `--aws-sigv4`, esbuild and a MinIO binary
-(`RELEASE.2025-04-22T22-12-26Z`; not the incompatible September release):
+(`RELEASE.2025-04-22T22-12-26Z`; not the incompatible September release).
+Build celld in `nix develop`, which provides the V8 it links
+(`nix/README.md`):
 
 ```sh
 cargo build -p celld --bin celld --locked
@@ -2086,6 +2436,11 @@ a crash/recovery test.
 A fleet at its resident limit has no space for a lost node's cells, so losing
 multiple nodes degrades service. We test recovery with and without reserve
 capacity to measure this limit.
+
+A lost owner record whose epoch had shipped no LTX yet can be repaired with
+the wrong owner or below the lost epoch (`docs/guarantees.md`). Covering it
+would cost a PUT on every activation, so it is accepted, and the core DST's
+**lost-record** fault takes only records whose epoch has LTX.
 
 Report a schedule that breaks a guarantee, an untested fault, or a measurement
 that you cannot reproduce in the

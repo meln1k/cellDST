@@ -301,41 +301,32 @@ pub(super) fn op_ws_prepare_worker_handoff(
         .unwrap_or(0);
     prepare_worker_websocket_handoff(id);
 }
-/// The facet record of an outbound socket that `cell` opens, when the running
-/// event belongs to a Durable Object facet.
+
+/// The cell that opens an outbound socket, and its facet record when that
+/// cell is a Durable Object facet. Both come from the running event: the
+/// cell is empty for a stateless Worker, which polls the socket itself.
 ///
 /// A facet is not a cell. A socket that names the facet's scope as its cell
 /// starts an activation of a class that no Worker exports, so the upgrade
 /// fails with `RuntimeFailed`. The socket must route, register, and gate
-/// through the facet's root instead. The record comes from the frame that
-/// the host installed when the event started, not from `cell`, because the
-/// scope crosses application JavaScript.
-fn dialing_facet(scope: &mut v8::PinScope, cell: &str) -> Result<Option<FacetSocket>, String> {
-    if cell.is_empty() {
-        return Ok(None);
-    }
-    let Some(EgressFrame {
-        storage,
-        root: Some(root),
-        ..
-    }) = current_cell_event(&event_context(scope))
-    else {
-        return Ok(None);
+/// through the facet's root instead.
+fn dialing_cell(scope: &mut v8::PinScope) -> Result<(String, Option<FacetSocket>), String> {
+    let Some(EgressFrame { storage, root, .. }) = current_cell_event(&event_context(scope)) else {
+        return Ok((String::new(), None));
     };
-    if storage != cell {
-        return Err(format!(
-            "websocket: the socket names {cell}, but the running Durable Object facet is {storage}"
-        ));
-    }
+    let Some(root) = root else {
+        return Ok((storage, None));
+    };
     let opening = storage::facet_opening(&storage).ok_or(
         "websocket: the Durable Object facet that opened this socket is no longer running",
     )?;
-    Ok(Some(FacetSocket {
+    let facet = FacetSocket {
         root: root.cell,
         stream: root.stream,
         epoch: root.epoch,
         opening,
-    }))
+    };
+    Ok((storage, Some(facet)))
 }
 
 /// `fetch(url, { headers: { Upgrade: "websocket" } })`. Returns a JSON
@@ -366,16 +357,15 @@ pub(super) fn op_ws_upgrade(
         .to_integer(scope)
         .map(|n| n.value() as u64)
         .unwrap_or(0);
-    let cell = args.get(1).to_rust_string_lossy(scope);
-    let facet = match dialing_facet(scope, &cell) {
-        Ok(facet) => facet,
+    let (cell, facet) = match dialing_cell(scope) {
+        Ok(dialing) => dialing,
         Err(error) => return loader_throw(scope, &error),
     };
-    let url = args.get(2).to_rust_string_lossy(scope);
+    let url = args.get(1).to_rust_string_lossy(scope);
     // The subprotocol list is read back out of these headers, so a silent
     // default opened the socket with no headers and no subprotocol at all.
     let headers: Vec<(String, String)> =
-        match serde_json::from_str(&args.get(3).to_rust_string_lossy(scope)) {
+        match serde_json::from_str(&args.get(2).to_rust_string_lossy(scope)) {
             Ok(headers) => headers,
             Err(error) => {
                 return loader_throw(
@@ -494,14 +484,13 @@ pub(super) fn op_ws_connect(
         .to_integer(scope)
         .map(|n| n.value() as u64)
         .unwrap_or(0);
-    let cell = args.get(1).to_rust_string_lossy(scope);
-    let facet = match dialing_facet(scope, &cell) {
-        Ok(facet) => facet,
+    let (cell, facet) = match dialing_cell(scope) {
+        Ok(dialing) => dialing,
         Err(error) => return loader_throw(scope, &error),
     };
-    let url = args.get(2).to_rust_string_lossy(scope);
+    let url = args.get(1).to_rust_string_lossy(scope);
     let protocols: Vec<String> =
-        match serde_json::from_str(&args.get(3).to_rust_string_lossy(scope)) {
+        match serde_json::from_str(&args.get(2).to_rust_string_lossy(scope)) {
             Ok(protocols) => protocols,
             Err(error) => {
                 return loader_throw(
@@ -573,16 +562,15 @@ pub(super) fn op_ws_bind_target(
     else {
         return loader_throw(scope, "WebSocket target is not valid");
     };
-    // The caller's scope, which is empty for a Worker — the socket is
+    // The caller's cell, which is empty for a Worker — the socket is
     // accounted against the isolate holding it, exactly as `op_ws_connect`
-    // accounts an outbound one.
-    let cell = args.get(2).to_rust_string_lossy(scope);
-    // The caller end's frames reach this isolate through its pull queue, so
-    // they never route by `cell`. The record still matters: a facet that
-    // stops closes its sockets by it, and this end would otherwise keep the
-    // other Durable Object's socket open after the facet is gone.
-    let facet = match dialing_facet(scope, &cell) {
-        Ok(facet) => facet,
+    // accounts an outbound one. The caller end's frames reach this isolate
+    // through its pull queue, so they never route by `cell`. The facet record
+    // still matters: a facet that stops closes its sockets by it, and this end
+    // would otherwise keep the other Durable Object's socket open after the
+    // facet is gone.
+    let (cell, facet) = match dialing_cell(scope) {
+        Ok(dialing) => dialing,
         Err(error) => return loader_throw(scope, &error),
     };
     let (pull_tx, pull_rx) = ws_pull_channel();
@@ -635,11 +623,13 @@ pub(super) fn op_ws_accept(
     _rv: v8::ReturnValue<v8::Value>,
 ) {
     let id = args
-        .get(0)
+        .get(1)
         .to_integer(scope)
         .map(|n| n.value() as u64)
         .unwrap_or(0);
-    let cell = args.get(1).to_rust_string_lossy(scope);
+    let Some(cell) = event_cell(scope, &args) else {
+        return;
+    };
     // Tags are how `state.getWebSockets(tag)` finds this socket again after a
     // hibernation, so a silent default accepted the socket untagged and the
     // Worker could not address it by tag; only a bare `getWebSockets()` still
@@ -690,11 +680,13 @@ pub(super) fn op_ws_accept_regular(
     _rv: v8::ReturnValue<v8::Value>,
 ) {
     let id = args
-        .get(0)
+        .get(1)
         .to_integer(scope)
         .map(|n| n.value() as u64)
         .unwrap_or(0);
-    let cell = args.get(1).to_rust_string_lossy(scope);
+    let Some(cell) = event_cell(scope, &args) else {
+        return;
+    };
     let inserted = {
         let registry = ws_registry();
         let mut registry = registry.lock().unwrap();
@@ -724,7 +716,9 @@ pub(super) fn op_ws_list(
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
-    let cell = args.get(0).to_rust_string_lossy(scope);
+    let Some(cell) = event_cell(scope, &args) else {
+        return;
+    };
     let tag = args.get(1);
     let tag = if tag.is_undefined() || tag.is_null() {
         None
@@ -781,7 +775,9 @@ pub(super) fn op_ws_auto_response_set(
     args: v8::FunctionCallbackArguments,
     _rv: v8::ReturnValue<v8::Value>,
 ) {
-    let cell = args.get(0).to_rust_string_lossy(scope);
+    let Some(cell) = event_cell(scope, &args) else {
+        return;
+    };
     let request = args.get(1);
     if request.is_null() || request.is_undefined() {
         ws_auto_responses().lock().unwrap().remove(&cell);
@@ -799,7 +795,9 @@ pub(super) fn op_ws_auto_response_get(
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue<v8::Value>,
 ) {
-    let cell = args.get(0).to_rust_string_lossy(scope);
+    let Some(cell) = event_cell(scope, &args) else {
+        return;
+    };
     let pair = ws_auto_responses().lock().unwrap().get(&cell).cloned();
     let json = match pair {
         Some((request, response)) => serde_json::to_string(&[request, response]).unwrap(),

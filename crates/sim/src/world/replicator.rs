@@ -144,7 +144,13 @@ impl Waiter {
     fn answer_from(&self, result: Result<u64, Failure>, source: ProofSource) -> Event {
         let op = self.op;
         match self.asker {
-            Asker::Gate => Event::DurableReached { op, result, source },
+            // Stamped where the core takes it (`Event::stamp_delivery`).
+            Asker::Gate => Event::DurableReached {
+                op,
+                result,
+                source,
+                now_mono_ms: 0,
+            },
             Asker::Evict => Event::DurabilityChecked {
                 op,
                 result: result.map(|_| ()),

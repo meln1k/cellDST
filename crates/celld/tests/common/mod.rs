@@ -45,6 +45,12 @@ impl DevServer {
         }
     }
 
+    /// The port `celld dev` listens on, for a client other than [`Self::request`].
+    #[allow(dead_code)]
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
     /// GET with raw header lines, including `Connection: close` so a rejected
     /// upgrade closes too. `None` while the listener is not yet up.
     pub fn request(&self, path: &str, headers: &[u8]) -> Option<String> {

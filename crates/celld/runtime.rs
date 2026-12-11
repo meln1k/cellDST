@@ -2321,6 +2321,13 @@ async fn drive_worker(
                 entry.time_out(budget);
                 Vec::new()
             }
+            // Only a Durable Object instance ends while its events run: a
+            // stateless request ends below, after its driver.
+            Wake::InstanceEnded => {
+                entry.end_with_instance();
+                abort_ops(&mut ops, &mut entry);
+                Vec::new()
+            }
             Wake::Idle => {
                 entry.stuck();
                 Vec::new()
@@ -2344,6 +2351,13 @@ async fn drive_worker(
     // Dropping `ops` aborts whatever is still pending, which is what a region
     // does on every exit path; their resolvers have to go with them.
     entry.finish_tail_report();
+    // The request has ended, as on workerd, where each request is an
+    // `IoContext` of its own: a later request awaiting a promise it left
+    // pending gets an error.
+    if entry.end_request() {
+        slot.turn(|worker| worker.turn_end_request(&mut entry))
+            .await;
+    }
     entry.abandon();
 }
 
@@ -2360,6 +2374,8 @@ enum Wake {
     CrossEntryGateChanged,
     /// Its client hung up, or shutdown forced the complete event to retire.
     Cancelled { shutdown: bool },
+    /// The Durable Object instance it ran for was aborted, reset or released.
+    InstanceEnded,
     /// It ran past the handler budget without answering.
     Expired,
     /// Nothing outstanding could ever move it.
@@ -2404,6 +2420,9 @@ async fn wake(ops: &mut Ops, entry: &mut js::InFlight, budget: Duration) -> Wake
         // this driver here rather than through `adopt`, because the turn that
         // took it belongs to another entry. See `js::adopt`.
         adopt(ops, entry.take_handed_ops());
+        if entry.io_context().take_instance_ended() {
+            return Wake::InstanceEnded;
+        }
         // A WorkerEntrypoint call is its own PendingEvent. When no referenced
         // native operation can move it, reject that call inside JavaScript.
         // An unreferenced signal listener cannot make progress and must not
@@ -3005,6 +3024,24 @@ fn load_cell_isolate(config: Arc<WorkerConfig>) -> anyhow::Result<Worker> {
     Worker::load_config(config).map_err(|error| error.context("cell isolate load failed"))
 }
 
+/// For tests: with `CELLD_TEST_IDLE_BARRIER=PATH`, a cell event found idle
+/// announces it in `PATH.idle` and acts on the verdict only once `PATH`
+/// exists, then announces that in `PATH.acted`, so a test can run another
+/// event's turn in between.
+#[cfg(debug_assertions)]
+async fn idle_barrier_for_test(stage: &str) {
+    let Some(barrier) = std::env::var_os("CELLD_TEST_IDLE_BARRIER") else {
+        return;
+    };
+    let barrier = std::path::PathBuf::from(barrier);
+    // A test's signal file, not node storage.
+    #[allow(clippy::disallowed_methods)]
+    let _ = std::fs::write(barrier.with_extension(stage), "");
+    while stage == "idle" && !barrier.exists() {
+        asyncrt::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 /// Drive the Worker entry in a cell's isolate.
 ///
 /// The stateless `drive` loop, with the isolate named rather than admitted:
@@ -3517,12 +3554,36 @@ async fn drive_cell_inner(
                 notify_gated_failure_for_test(&mut entry, &mut test_observers.gated_failure);
                 (Vec::new(), Vec::new())
             }
-            Wake::Idle => {
-                entry.stuck();
+            Wake::InstanceEnded => {
+                entry.end_with_instance();
+                abort_ops(&mut ops, &mut entry);
                 slot.turn(|worker| worker.turn_retire_input_gates(&entry))
                     .await;
                 #[cfg(celld_internal_tests)]
                 notify_gated_failure_for_test(&mut entry, &mut test_observers.gated_failure);
+                (Vec::new(), Vec::new())
+            }
+            Wake::Idle => {
+                #[cfg(debug_assertions)]
+                idle_barrier_for_test("idle").await;
+                // Decided inside the turn: a turn between the decision and
+                // the retirement could queue a block the retirement refuses.
+                #[cfg_attr(not(celld_internal_tests), allow(unused_variables))]
+                let ended = slot
+                    .turn(|worker| {
+                        let ended = entry.end_idle();
+                        if ended {
+                            worker.turn_retire_input_gates(&entry);
+                        }
+                        ended
+                    })
+                    .await;
+                #[cfg(debug_assertions)]
+                idle_barrier_for_test("acted").await;
+                #[cfg(celld_internal_tests)]
+                if ended {
+                    notify_gated_failure_for_test(&mut entry, &mut test_observers.gated_failure);
+                }
                 (Vec::new(), Vec::new())
             }
             Wake::PendingEventIdle => {

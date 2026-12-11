@@ -76,8 +76,12 @@ impl State {
     ///
     /// - `channel` names the route. This function stores it but does not branch
     ///   on it, so every channel uses one rule.
-    /// - even when no unproven write remains, a fresh ownership read must
-    ///   cover this sample. A node lease is not proof of cell ownership.
+    /// - every sample needs an ownership read issued after its proof, unless
+    ///   it is read-only or fleet-proven, an earlier read of this residency
+    ///   named this node at this epoch, and the node lease has vouched for
+    ///   that read without a gap since (`lease_vouches_for_ownership`), for
+    ///   less than `OWNERSHIP_PROOF_MAX_AGE_MS`. A node lease alone is not
+    ///   proof of cell ownership.
     ///
     /// A write opens its own barrier and waits for a proof that covers its
     /// position. A read-only output that observed a committed write no
@@ -239,6 +243,10 @@ impl State {
                 cell: cell.clone(),
                 epoch,
                 phase,
+                opened: LeaseStamp {
+                    continuity: self.lease_continuity,
+                    at_mono_ms: self.now_mono_ms,
+                },
                 followers: Vec::new(),
             },
         );
@@ -278,7 +286,14 @@ impl State {
     /// Join a pending durability proof, whose subsequent ownership GET will
     /// cover this sample too. An already-issued GET cannot cover a later
     /// sample: even a delayed successful response predates that sample.
-    /// Without a joinable barrier, open an ownership-only gate for this output.
+    /// Without a joinable barrier, release on an ownership read the lease
+    /// still vouches for, or open an ownership-only gate for this output.
+    ///
+    /// The reuse trades the fresh read's independence from clocks for its
+    /// object-store round trip: a peer whose clock runs ahead of this node's
+    /// by more than the lease's margin, or a VM suspend the monotonic clock
+    /// does not count, can let a read reveal a superseded epoch's state.
+    /// `durable_reached` makes the same trade for fleet-proven writes.
     fn trail_open_barrier(&mut self, held: Held, effects: &mut Vec<Effect>) {
         let Some((cell, epoch)) = self.resident_cell(held.request) else {
             effects.push(Effect::Release {
@@ -294,11 +309,30 @@ impl State {
                 && matches!(barrier.phase, GatePhase::AwaitingDurability { .. })
         }) {
             barrier.followers.push(held);
+        } else if self.ownership_vouched(&cell, epoch) {
+            self.probe(Probe::GateReadUsesLeasedOwnership);
+            effects.push(Effect::Release {
+                request: held.request,
+                channel: held.channel,
+                result: Ok(OwnershipBasis::Lease),
+            });
         } else {
             self.probe(Probe::GateReadNoBarrier);
             let phase = GatePhase::VerifyingSample;
             self.open_gate(GateOwner::Output(held), cell, epoch, phase, effects);
         }
+    }
+
+    /// Whether an earlier ownership read of this residency, at `epoch`, still
+    /// covers a sample taken now, read-only or fleet-proven: the node lease
+    /// vouches, and so does the read's stamp (`LeaseStamp::vouches`).
+    fn ownership_vouched(&self, cell: &CellId, epoch: Epoch) -> bool {
+        self.lease_vouches_for_ownership()
+            && (self.cells.get(cell)).is_some_and(|record| {
+                matches!(record.phase, Phase::Resident { epoch: resident } if resident == epoch)
+                    && (record.ownership_proof)
+                        .is_some_and(|proof| proof.vouches(self.lease_continuity, self.now_mono_ms))
+            })
     }
 
     /// A gated write's durability proof completed. Acknowledge the write only
@@ -322,13 +356,20 @@ impl State {
         };
         let proven = matches!(result, Ok(durable) if durable >= position);
         // Durability alone does not establish current cell ownership. Even a
-        // fleet proof can precede this sample's takeover, so both mechanisms
-        // must be followed by an exact owner read before releasing it.
+        // fleet proof can precede this sample's takeover, so a write needs an
+        // exact owner read before its release -- or, for a fleet proof, an
+        // earlier read of this residency the node lease still vouches for.
+        // A bucket proof always reads: it is already a store round trip.
         if proven {
             gate.phase = GatePhase::VerifyingWrite { position };
             let (cell, epoch) = (gate.cell.clone(), gate.epoch);
             if source == ProofSource::Fleet {
                 self.probe(Probe::GateProvenByFleet);
+            }
+            if source == ProofSource::Fleet && self.ownership_vouched(&cell, epoch) {
+                self.probe(Probe::GateWriteUsesLeasedOwnership);
+                self.settle_gate(op, Some(OwnershipBasis::Lease), effects);
+                return;
             }
             effects.push(Effect::VerifyOwnership { op, cell, epoch });
             return;
@@ -339,7 +380,7 @@ impl State {
         if result.is_err() {
             self.probe(Probe::GateProofFailed);
         }
-        self.settle_gate(op, proven, effects);
+        self.settle_gate(op, None, effects);
     }
 
     /// Ownership verification for this gate's samples. A record that no longer
@@ -377,7 +418,8 @@ impl State {
             Ok(()) => Probe::GateOwnershipConfirmed,
             Err(_) => Probe::GateOwnershipRefused,
         });
-        self.settle_gate(op, result.is_ok(), effects);
+        let basis = result.is_ok().then_some(OwnershipBasis::Read);
+        self.settle_gate(op, basis, effects);
     }
 
     /// Release one withheld output, unpinning it first so the cleanup that
@@ -385,7 +427,7 @@ impl State {
     pub(crate) fn release_held(
         &mut self,
         held: Held,
-        result: Result<(), RequestError>,
+        result: Result<OwnershipBasis, RequestError>,
         effects: &mut Vec<Effect>,
     ) {
         if self.gate_pinned.remove(&held.request) {
@@ -398,15 +440,32 @@ impl State {
         });
     }
 
-    pub(crate) fn settle_gate(&mut self, op: OpId, proven: bool, effects: &mut Vec<Effect>) {
+    /// Settle gate `op`: proven on `basis`, or, with none, unproven.
+    pub(crate) fn settle_gate(
+        &mut self,
+        op: OpId,
+        basis: Option<OwnershipBasis>,
+        effects: &mut Vec<Effect>,
+    ) {
         let Some(gate) = self.barriers.remove(&op) else {
             return;
         };
-        let result = if proven {
+        let proven = basis.is_some();
+        let result = if let Some(basis) = basis {
             if let GatePhase::VerifyingWrite { position } = gate.phase {
                 self.note_proven(&gate.cell, gate.epoch, position);
             }
-            Ok(())
+            // A gate settled on its own ownership read, which named this node
+            // at this epoch, becomes the cell's proof. One settled on the
+            // lease read nothing, so the proof it rested on keeps its stamp.
+            if let Some(record) = self.cells.get_mut(&gate.cell) {
+                if basis == OwnershipBasis::Read
+                    && matches!(record.phase, Phase::Resident { epoch } if epoch == gate.epoch)
+                {
+                    record.ownership_proof = Some(gate.opened);
+                }
+            }
+            Ok(basis)
         } else {
             Err(RequestError::DurabilityUnproven)
         };

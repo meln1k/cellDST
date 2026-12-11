@@ -291,7 +291,9 @@ impl World {
     /// owner record still names this node at the file's epoch.
     pub(super) fn judge_resume(&mut self, node: usize, cell: &str, epoch: Epoch) {
         let name = self.machines[node].name.clone();
-        let owner = self.store.owner(cell);
+        // A lost record still names its owner; a resume under it is not
+        // superseded.
+        let owner = self.store.recorded_owner(cell);
         if owner != Some((Some(name.as_str()), epoch)) {
             let who = self.who(node);
             let owner = format!("{owner:?}");

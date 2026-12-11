@@ -42,6 +42,12 @@ pub fn reserved_cell(script_name: &str) -> String {
     format!("{RESERVED_CLASS}:{script_name}")
 }
 
+/// Whether `cell` is a script's reserved cron cell (`reserved_cell`).
+pub fn is_reserved_cell(cell: &str) -> bool {
+    cell.split_once(':')
+        .is_some_and(|(class, _)| class == RESERVED_CLASS)
+}
+
 /// How far ahead `next_after` walks before it calls an expression
 /// unsatisfiable.
 ///

@@ -59,6 +59,13 @@ pub(super) enum StoreReq {
         op: OpId,
         cell: String,
     },
+    /// Write a lost record at `epoch`, naming the uploader of `newest`.
+    RepairOwner {
+        op: OpId,
+        cell: String,
+        newest: Epoch,
+        epoch: Epoch,
+    },
     /// Another node's lease, to judge whether the owner it names is live.
     ReadLease {
         op: OpId,
@@ -221,7 +228,8 @@ impl World {
     ) {
         self.checker.upload_applied(self.t, writer, cell, epoch);
         let at_ms = WALL_EPOCH_MS + self.t;
-        self.store.put(cell, epoch, content, at_ms);
+        let owner = World::node_of(writer);
+        self.store.put(cell, epoch, content, at_ms, owner);
         self.checker.bucket_holds(self.t, cell, epoch, content);
         self.judge_discoverable(cell);
     }
@@ -300,6 +308,10 @@ impl World {
             StoreReq::ReadOwner { op, .. } => core(Event::OwnerRead {
                 op: *op,
                 now_ms: 0,
+                result: Err(failure),
+            }),
+            StoreReq::RepairOwner { op, .. } => core(Event::OwnerRepaired {
+                op: *op,
                 result: Err(failure),
             }),
             StoreReq::ReadLease { op, .. } => core(Event::NodeLeaseRead {
@@ -404,11 +416,16 @@ impl World {
                     false => core(event),
                 }
             }
-            StoreReq::ReadOwner { op, cell } => core(Event::OwnerRead {
+            StoreReq::ReadOwner { op, cell } => core(self.read_owner(node, op, &cell)),
+            StoreReq::RepairOwner {
                 op,
-                now_ms: 0,
-                result: Ok(self.store.read_owner(&cell)),
-            }),
+                cell,
+                newest,
+                epoch,
+            } => {
+                self.repair_owner(node, &cell, newest, epoch);
+                core(Event::OwnerRepaired { op, result: Ok(()) })
+            }
             StoreReq::ReadCapacityPeers { op } => core(Event::CapacityPeersRead {
                 op,
                 // The core judges the sample at the instant it was taken.
@@ -429,12 +446,15 @@ impl World {
             } => {
                 let prior = self
                     .store
-                    .owner(&cell)
+                    .bucket_owner(&cell)
                     .and_then(|(owner, _)| owner.map(str::to_string));
-                let outcome = self.store.cas_owner(&cell, &guard, epoch, &name);
+                let outcome = match self.claims_over_lost_record(&cell, &guard) {
+                    true => CasOutcome::Rejected,
+                    false => self.store.cas_owner(&cell, &guard, epoch, &name),
+                };
                 // The oracle believes the bucket, not the answer: a claim
                 // is the epoch the record names this node at afterwards.
-                let installed = match self.store.owner(&cell) {
+                let installed = match self.store.bucket_owner(&cell) {
                     Some((Some(owner), epoch)) if owner == name => Some(epoch),
                     _ => None,
                 };
@@ -495,7 +515,8 @@ impl World {
                 chain,
             } => {
                 self.checker.upload_applied(self.t, &sender, &cell, epoch);
-                (self.store).put_marker(&cell, epoch, &chain, WALL_EPOCH_MS + self.t);
+                let (owner, at_ms) = (World::node_of(&sender), WALL_EPOCH_MS + self.t);
+                (self.store).put_marker(&cell, epoch, &chain, at_ms, owner);
                 self.checker
                     .bucket_holds(self.t, &cell, epoch, &chain.writes);
                 self.judge_discoverable(&cell);

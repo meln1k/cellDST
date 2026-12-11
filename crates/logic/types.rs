@@ -49,8 +49,9 @@ pub struct ActivitySnapshot {
     /// cell stayed unowned and its next request re-reads ownership.
     pub rebalance_failed: u64,
     /// Cached owner or capacity routes retired after an observed lease
-    /// deadline. Counts one per retirement, including healthy renewals;
-    /// lease-less adoption replies and explicit invalidations do not count.
+    /// deadline in front of a request. A route in steady use is refreshed
+    /// in the background before then and does not count; lease-less
+    /// adoption replies and explicit invalidations do not count either.
     pub remote_route_refreshes: u64,
 }
 
@@ -279,6 +280,61 @@ pub struct NodeLeaseSpec {
     /// still-live generation.
     pub resume_generation: Option<String>,
     pub ttl_ms: u64,
+}
+
+/// What a released output's cell ownership rests on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OwnershipBasis {
+    /// An ownership read issued after the output's sample.
+    Read,
+    /// An earlier ownership read of this residency that the node lease still
+    /// vouches for. It holds only while no peer's clock runs ahead of this
+    /// node's by more than the lease's ownership margin.
+    Lease,
+}
+
+/// How long, on the monotonic clock from the opening of the gate that read
+/// it, an ownership read may vouch for later outputs (`OwnershipBasis::Lease`).
+///
+/// The lease rules out a takeover, but not a lost record: a lifecycle rule
+/// can delete `own.json` while this node holds the cell, and a peer then
+/// repairs it at another epoch without waiting for this node's lease. The
+/// repairing node first refuses the cell for its hold
+/// ([`LOST_RECORD_HOLD_MS`], twice this) from a read that found the record
+/// missing, so a read this node made before the loss stops vouching before
+/// the repair lands, and the next output reads the record and finds it gone.
+pub const OWNERSHIP_PROOF_MAX_AGE_MS: u64 = 5_000;
+
+/// How long a node refuses a cell whose owner record it found lost before it
+/// repairs the record ([`Effect::RepairOwner`]). A held cell is refused
+/// without a bucket request, so a due alarm retrying its wake every 100 ms
+/// costs nothing. It outlasts, twice over, the time an owner's earlier
+/// ownership read may vouch for its outputs, so an owner that read the record
+/// before the loss reads it again before the repair lands.
+pub const LOST_RECORD_HOLD_MS: u64 = 10_000;
+const _: () = assert!(LOST_RECORD_HOLD_MS >= 2 * OWNERSHIP_PROOF_MAX_AGE_MS);
+
+/// How far above the newest epoch with LTX a repair of a lost record writes
+/// it. A claim writes the record before any LTX, so epochs up to the lost
+/// record's may have run without shipping; each one is a claim since the
+/// last upload. Releasing far above it means no later claim runs an epoch
+/// that ran before, as long as the lost epoch had shipped.
+pub const LOST_RECORD_EPOCH_GAP: Epoch = 1 << 20;
+
+impl NodeLeaseSpec {
+    /// How often the holder renews: a third of the lease, so two renewals
+    /// can fail before it lapses.
+    pub(crate) fn renew_cadence_ms(&self) -> u64 {
+        (self.ttl_ms / 3).max(1)
+    }
+
+    /// The lease's last third. A renewal that lands inside it may come after
+    /// a peer, whose clock runs ahead by less than the margin, already read
+    /// the record as dead, so an earlier ownership read stops vouching for
+    /// later outputs.
+    pub(crate) fn ownership_margin_ms(&self) -> u64 {
+        self.ttl_ms / 3
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -690,11 +746,17 @@ pub enum Event {
     ///
     /// `source` says which mechanism proved recoverability. Neither mechanism
     /// proves current cell ownership: a fresh ownership read follows both
-    /// before any output covered by this gate is revealed.
+    /// before any output covered by this gate is revealed, unless a fleet
+    /// proof may reuse an earlier read the node lease still vouches for.
+    ///
+    /// `now_mono_ms` is the instant the core acts on the proof, set as for
+    /// `OwnershipVerified` with [`Event::stamp_delivery`]: that reuse is
+    /// judged at that instant, not at the last event that carried a clock.
     DurableReached {
         op: OpId,
         result: Result<u64, Failure>,
         source: ProofSource,
+        now_mono_ms: u64,
     },
     /// The ownership record still names this node at this epoch
     /// (`Ok`), or does not, or could not be read.
@@ -763,6 +825,23 @@ pub enum Event {
         /// read a clock itself.
         now_ms: u64,
         result: Result<Option<OwnerRecord>, Failure>,
+    },
+    /// The record a [`Effect::ReadOwner`] read is missing, but the bucket
+    /// holds LTX for the cell, the newest under epoch `newest`: something
+    /// outside the fleet deleted it. A claim at epoch one would start the
+    /// cell empty beside its chain, so the core holds the cell
+    /// ([`LOST_RECORD_HOLD_MS`]) and then repairs the record. A shell sets
+    /// `now_mono_ms` with [`Event::stamp_delivery`].
+    OwnerLost {
+        op: OpId,
+        newest: Epoch,
+        now_mono_ms: u64,
+    },
+    /// A [`Effect::RepairOwner`] completed. `Ok` whether it wrote the record
+    /// or found one already there; the core reads the record next either way.
+    OwnerRepaired {
+        op: OpId,
+        result: Result<(), Failure>,
     },
     NodeLogRecovered {
         op: OpId,
@@ -900,10 +979,17 @@ pub enum Event {
 impl Event {
     /// Stamp the instant the core acts on an event whose answer can go stale
     /// between completing and being acted on. A shell calls this as it hands
-    /// each completed effect to the core. Only an ownership answer is judged
-    /// at that instant; every other event keeps the instant it was built at.
+    /// each completed effect to the core. Only an ownership answer and a
+    /// durability proof are judged at that instant; every other event keeps
+    /// the instant it was built at.
     pub fn stamp_delivery(&mut self, now_mono_ms: u64) {
         if let Event::OwnershipVerified {
+            now_mono_ms: at, ..
+        }
+        | Event::DurableReached {
+            now_mono_ms: at, ..
+        }
+        | Event::OwnerLost {
             now_mono_ms: at, ..
         } = self
         {
@@ -1075,6 +1161,17 @@ pub enum Effect {
     ReadOwner {
         op: OpId,
         cell: CellId,
+    },
+    /// Repair a lost owner record (`Event::OwnerLost`): write it at `epoch`,
+    /// only if no record exists, naming the node that owned epoch `newest`
+    /// as the `celld-owner` metadata of its LTX says, or no node when the
+    /// metadata is missing or the prefix is gone. Completes with
+    /// `Event::OwnerRepaired`.
+    RepairOwner {
+        op: OpId,
+        cell: CellId,
+        newest: Epoch,
+        epoch: Epoch,
     },
     ReadNodeLease {
         op: OpId,
@@ -1264,7 +1361,7 @@ pub enum Effect {
     Release {
         request: RequestId,
         channel: Channel,
-        result: Result<(), RequestError>,
+        result: Result<OwnershipBasis, RequestError>,
     },
     /// Complete the synchronous resident-selection decision. `None` means
     /// the executor must use the ordinary stateless Worker pool.

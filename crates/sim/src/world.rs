@@ -44,6 +44,7 @@ mod handoff;
 mod isolates;
 mod judges;
 mod liveness;
+mod lost_record;
 mod node_log;
 mod operator;
 mod process;
@@ -132,6 +133,8 @@ enum Item {
     Gray,
     /// A process's memory surges.
     Surge,
+    /// Someone outside the fleet deletes an owner record.
+    LoseRecord,
     /// The next fault of this kind.
     Fault(Fault),
     /// The next act of this kind.
@@ -506,6 +509,8 @@ pub struct World {
     /// Which starts, publishes and reuses fail or are slow.
     chances: faults::Chances,
     background_rng: Rng,
+    /// When owner records are lost, and which.
+    lost_rng: Rng,
     checker: Checker,
     stats: Stats,
     hash: Fnv,
@@ -545,6 +550,7 @@ impl World {
         let call_rng = master.fork();
         let chances = faults::Chances::new(&config.faults, &mut master);
         let background_rng = master.fork();
+        let lost_rng = master.fork();
         let skew = config.faults.max_skew_ms;
         let machines = (0..config.nodes)
             .map(|index| Machine::new(index, fault_rng.range(0, 2 * skew) as i64 - skew as i64))
@@ -552,6 +558,7 @@ impl World {
         let core = core_config(&config);
         let store = Store::new(config.mutation);
         let cell_names = (0..config.cells).map(|c| format!("c{c}")).collect();
+        let checker = Checker::new(config.faults.clocks_can_disagree());
         Self {
             seed,
             config,
@@ -581,7 +588,8 @@ impl World {
             call_rng,
             chances,
             background_rng,
-            checker: Checker::default(),
+            lost_rng,
+            checker,
             stats: Stats::default(),
             coverage: Coverage::new(),
             probes: [0; Probe::COUNT],
@@ -641,6 +649,11 @@ impl World {
         format!("{}#{inc}", self.machines[node].name)
     }
 
+    /// The node of a process `who_at` names.
+    fn node_of(who: &str) -> &str {
+        who.split_once('#').map_or(who, |(node, _)| node)
+    }
+
     /// The machine's wall clock: true time, plus its skew and steps.
     fn wall(&self, node: usize) -> u64 {
         (WALL_EPOCH_MS as i64 + self.t as i64 + self.machines[node].wall_offset_ms) as u64
@@ -667,6 +680,7 @@ impl World {
         }
         self.start_clients();
         self.start_faults();
+        self.start_lost_records();
         self.start_operator();
         self.start_liveness();
         while let Some(((t, _), item)) = self.agenda.pop_first() {
@@ -727,6 +741,7 @@ impl World {
             Item::Fault(fault) => self.fault(fault),
             Item::Gray => self.gray(),
             Item::Surge => self.surge(),
+            Item::LoseRecord => self.lose_record(),
             Item::Operator(act) => self.operator(act),
             Item::Restart { node } => self.restart(node),
             Item::BootRecover {
@@ -805,8 +820,10 @@ impl World {
             self.stats.events += 1;
             let before = self.phases(node);
             let confirmed = self.ownership_confirmations(node);
+            // A gate settles proven on an ownership read, or, for a
+            // fleet-proven write, on the read its node lease still vouches for.
             let verified = match &event {
-                Event::OwnershipVerified { op, .. } => Some(*op),
+                Event::OwnershipVerified { op, .. } | Event::DurableReached { op, .. } => Some(*op),
                 _ => None,
             };
             let who = self.who(node);
@@ -844,11 +861,18 @@ impl World {
         self.judge_stopped(node);
     }
 
-    /// How many ownership reads the core on `node` has confirmed.
+    /// How many gates the core on `node` settled proven on ownership: by
+    /// a confirming read, or by a vouched read for a fleet-proven write.
     fn ownership_confirmations(&self, node: usize) -> u64 {
         (self.machines[node].proc().state.probes())
-            .find(|(probe, _)| *probe == Probe::GateOwnershipConfirmed)
-            .map_or(0, |(_, times)| times)
+            .filter(|(probe, _)| {
+                matches!(
+                    probe,
+                    Probe::GateOwnershipConfirmed | Probe::GateWriteUsesLeasedOwnership
+                )
+            })
+            .map(|(_, times)| times)
+            .sum()
     }
 
     /// Every cell's phase on the process on `node`.

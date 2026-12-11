@@ -314,6 +314,29 @@ pub struct WorkerConfigOptions {
     pub compat: Compat,
 }
 
+#[cfg(test)]
+impl WorkerConfigOptions {
+    /// A Worker with nothing bound: only its source and name.
+    pub(crate) fn for_test(src: &str, script_name: &str) -> Self {
+        Self {
+            src: src.into(),
+            script_name: script_name.into(),
+            do_classes: vec![],
+            bindings: vec![],
+            r2_bindings: vec![],
+            d1_bindings: vec![],
+            kv_bindings: vec![],
+            queue_bindings: vec![],
+            queue_consumers: vec![],
+            workflow_bindings: vec![],
+            vars: vec![],
+            node: "test".into(),
+            modules: vec![],
+            compat: Default::default(),
+        }
+    }
+}
+
 /// A handler that failed inside its turn, with the positions that turn
 /// sampled from the cell.
 ///

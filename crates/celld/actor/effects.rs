@@ -479,20 +479,8 @@ mod tests {
             let (dial, mut dials) = mpsc::unbounded_channel();
             crate::js::set_outbound_ws_tx(dial);
             let config = WorkerConfig::new(WorkerConfigOptions {
-                src: SRC.into(),
-                script_name: "handshake-test".into(),
                 do_classes: vec!["Counter".into()],
-                bindings: vec![],
-                r2_bindings: vec![],
-                d1_bindings: vec![],
-                kv_bindings: vec![],
-                queue_bindings: vec![],
-                queue_consumers: vec![],
-                workflow_bindings: vec![],
-                vars: vec![],
-                node: "test".into(),
-                modules: vec![],
-                compat: Default::default(),
+                ..WorkerConfigOptions::for_test(SRC, "handshake-test")
             });
             let mut worker = Worker::load_config(Arc::new(config)).unwrap();
             let storage = || CellStorage {

@@ -572,7 +572,8 @@ impl WsRegistry {
 /// Every piece of one instance's WebSocket state.
 ///
 /// A socket's id is allocated by `next_id` here, so an id identifies a socket
-/// only within one instance. Each map a socket reaches must therefore belong
+/// only within one instance. Ids are opaque (`crate::opaque_id`): a script
+/// can address only the sockets the host handed it. Each map a socket reaches must therefore belong
 /// to the same instance: a map that stayed process-wide would be shared by
 /// the sockets that two instances both numbered, and a second instance is not
 /// hypothetical: a test can run multiple instances, and a per-isolate or
@@ -581,7 +582,7 @@ impl WsRegistry {
 pub(crate) struct WebSocketService {
     registry: Arc<std::sync::Mutex<WsRegistry>>,
     regular_counts: Arc<std::sync::Mutex<HashMap<String, usize>>>,
-    next_id: AtomicU64,
+    next_id: crate::opaque_id::OpaqueIds,
     auto_responses: Arc<std::sync::Mutex<HashMap<String, (String, String)>>>,
     pull: Arc<WsPullRegistry>,
     flush: Arc<WsFlushState>,
@@ -592,7 +593,7 @@ impl Default for WebSocketService {
         Self {
             registry: Arc::new(std::sync::Mutex::new(WsRegistry::default())),
             regular_counts: Arc::new(std::sync::Mutex::new(HashMap::new())),
-            next_id: AtomicU64::new(1),
+            next_id: crate::opaque_id::OpaqueIds::new(crate::opaque_id::IdKind::WebSocket),
             auto_responses: Arc::new(std::sync::Mutex::new(HashMap::new())),
             pull: Arc::new(std::sync::Mutex::new(HashMap::new())),
             flush: Arc::new(WsFlushState::default()),
@@ -742,10 +743,7 @@ pub fn ws_register_facet_for_test(
 }
 
 pub fn ws_next_id() -> u64 {
-    asyncrt::services()
-        .websockets()
-        .next_id
-        .fetch_add(1, Ordering::Relaxed)
+    asyncrt::services().websockets().next_id.next()
 }
 pub fn ws_register(id: u64, tx: tokio::sync::mpsc::UnboundedSender<WsOut>) {
     ws_registry().lock().unwrap().register(id, tx);

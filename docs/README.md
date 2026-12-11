@@ -440,7 +440,7 @@ values are sampled every second.
 | `activation_waiting`, `restoring` | Cold activations that wait for or hold a permit |
 | `owned_cells`, `occupied`, `shedding` | Ownership, residency, and pressure shedding |
 | `handed_off`, `rebalanced`, `rebalance_failed` | Cells given to peers, the part balancing moved, and the balancing moves no peer took |
-| `remote_route_refreshes` | Cached routes that expired and started a new lookup. Normal lease renewal increases it |
+| `remote_route_refreshes` | Cached routes that expired and started a new lookup in front of a request. A route in steady use is refreshed in the background before it expires, so this grows only for routes used rarely or whose owner changed |
 | `allocator` | Rust allocator bytes: `allocated_bytes`, `resident_bytes`, `mapped_bytes`, `retained_bytes`. V8 heaps are not included |
 | `libc_malloc` | Linux only: `in_use_bytes` and `free_bytes` of the C allocator that SQLite and V8 use |
 | `deployment.isolates`, `deployment.draining` | Per Worker script (`cells`, `stateless`, `services`): `live`, `live_empty`, `retiring`, `freed`, `heap_bytes`, `external_bytes` |
@@ -509,6 +509,23 @@ stop each node with SIGTERM, wait for its replacement to report healthy,
 and then move to the next node. celld paces the handoffs and readiness
 itself.
 
+With `CELLD_DURABILITY=fleet`, the default, start every node at once after
+several nodes crash or lose power together, and do not wait for one to
+report healthy before you start the next. A node's acknowledged writes can
+live only on its followers' disks until its bucket upload. A restarted node
+reports healthy only after it recovers its predecessor's log, and that
+needs the followers to answer. A follower whose lease expired more than
+max(3 × `CELLD_TTL_MS`, 20 s) ago, 30 s by default, counts as gone with
+its disk, so a recovery still waiting for it then declares a bounded loss
+(`log/<node>.e<epoch>.loss.json`) of writes that its disk still holds. An
+orchestrator that starts nodes one at a time and waits for each to become
+ready causes exactly this, because each node waits on the next. On
+Kubernetes, run celld as a StatefulSet with
+`podManagementPolicy: Parallel`, not the default `OrderedReady`. With
+systemd, do not order the celld units after each other. A rolling update is
+not affected, because it stops one node at a time with SIGTERM, and a
+stopped node seals its log first.
+
 `POST /shutdown?handoff=preserve` prepares a same-node restart that keeps
 the ownership records. It cancels cold activations and uploads each
 stopped database first. If an upload fails, the next process uses normal
@@ -548,6 +565,25 @@ release, so keep operator tooling and celld releases together.
   promptly. Until every node runs v0.6.3, a v0.6.2 node can still acquire a
   cell whose ownership record was lost and start the cell with an empty
   database. A rollback to v0.6.2 can also roll.
+- **v0.6.3-patch.2 to v0.7.0: rolling.** The bucket layout and the peer
+  protocol are unchanged, so a mixed fleet serves, and a rollback to
+  v0.6.3-patch.2 can also roll. v0.7.0 ships for x86_64 Linux only and
+  needs glibc 2.39 or later (Debian trixie, Ubuntu 24.04); the image is
+  amd64 only. A Worker that reads a request or response body over 8 MiB
+  into memory now gets a `RangeError`; raise
+  `CELLD_MAX_BUFFERED_BODY_BYTES` if it must.
+- **v0.7.0 to v0.7.1: rolling.** celld changes only its version; v0.7.1 publishes
+  the container image that v0.7.0 did not. A rollback can also roll.
+- **v0.7.1 to v0.7.2: rolling.** The bucket layout, the node lease and the
+  peer protocol are unchanged, so a mixed fleet serves, and a rollback to
+  v0.7.1 can also roll. v0.7.2 serves reads and fleet-proven writes on an
+  earlier ownership read while the node lease vouches for it, which assumes
+  the nodes' clocks agree within a third of `CELLD_TTL_MS`
+  ([guarantees](guarantees.md)).
+- **v0.7.2 to v0.7.3: rolling.** The bucket layout, the node lease and the
+  peer protocol are unchanged, so a mixed fleet serves, and a rollback to
+  v0.7.2 can also roll. v0.7.3 confines each Durable Object operation to the
+  cell whose event is running ([security](security.md)).
 
 ## Diagnose a fleet
 

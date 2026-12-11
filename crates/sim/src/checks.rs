@@ -25,6 +25,8 @@ mod contract;
 mod epochs;
 mod ledger;
 
+use epochs::Installed;
+
 /// One broken property, with when it broke.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Violation {
@@ -43,6 +45,9 @@ pub struct Reveal {
     pub committed: Option<(WriteId, u64)>,
     pub seen: Vec<WriteId>,
     pub sent_at: u64,
+    /// The core released it on an earlier ownership read its node lease
+    /// still vouched for, without a read of its own.
+    pub leased: bool,
 }
 
 /// Where a judge reports its hits on watched properties at one instant.
@@ -101,8 +106,9 @@ pub struct Checker {
     lineages: BTreeMap<(String, Epoch), Vec<Vec<WriteId>>>,
     /// The newest epoch the bucket ever recorded for each cell.
     newest_epoch: BTreeMap<String, Epoch>,
-    /// When the bucket first applied a claim of each cell epoch.
-    claimed_at: BTreeMap<(String, Epoch), u64>,
+    /// What first installed each cell epoch in the record, and when: a
+    /// claim, or a shell's repair of a lost record (`epochs.rs`).
+    installed: BTreeMap<(String, Epoch), Installed>,
     /// The process that first restored each cell epoch.
     restorers: BTreeMap<(String, Epoch), String>,
     /// Each process's core, as its shell has seen it (`contract.rs`).
@@ -136,9 +142,22 @@ pub struct Checker {
     /// Hits on watched properties, the first per kind and subject.
     pub watched: Vec<Violation>,
     watched_keys: BTreeSet<(&'static str, String)>,
+    /// The run's clocks can disagree by more than a lease's ownership
+    /// margin (`Faults::clocks_can_disagree`).
+    clocks_faulty: bool,
+    /// Writes acknowledged on the node lease in such a run: (cell, write).
+    /// A takeover by a peer whose clock ran ahead can lose them.
+    leased_acked: BTreeSet<(String, WriteId)>,
 }
 
 impl Checker {
+    pub fn new(clocks_faulty: bool) -> Self {
+        Self {
+            clocks_faulty,
+            ..Self::default()
+        }
+    }
+
     /// The longest database of the cell epoch the bucket ever held.
     pub fn held(&self, cell: &str, epoch: Epoch) -> &[WriteId] {
         (self.held.get(&(cell.to_string(), epoch))).map_or(&[], Vec::as_slice)
@@ -160,6 +179,26 @@ impl Checker {
             kind,
             detail,
         });
+    }
+
+    /// A broken property, `kind`, or, when the lease `excused` the output
+    /// that broke it, a watched hit on `leased_kind` once per `subject`. A
+    /// release on the node lease is excused in a run whose clocks can break
+    /// the lease's bound: the documented cost of skipping the read
+    /// (`docs/guarantees.md`). Every other hit is a bug.
+    fn broken_unless_leased(
+        &mut self,
+        at_ms: u64,
+        excused: bool,
+        (kind, leased_kind): (&'static str, &'static str),
+        subject: String,
+        detail: String,
+    ) {
+        if excused {
+            self.watch(at_ms, leased_kind, subject, detail);
+        } else {
+            self.violation(at_ms, kind, detail);
+        }
     }
 
     /// Record a hit on a watched property, once per `subject`.
@@ -909,7 +948,10 @@ impl Checker {
     /// **No stale read.** Whatever a response reveals must include every
     /// write a client had already been told succeeded when this request was
     /// sent. Otherwise two nodes served the cell at once: the one that
-    /// acknowledged and the one that answered from older state.
+    /// acknowledged and the one that answered from older state. A read the
+    /// core released on its node lease, in a run whose clocks can disagree
+    /// by more than the lease's margin, is watched as `leased-stale-read`
+    /// instead: the lease vouches for it only while clocks agree.
     ///
     /// **No ack without a fresh ownership read.** A write proven through
     /// the bucket is acknowledged only after a read of the owner record,
@@ -922,6 +964,7 @@ impl Checker {
             committed,
             seen,
             sent_at,
+            leased,
         } = reveal;
         let (cell, epoch, committed, sent_at) = (cell.as_str(), *epoch, *committed, *sent_at);
         let saw = seen.len() as u64;
@@ -933,16 +976,16 @@ impl Checker {
             .find(|(at, write)| *at < sent_at && !seen.contains(write))
             .copied();
         if let Some((at, write)) = missed {
-            self.violation(
-                t,
-                "stale-read",
-                format!(
-                    "{who} answered a request for {cell} sent at {sent_at} from epoch {epoch} \
-                     without write {write}, acknowledged at {at}"
-                ),
+            let detail = format!(
+                "{who} answered a request for {cell} sent at {sent_at} from epoch {epoch} \
+                 without write {write}, acknowledged at {at}"
             );
+            let excused = *leased && self.clocks_faulty;
+            let kinds = ("stale-read", "leased-stale-read");
+            let subject = format!("{who} {cell} {epoch}");
+            self.broken_unless_leased(t, excused, kinds, subject, detail);
         }
-        self.superseded_read(t, who, cell, epoch, sent_at);
+        self.superseded_read(t, who, cell, epoch, sent_at, *leased);
         if let Some((write, position)) = committed {
             let durable_since = self
                 .durable_at
@@ -1009,15 +1052,18 @@ impl Checker {
             .range((cell.to_string(), epoch + 1)..(cell.to_string(), Epoch::MAX))
             .find(|(_, content)| !content.contains(&write))
             .map(|((_, later), _)| *later);
+        let excused = *leased && self.clocks_faulty;
         if let Some(later) = missing {
-            self.violation(
-                t,
-                "late-ack",
-                format!(
-                    "write {write} of {cell} epoch {epoch} was acknowledged after epoch \
-                     {later} had already opened without it"
-                ),
+            let detail = format!(
+                "write {write} of {cell} epoch {epoch} was acknowledged after epoch \
+                 {later} had already opened without it"
             );
+            let kinds = ("late-ack", "leased-late-ack");
+            let subject = format!("{who} {cell} {write}");
+            self.broken_unless_leased(t, excused, kinds, subject, detail);
+        }
+        if excused {
+            self.leased_acked.insert((cell.to_string(), write));
         }
         self.acked.insert((cell.to_string(), epoch, write));
         if fleet && !self.held(cell, epoch).contains(&write) {
@@ -1077,15 +1123,18 @@ impl Checker {
             .filter(|write| !content.contains(write))
             .collect();
         if let Some(first) = lost.first() {
-            self.violation(
-                t,
-                "lost-write",
-                format!(
-                    "{node} opened {cell} epoch {epoch} without {} acknowledged write(s), \
-                     first {first}",
-                    lost.len()
-                ),
+            let detail = format!(
+                "{node} opened {cell} epoch {epoch} without {} acknowledged write(s), \
+                 first {first}",
+                lost.len()
             );
+            // Excused only when every lost write was acknowledged on the
+            // lease in such a run.
+            let excused =
+                (lost.iter()).all(|write| self.leased_acked.contains(&(cell.to_string(), *write)));
+            let kinds = ("lost-write", "leased-lost-write");
+            let subject = format!("{node} {cell} {epoch}");
+            self.broken_unless_leased(t, excused, kinds, subject, detail);
         }
         // Watched: **no proven alarm commit is lost** either. Losing one
         // runs the handler again, or brings back an alarm whose wake entry

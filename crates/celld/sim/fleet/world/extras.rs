@@ -24,7 +24,7 @@ pub(super) struct Roller {
 
 /// The lost-record extra: someone outside the fleet deletes a cell's owner
 /// record, as a lifecycle rule or a cleanup can. celld repairs it itself
-/// (`read_owner_for_claim`); nobody else writes the record again. It draws
+/// (`Effect::RepairOwner`); nobody else writes the record again. It draws
 /// from a stream of its own, so the run's faults are the ones the seed
 /// draws without it.
 pub(super) struct Operator {

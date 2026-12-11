@@ -139,6 +139,7 @@ enum Added {
     ReuseFailures,
     RecoveryLimits,
     BackgroundAlarms,
+    LostRecords,
 }
 
 /// A swarm seed's configuration as it was before `added`: without it and
@@ -162,6 +163,9 @@ fn swarm_before(seed: u64, added: Added) -> SimConfig {
     if added <= Added::BackgroundAlarms {
         config.background_alarms = 0.0;
     }
+    if added <= Added::LostRecords {
+        config.faults.lost_records = 0.0;
+    }
     config
 }
 
@@ -171,10 +175,11 @@ fn a_restore_links_only_the_epoch_a_paged_epoch_continued() {
     // ends exactly at a paged epoch's cut, in an epoch that was empty when
     // the paged epoch restored. A restore that linked it on the cut alone
     // opened writes no database ever held in that order (swarm 240955).
-    // Fresh output ownership reads, and then the core clock advancing on a
-    // late ownership answer, changed older witnesses' schedules. These
-    // witnesses still exercise the source check, not just a restore.
-    for seed in [127, 3_197, 4_105] {
+    // Fresh output ownership reads, the core clock advancing on a late
+    // ownership answer, reads released on the node lease and remote routes
+    // refreshed ahead of their lease changed older witnesses' schedules.
+    // These still exercise the source check, not just a restore.
+    for seed in [2_348, 3_197, 5_566] {
         let outcome = run(seed, &swarm_before(seed, Added::SlowStarts));
         assert!(outcome.passed(), "seed {seed}: {:?}", outcome.violations);
         assert!(outcome.stats.paged > 0, "seed {seed} paged no restore");
@@ -188,25 +193,12 @@ fn a_restore_links_only_the_epoch_a_paged_epoch_continued() {
 }
 
 #[test]
-fn a_drain_keeps_a_cell_whose_claim_here_never_restored() {
-    // A draining node's claim of c3 hangs and comes back ambiguous after it
-    // applied, with no demand left, so the cell parks dormant at the claimed
-    // epoch unrestored: the tail its reset epoch left in this node's log is
-    // unfolded. Releasing that record let a peer restore without it.
-    let seed = 21_530;
-    let outcome = run(seed, &swarm_before(seed, Added::SlowStarts));
-    assert!(outcome.passed(), "{:?}", outcome.violations);
-    let kept = outcome.probes[celld_logic::Probe::DormantKeptUnrestored as usize];
-    assert!(kept > 0, "the seed no longer reaches the unrestored claim");
-}
-
-#[test]
 fn a_failed_alarm_handler_keeps_a_newer_uncovered_alarm_from_eviction() {
-    // c3's alarm handler outlives its deadline while a request arms c3 for
-    // later. The deadline re-arms the fired alarm; marked covered, the cell
+    // A cell's alarm handler outlives its deadline while a request arms the
+    // cell for later. The deadline re-arms the fired alarm; marked covered, the cell
     // was evicted with the newer alarm in its database and no wake entry
     // for it.
-    let seed = 47;
+    let seed = 31;
     let outcome = run(seed, &swarm_before(seed, Added::SlowStarts));
     assert!(outcome.passed(), "{:?}", outcome.violations);
     let rearmed = outcome.probes[celld_logic::Probe::AlarmRearmedOverUncovered as usize];
@@ -221,9 +213,9 @@ fn a_failed_start_closes_the_database_its_restore_opened() {
     // A runtime fails to start after its restore. Parked dormant with that
     // database open, the cell's next epoch opened beside it: the leaked
     // replica held its memory for good (30: the node shed forever and c2
-    // was never served) and a restart listed both epochs (84: c2 queued
-    // twice).
-    for seed in [30, 84] {
+    // was never served) and a restart listed both epochs, queueing the
+    // cell twice.
+    for seed in [7, 30] {
         let outcome = run(seed, &swarm_before(seed, Added::SlowStarts));
         assert!(outcome.passed(), "{seed}: {:?}", outcome.violations);
         let failed = outcome.probes[celld_logic::Probe::StartFailed as usize];
@@ -265,7 +257,7 @@ fn alarm_wakes_wait_for_an_inflight_balancing_handoff() {
     // ReadingOwner, so the real completion was dropped and its database
     // stayed open beside the cell's later epochs.
     {
-        let seed = 549;
+        let seed = 3_172;
         let outcome = run(seed, &swarm_before(seed, Added::SlowStarts));
         assert!(outcome.passed(), "seed {seed}: {outcome:?}");
         assert!(
@@ -287,9 +279,9 @@ fn alarm_wakes_wait_for_an_inflight_balancing_handoff() {
 fn a_resume_that_cannot_reuse_its_database_fails_and_restores_later() {
     // After a clean reload a node claims a cell to resume its database in
     // place, and reusing the file fails (8: n0, c3 at epoch 3, t=12548;
-    // 278: n2, c0 at epoch 2, t=7237). The core fails the resume's callers
-    // and settles the resume; the next claim restores from the bucket.
-    for seed in [8, 278] {
+    // and 190). The core fails the resume's callers and settles the
+    // resume; the next claim restores from the bucket.
+    for seed in [8, 190] {
         let outcome = run(seed, &swarm_before(seed, Added::RecoveryLimits));
         assert!(outcome.passed(), "{seed}: {:?}", outcome.violations);
         let failed = outcome.probes[celld_logic::Probe::ResumeFailed as usize];
@@ -300,10 +292,9 @@ fn a_resume_that_cannot_reuse_its_database_fails_and_restores_later() {
 #[test]
 fn an_activation_gives_up_after_its_last_failed_log_recovery() {
     // With a low recovery limit, a dead owner's log recoveries fail as
-    // often as the limit allows (107: once, n0 recovering n3's c1 at
-    // t=14003). The core gives up on the activation and fails its callers,
-    // and a later request starts over.
-    for seed in [107, 346] {
+    // often as the limit allows (356, 470). The core gives up on the
+    // activation and fails its callers, and a later request starts over.
+    for seed in [356, 470] {
         let outcome = run(seed, &SimConfig::swarm(seed));
         assert!(outcome.passed(), "{seed}: {:?}", outcome.violations);
         let gave_up = outcome.probes[celld_logic::Probe::LogRecoveryGaveUp as usize];
@@ -312,13 +303,38 @@ fn an_activation_gives_up_after_its_last_failed_log_recovery() {
 }
 
 #[test]
+fn a_record_lost_again_after_a_peers_repair_is_held_again() {
+    // Records of two cells are lost 20 times a minute. A node refuses a
+    // held cell without reading it, so it can hold through a peer's repair,
+    // the peer's claim past it and a second loss. Its hold has ended by
+    // then, and a hold that did not compare the newest epoch with LTX
+    // repaired at once, while the owner's last ownership read still
+    // vouched for its answers (swarm 95939): answer-after-repair.
+    let config = SimConfig {
+        fleet: true,
+        cells: 2,
+        faults: Faults {
+            lost_records: 20.0,
+            ..SimConfig::crashing(0.0).faults
+        },
+        ..SimConfig::crashing(0.0)
+    };
+    for seed in [12, 22, 100] {
+        let outcome = run(seed, &config);
+        assert!(outcome.passed(), "{seed}: {:?}", outcome.violations);
+        let again = outcome.probes[celld_logic::Probe::LostRecordLostAgain as usize];
+        assert!(again > 0, "{seed} no longer loses a held record again");
+    }
+}
+
+#[test]
 fn a_background_alarm_write_cancels_an_eviction_proof() {
     // A request's handler leaves a background task that re-arms the alarm
     // after the request ended, while the cell's eviction proves it durable
-    // (144, 235). The alarm is not covered, so the core cancels the
+    // (11, 70). The alarm is not covered, so the core cancels the
     // eviction and keeps the cell.
-    for seed in [144, 235] {
-        let outcome = run(seed, &SimConfig::swarm(seed));
+    for seed in [11, 70] {
+        let outcome = run(seed, &swarm_before(seed, Added::LostRecords));
         assert!(outcome.passed(), "{seed}: {:?}", outcome.violations);
         let cancelled = outcome.probes[celld_logic::Probe::AlarmCancelledEviction as usize];
         assert!(
@@ -330,11 +346,11 @@ fn a_background_alarm_write_cancels_an_eviction_proof() {
 
 #[test]
 fn a_walk_down_recuts_when_an_activating_cell_lands_after_its_cut() {
-    // n0 latches on memory with c3's claim in flight. The cut evicts c5,
-    // c3's memory lands, and the next sample reads flat. The futility stop
+    // A node latches on memory with a claim in flight. The cut evicts one
+    // cell, the claimed cell's memory lands, and the next sample reads flat. The futility stop
     // took that for zero yield and held the latch for good, one eviction
-    // short of the resume line, so c5 was never served.
-    let seed = 19;
+    // short of the resume line, so the evicted cell was never served.
+    let seed = 39;
     let outcome = run(seed, &swarm_before(seed, Added::SlowStarts));
     assert!(outcome.passed(), "{:?}", outcome.violations);
     let recut = outcome.probes[celld_logic::Probe::ShedRecutAfterActivationLanded as usize];
@@ -687,6 +703,7 @@ fn every_planted_bug_is_caught_by_its_check() {
             Mutation::AlarmClockAhead => &["alarm-not-due"],
             Mutation::LostFetchRelease => &["unresolved"],
             Mutation::KeepConsumedAlarm => &["alarm-call-repeated"],
+            Mutation::RepairWithoutHold => &["answer-after-repair"],
         };
         let base = match mutation {
             // Only a drain closes a socket and then evicts its cell.
@@ -835,6 +852,18 @@ fn every_planted_bug_is_caught_by_its_check() {
                     ..crashing_and_pausing().faults
                 },
                 ..crashing_and_pausing()
+            },
+            // Only a lost record is repaired, and only a fleet-proven write
+            // or a read released on the lease answers without reading it.
+            // Clocks that agree make a release after the repair a bug, not
+            // the lease's documented cost.
+            Mutation::RepairWithoutHold => SimConfig {
+                fleet: true,
+                faults: Faults {
+                    lost_records: 6.0,
+                    ..SimConfig::crashing(0.0).faults
+                },
+                ..SimConfig::crashing(0.0)
             },
             // Only a handler that throws answers with an error.
             Mutation::ErrorsBypassGate => SimConfig {

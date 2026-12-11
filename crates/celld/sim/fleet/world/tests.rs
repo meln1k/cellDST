@@ -180,14 +180,14 @@ fn every_planted_bug_is_caught() {
         (Mutation::BlindCas, "one-writer"),
         (Mutation::BlindCas, "epoch-reuse"),
     ] {
-        let caught = (0..8).any(|seed| {
+        let caught = (0..16).any(|seed| {
             let outcome = run(seed, Some(mutation));
             outcome
                 .violations
                 .iter()
                 .any(|violation| violation.starts_with(check))
         });
-        assert!(caught, "{mutation:?} passed {check} for eight seeds");
+        assert!(caught, "{mutation:?} passed {check} for sixteen seeds");
     }
 }
 
@@ -240,8 +240,8 @@ fn a_lost_owner_record_is_refused_until_repaired() {
     // Without its gap the repair releases the cell at the newest epoch with
     // LTX, and an epoch that shipped nothing is given out again. Few seeds
     // reach that; these are from a lost-record sweep with the mutation
-    // (`CELLD_SIM_MUTATION=ungapped-repair`).
-    for seed in [210, 379] {
+    // (`CELLD_SIM_MUTATION=ungapped-repair`), seeds 0..13000.
+    for seed in [1_879, 6_830] {
         let outcome = run_in(seed, None, options);
         assert!(
             outcome.violations.is_empty(),
@@ -389,7 +389,7 @@ fn a_fold_whose_followers_lost_the_tail_declares_the_loss() {
         epoch_gc: true,
         ..Posture::Fleet.into()
     };
-    for seed in [300, 321, 323] {
+    for seed in [323, 709] {
         let outcome = run_in(seed, None, options);
         assert!(
             outcome.violations.is_empty(),

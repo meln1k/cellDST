@@ -110,14 +110,16 @@ repaired record is 2^20 epochs above the numerically highest `e<epoch>` prefix
 under `cells/<cell>/ltx/`, and is written only if no record exists yet. It
 names the node that owned that epoch: each LTX object names its epoch's owner
 in its `celld-owner` metadata (`celld_owner` on Azure), and the repair reads it
-from one object. No operator step is needed.
+from the epoch's largest key, its newest upload. A record that was released,
+naming no node, is repaired the same way, naming the node that released it,
+which takes the cell back on its next request. No operator step is needed.
 
 The gap is there because a claim writes the record before any LTX: the lost
 record can name an epoch above the newest LTX, which ran without shipping
 anything yet. Each such epoch is a claim made since the cell's last upload, so
 the gap is far above any of them, and no later claim runs an epoch that ran
-before. The repair costs one LIST, one HEAD and one PUT per lost record, and
-nothing on any other claim.
+before. A read that finds the record lost costs one LIST beyond the read, the
+repair one LIST, one HEAD and one PUT, and nothing changes on any other claim.
 
 The name is there because the owner can hold acknowledged writes that are not
 yet in the cell's prefix, in its node log with `CELLD_DURABILITY=fleet`. The
@@ -125,13 +127,32 @@ cell resolves as any cell owned by that node does. If the node is live, it
 claims the next epoch itself and folds its own undrained tail before it
 restores. If its lease has run out, a peer recovers its node log and then takes
 the cell over. Until then, the node's runtime at its older epoch acknowledges
-nothing more: every output gate ends with a read of the record, which names
-another epoch, so the write fails and the node writes `celld output gate` to
-stderr. LTX written before celld named owners carries no name; the repair then
-writes a released record, which names no node, and a write that was only in a
-node log can be lost. A new cell can keep its first writes in a node bundle
-under `log/` until the tiering path drains them, so a loss before that drain,
-with no LTX yet, starts the cell empty.
+nothing more: an output gate reuses an ownership read for at most 5 seconds
+(below), half the 10-second hold, so the owner reads the record again before
+the repair lands. That read finds it missing or at another epoch, so the write
+fails and the node writes `celld output gate` to stderr. LTX written before
+celld named owners carries no name; the repair then writes a released record,
+which names no node, and a write that was only in a node log can be lost. A new
+cell can keep its first writes in a node bundle under `log/` until the tiering
+path drains them, so a loss before that drain, with no LTX yet, starts the cell
+empty.
+
+The repair reads the lost record's owner and epoch from LTX, so it covers a
+record whose epoch had already shipped LTX. Two losses of a record whose epoch
+had shipped nothing yet are accepted, because covering them would cost a PUT on
+every activation:
+
+- **The wrong owner.** With `CELLD_DURABILITY=fleet`, an epoch acknowledges
+  writes before its LTX ships. If the cell moved to another node since its
+  newest LTX, the repair names that LTX's owner, which claims the cell as its
+  own and restores without the newer owner's undrained writes. They are lost.
+- **A second loss before shipping.** A record lost again before the epoch
+  claimed past the first repair ships anything is repaired at the same epoch
+  as the first time, below the lost one, so the next claim reuses an epoch that
+  already ran. Its runtime can then have two writers.
+
+Neither can happen unless something outside celld deletes `own.json`. No
+lifecycle rule should select anything under `cells/`.
 
 ### The epoch prefix
 
@@ -160,10 +181,28 @@ locally and replicate into its superseded prefix, but it does not acknowledge.
 The check reads the record instead of a clock, so a paused process or a skewed
 clock cannot pass it.
 
-A fleet proof needs no such read. The owner sends each write to one or two other
-nodes, its followers (together, the ensemble), and every follower must fsync it.
-A takeover seals the prior node-log session before it restores, so a stale owner
-cannot complete another fleet proof.
+A fleet proof does not need its own read either. The owner sends each write to
+one or two other nodes, its followers (together, the ensemble), and every
+follower must fsync it. A takeover seals the prior node-log session before it
+restores, so a stale owner cannot complete another fleet proof.
+
+A read-only response, one that reveals no write a proof does not cover yet, and
+a write proven by the fleet, reuse their cell's last ownership read instead of
+reading the record again. They do so only while the node lease has vouched for
+that read without a gap: the lease has not entered the last third of its
+lifetime (`CELLD_TTL_MS` / 3, 3.3 s by default), no renewal since the read
+landed inside that margin, and the read is less than 5 seconds old. The first
+such response after each activation, after a renewal that landed late, and
+every 5 seconds on a busy cell, still reads the record. The age limit covers a
+lost record, which a peer repairs without waiting for the owner's lease.
+
+A peer takes a cell over only after it reads the owner's lease as expired on
+its own clock, so this holds while the peers' clocks agree with the owner's
+within the margin. A clock that runs ahead by more, or a VM suspend the
+monotonic clock does not count, breaks it: a read can return state a successor
+has already replaced, and a fleet-proven write can be acknowledged after a
+successor restored without it, and so be lost. A write proven through the
+bucket always reads the record and is not affected.
 
 An unfinished SQL write cursor can return rows before SQLite commits. Outside an
 explicit transaction, the application must consume those rows before output or
@@ -218,6 +257,13 @@ Recovery has these limits:
 - A torn batch with an unacknowledged write looks like damage after an
   acknowledgement, so the loss record can report an uncertified range when no
   acknowledged write is missing.
+- Recovery takes a follower whose lease expired more than
+  max(3 × `CELLD_TTL_MS`, 20 s) ago, 30 s by default, and that does not
+  answer, for one that lost its disk. If no other follower holds the log
+  whole, recovery declares a bounded loss of the writes that follower held,
+  even when its disk still has them and it starts a moment later. After a
+  crash of several nodes, start them together, as
+  [rolling out a node](README.md#shut-down-and-roll-out-a-node) describes.
 
 A restarting node serves authenticated follower seal and tail requests before
 its own predecessor recovery completes, so nodes that restart together can
@@ -285,11 +331,14 @@ so a request is safe even before the fence runs.
 
 An ingress checks a cached remote route against the observed lease deadline on
 each new request and rereads ownership at the deadline, even if the old owner
-holds connections open. Recovery still needs the bucket and the required durable
-data. A draining ingress can forward to a live remote owner but refuses new
-ownership of an unowned cell or one with an expired owner. The ingress does not
-replay a request already sent to the old owner, because the handler can have
-committed a write; the caller can cancel it.
+holds connections open. A request in the route's last third starts that reread
+in the background and still takes the cached route; only a reread that finds the
+same owner at the same epoch, with a live lease, replaces the route, and nothing
+reuses a route past its observed deadline. Recovery still needs the bucket and
+the required durable data. A draining ingress can forward to a live remote owner
+but refuses new ownership of an unowned cell or one with an expired owner. The
+ingress does not replay a request already sent to the old owner, because the
+handler can have committed a write; the caller can cancel it.
 
 A fenced node logs a line starting with `SELF-FENCE:` and exits with code 3.
 Other internal failures share the prefix and code; the line names the cause:

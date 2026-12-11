@@ -42,8 +42,8 @@ macro_rules! variant_names {
 
 variant_names!(EFFECTS, effect_name, Effect:
     EvictionAdmission EvictionFinished ScheduleTimer ReadSelfNodeLease CasNodeLease
-    ReadLocalCells ReadOwner ReadNodeLease RecoverNodeLog ReadCapacityPeers CasOwner
-    ReconcileWakeEntry ReleaseOwner AdoptReleased CancelCellActivity Restore StartRuntime
+    ReadLocalCells ReadOwner RepairOwner ReadNodeLease RecoverNodeLog ReadCapacityPeers
+    CasOwner ReconcileWakeEntry ReleaseOwner AdoptReleased CancelCellActivity Restore StartRuntime
     Publish EnsureDurable AwaitDurable VerifyOwnership StopRuntime AbandonEvictionStop
     FireAlarm Complete Release CompleteWorker CloseWebSocket Halt
 );
@@ -53,8 +53,8 @@ variant_names!(EVENTS, event_name, Event:
     RequestAt CapacityRequestAt HandoffRequestAt WebSocketRequestAt GateRequestAt
     WorkerRequest BeginPreserve Cancel ActivityFinished Output OutputAt DurableReached
     OwnershipVerified WebSocketOpened WebSocketClosed AlarmObserved AlarmFinished WakeHint
-    WakeHintAt OwnerRead NodeLogRecovered NudgeNodeLease NodeLeaseRead CapacityPeersRead
-    OwnerCasCompleted OwnerReleased SuccessorAdopted RestoreCompleted RuntimeStarted
+    WakeHintAt OwnerRead OwnerLost OwnerRepaired NodeLogRecovered NudgeNodeLease NodeLeaseRead
+    CapacityPeersRead OwnerCasCompleted OwnerReleased SuccessorAdopted RestoreCompleted RuntimeStarted
     GenerationChanged Published DurabilityChecked RuntimeStopped RuntimeStopFailed
     RuntimeStopCancelled Evict EvictRequested LoadSampled InvalidateRemote NodeFenced
     ReleaseAll Rebalance
