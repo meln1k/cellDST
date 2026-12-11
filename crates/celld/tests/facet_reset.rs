@@ -169,7 +169,7 @@ fn a_parent_reset_stops_its_facets_on_s3() {
         .unwrap_or_else(|| env!("CARGO_BIN_EXE_celld").into());
     let durability =
         std::env::var("CELLD_FACET_TEST_DURABILITY").unwrap_or_else(|_| "bucket".to_string());
-    let bucket = servers::Bucket::deploy("facet-reset", binary, WRANGLER, WORKER);
+    let bucket = servers::Bucket::deploy("facet-reset", binary, WRANGLER, WORKER, &[]);
     let (_node, port) = bucket.node("facet-test", &durability);
     eprintln!("production node, durability={durability}");
     check(port);
