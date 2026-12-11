@@ -548,6 +548,9 @@ fn eager_module_global(spec: &str) -> Option<&'static str> {
         "fs" | "node:fs" => "__fs",
         "fs/promises" | "node:fs/promises" => "__fsPromises",
         "zlib" | "node:zlib" => "__zlibModule",
+        // The global object itself, as in Workerd: a stub would read every
+        // `env` name as a truthy function.
+        "process" | "node:process" => "__process",
         _ => return None,
     })
 }

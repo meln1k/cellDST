@@ -214,5 +214,16 @@ pub fn worker_compat(metadata: &serde_json::Value) -> js::Compat {
         sqlite_vec: has_flag("sqlite_vec"),
         websocket_standard_binary_type: has_flag("websocket_standard_binary_type"),
         queue_json_messages: switch("queue_json_messages", "queue_v8_messages", "2024-03-18"),
+        // `nodejs_compat_v2` implies `nodejs_compat`, and the date turns both
+        // on from 2026-08-04. `disallow_importable_env` withholds the env
+        // from `process.env` too.
+        populate_process_env: (switch("nodejs_compat", "no_nodejs_compat", "2026-08-04")
+            || has_flag("nodejs_compat_v2"))
+            && switch(
+                "nodejs_compat_populate_process_env",
+                "nodejs_compat_do_not_populate_process_env",
+                "2025-04-01",
+            )
+            && !has_flag("disallow_importable_env"),
     }
 }
