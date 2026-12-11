@@ -684,13 +684,15 @@ impl BucketOwnership {
     ) -> anyhow::Result<()> {
         #[cfg(all(test, celld_internal_tests))]
         let epoch = (self.lost_record_epoch_gap).map_or(epoch, |gap| newest.saturating_add(gap));
+        // The largest key: the newest upload, at the highest level, of the
+        // node that ran the epoch last.
         let key = (self
             .bucket
             .list(&format!("cells/{cell}/ltx/e{newest}/"))
             .await?)
             .into_iter()
-            .next()
-            .map(|meta| meta.location.as_ref().to_string());
+            .map(|meta| meta.location.as_ref().to_string())
+            .max();
         let owner = match key {
             Some(key) => self
                 .bucket

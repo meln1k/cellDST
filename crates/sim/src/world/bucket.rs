@@ -228,7 +228,7 @@ impl World {
     ) {
         self.checker.upload_applied(self.t, writer, cell, epoch);
         let at_ms = WALL_EPOCH_MS + self.t;
-        let owner = writer.split('#').next().unwrap_or(writer);
+        let owner = World::node_of(writer);
         self.store.put(cell, epoch, content, at_ms, owner);
         self.checker.bucket_holds(self.t, cell, epoch, content);
         self.judge_discoverable(cell);
@@ -515,8 +515,8 @@ impl World {
                 chain,
             } => {
                 self.checker.upload_applied(self.t, &sender, &cell, epoch);
-                let owner = sender.split('#').next().unwrap_or(&sender);
-                (self.store).put_marker(&cell, epoch, &chain, WALL_EPOCH_MS + self.t, owner);
+                let (owner, at_ms) = (World::node_of(&sender), WALL_EPOCH_MS + self.t);
+                (self.store).put_marker(&cell, epoch, &chain, at_ms, owner);
                 self.checker
                     .bucket_holds(self.t, &cell, epoch, &chain.writes);
                 self.judge_discoverable(&cell);

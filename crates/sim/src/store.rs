@@ -91,9 +91,12 @@ struct Prefix {
     /// What a paged epoch's marker records. `None` for an epoch that opens
     /// at txid 1.
     continues: Option<Continuation>,
-    /// The node that uploaded into it: the `celld-owner` metadata of its
-    /// LTX objects, which the repair of a lost record names.
-    owner: Option<String>,
+    /// The node that uploaded into it last: the `celld-owner` metadata of
+    /// its largest key, which the repair of a lost record names. Each
+    /// upload names its epoch's owner, so the two differ only in an epoch
+    /// two writers shared, which a reused epoch is. The sim writes no
+    /// object without the name, as celld before it named owners did.
+    owner: String,
 }
 
 /// A paged epoch's marker (`seed_continuation`): the epoch it continued,
@@ -502,8 +505,8 @@ impl Store {
     }
 
     /// `repair_lost_record` in `ownership_store.rs`: write a record at
-    /// `epoch`, naming the node that uploaded epoch `newest` (none once its
-    /// prefix is gone), only if no record exists. Returns the owner it
+    /// `epoch`, naming the node that uploaded into epoch `newest` last (none
+    /// once its prefix is gone), only if no record exists. Returns the owner it
     /// wrote.
     pub fn repair_owner(
         &mut self,
@@ -517,7 +520,7 @@ impl Store {
         let key = (cell.to_string(), newest);
         let owner = (self.prefixes.get(&key))
             .filter(|prefix| prefix.listed())
-            .and_then(|prefix| prefix.owner.clone());
+            .map(|prefix| prefix.owner.clone());
         let etag = self.etag();
         (self.owners).insert(cell.to_string(), (owner.clone(), epoch, etag));
         self.lost.remove(cell);
@@ -547,7 +550,7 @@ impl Store {
         let key = (cell.to_string(), epoch);
         self.uploaded_ms.insert(key.clone(), at_ms);
         let prefix = self.prefixes.entry(key).or_default();
-        prefix.owner = Some(owner.to_string());
+        prefix.owner = owner.to_string();
         if content.len() > prefix.writes.len() {
             prefix.writes = content.to_vec();
         }

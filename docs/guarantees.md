@@ -110,7 +110,9 @@ repaired record is 2^20 epochs above the numerically highest `e<epoch>` prefix
 under `cells/<cell>/ltx/`, and is written only if no record exists yet. It
 names the node that owned that epoch: each LTX object names its epoch's owner
 in its `celld-owner` metadata (`celld_owner` on Azure), and the repair reads it
-from one object. No operator step is needed.
+from the epoch's largest key, its newest upload. A record that was released,
+naming no node, is repaired the same way, naming the node that released it,
+which takes the cell back on its next request. No operator step is needed.
 
 The gap is there because a claim writes the record before any LTX: the lost
 record can name an epoch above the newest LTX, which ran without shipping

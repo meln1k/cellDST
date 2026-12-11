@@ -649,6 +649,11 @@ impl World {
         format!("{}#{inc}", self.machines[node].name)
     }
 
+    /// The node of a process `who_at` names.
+    fn node_of(who: &str) -> &str {
+        who.split_once('#').map_or(who, |(node, _)| node)
+    }
+
     /// The machine's wall clock: true time, plus its skew and steps.
     fn wall(&self, node: usize) -> u64 {
         (WALL_EPOCH_MS as i64 + self.t as i64 + self.machines[node].wall_offset_ms) as u64

@@ -1275,6 +1275,22 @@ read the first and would have taken a resume under a lost record for a
 superseded one; it reads the second now. Seeds 0..3000 print the same
 lines as before.
 
+The rest of that review changed what the fault and the store model. The
+fault took only records naming a node, though a lifecycle rule deletes a
+released one as readily, and the system DST's extra already does; it now
+takes any record whose epoch has LTX, and a released one is repaired
+naming the node that released it (swarm 63, 133, 181 each lose one). A
+prefix's owner is the node that uploaded into it last, the metadata of
+the largest key, which celld's repair reads; the move into the core had
+made celld read the first key, and reads the largest again. The two
+differ only in an epoch two writers shared. A prefix always has an owner,
+since the sim writes no LTX without the name. A 100k sweep against the
+change before it found no new failure or watched kind: validated 3,399
+failing seeds against 3,412, unvalidated 27 against 30. The 103 seeds
+that fail only after it all draw the fault, and `known-failures.txt`
+changed for 30 seeds, all of them seeds that lose a record; it has 349
+validated / 3 unvalidated swarm failures.
+
 ### Historical pinned-main failures
 
 The following descriptions and sweep counts record the baseline and

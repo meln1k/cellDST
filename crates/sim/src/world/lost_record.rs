@@ -2,7 +2,9 @@
 //!
 //! Someone outside the fleet deletes the owner record of a cell whose
 //! record names an epoch with LTX in the bucket, as a lifecycle rule can
-//! (`Faults::lost_records`). A record lost while its epoch has shipped
+//! (`Faults::lost_records`), whether the record names an owner or the
+//! cell was released. The repair of a released record names the node that
+//! released it, which takes the cell back. A record lost while its epoch has shipped
 //! nothing is an accepted edge case the repair does not cover
 //! (`docs/guarantees.md`), so the fault never takes one. The
 //! cell's owner goes on serving: its node lease rules out a takeover, so
@@ -29,20 +31,19 @@ impl World {
         self.lost_rng.range(1, 2 * mean.max(1))
     }
 
-    /// Delete the owner record of a cell that names a node at an epoch
-    /// with LTX.
+    /// Delete the owner record of a cell whose epoch has LTX.
     pub(super) fn lose_record(&mut self) {
         if !self.in_chaos() {
             return;
         }
-        let owned: Vec<String> = (self.cell_names.iter())
+        let shipped: Vec<String> = (self.cell_names.iter())
             .filter(|cell| match self.store.bucket_owner(cell) {
-                Some((Some(_), epoch)) => self.store.newest_ltx_epoch(cell) == Some(epoch),
+                Some((_, epoch)) => self.store.newest_ltx_epoch(cell) == Some(epoch),
                 _ => false,
             })
             .cloned()
             .collect();
-        if let Some(cell) = self.lost_rng.pick(&owned).cloned() {
+        if let Some(cell) = self.lost_rng.pick(&shipped).cloned() {
             if let Some((node, epoch)) = self.store.lose_owner(&cell) {
                 self.stats.lost_records += 1;
                 self.note(|| {
