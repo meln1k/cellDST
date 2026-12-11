@@ -239,11 +239,7 @@ impl State {
             return;
         }
         // A held cell's route lapses rather than read a lost record again.
-        if self
-            .lost_records
-            .get(id)
-            .is_some_and(|hold| now_mono_ms < hold.due_mono_ms)
-        {
+        if self.lost_record_held(id) {
             return;
         }
         let op = self.cell_op(id);
@@ -286,7 +282,8 @@ impl State {
         let Some(id) = self.take_route_refresh(op) else {
             return;
         };
-        if matches!(result, Ok(Some(_))) {
+        // Any answer but a lost record ends what loss this node saw.
+        if result.is_ok() {
             self.forget_lost_record(&id);
         }
         let Phase::Remote { node, epoch, .. } = &self.cells[&id].phase else {

@@ -32,22 +32,21 @@ impl State {
         (self.lost_records.get(id)).is_some_and(|hold| self.now_mono_ms < hold.due_mono_ms)
     }
 
-    /// A cold route of a held cell: complete its read as refused at the end
-    /// of this step (`settle_held_reads`), with no bucket request.
-    pub(crate) fn hold_read(&mut self, op: OpId) {
+    /// A cold route of a held cell, taken out of the map: refused at once,
+    /// as a failed read of its record is, with no bucket request. It gives
+    /// back its activation permit, so the next waiter can take it.
+    pub(crate) fn refuse_held(&mut self, id: &str, cell: &mut Cell, effects: &mut Vec<Effect>) {
         self.probe(Probe::LostRecordRefused);
-        self.held_reads.push(op);
+        self.activation_permits.remove(id);
+        let now_ms = self.now_ms;
+        let reconciling =
+            self.resolve_owner_read(id, cell, now_ms, Err(Failure::Definite), effects);
+        debug_assert!(!reconciling, "a cold route reconciles no claim");
     }
 
-    /// Complete every read `hold_read` refused.
-    pub(crate) fn settle_held_reads(&mut self, effects: &mut Vec<Effect>) {
-        for op in std::mem::take(&mut self.held_reads) {
-            let now_ms = self.now_ms;
-            self.owner_read(op, now_ms, Err(Failure::Definite), effects);
-        }
-    }
-
-    /// A read found the record of `id`: whatever loss this node saw is over.
+    /// A read answered for `id`, a record or none at all: whatever loss this
+    /// node saw is over. A cell with no LTX is a new one, and a cell this
+    /// node never reads again keeps no hold.
     pub(crate) fn forget_lost_record(&mut self, id: &str) {
         self.lost_records.remove(id);
     }
@@ -67,7 +66,11 @@ impl State {
         // read. Newer LTX than the hold's means the record came back, a
         // claim past it shipped, and the record was lost again, so the old
         // owner may have read it moments ago: hold the cell anew.
-        if (self.lost_records.get(&id)).is_none_or(|hold| hold.newest != newest) {
+        let held = self.lost_records.get(&id).map(|hold| hold.newest);
+        if held != Some(newest) {
+            if held.is_some() {
+                self.probe(Probe::LostRecordLostAgain);
+            }
             self.probe(Probe::LostRecordHeld);
             let due_mono_ms = now + LOST_RECORD_HOLD_MS;
             (self.lost_records).insert(

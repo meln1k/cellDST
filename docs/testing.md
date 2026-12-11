@@ -1253,6 +1253,14 @@ and the node, its hold ended, repaired at once. A hold now records the
 newest epoch with LTX it began at, and a loss with other LTX begins a new
 hold.
 
+The sweeps cannot guard that fix: undone, it broke no seed of 0..1500.
+A configuration that loses the records of two cells 20 times a minute
+does: undone, 6 of its seeds 0..300 broke **answer-after-repair**, and
+with it none of 0..1000 did. The suite runs three of those seeds
+(`a_record_lost_again_after_a_peers_repair_is_held_again`), and the probe
+`LostRecordLostAgain` checks that each still takes the branch that holds
+the cell anew. Swarm seeds 0..2000 take it in 6 seeds.
+
 A 100k sweep against #66 (b3d8d06) found no new failure kind:
 validated 3,412 failing seeds against 3,399, unvalidated 30 against 28.
 The 359 seeds that fail only after the change all draw the fault, each
@@ -1290,6 +1298,37 @@ failing seeds against 3,412, unvalidated 27 against 30. The 103 seeds
 that fail only after it all draw the fault, and `known-failures.txt`
 changed for 30 seeds, all of them seeds that lose a record; it has 349
 validated / 3 unvalidated swarm failures.
+
+The counts above are per commit; #67's squashed diff of the list adds
+them up, 92 seeds in all, each one a seed that loses a record. Three of
+them stopped failing **uncovered-alarm** at the move into the core, in
+both modes: 4801, 8702 and 8751. Each diverges at the first read that
+finds a record lost, now `OwnerLost` (4801 at 4.2 s after c7's loss at
+3.8 s; 8702 at 19.2 s after c4's at 19.0 s; 8751 at 4.8 s after c4's at
+3.8 s), and #66 failed each later, on a cell whose record was never lost
+(c0 at 8.6 s, c5 at 24.1 s, c0 at 34.1 s). The bug is still there; the
+seeds no longer reach it.
+
+#### A held cell refused at admission (2026-12-11)
+
+A held cell took an activation permit and an operation, entered
+`ReadingOwner`, and waited in a queue that `pump_activations` drained at
+the end of the step with a failed read. It is now refused before it takes
+either: `begin_cold_route` gives the permit back and resolves the cell as
+a failed read of its record does (`resolve_owner_read`, which
+`owner_read` now calls too). The startup loops that confirm or resume
+local cells register every cell before admitting any, so a refusal cannot
+empty their set early, and a confirmation admits one cell per id, as the
+old loop did by skipping an id already in the map. A hold now also ends
+on a read that finds no record at all, so a cell that lost its LTX keeps
+none. Seeds without the fault keep their trace hashes (101 of 0..200).
+The 61 fault seeds of 0..200 whose hash changed run the same events and
+effects in the same order: a refused cell no longer takes an operation
+id, so later ids shift, and with ids masked every trace line matches.
+A 100k sweep against #67 (1af5d08) found the same failing seeds in both
+modes, 3,399 validated and 27 unvalidated, and the same watched hits.
+`known-failures.txt` changed in four lines, 347, 1173, 7259 and 9511,
+each only in the op id its panic names.
 
 ### Historical pinned-main failures
 

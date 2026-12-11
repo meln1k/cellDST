@@ -219,6 +219,10 @@ probes! {
     /// A read found a cell's owner record lost beside its LTX, and the core
     /// began holding the cell.
     LostRecordHeld,
+    /// A read found the record lost again, beside other LTX than the hold
+    /// began at: a peer repaired it and the record was lost once more, so
+    /// the node holds the cell anew.
+    LostRecordLostAgain,
     /// A held cell's cold route was refused without a read.
     LostRecordRefused,
     /// A read after the hold asked the shell to repair the record.

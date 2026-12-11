@@ -33,7 +33,7 @@
 247 swarm validated panic: handoffs 4 exceeds release ceiling 2
 287 swarm validated panic: indexed cell op 101 has no owning slot in "c8"
 324 swarm validated panic: handoffs 3 exceeds release ceiling 2
-347 swarm validated panic: indexed cell op 271 has no owning slot in "c5"
+347 swarm validated panic: indexed cell op 249 has no owning slot in "c5"
 349 swarm validated panic: handoffs 3 exceeds release ceiling 2
 381 swarm validated panic: handoffs 3 exceeds release ceiling 2
 468 swarm validated panic: handoffs 3 exceeds release ceiling 2
@@ -60,7 +60,7 @@
 1071 swarm validated panic: handoffs 3 exceeds release ceiling 2
 1133 swarm validated panic: handoffs 3 exceeds release ceiling 2
 1148 swarm validated panic: handoffs 3 exceeds release ceiling 2
-1173 swarm validated panic: indexed cell op 229 has no owning slot in "c4"
+1173 swarm validated panic: indexed cell op 225 has no owning slot in "c4"
 1235 swarm validated panic: handoff cell "c5" is outside the pipeline in Fenced
 1240 swarm validated panic: confirming cell "c0" left the owner read in Inactive
 1257 swarm validated panic: handoffs 3 exceeds release ceiling 2
@@ -282,7 +282,7 @@
 7174 swarm validated panic: handoffs 3 exceeds release ceiling 2
 7219 swarm validated panic: handoffs 3 exceeds release ceiling 2
 7243 swarm validated panic: handoffs 3 exceeds release ceiling 2
-7259 swarm validated panic: indexed cell op 377 has no owning slot in "c8"
+7259 swarm validated panic: indexed cell op 372 has no owning slot in "c8"
 7281 swarm validated panic: handoffs 3 exceeds release ceiling 2
 7293 swarm validated panic: handoffs 3 exceeds release ceiling 2
 7299 swarm validated panic: handoffs 3 exceeds release ceiling 2
@@ -357,7 +357,7 @@
 9372 swarm validated panic: confirming cell "c2" left the owner read in Inactive
 9383 swarm validated panic: handoff cell "c4" is outside the pipeline in Fenced
 9438 swarm validated panic: handoffs 3 exceeds release ceiling 2
-9511 swarm validated panic: indexed cell op 395 has no owning slot in "c6"
+9511 swarm validated panic: indexed cell op 382 has no owning slot in "c6"
 9532 swarm validated panic: indexed cell op 96 has no owning slot in "c4"
 9539 swarm validated panic: handoffs 3 exceeds release ceiling 2
 9585 swarm validated panic: handoffs 3 exceeds release ceiling 2
