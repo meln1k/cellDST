@@ -24,7 +24,7 @@
 //! Only the in-crate tests drive an actor through it.
 
 use crate::engine_api::{HttpResponse, RuntimeFetch, StopMode};
-use crate::ltx_repl::{LtxConfig, LtxRepl};
+use crate::ltx_repl::{CompactionConfig, LtxConfig, LtxRepl};
 use crate::replication::ActivationOptions;
 use anyhow::{anyhow, Context as _};
 use rusqlite::OptionalExtension as _;
@@ -86,6 +86,7 @@ impl SimCellHost {
         store: &crate::sim::io::store::SimStore,
         disk: &crate::sim::io::disk::SimDisk,
         epoch_gc: bool,
+        compaction: bool,
         node: &str,
     ) -> anyhow::Result<Self> {
         crate::asyncrt::fs()
@@ -94,7 +95,13 @@ impl SimCellHost {
         let ltx = LtxRepl::start_with_store_on_vfs(
             data_dir,
             Arc::new(store.clone()),
-            None,
+            // Additive L1 compaction, with production's trigger scaled to a
+            // short run's histories, as the core simulator scales it.
+            compaction.then_some(CompactionConfig {
+                min_txids: 4,
+                min_bytes: 64 << 20,
+                concurrency: 2,
+            }),
             0,
             disk.vfs_name(),
             LtxConfig {
@@ -104,6 +111,9 @@ impl SimCellHost {
                 // With no grace, an owner deletes a superseded epoch as
                 // soon as its plan allows, which a short run can reach.
                 epoch_gc_grace_ms: epoch_gc.then_some(0),
+                // With no grace, L0 GC deletes the L0 objects an L1 covers
+                // on the first maintenance tick after the fold.
+                l0_gc_grace_ms: 0,
                 ..LtxConfig::from_env()
             },
             node,

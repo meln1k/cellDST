@@ -658,6 +658,9 @@ pub(crate) struct LtxConfig {
     /// (`CELLD_LTX_RETENTION_SECS`, unset or `0`). `Some(0)` is on with no
     /// grace, a value the environment cannot express.
     pub(crate) epoch_gc_grace_ms: Option<u64>,
+    /// How old an L1 object must be before L0 GC deletes the L0 objects it
+    /// covers ([`L0_GC_GRACE_MS`]; no setting).
+    pub(crate) l0_gc_grace_ms: u64,
     /// Bytes per second a paged cell hydrates in the background, 0 for none
     /// (`CELLD_LTX_HYDRATE_MBPS`).
     pub(crate) hydrate_bytes_per_s: u64,
@@ -696,6 +699,7 @@ impl LtxConfig {
                 .unwrap_or(None)
                 .filter(|secs| *secs > 0)
                 .map(|secs| secs.saturating_mul(1000)),
+            l0_gc_grace_ms: L0_GC_GRACE_MS,
             hydrate_bytes_per_s: optional_u64("CELLD_LTX_HYDRATE_MBPS")
                 .unwrap_or(None)
                 .unwrap_or(DEFAULT_HYDRATE_MBPS)
@@ -735,6 +739,11 @@ struct CellCompaction {
     /// L0 bytes uploaded since the last fold, the size trigger's measure.
     pending_bytes: AtomicU64,
     compacted_txid: AtomicU64,
+    /// L0 GC (`LtxRepl::gc_compacted_l0`): the txid through which the L0
+    /// objects that an L1 covers are deleted, and the monotonic time a pass
+    /// last examined the epoch, so the longest-unexamined go first.
+    l0_gc_txid: AtomicU64,
+    l0_gc_seen_ms: AtomicU64,
     /// Ship rounds also queue work, so the failure delay must gate admission
     /// rather than only delaying the worker's own requeue task.
     retry_after_ms: AtomicU64,
@@ -983,6 +992,55 @@ fn percell_coverage(handle: &Cell) -> u64 {
     )
 }
 
+/// The L0 objects of one epoch that L0 GC deletes, and the txid through
+/// which the L1 objects it trusted reach. An L0 object goes when L1
+/// objects at least `grace_ms` old by `now` span its whole range. An L1 of
+/// unknown or future age is not trusted. `base` is the epoch's first txid;
+/// above 1, its single-txid L0 object is the paged marker and stays.
+fn covered_l0(
+    l0: &[celld_ltx::FileInfo],
+    l1: &[celld_ltx::FileInfo],
+    base: u64,
+    now: std::time::SystemTime,
+    grace_ms: u64,
+) -> (Vec<celld_ltx::FileInfo>, u64) {
+    let grace = Duration::from_millis(grace_ms);
+    let (settled, pending): (Vec<_>, Vec<_>) = l1.iter().partition(|f| {
+        f.created_at
+            .and_then(|at| now.duration_since(at).ok())
+            .is_some_and(|age| age >= grace)
+    });
+    let mut settled: Vec<(u64, u64)> = (settled.iter())
+        .map(|f| (f.min_txid.0, f.max_txid.0))
+        .collect();
+    settled.sort_unstable();
+    // Adjacent L1 objects join into one span: a merged L0 tail can cross
+    // the boundary between two of them.
+    let mut spans: Vec<(u64, u64)> = Vec::new();
+    for (min, max) in settled {
+        match spans.last_mut() {
+            Some(span) if min <= span.1.saturating_add(1) => span.1 = span.1.max(max),
+            _ => spans.push((min, max)),
+        }
+    }
+    // The watermark stops below an L1 still in its grace, so the next pass
+    // comes back for the L0 objects it covers.
+    let below_pending = (pending.iter())
+        .map(|f| f.min_txid.0.saturating_sub(1))
+        .min()
+        .unwrap_or(u64::MAX);
+    let through = (spans.iter().map(|span| span.1).max())
+        .unwrap_or(0)
+        .min(below_pending);
+    let marker = |f: &celld_ltx::FileInfo| base > 1 && f.min_txid.0 == base && f.max_txid.0 == base;
+    let victims = (l0.iter())
+        .filter(|f| !marker(f))
+        .filter(|f| (spans.iter()).any(|(lo, hi)| *lo <= f.min_txid.0 && f.max_txid.0 <= *hi))
+        .cloned()
+        .collect();
+    (victims, through)
+}
+
 /// Credit an upload that the per-cell prefix holds through `txid`. A per-cell
 /// object is also bucket coverage, so both watermarks move together. Per-cell
 /// coverage is published first: a concurrent stop reads the bucket credit
@@ -1077,6 +1135,12 @@ const DEFAULT_TRUNCATE_PAGES: u32 = 128;
 /// room to spare; the 5 GB whale's clone did not (OOM at 7.75 GB RSS on an
 /// 8 GB node), and its paged takeover moved 90 MiB.
 const DEFAULT_PAGED_MIN_MB: u64 = 256;
+
+/// How old an L1 object must be before L0 GC deletes the L0 objects it
+/// covers: Litestream's default L0 retention. A reader that listed the
+/// epoch before the L1 landed planned those L0 objects and is still
+/// downloading them; the grace lets it finish.
+const L0_GC_GRACE_MS: u64 = 5 * 60 * 1000;
 
 /// The default background hydration rate of a paged cell, in MiB/s. A 2 GB
 /// whale fills in about two minutes; a fault of the foreground never waits
@@ -1367,6 +1431,8 @@ pub struct LtxRepl {
     /// turning it on is the operator's decision, not a side effect of an
     /// upgrade.
     epoch_gc_grace_ms: Option<u64>,
+    /// See [`LtxConfig::l0_gc_grace_ms`].
+    l0_gc_grace_ms: u64,
     /// The cell's TRUNCATE checkpoint threshold. Passive checkpoints never
     /// shrink the WAL FILE, so after every periodic restart the capture's
     /// tail read spans the stale high-water region — ~350 KB per sync on
@@ -1669,6 +1735,7 @@ impl LtxRepl {
             covered_by_cell: Mutex::new(BTreeMap::new()),
             retired_marks: Mutex::new(BTreeMap::new()),
             epoch_gc_grace_ms: config.epoch_gc_grace_ms,
+            l0_gc_grace_ms: config.l0_gc_grace_ms,
             truncate_pages: Some(config.truncate_pages),
         }
     }
@@ -2094,6 +2161,92 @@ impl LtxRepl {
             deleted: plan.delete,
             settled,
         }))
+    }
+
+    /// The resident epochs whose compaction has folded past what L0 GC
+    /// deleted, the longest-unexamined first.
+    pub(crate) fn l0_gc_due(&self) -> Vec<(String, u64)> {
+        let mut due: Vec<(u64, (String, u64))> = (self.cells.lock().unwrap().iter())
+            .filter_map(|(key, handle)| {
+                let compaction = handle.compaction.as_ref()?;
+                let folded = compaction.compacted_txid.load(Ordering::SeqCst);
+                (!compaction.halted() && folded > compaction.l0_gc_txid.load(Ordering::SeqCst))
+                    .then(|| (compaction.l0_gc_seen_ms.load(Ordering::SeqCst), key.clone()))
+            })
+            .collect();
+        due.sort();
+        due.into_iter().map(|(_, key)| key).collect()
+    }
+
+    /// Delete the L0 objects of the owner's own epoch that an L1 object
+    /// covers (denoland/celld#303). Compaction only adds: without this, a
+    /// cell's epoch kept one L0 object per upload for as long as it lasted.
+    /// Returns how many objects it deleted.
+    ///
+    /// An L0 object goes only when one L1 object spans its whole range, so
+    /// every level's contiguity, and with it a restore plan, is unchanged,
+    /// and the next fold seeks past the L1 anyway. The L1 must be
+    /// [`L0_GC_GRACE_MS`] old, so that a reader that listed the epoch before
+    /// it landed finishes its downloads. A paged epoch's marker stays:
+    /// `EpochChain` reads the epoch it continues from that L0 object.
+    ///
+    /// The order is epoch GC's (`gc_superseded_epochs`): list, then
+    /// `confirm_owner`, then delete. A successor that pages from this epoch
+    /// claims after that read, so its listing holds every L1 listed here and
+    /// its cut is at or above them; no deleted L0 lies past its cut, where
+    /// it would clip the L1 and need the L0.
+    pub async fn gc_compacted_l0<F, Fut>(
+        &self,
+        cell: &str,
+        epoch: u64,
+        confirm_owner: F,
+    ) -> anyhow::Result<usize>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = anyhow::Result<bool>>,
+    {
+        let handle = self
+            .cells
+            .lock()
+            .unwrap()
+            .get(&(cell.to_string(), epoch))
+            .cloned();
+        let Some(handle) = handle else {
+            return Ok(0);
+        };
+        let Some(compaction) = &handle.compaction else {
+            return Ok(0);
+        };
+        compaction
+            .l0_gc_seen_ms
+            .store(asyncrt::mono_ms(), Ordering::SeqCst);
+        if compaction.halted() {
+            return Ok(0);
+        }
+        // The per-cell client, not the compaction's bundle overlay: only
+        // objects under the prefix are deleted.
+        let list = |level| handle.client.ltx_files(level, TXID(0));
+        let l1 = list(1)
+            .await
+            .map_err(|e| anyhow!("list {cell} e{epoch} L1: {e}"))?;
+        let l0 = list(0)
+            .await
+            .map_err(|e| anyhow!("list {cell} e{epoch} L0: {e}"))?;
+        let now = std::time::UNIX_EPOCH + Duration::from_millis(asyncrt::wall_ms().max(0) as u64);
+        let (victims, through) =
+            covered_l0(&l0, &l1, compaction.base_txid, now, self.l0_gc_grace_ms);
+        if !victims.is_empty() {
+            if !confirm_owner().await? {
+                return Ok(0);
+            }
+            handle
+                .client
+                .delete_ltx_files(&victims)
+                .await
+                .map_err(|error| anyhow!("delete {cell} e{epoch} L0: {error}"))?;
+        }
+        compaction.l0_gc_txid.fetch_max(through, Ordering::SeqCst);
+        Ok(victims.len())
     }
 
     /// Folds a cloned activation's durable rows into its first L1 object, the
@@ -2791,6 +2944,8 @@ impl LtxRepl {
                     min_bytes: self.compaction_min_bytes,
                     pending_bytes: AtomicU64::new(0),
                     compacted_txid: AtomicU64::new(0),
+                    l0_gc_txid: AtomicU64::new(0),
+                    l0_gc_seen_ms: AtomicU64::new(0),
                     retry_after_ms: AtomicU64::new(0),
                     failures: AtomicU64::new(0),
                     queued: AtomicBool::new(false),
@@ -5629,3 +5784,48 @@ impl Drop for LtxRepl {
 
 #[cfg(celld_internal_tests)]
 include!("sim/hooks/ltx_repl.rs");
+
+#[cfg(test)]
+mod l0_gc_tests {
+    use super::covered_l0;
+    use celld_ltx::{FileInfo, TXID};
+    use std::time::{Duration, UNIX_EPOCH};
+
+    fn file(level: i32, min: u64, max: u64, at_s: u64) -> FileInfo {
+        FileInfo {
+            level,
+            min_txid: TXID(min),
+            max_txid: TXID(max),
+            created_at: Some(UNIX_EPOCH + Duration::from_secs(at_s)),
+            ..Default::default()
+        }
+    }
+
+    /// A paged epoch from txid 10: its marker stays, a merged L0 across
+    /// two settled L1 objects goes, and an L1 still in its grace keeps its
+    /// L0 objects and holds the watermark below it.
+    #[test]
+    fn covered_l0_keeps_the_marker_and_what_no_settled_l1_spans() {
+        let l0 = [
+            file(0, 10, 10, 0),
+            file(0, 11, 19, 0),
+            file(0, 20, 25, 0),
+            file(0, 26, 30, 0),
+            file(0, 31, 40, 0),
+            file(0, 41, 41, 0),
+        ];
+        let l1 = [
+            file(1, 10, 22, 100),
+            file(1, 23, 30, 100),
+            file(1, 31, 40, 390),
+        ];
+        let now = UNIX_EPOCH + Duration::from_secs(400);
+        let (victims, through) = covered_l0(&l0, &l1, 10, now, 60_000);
+        let ranges: Vec<_> = victims
+            .iter()
+            .map(|f| (f.min_txid.0, f.max_txid.0))
+            .collect();
+        assert_eq!(ranges, [(11, 19), (20, 25), (26, 30)]);
+        assert_eq!(through, 30);
+    }
+}
