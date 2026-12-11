@@ -2286,7 +2286,7 @@ async fn drive_worker(
     }
     after_turn(&entry);
 
-    while !entry.close_if_finished() {
+    while !entry.finished() {
         let started = match wake_with_cross_entry_gate(&mut ops, &mut entry, budget).await {
             Wake::Op(op, result) => {
                 slot.turn(|worker| worker.turn_deliver(&mut entry, op, result))
@@ -3508,7 +3508,16 @@ async fn drive_cell_inner(
         notify_gated_failure_for_test(&mut entry, &mut test_observers.gated_failure);
     }
 
-    while !entry.close_if_finished() {
+    loop {
+        if entry.finished() {
+            if entry.close_cell_mailbox_if_empty() {
+                break;
+            }
+            // Recheck after adoption: unreferenced ops alone cannot keep
+            // the driver alive.
+            adopt(&mut ops, entry.take_handed_ops());
+            continue;
+        }
         let (started, moves) = match wake_with_cross_entry_gate(&mut ops, &mut entry, budget).await
         {
             Wake::Op(op, result) => {
@@ -3569,13 +3578,19 @@ async fn drive_cell_inner(
                 // Decided inside the turn: a turn between the decision and
                 // the retirement could queue a block the retirement refuses.
                 #[cfg_attr(not(celld_internal_tests), allow(unused_variables))]
-                let ended = slot
+                let (ended, handed) = slot
                     .turn(|worker| {
+                        // Another turn may have resumed waitUntil work since
+                        // the idle verdict, without taking an input gate.
+                        let handed = entry.take_handed_ops();
+                        if entry.answered() && entry.has_refed_ops() {
+                            return (false, handed);
+                        }
                         let ended = entry.end_idle();
                         if ended {
                             worker.turn_retire_input_gates(&entry);
                         }
-                        ended
+                        (ended, handed)
                     })
                     .await;
                 #[cfg(debug_assertions)]
@@ -3584,7 +3599,7 @@ async fn drive_cell_inner(
                 if ended {
                     notify_gated_failure_for_test(&mut entry, &mut test_observers.gated_failure);
                 }
-                (Vec::new(), Vec::new())
+                (handed, Vec::new())
             }
             Wake::PendingEventIdle => {
                 slot.turn(|worker| {

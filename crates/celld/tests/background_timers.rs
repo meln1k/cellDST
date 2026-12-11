@@ -130,7 +130,7 @@ fn background_timers_fire_after_another_request_resumes_them() {
     let project = tempfile::tempdir().expect("a project directory");
     std::fs::write(project.path().join("index.js"), WORKER).unwrap();
     std::fs::write(project.path().join("wrangler.jsonc"), WRANGLER).unwrap();
-    let (_server, port) = servers::dev(project.path());
+    let (_server, port) = servers::dev(project.path(), &[]);
     check(&[port]);
 }
 

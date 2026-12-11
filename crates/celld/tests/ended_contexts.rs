@@ -42,7 +42,7 @@ use std::time::Duration;
 mod servers;
 
 const WORKER: &str = r#"
-import { DurableObject } from "cloudflare:workers";
+import { DurableObject, waitUntil } from "cloudflare:workers";
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 // Shared by every run of the facet: the module outlives an aborted run.
@@ -101,6 +101,23 @@ export class Child extends DurableObject {
     await this.openWriter();
     await this.ctx.storage.put("taken", true);
     return "took over, " + await this.env.OTHER.getByName("other").ping(3);
+  }
+  armTimer() {
+    const released = new Promise((resolve) => { shared.kick = resolve; });
+    this.ctx.waitUntil((async () => {
+      await released;
+      shared.last = "scheduled";
+      await sleep(10);
+      // The timer can fire even if the driver sealed the event too early.
+      // Imported waitUntil throws outside an active event.
+      try {
+        waitUntil(Promise.resolve());
+        shared.last = "extended";
+      } catch (error) {
+        shared.last = error.message;
+      }
+    })());
+    return "armed";
   }
   // Starts work that waits for a later call, then retries a write every
   // 200 ms until it lands, as a spend recorder does.
@@ -221,6 +238,7 @@ export class Parent extends DurableObject {
     const url = new URL(request.url);
     try {
       switch (url.pathname) {
+        case "/arm-timer": return new Response(await this.facet().armTimer());
         case "/arm": return new Response(await this.facet().arm());
         case "/kick": return new Response(await this.facet().kick());
         case "/loop": return new Response(await this.facet().loop());
@@ -634,6 +652,33 @@ fn an_idle_event_whose_work_takes_the_gate_before_it_retires_commits() {
         .unwrap();
     assert_eq!(resuming.join().unwrap(), "resumed");
     assert_eq!(settled_transaction(port), "committed");
+}
+
+#[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "CELLD_TEST_IDLE_BARRIER exists only in builds with debug assertions"
+)]
+fn an_idle_event_keeps_wait_until_open_for_a_handed_timer() {
+    let barriers = tempfile::tempdir().unwrap();
+    let barrier = barriers.path().join("go");
+    let (_project, _server, port) = dev_server(
+        WORKER,
+        WRANGLER,
+        &[("CELLD_TEST_IDLE_BARRIER", barrier.to_str().unwrap())],
+    );
+    assert_eq!(body(port, "/arm-timer"), "armed");
+    wait_for_file(&barrier.with_extension("idle"));
+    // The second turn resumes the first event's work after its driver
+    // observed an empty op set, before the driver acts on that observation.
+    assert_eq!(body(port, "/kick"), "kicked");
+    assert_eq!(body(port, "/attempts"), "0 scheduled");
+    std::fs::write(&barrier, "").unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while body(port, "/attempts") == "0 scheduled" && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(body(port, "/attempts"), "0 extended");
 }
 
 fn wait_for_file(path: &std::path::Path) {
