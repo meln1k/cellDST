@@ -10092,9 +10092,11 @@ if (!globalThis.AbortSignal) {
     }
     static timeout(ms) {
       const c = new AbortController();
-      setTimeout(() => c.abort(new DOMException(
+      // Unrefed: the timer fires while its event is live but does not keep
+      // the event open, as on workerd, Node and Bun (denoland/celld#306).
+      __op_timer(__timer_alloc(), ms | 0, true).then(() => c.abort(new DOMException(
         "The operation was aborted due to timeout", "TimeoutError",
-      )), ms);
+      )));
       return c.signal;
     }
     static any(signals) {
