@@ -529,7 +529,7 @@ async fn waker(app: AppHandle, shutdown: Shutdown, node: String) {
     }
     let boot_ms = crate::ownership_store::now_ms();
     let live = crate::dead_node_gc::live_nodes(&shutdown.bucket, boot_ms).await;
-    let due = crate::wake::due_scan(&shutdown.bucket, boot_ms as i64).await;
+    let due = crate::wake::due_scan(&shutdown.bucket, boot_ms as i64, WAKER_TICK_MS).await;
     for (cell, entry_ms) in crate::wake::elected_due(&shutdown.ownership, &node, &live, due).await {
         let _ = app.tx.send(crate::actor::Message::WakeHint {
             cell,

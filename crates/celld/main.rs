@@ -4620,10 +4620,12 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
         // node's previous incarnation left behind, and any orphan that came
         // due while nothing was watching. It probes like the elected waker
         // does, so a rolling restart does not send every node the whole
-        // fleet's due set once each.
+        // fleet's due set once each. Like every due scan, it reaches as far
+        // as the first periodic one.
+        let tick_ms = celld::env_vars::positive::<u64>("CELLD_WAKER_TICK_MS")?.unwrap_or(60_000);
         let boot_ms = now_ms();
         let live = celld::dead_node_gc::live_nodes(&client, boot_ms).await;
-        let due = celld::wake::due_scan(&client, boot_ms as i64).await;
+        let due = celld::wake::due_scan(&client, boot_ms as i64, tick_ms).await;
         for (cell, entry_ms) in celld::wake::elected_due(&ownership, &node, &live, due).await {
             let _ = app.tx.send(Message::WakeHint {
                 cell,
@@ -4656,7 +4658,6 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
         // hint for a cell this node already serves is ignored, and one for a
         // cell with a live owner elsewhere resolves to that owner rather
         // than stealing it.
-        let tick_ms = celld::env_vars::positive::<u64>("CELLD_WAKER_TICK_MS")?.unwrap_or(60_000);
         celld::asyncrt::spawn(celld::wake::run_periodic(
             client,
             ownership,
