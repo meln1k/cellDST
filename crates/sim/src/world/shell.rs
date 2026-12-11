@@ -147,6 +147,20 @@ impl World {
             Effect::ReadOwner { op, cell } => {
                 self.store_call(node, StoreReq::ReadOwner { op, cell })
             }
+            Effect::RepairOwner {
+                op,
+                cell,
+                newest,
+                epoch,
+            } => self.store_call(
+                node,
+                StoreReq::RepairOwner {
+                    op,
+                    cell,
+                    newest,
+                    epoch,
+                },
+            ),
             Effect::ReadNodeLease { op, owner, .. } => {
                 self.store_call(node, StoreReq::ReadLease { op, node: owner })
             }
@@ -439,9 +453,9 @@ pub(super) fn stamp(event: &mut Event, wall: u64, mono: u64) {
         | Event::GateRequestAt { now_mono_ms, .. }
         | Event::GenerationChanged { now_mono_ms, .. }
         | Event::WakeHintAt { now_mono_ms, .. } => *now_mono_ms = mono,
-        Event::OwnershipVerified { .. } | Event::DurableReached { .. } => {
-            event.stamp_delivery(mono)
-        }
+        Event::OwnershipVerified { .. }
+        | Event::DurableReached { .. }
+        | Event::OwnerLost { .. } => event.stamp_delivery(mono),
         Event::OwnerRead { now_ms, .. } | Event::NodeLeaseRead { now_ms, .. } => *now_ms = wall,
         // Stamped where it is built: the core judges a capacity sample at
         // the instant the bucket took it, not when the answer arrives.
@@ -460,6 +474,7 @@ pub(super) fn stamp(event: &mut Event, wall: u64, mono: u64) {
         | Event::WakeHint { .. }
         | Event::NodeLogRecovered { .. }
         | Event::OwnerCasCompleted { .. }
+        | Event::OwnerRepaired { .. }
         | Event::OwnerReleased { .. }
         | Event::SuccessorAdopted { .. }
         | Event::RestoreCompleted { .. }

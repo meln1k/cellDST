@@ -17,7 +17,7 @@ use celld_logic::{
     StopCause,
 };
 
-use super::{ledger, Checker, Hits};
+use super::{ledger, Checker, Hits, Installed};
 
 impl Checker {
     /// The core of process `who` is about to take `event`. What the event
@@ -44,7 +44,7 @@ impl Checker {
         let core = self.cores.get_mut(who).expect("asked");
         let mut fleet = Fleet {
             claims: &self.claims,
-            repaired: &self.repaired_at,
+            installed: &self.installed,
             restorers: &mut self.restorers,
         };
         let mut hits = Hits {
@@ -133,6 +133,8 @@ impl Core {
             | Event::WakeHint { .. }
             | Event::WakeHintAt { .. }
             | Event::OwnerRead { .. }
+            | Event::OwnerLost { .. }
+            | Event::OwnerRepaired { .. }
             | Event::NodeLogRecovered { .. }
             | Event::NudgeNodeLease { .. }
             | Event::NodeLeaseRead { .. }
@@ -277,6 +279,7 @@ impl Core {
             | Effect::CasNodeLease { .. }
             | Effect::ReadLocalCells
             | Effect::ReadOwner { .. }
+            | Effect::RepairOwner { .. }
             | Effect::ReadNodeLease { .. }
             | Effect::RecoverNodeLog { .. }
             | Effect::ReadCapacityPeers { .. }
@@ -310,6 +313,7 @@ fn issued_op(effect: &Effect) -> Option<OpId> {
         Effect::ReadSelfNodeLease { op }
         | Effect::CasNodeLease { op, .. }
         | Effect::ReadOwner { op, .. }
+        | Effect::RepairOwner { op, .. }
         | Effect::ReadNodeLease { op, .. }
         | Effect::RecoverNodeLog { op, .. }
         | Effect::ReadCapacityPeers { op, .. }
@@ -397,8 +401,8 @@ fn reconciled(who: &str, ledger: &Ledger<'_>, cell: &str, hits: &mut Hits<'_>) {
 struct Fleet<'a> {
     /// Every ownership claim the bucket applied: (cell, epoch, node).
     claims: &'a BTreeSet<(String, Epoch, String)>,
-    /// Every repaired record, and the node it names (`Checker::repaired_at`).
-    repaired: &'a BTreeMap<(String, Epoch), (u64, Option<String>)>,
+    /// What installed each cell epoch (`Checker::installed`).
+    installed: &'a BTreeMap<(String, Epoch), Installed>,
     /// The process that first restored each cell epoch.
     restorers: &'a mut BTreeMap<(String, Epoch), String>,
 }
@@ -417,9 +421,10 @@ impl Fleet<'_> {
         epoch: Epoch,
         hits: &mut Hits<'_>,
     ) {
-        let key = (cell.to_string(), epoch);
-        let repaired =
-            || (self.repaired.get(&key)).is_some_and(|(_, owner)| owner.as_deref() == Some(node));
+        let repaired = || {
+            (self.installed.get(&(cell.to_string(), epoch)))
+                .is_some_and(|installed| installed.repaired_for(node))
+        };
         let claimed =
             || (self.claims).contains(&(cell.to_string(), epoch, node.to_string())) || repaired();
         if epoch > 0 && !claimed() {

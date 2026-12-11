@@ -17,8 +17,8 @@
 //! its deadline passes. A goal that is never served is a violation.
 
 use super::bucket::STORE_TIMEOUT_MS;
-use super::lost_record::LOST_RECORD_HOLD_MS;
 use super::{Item, Machine, Time, World};
+use celld_logic::LOST_RECORD_HOLD_MS;
 
 /// How long every cell has to take a write once the probe starts.
 pub(super) const PROBE_WINDOW_MS: u64 = 30_000;

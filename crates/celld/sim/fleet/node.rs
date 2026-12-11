@@ -328,20 +328,17 @@ pub(super) fn start_storage_node(
         // The probe key doubles as the lease generation, so each process
         // draws its own, as a restarted node does.
         let generation = crate::machine::random_process_generation();
-        let ownership = Arc::new(
-            crate::ownership_store::BucketOwnership::new(
-                bucket.clone(),
-                bucket.clone(),
-                node.clone(),
-                generation.clone(),
-            )
-            .with_lease_ttl_ms(10_000)
-            .with_lost_record_epoch_gap(if options.planted(Mutation::UngappedRepair) {
-                0
-            } else {
-                crate::ownership_store::LOST_RECORD_EPOCH_GAP
-            }),
-        );
+        let mut ownership = crate::ownership_store::BucketOwnership::new(
+            bucket.clone(),
+            bucket.clone(),
+            node.clone(),
+            generation.clone(),
+        )
+        .with_lease_ttl_ms(10_000);
+        if options.planted(Mutation::UngappedRepair) {
+            ownership = ownership.with_lost_record_epoch_gap(0);
+        }
+        let ownership = Arc::new(ownership);
         let mut actor = Actor::from_environment_with_scripted_host(
             AdmissionLimits {
                 resident: 4,

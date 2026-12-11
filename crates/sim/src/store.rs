@@ -91,9 +91,12 @@ struct Prefix {
     /// What a paged epoch's marker records. `None` for an epoch that opens
     /// at txid 1.
     continues: Option<Continuation>,
-    /// The node that uploaded into it: the `celld-owner` metadata of its
-    /// LTX objects, which the repair of a lost record names.
-    owner: Option<String>,
+    /// The node that uploaded into it last: the `celld-owner` metadata of
+    /// its largest key, which the repair of a lost record names. Each
+    /// upload names its epoch's owner, so the two differ only in an epoch
+    /// two writers shared, which a reused epoch is. The sim writes no
+    /// object without the name, as celld before it named owners did.
+    owner: String,
 }
 
 /// A paged epoch's marker (`seed_continuation`): the epoch it continued,
@@ -167,8 +170,9 @@ pub struct Store {
     claims: BTreeMap<String, (String, u64)>,
     /// Cell → (owner node, epoch, etag).
     owners: BTreeMap<String, (Option<String>, Epoch, u64)>,
-    /// The epoch of each owner record lost and not yet repaired.
-    lost: BTreeMap<String, Epoch>,
+    /// Each owner record lost and not yet repaired: the node it named and
+    /// its epoch.
+    lost: BTreeMap<String, (Option<String>, Epoch)>,
     /// One prefix per cell epoch. A deleted prefix keeps its entry, empty and
     /// without its marker, so a late upload lands above the same cut.
     prefixes: BTreeMap<(String, Epoch), Prefix>,
@@ -463,7 +467,7 @@ impl Store {
     /// Returns what it named.
     pub fn lose_owner(&mut self, cell: &str) -> Option<(Option<String>, Epoch)> {
         let (node, epoch, _) = self.owners.remove(cell)?;
-        self.lost.insert(cell.to_string(), epoch);
+        self.lost.insert(cell.to_string(), (node.clone(), epoch));
         Some((node, epoch))
     }
 
@@ -472,9 +476,13 @@ impl Store {
         self.lost.contains_key(cell)
     }
 
-    /// The epoch `cell`'s owner record holds, or held when it was lost.
-    pub fn recorded_epoch(&self, cell: &str) -> Option<Epoch> {
-        (self.owners.get(cell).map(|(_, epoch, _)| *epoch)).or_else(|| self.lost.get(cell).copied())
+    /// For a judge: who `cell`'s owner record names and at which epoch, or
+    /// named when it was lost. A lost record still says who owns the cell
+    /// until a repair replaces it; only a read in the bucket misses it
+    /// (`Store::bucket_owner`).
+    pub fn recorded_owner(&self, cell: &str) -> Option<(Option<&str>, Epoch)> {
+        self.bucket_owner(cell)
+            .or_else(|| (self.lost.get(cell)).map(|(node, epoch)| (node.as_deref(), *epoch)))
     }
 
     /// Whether a listing of `cell`'s LTX finds any object.
@@ -496,19 +504,27 @@ impl Store {
             .map(|((_, epoch), prefix)| (epoch, prefix))
     }
 
-    /// `repair_lost_record` in `ownership_store.rs`: write a record `gap`
-    /// epochs above the newest epoch with LTX, naming the node that
-    /// uploaded it, only if no record exists. Returns what it wrote.
-    pub fn repair_owner(&mut self, cell: &str, gap: Epoch) -> Option<(Option<String>, Epoch)> {
+    /// `repair_lost_record` in `ownership_store.rs`: write a record at
+    /// `epoch`, naming the node that uploaded into epoch `newest` last (none
+    /// once its prefix is gone), only if no record exists. Returns the owner it
+    /// wrote.
+    pub fn repair_owner(
+        &mut self,
+        cell: &str,
+        newest: Epoch,
+        epoch: Epoch,
+    ) -> Option<Option<String>> {
         if self.owners.contains_key(cell) {
             return None;
         }
-        let (newest, prefix) = self.newest_ltx(cell)?;
-        let (owner, epoch) = (prefix.owner.clone(), newest.saturating_add(gap));
+        let key = (cell.to_string(), newest);
+        let owner = (self.prefixes.get(&key))
+            .filter(|prefix| prefix.listed())
+            .map(|prefix| prefix.owner.clone());
         let etag = self.etag();
         (self.owners).insert(cell.to_string(), (owner.clone(), epoch, etag));
         self.lost.remove(cell);
-        Some((owner, epoch))
+        Some(owner)
     }
 
     /// `release_owner` in `ownership_store.rs`: if `node` still owns the
@@ -534,7 +550,7 @@ impl Store {
         let key = (cell.to_string(), epoch);
         self.uploaded_ms.insert(key.clone(), at_ms);
         let prefix = self.prefixes.entry(key).or_default();
-        prefix.owner = Some(owner.to_string());
+        prefix.owner = owner.to_string();
         if content.len() > prefix.writes.len() {
             prefix.writes = content.to_vec();
         }
@@ -935,8 +951,10 @@ impl Store {
         due
     }
 
-    /// Who the bucket's owner record names for `cell`, and at which epoch.
-    pub fn owner(&self, cell: &str) -> Option<(Option<&str>, Epoch)> {
+    /// Who the bucket's owner record names for `cell`, and at which epoch,
+    /// as a read of the record finds it now: `None` once it is lost. For a
+    /// shell's request; a judge asks `Store::recorded_owner`.
+    pub fn bucket_owner(&self, cell: &str) -> Option<(Option<&str>, Epoch)> {
         self.owners
             .get(cell)
             .map(|(node, epoch, _)| (node.as_deref(), *epoch))

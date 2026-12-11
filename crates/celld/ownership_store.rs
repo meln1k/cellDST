@@ -383,34 +383,13 @@ impl std::fmt::Display for LeaseCasError {
     }
 }
 
-/// How long a node refuses a cell whose record it found lost before it
-/// repairs the record. A due alarm of a dormant cell retries its wake every
-/// 100 ms, and a draining donor retries a handoff every 250 ms, so the hold
-/// keeps a loss to one stderr line and no bucket request per retry. It
-/// stays below the default 25 s no-progress window of a shutdown handoff and
-/// the default 60 s wake scan, so the repair lands well within either.
-///
-/// It also outlasts, twice over, the time an owner's earlier ownership read
-/// may vouch for its outputs (`celld_logic::OWNERSHIP_PROOF_MAX_AGE_MS`). An
-/// owner that read the record before the loss reads it again before the
-/// repair lands, finds it gone, and acknowledges nothing more at its epoch.
-pub(crate) const LOST_RECORD_RECHECK_MS: u64 = 10_000;
-const _: () = assert!(LOST_RECORD_RECHECK_MS >= 2 * celld_logic::OWNERSHIP_PROOF_MAX_AGE_MS);
-
-/// How far above the newest epoch with LTX the repair of a lost record
-/// releases the cell. A claim writes the record before any LTX, so epochs up
-/// to the lost record's may have run without shipping; each one is a claim
-/// since the last upload, so the record cannot have been more than a few
-/// epochs above the newest LTX. Releasing far above it means no later claim
-/// runs an epoch that ran before, and costs nothing until a record is lost.
-pub(crate) const LOST_RECORD_EPOCH_GAP: u64 = 1 << 20;
-
-/// What a read of an owner record for a claim found.
-pub(crate) enum ClaimRead {
+/// What a read of an owner record for the core found.
+pub(crate) enum OwnerRead {
     /// The record, or `None` for a cell never owned.
     Record(Option<OwnerRecord>),
-    /// The record is lost beside LTX; the cell is refused until its repair.
-    Refused,
+    /// The record is lost beside LTX whose newest epoch is this
+    /// (`celld_logic::Event::OwnerLost`).
+    Lost(u64),
 }
 
 /// The production-compatible conditional object store used by ownership
@@ -446,12 +425,10 @@ pub struct BucketOwnership {
     /// (one publish outstanding at a time), >= S implies the applied body
     /// IS the waiter's object.
     applied: tokio::sync::watch::Sender<(String, u64)>,
-    /// Each cell whose record this node found lost, with the monotonic time
-    /// at which its hold ends and the repair is due. See
-    /// [`LOST_RECORD_RECHECK_MS`].
-    lost_records: std::sync::Mutex<std::collections::BTreeMap<String, u64>>,
-    /// [`LOST_RECORD_EPOCH_GAP`], except in the simulator's planted bug.
-    lost_record_epoch_gap: u64,
+    /// The simulator's planted bug: repair this far above the newest epoch
+    /// with LTX, whatever epoch the core asked for.
+    #[cfg(all(test, celld_internal_tests))]
+    lost_record_epoch_gap: Option<u64>,
 }
 
 /// What this node currently looks like, for peers deciding where to place a
@@ -549,8 +526,8 @@ impl BucketOwnership {
             ambient_load_override: None,
             own_log: std::sync::Mutex::new((0, None)),
             applied: tokio::sync::watch::channel((String::new(), 0)).0,
-            lost_records: std::sync::Mutex::default(),
-            lost_record_epoch_gap: LOST_RECORD_EPOCH_GAP,
+            #[cfg(all(test, celld_internal_tests))]
+            lost_record_epoch_gap: None,
         }
     }
 
@@ -568,7 +545,7 @@ impl BucketOwnership {
 
     #[cfg(all(test, celld_internal_tests))]
     pub(crate) fn with_lost_record_epoch_gap(mut self, gap: u64) -> Self {
-        self.lost_record_epoch_gap = gap;
+        self.lost_record_epoch_gap = Some(gap);
         self
     }
 
@@ -632,7 +609,7 @@ impl BucketOwnership {
         self.bucket.list_any(&format!("cells/{cell}/ltx")).await
     }
 
-    /// Read the record of `cell` for a claim. The core claims epoch one as a
+    /// Read the record of `cell` for the core, which claims epoch one as a
     /// fresh cell when the record is missing, so a missing record beside LTX
     /// is not answered as missing.
     ///
@@ -640,28 +617,13 @@ impl BucketOwnership {
     /// cleanup, or a partial bucket copy can. A fresh claim would then serve
     /// an empty database beside the acknowledged chain and ship over `e1/`,
     /// and a node that asks while the owner still serves would become a
-    /// second writer. A refusal in `LtxRepl::activate_with` comes too late,
-    /// because the claim has already written a record at epoch one.
-    ///
-    /// So this refuses the cell ([`ClaimRead::Refused`]) for
-    /// [`LOST_RECORD_RECHECK_MS`], then repairs the record itself
-    /// ([`Self::repair_lost_record`]). The core treats the repaired record as
-    /// the named node's: that node claims past it and folds its own
-    /// undrained tail, or, once its lease is gone, a peer recovers its node
-    /// log and takes the cell over. Until then that node's runtime, at its
-    /// older epoch, acknowledges nothing: its output gate's owner read finds
-    /// another epoch. A hold refuses without a bucket request, so a due alarm
-    /// retrying every 100 ms costs nothing.
-    pub(crate) async fn read_owner_for_claim(&self, cell: &str) -> anyhow::Result<ClaimRead> {
-        if self.lost_record_held(cell, crate::asyncrt::mono_ms()) {
-            return Ok(ClaimRead::Refused);
-        }
+    /// second writer. So a lost record is answered as lost, with the newest
+    /// epoch that has LTX ([`OwnerRead::Lost`]); the core holds the cell and
+    /// then repairs the record ([`Self::repair_lost_record`]).
+    pub(crate) async fn read_owner_for_core(&self, cell: &str) -> anyhow::Result<OwnerRead> {
         let record = self.read_owner(cell).await?;
         if record.is_some() || !self.ltx_exists(cell).await? {
-            if record.is_some() {
-                self.forget_lost_record(cell);
-            }
-            return Ok(ClaimRead::Record(record));
+            return Ok(OwnerRead::Record(record));
         }
         // A claim writes the record before any LTX, and celld never deletes
         // the record, so LTX proves that a record existed before the listing.
@@ -670,103 +632,88 @@ impl BucketOwnership {
         // loss; without it, this node fails a request that it can forward and
         // reports a record that exists.
         if let Some(record) = self.read_owner(cell).await? {
-            self.forget_lost_record(cell);
-            return Ok(ClaimRead::Record(Some(record)));
+            return Ok(OwnerRead::Record(Some(record)));
         }
-        if !self.lost_record_due(cell, crate::asyncrt::mono_ms()) {
-            eprintln!(
-                "celld ownership record lost: cells/{cell}/own.json is missing, but the \
-                 bucket holds LTX under cells/{cell}/ltx/; refusing to claim {cell} for {} s, \
-                 then repairing the record.",
-                LOST_RECORD_RECHECK_MS / 1_000
-            );
-            return Ok(ClaimRead::Refused);
-        }
-        match self.repair_lost_record(cell).await {
-            Ok(Some((owner, epoch))) => eprintln!(
-                "celld ownership record repaired: wrote cells/{cell}/own.json naming {} at \
-                 epoch {epoch}",
-                owner.as_deref().unwrap_or("no node")
-            ),
-            Ok(None) => {}
-            Err(error) => {
-                eprintln!("celld ownership record repair failed for {cell}: {error:#}");
-                return Ok(ClaimRead::Refused);
-            }
-        }
-        self.forget_lost_record(cell);
-        Ok(ClaimRead::Record(self.read_owner(cell).await?))
+        let newest = (self
+            .ltx_epochs(cell)
+            .await?
+            .into_iter()
+            .map(|(epoch, _)| epoch))
+        .max()
+        .ok_or_else(|| anyhow::anyhow!("LTX under cells/{cell}/ltx/ vanished"))?;
+        eprintln!(
+            "celld ownership record lost: cells/{cell}/own.json is missing, but the bucket \
+             holds LTX under cells/{cell}/ltx/ up to epoch {newest}; holding {cell} before \
+             repairing the record."
+        );
+        Ok(OwnerRead::Lost(newest))
     }
 
-    /// Whether this node found the record of `cell` lost less than
-    /// [`LOST_RECORD_RECHECK_MS`] ago.
-    fn lost_record_held(&self, cell: &str, now_mono_ms: u64) -> bool {
-        let lost = self.lost_records.lock().unwrap();
-        lost.get(cell).is_some_and(|due| now_mono_ms < *due)
-    }
-
-    /// Note a confirmed loss of the record of `cell`. Returns whether its
-    /// hold has ended, so the record is repaired now; otherwise the hold
-    /// starts or goes on.
-    fn lost_record_due(&self, cell: &str, now_mono_ms: u64) -> bool {
-        let mut lost = self.lost_records.lock().unwrap();
-        let due = *lost
-            .entry(cell.to_string())
-            .or_insert(now_mono_ms.saturating_add(LOST_RECORD_RECHECK_MS));
-        now_mono_ms >= due
-    }
-
-    /// Forget a loss once a record is there again.
-    fn forget_lost_record(&self, cell: &str) {
-        self.lost_records.lock().unwrap().remove(cell);
-    }
-
-    /// Repair the lost record of `cell`: a record [`LOST_RECORD_EPOCH_GAP`]
-    /// above the newest epoch with LTX, written only if no record exists.
-    /// It names the node that owned that epoch, which each LTX object names
-    /// in its metadata ([`crate::ltx_repl::OWNER_METADATA`]), so the next
-    /// claim goes through that node: a live owner takes the cell back and
-    /// folds its own undrained tail first, and the node log of a dead one is
-    /// recovered before a peer restores. Objects without the name, written
-    /// before celld named owners, give a released record. Returns the
-    /// record's owner and epoch, or `None` when a record appeared first.
-    async fn repair_lost_record(
-        &self,
-        cell: &str,
-    ) -> anyhow::Result<Option<(Option<String>, u64)>> {
+    /// Each LTX object of `cell`, with its epoch.
+    async fn ltx_epochs(&self, cell: &str) -> anyhow::Result<Vec<(u64, String)>> {
         let prefix = format!("cells/{cell}/ltx/e");
         let objects = self.bucket.list(&format!("cells/{cell}/ltx")).await?;
-        let epoch_of = |key: &str| -> Option<u64> {
-            key.strip_prefix(prefix.as_str())?
-                .split('/')
-                .next()?
-                .parse()
-                .ok()
-        };
-        let (newest, key) = (objects.iter())
+        Ok((objects.iter())
             .filter_map(|meta| {
-                let key = meta.location.as_ref();
-                Some((epoch_of(key)?, key.to_string()))
+                let key: &str = meta.location.as_ref();
+                let epoch = key
+                    .strip_prefix(prefix.as_str())?
+                    .split('/')
+                    .next()?
+                    .parse()
+                    .ok()?;
+                Some((epoch, key.to_string()))
             })
-            .max()
-            .ok_or_else(|| anyhow::anyhow!("no epoch with LTX under cells/{cell}/ltx/"))?;
-        let owner = match self
+            .collect())
+    }
+
+    /// Repair the lost record of `cell` at `epoch`, which the core chose
+    /// above `newest`, the newest epoch with LTX it found
+    /// (`celld_logic::Effect::RepairOwner`), only if no record exists. It
+    /// names the node that owned `newest`, which each LTX object names in
+    /// its metadata ([`crate::ltx_repl::OWNER_METADATA`]), so the next claim
+    /// goes through that node: a live owner takes the cell back and folds
+    /// its own undrained tail first, and the node log of a dead one is
+    /// recovered before a peer restores. Objects without the name, written
+    /// before celld named owners, or gone since, give a released record.
+    pub(crate) async fn repair_lost_record(
+        &self,
+        cell: &str,
+        newest: u64,
+        epoch: u64,
+    ) -> anyhow::Result<()> {
+        #[cfg(all(test, celld_internal_tests))]
+        let epoch = (self.lost_record_epoch_gap).map_or(epoch, |gap| newest.saturating_add(gap));
+        // The largest key: the newest upload, at the highest level, of the
+        // node that ran the epoch last.
+        let key = (self
             .bucket
-            .head_with_meta(&key, crate::ltx_repl::OWNER_METADATA)
-            .await?
-        {
-            Some((_, owner)) => owner.filter(|owner| !owner.is_empty()),
-            // Gone since the listing, as epoch GC can; release the cell.
+            .list(&format!("cells/{cell}/ltx/e{newest}/"))
+            .await?)
+            .into_iter()
+            .map(|meta| meta.location.as_ref().to_string())
+            .max();
+        let owner = match key {
+            Some(key) => self
+                .bucket
+                .head_with_meta(&key, crate::ltx_repl::OWNER_METADATA)
+                .await?
+                .and_then(|(_, owner)| owner.filter(|owner| !owner.is_empty())),
+            // Gone since the read, as epoch GC can; release the cell.
             None => None,
         };
-        let epoch = newest.saturating_add(self.lost_record_epoch_gap);
         let record = format!("cells/{cell}/own.json");
         let body = serde_json::to_vec(&OwnerWire {
             node: owner.as_deref().unwrap_or(""),
             epoch,
         })?;
-        let written = self.bucket.put_cas(&record, body, None).await?;
-        Ok(written.map(|_| (owner, epoch)))
+        if self.bucket.put_cas(&record, body, None).await?.is_some() {
+            eprintln!(
+                "celld ownership record repaired: wrote {record} naming {} at epoch {epoch}",
+                owner.as_deref().unwrap_or("no node")
+            );
+        }
+        Ok(())
     }
 
     pub async fn read_node_lease(&self, owner: &str) -> anyhow::Result<Option<NodeLeaseRecord>> {
