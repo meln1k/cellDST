@@ -303,6 +303,31 @@ fn an_activation_gives_up_after_its_last_failed_log_recovery() {
 }
 
 #[test]
+fn a_record_lost_again_after_a_peers_repair_is_held_again() {
+    // Records of two cells are lost 20 times a minute. A node refuses a
+    // held cell without reading it, so it can hold through a peer's repair,
+    // the peer's claim past it and a second loss. Its hold has ended by
+    // then, and a hold that did not compare the newest epoch with LTX
+    // repaired at once, while the owner's last ownership read still
+    // vouched for its answers (swarm 95939): answer-after-repair.
+    let config = SimConfig {
+        fleet: true,
+        cells: 2,
+        faults: Faults {
+            lost_records: 20.0,
+            ..SimConfig::crashing(0.0).faults
+        },
+        ..SimConfig::crashing(0.0)
+    };
+    for seed in [12, 22, 100] {
+        let outcome = run(seed, &config);
+        assert!(outcome.passed(), "{seed}: {:?}", outcome.violations);
+        let again = outcome.probes[celld_logic::Probe::LostRecordLostAgain as usize];
+        assert!(again > 0, "{seed} no longer loses a held record again");
+    }
+}
+
+#[test]
 fn a_background_alarm_write_cancels_an_eviction_proof() {
     // A request's handler leaves a background task that re-arms the alarm
     // after the request ended, while the cell's eviction proves it durable

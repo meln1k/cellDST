@@ -67,7 +67,11 @@ impl State {
         // read. Newer LTX than the hold's means the record came back, a
         // claim past it shipped, and the record was lost again, so the old
         // owner may have read it moments ago: hold the cell anew.
-        if (self.lost_records.get(&id)).is_none_or(|hold| hold.newest != newest) {
+        let held = self.lost_records.get(&id).map(|hold| hold.newest);
+        if held != Some(newest) {
+            if held.is_some() {
+                self.probe(Probe::LostRecordLostAgain);
+            }
             self.probe(Probe::LostRecordHeld);
             let due_mono_ms = now + LOST_RECORD_HOLD_MS;
             (self.lost_records).insert(

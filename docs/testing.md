@@ -1253,6 +1253,14 @@ and the node, its hold ended, repaired at once. A hold now records the
 newest epoch with LTX it began at, and a loss with other LTX begins a new
 hold.
 
+The sweeps cannot guard that fix: undone, it broke no seed of 0..1500.
+A configuration that loses the records of two cells 20 times a minute
+does: undone, 6 of its seeds 0..300 broke **answer-after-repair**, and
+with it none of 0..1000 did. The suite runs three of those seeds
+(`a_record_lost_again_after_a_peers_repair_is_held_again`), and the probe
+`LostRecordLostAgain` checks that each still takes the branch that holds
+the cell anew. Swarm seeds 0..2000 take it in 6 seeds.
+
 A 100k sweep against #66 (b3d8d06) found no new failure kind:
 validated 3,412 failing seeds against 3,399, unvalidated 30 against 28.
 The 359 seeds that fail only after the change all draw the fault, each
