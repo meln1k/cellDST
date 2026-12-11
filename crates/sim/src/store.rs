@@ -91,6 +91,9 @@ struct Prefix {
     /// What a paged epoch's marker records. `None` for an epoch that opens
     /// at txid 1.
     continues: Option<Continuation>,
+    /// The node that uploaded into it: the `celld-owner` metadata of its
+    /// LTX objects, which the repair of a lost record names.
+    owner: Option<String>,
 }
 
 /// A paged epoch's marker (`seed_continuation`): the epoch it continued,
@@ -164,6 +167,8 @@ pub struct Store {
     claims: BTreeMap<String, (String, u64)>,
     /// Cell → (owner node, epoch, etag).
     owners: BTreeMap<String, (Option<String>, Epoch, u64)>,
+    /// The epoch of each owner record lost and not yet repaired.
+    lost: BTreeMap<String, Epoch>,
     /// One prefix per cell epoch. A deleted prefix keeps its entry, empty and
     /// without its marker, so a late upload lands above the same cut.
     prefixes: BTreeMap<(String, Epoch), Prefix>,
@@ -454,6 +459,58 @@ impl Store {
         CasOutcome::Applied
     }
 
+    /// Someone outside the fleet deletes the owner record of `cell`.
+    /// Returns what it named.
+    pub fn lose_owner(&mut self, cell: &str) -> Option<(Option<String>, Epoch)> {
+        let (node, epoch, _) = self.owners.remove(cell)?;
+        self.lost.insert(cell.to_string(), epoch);
+        Some((node, epoch))
+    }
+
+    /// Whether `cell`'s owner record is lost and not yet repaired.
+    pub fn is_lost(&self, cell: &str) -> bool {
+        self.lost.contains_key(cell)
+    }
+
+    /// The epoch `cell`'s owner record holds, or held when it was lost.
+    pub fn recorded_epoch(&self, cell: &str) -> Option<Epoch> {
+        (self.owners.get(cell).map(|(_, epoch, _)| *epoch)).or_else(|| self.lost.get(cell).copied())
+    }
+
+    /// Whether a listing of `cell`'s LTX finds any object.
+    pub fn has_ltx(&self, cell: &str) -> bool {
+        self.newest_ltx(cell).is_some()
+    }
+
+    /// The newest epoch of `cell` a listing of its LTX finds objects in.
+    pub fn newest_ltx_epoch(&self, cell: &str) -> Option<Epoch> {
+        self.newest_ltx(cell).map(|(epoch, _)| *epoch)
+    }
+
+    /// The newest epoch of `cell` a listing finds objects in.
+    fn newest_ltx(&self, cell: &str) -> Option<(&Epoch, &Prefix)> {
+        let cell_range = (cell.to_string(), 0)..=(cell.to_string(), Epoch::MAX);
+        (self.prefixes.range(cell_range))
+            .rev()
+            .find(|(_, prefix)| prefix.listed())
+            .map(|((_, epoch), prefix)| (epoch, prefix))
+    }
+
+    /// `repair_lost_record` in `ownership_store.rs`: write a record `gap`
+    /// epochs above the newest epoch with LTX, naming the node that
+    /// uploaded it, only if no record exists. Returns what it wrote.
+    pub fn repair_owner(&mut self, cell: &str, gap: Epoch) -> Option<(Option<String>, Epoch)> {
+        if self.owners.contains_key(cell) {
+            return None;
+        }
+        let (newest, prefix) = self.newest_ltx(cell)?;
+        let (owner, epoch) = (prefix.owner.clone(), newest.saturating_add(gap));
+        let etag = self.etag();
+        (self.owners).insert(cell.to_string(), (owner.clone(), epoch, etag));
+        self.lost.remove(cell);
+        Some((owner, epoch))
+    }
+
     /// `release_owner` in `ownership_store.rs`: if `node` still owns the
     /// cell at `epoch`, publish it as unowned at the same epoch. Production
     /// reads, then writes conditionally on what it read; one atomic step
@@ -473,10 +530,11 @@ impl Store {
 
     /// Upload the whole database of one epoch into its prefix.
     /// A late upload into a deleted prefix recreates it with what it carries.
-    pub fn put(&mut self, cell: &str, epoch: Epoch, content: &[WriteId], at_ms: u64) {
+    pub fn put(&mut self, cell: &str, epoch: Epoch, content: &[WriteId], at_ms: u64, owner: &str) {
         let key = (cell.to_string(), epoch);
         self.uploaded_ms.insert(key.clone(), at_ms);
         let prefix = self.prefixes.entry(key).or_default();
+        prefix.owner = Some(owner.to_string());
         if content.len() > prefix.writes.len() {
             prefix.writes = content.to_vec();
         }
@@ -590,7 +648,7 @@ impl Store {
     /// cell serves, and it counts as covering that position
     /// (`note_covered`). The marker names the chain's newest epoch, and
     /// takes the txid after its last.
-    pub fn put_marker(&mut self, cell: &str, epoch: Epoch, chain: &Chain, at_ms: u64) {
+    pub fn put_marker(&mut self, cell: &str, epoch: Epoch, chain: &Chain, at_ms: u64, owner: &str) {
         let prefix = self.prefixes.entry((cell.to_string(), epoch)).or_default();
         prefix.cut = chain.writes.len();
         prefix.marker = true;
@@ -598,7 +656,7 @@ impl Store {
             source: chain.newest,
             txid: chain.hi + 1,
         });
-        self.put(cell, epoch, &chain.writes, at_ms);
+        self.put(cell, epoch, &chain.writes, at_ms, owner);
     }
 
     /// What a restore at `epoch` reads: the chain below it. `None` when no

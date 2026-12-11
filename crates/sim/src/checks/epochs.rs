@@ -48,6 +48,52 @@ impl Checker {
         }
     }
 
+    /// A shell repaired the lost record of `cell` at `epoch`, naming
+    /// `owner` (`world/lost_record.rs`). Like a claim, the repair installs
+    /// its owner, whom peers then route the cell to, and moves the record
+    /// past every epoch below; but it starts no runtime.
+    pub fn record_repaired(&mut self, t: u64, cell: &str, epoch: Epoch, owner: Option<&str>) {
+        let key = (cell.to_string(), epoch);
+        self.claimed_at.entry(key.clone()).or_insert(t);
+        let owner = owner.map(str::to_string);
+        self.repaired_at.entry(key).or_insert((t, owner));
+        let newest = self.newest_epoch.entry(cell.to_string()).or_insert(0);
+        *newest = (*newest).max(epoch);
+    }
+
+    /// **No answer from below a repaired record.** A repair of a lost
+    /// record lands only after a hold twice as long as an ownership read
+    /// vouches for outputs, so the old owner has read the record again,
+    /// found it gone, and answers no request sent after the repair from
+    /// its epoch. A read the core released on its lease, in a run whose
+    /// clocks can disagree by more than the lease's margin, is watched as
+    /// `leased-answer-after-repair` instead, as `stale-read` is.
+    pub(super) fn answer_after_repair(
+        &mut self,
+        t: u64,
+        who: &str,
+        cell: &str,
+        epoch: Epoch,
+        sent_at: u64,
+        leased: bool,
+    ) {
+        let repaired = self
+            .repaired_at
+            .range((cell.to_string(), epoch + 1)..=(cell.to_string(), Epoch::MAX))
+            .find(|(_, (at, _))| *at < sent_at)
+            .map(|((_, later), (at, _))| (*later, *at));
+        if let Some((later, at)) = repaired {
+            let detail = format!(
+                "{who} answered a request for {cell} sent at {sent_at} from epoch {epoch}, \
+                 after a repair of its lost record named epoch {later} at {at}"
+            );
+            let excused = leased && self.clocks_faulty;
+            let kinds = ("answer-after-repair", "leased-answer-after-repair");
+            let subject = format!("{who} {cell} {epoch}");
+            self.broken_unless_leased(t, excused, kinds, subject, detail);
+        }
+    }
+
     /// `who` answered a request for `cell`, sent at `sent_at`, from
     /// `epoch`.
     ///

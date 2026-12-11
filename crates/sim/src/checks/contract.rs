@@ -44,6 +44,7 @@ impl Checker {
         let core = self.cores.get_mut(who).expect("asked");
         let mut fleet = Fleet {
             claims: &self.claims,
+            repaired: &self.repaired_at,
             restorers: &mut self.restorers,
         };
         let mut hits = Hits {
@@ -396,6 +397,8 @@ fn reconciled(who: &str, ledger: &Ledger<'_>, cell: &str, hits: &mut Hits<'_>) {
 struct Fleet<'a> {
     /// Every ownership claim the bucket applied: (cell, epoch, node).
     claims: &'a BTreeSet<(String, Epoch, String)>,
+    /// Every repaired record, and the node it names (`Checker::repaired_at`).
+    repaired: &'a BTreeMap<(String, Epoch), (u64, Option<String>)>,
     /// The process that first restored each cell epoch.
     restorers: &'a mut BTreeMap<(String, Epoch), String>,
 }
@@ -403,7 +406,8 @@ struct Fleet<'a> {
 impl Fleet<'_> {
     /// **A route names an owner.** A remote route at an epoch names the
     /// node whose claim installed it: the record's owner, or the peer that
-    /// adopted the cell. Epoch zero is a placement attempt, not an owner.
+    /// adopted the cell, or the node a repaired record names. Epoch zero is
+    /// a placement attempt, not an owner.
     fn routed(
         &self,
         who: &str,
@@ -413,7 +417,11 @@ impl Fleet<'_> {
         epoch: Epoch,
         hits: &mut Hits<'_>,
     ) {
-        let claimed = || (self.claims).contains(&(cell.to_string(), epoch, node.to_string()));
+        let key = (cell.to_string(), epoch);
+        let repaired =
+            || (self.repaired.get(&key)).is_some_and(|(_, owner)| owner.as_deref() == Some(node));
+        let claimed =
+            || (self.claims).contains(&(cell.to_string(), epoch, node.to_string())) || repaired();
         if epoch > 0 && !claimed() {
             hits.hit("route-unclaimed", format!("{who} {cell} {epoch}"), || {
                 format!(

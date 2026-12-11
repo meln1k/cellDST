@@ -135,6 +135,23 @@ cell can keep its first writes in a node bundle under `log/` until the tiering
 path drains them, so a loss before that drain, with no LTX yet, starts the cell
 empty.
 
+The repair reads the lost record's owner and epoch from LTX, so it covers a
+record whose epoch had already shipped LTX. Two losses of a record whose epoch
+had shipped nothing yet are accepted, because covering them would cost a PUT on
+every activation:
+
+- **The wrong owner.** With `CELLD_DURABILITY=fleet`, an epoch acknowledges
+  writes before its LTX ships. If the cell moved to another node since its
+  newest LTX, the repair names that LTX's owner, which claims the cell as its
+  own and restores without the newer owner's undrained writes. They are lost.
+- **A second loss before shipping.** A record lost again before the epoch
+  claimed past the first repair ships anything is repaired at the same epoch
+  as the first time, below the lost one, so the next claim reuses an epoch that
+  already ran. Its runtime can then have two writers.
+
+Neither can happen unless something outside celld deletes `own.json`. No
+lifecycle rule should select anything under `cells/`.
+
 ### The epoch prefix
 
 The replicator copies each cell's SQLite data to `cells/<cell>/ltx/e<epoch>/`

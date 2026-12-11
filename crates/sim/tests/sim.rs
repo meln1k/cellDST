@@ -139,6 +139,7 @@ enum Added {
     ReuseFailures,
     RecoveryLimits,
     BackgroundAlarms,
+    LostRecords,
 }
 
 /// A swarm seed's configuration as it was before `added`: without it and
@@ -161,6 +162,9 @@ fn swarm_before(seed: u64, added: Added) -> SimConfig {
     }
     if added <= Added::BackgroundAlarms {
         config.background_alarms = 0.0;
+    }
+    if added <= Added::LostRecords {
+        config.faults.lost_records = 0.0;
     }
     config
 }
@@ -305,7 +309,7 @@ fn a_background_alarm_write_cancels_an_eviction_proof() {
     // (11, 70). The alarm is not covered, so the core cancels the
     // eviction and keeps the cell.
     for seed in [11, 70] {
-        let outcome = run(seed, &SimConfig::swarm(seed));
+        let outcome = run(seed, &swarm_before(seed, Added::LostRecords));
         assert!(outcome.passed(), "{seed}: {:?}", outcome.violations);
         let cancelled = outcome.probes[celld_logic::Probe::AlarmCancelledEviction as usize];
         assert!(
@@ -674,6 +678,7 @@ fn every_planted_bug_is_caught_by_its_check() {
             Mutation::AlarmClockAhead => &["alarm-not-due"],
             Mutation::LostFetchRelease => &["unresolved"],
             Mutation::KeepConsumedAlarm => &["alarm-call-repeated"],
+            Mutation::RepairWithoutHold => &["answer-after-repair"],
         };
         let base = match mutation {
             // Only a drain closes a socket and then evicts its cell.
@@ -822,6 +827,18 @@ fn every_planted_bug_is_caught_by_its_check() {
                     ..crashing_and_pausing().faults
                 },
                 ..crashing_and_pausing()
+            },
+            // Only a lost record is repaired, and only a fleet-proven write
+            // or a read released on the lease answers without reading it.
+            // Clocks that agree make a release after the repair a bug, not
+            // the lease's documented cost.
+            Mutation::RepairWithoutHold => SimConfig {
+                fleet: true,
+                faults: Faults {
+                    lost_records: 6.0,
+                    ..SimConfig::crashing(0.0).faults
+                },
+                ..SimConfig::crashing(0.0)
             },
             // Only a handler that throws answers with an error.
             Mutation::ErrorsBypassGate => SimConfig {
