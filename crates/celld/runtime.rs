@@ -3508,15 +3508,15 @@ async fn drive_cell_inner(
         notify_gated_failure_for_test(&mut entry, &mut test_observers.gated_failure);
     }
 
+    use js::input_gate_lifecycle::CellProgress;
     loop {
-        if entry.finished() {
-            if entry.close_cell_mailbox_if_empty() {
-                break;
+        match entry.cell_progress() {
+            CellProgress::Finished => break,
+            CellProgress::Adopt(handed) => {
+                adopt(&mut ops, handed);
+                continue;
             }
-            // Recheck after adoption: unreferenced ops alone cannot keep
-            // the driver alive.
-            adopt(&mut ops, entry.take_handed_ops());
-            continue;
+            CellProgress::Wait => {}
         }
         let (started, moves) = match wake_with_cross_entry_gate(&mut ops, &mut entry, budget).await
         {
@@ -3580,13 +3580,7 @@ async fn drive_cell_inner(
                 #[cfg_attr(not(celld_internal_tests), allow(unused_variables))]
                 let (ended, handed) = slot
                     .turn(|worker| {
-                        // Another turn may have resumed waitUntil work since
-                        // the idle verdict, without taking an input gate.
-                        let handed = entry.take_handed_ops();
-                        if entry.answered() && entry.has_refed_ops() {
-                            return (false, handed);
-                        }
-                        let ended = entry.end_idle();
+                        let (ended, handed) = entry.end_idle();
                         if ended {
                             worker.turn_retire_input_gates(&entry);
                         }

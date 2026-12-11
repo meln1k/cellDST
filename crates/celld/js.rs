@@ -3616,21 +3616,6 @@ impl InFlight {
         self.retired() && !self.has_refed_ops()
     }
 
-    /// A completed cell keeps detached I/O. Check for a last hand-off and
-    /// refuse later ones under the same lock as `hand_op`, so the turn
-    /// starting an op takes it over if this driver has stopped polling.
-    pub(crate) fn close_cell_mailbox_if_empty(&self) -> bool {
-        if !self.completed_cell_event {
-            return true;
-        }
-        let mut handed = self.context.handed.lock().unwrap();
-        if handed.as_ref().is_some_and(|queue| !queue.is_empty()) {
-            return false;
-        }
-        *handed = None;
-        true
-    }
-
     /// Whether an operation can keep this event alive.
     pub(crate) fn has_refed_ops(&self) -> bool {
         self.ops != self.unrefed_ops
@@ -11672,6 +11657,17 @@ impl IoContext {
         let mut handed = self.handed.lock().unwrap();
         self.handed_len.store(0, Ordering::Release);
         handed.as_mut().map(std::mem::take).unwrap_or_default()
+    }
+
+    /// Check for a last hand-off and refuse later ones under the same lock
+    /// as `hand_op`, so the sending turn takes over once polling stops.
+    fn close_handed_ops_if_empty(&self) -> bool {
+        let mut handed = self.handed.lock().unwrap();
+        if handed.as_ref().is_some_and(|queue| !queue.is_empty()) {
+            return false;
+        }
+        *handed = None;
+        true
     }
 
     /// Close the mailbox and return whatever no driver took.

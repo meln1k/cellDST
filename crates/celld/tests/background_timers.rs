@@ -29,7 +29,7 @@
 //!
 //! Repeat with `CELLD_TIMERS_TEST_DURABILITY=fleet`.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 mod servers;
 
 const WORKER: &str = r#"
@@ -42,6 +42,11 @@ const sleep = (ms, signal) => new Promise((resolve) => {
 });
 export class Cell extends DurableObject {
   state = "idle";
+  async finish() {
+    this.state = "resumed";
+    await new Promise((r) => setTimeout(r, 10));
+    this.state = "done";
+  }
   async fetch(req) {
     const u = new URL(req.url);
     if (u.pathname === "/start") {
@@ -50,25 +55,18 @@ export class Cell extends DurableObject {
       this.state = "running";
       (async () => {
         while (!c.signal.aborted) await sleep(200, c.signal);
-        this.state = "aborted";
-        await new Promise((r) => setTimeout(r, 10));
-        this.state = "done";
+        await this.finish();
       })();
       return new Response("started");
     }
-    if (u.pathname === "/abort") { this.c.abort(); return new Response("aborted"); }
+    if (u.pathname === "/abort") { this.c.abort(); return new Response("resumed"); }
     if (u.pathname === "/wait") {
       const lock = new Promise((r) => { this.unlock = r; });
       this.state = "waiting";
-      (async () => {
-        await lock;
-        this.state = "aborted";
-        await new Promise((r) => setTimeout(r, 10));
-        this.state = "done";
-      })();
+      lock.then(() => this.finish());
       return new Response("started");
     }
-    if (u.pathname === "/unlock") { this.unlock(); return new Response("aborted"); }
+    if (u.pathname === "/unlock") { this.unlock(); return new Response("resumed"); }
     if (u.pathname === "/status") return new Response(this.state);
     return new Response("not found", { status: 404 });
   }
@@ -107,21 +105,27 @@ fn check(ports: &[u16]) {
             let cell = format!("?cell={}{cell}", &start[1..]);
             assert_eq!(body(port(0), &format!("{start}{cell}")), "started");
             std::thread::sleep(delay);
-            assert_eq!(body(port(1), &format!("{resume}{cell}")), "aborted");
+            assert_eq!(body(port(1), &format!("{resume}{cell}")), "resumed");
         }
-        std::thread::sleep(Duration::from_secs(2));
-        let states: Vec<String> = (0..cells)
-            .map(|cell| {
-                body(
-                    ports[cell % ports.len()],
-                    &format!("/status?cell={}{cell}", &start[1..]),
-                )
-            })
-            .collect();
-        assert!(
-            states.iter().all(|state| state == "done"),
-            "{start} then {resume}: every resumed task sets its next timer and finishes: {states:?}"
-        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let mut unfinished = Vec::new();
+            for cell in 0..cells {
+                let id = format!("{}{cell}", &start[1..]);
+                let state = body(ports[cell % ports.len()], &format!("/status?cell={id}"));
+                if state != "done" {
+                    unfinished.push((id, state));
+                }
+            }
+            if unfinished.is_empty() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{start} then {resume}: unfinished cells: {unfinished:?}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 }
 
