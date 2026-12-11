@@ -761,8 +761,6 @@ pub struct State {
     lease_continuity: u64,
     /// Cells whose owner record this node found lost (`lost_record.rs`).
     lost_records: BTreeMap<CellId, lost_record::LostHold>,
-    /// Cold routes of held cells, refused at the end of this step.
-    held_reads: Vec<OpId>,
     /// Last resident selected for top-level Worker execution. Cell IDs are
     /// ordered, so this is enough to replay a fair round-robin without shell
     /// atomics or registry iteration order leaking into behavior.
@@ -933,7 +931,6 @@ impl State {
             gate_pinned: BTreeSet::new(),
             lease_continuity: 0,
             lost_records: BTreeMap::new(),
-            held_reads: Vec::new(),
             worker_cursor: None,
             activity: ActivitySnapshot::default(),
             activation_waiters: VecDeque::new(),
@@ -2085,12 +2082,12 @@ impl State {
 
     fn begin_cold_route(&mut self, id: &str, cell: &mut Cell, effects: &mut Vec<Effect>) {
         debug_assert!(self.activation_permits.contains(id));
-        let op = self.cell_op(id);
-        set_phase(&mut self.occupied, cell, Phase::ReadingOwner { op });
         if self.lost_record_held(id) {
-            self.hold_read(op);
+            self.refuse_held(id, cell, effects);
             return;
         }
+        let op = self.cell_op(id);
+        set_phase(&mut self.occupied, cell, Phase::ReadingOwner { op });
         effects.push(Effect::ReadOwner {
             op,
             cell: id.to_string(),
@@ -2112,18 +2109,6 @@ impl State {
     }
 
     fn pump_activations(&mut self, effects: &mut Vec<Effect>) {
-        // A held cell's read is refused here, once it is back among the
-        // cells, and frees its permit for the next waiter.
-        loop {
-            self.settle_held_reads(effects);
-            self.pump_activation_permits(effects);
-            if self.held_reads.is_empty() {
-                break;
-            }
-        }
-    }
-
-    fn pump_activation_permits(&mut self, effects: &mut Vec<Effect>) {
         self.activation_permits.retain(|id| {
             self.cells
                 .get(id)
@@ -2186,13 +2171,15 @@ impl State {
             self.resuming = false;
             return;
         }
+        // Every cell joins the set before any is admitted: a held cell is
+        // refused at admission, and must not empty the set early.
+        (self.resuming_cells).extend(cells.iter().map(|local| local.id.clone()));
         for local in cells {
             let mut cell = Cell {
                 resume_demand: true,
                 resume_epoch: Some(local.epoch),
                 ..Cell::default()
             };
-            self.resuming_cells.insert(local.id.clone());
             self.admit_or_queue_activation(&local.id, &mut cell, effects);
             self.cells.insert(local.id, cell);
         }
@@ -2219,15 +2206,19 @@ impl State {
         };
         cells.sort();
         cells.dedup();
+        // One cell per id, the first listed, as the cell it admits.
+        cells.dedup_by(|later, first| later.id == first.id);
+        cells.retain(|local| {
+            !self.cells.contains_key(&local.id) && !self.confirming_cells.contains(&local.id)
+        });
+        // Every cell joins the set before any is admitted: a held cell is
+        // refused at admission, and must not empty the set early.
+        (self.confirming_cells).extend(cells.iter().map(|local| local.id.clone()));
         for local in cells {
-            if self.cells.contains_key(&local.id) || self.confirming_cells.contains(&local.id) {
-                continue;
-            }
             let mut cell = Cell {
                 confirming: true,
                 ..Cell::default()
             };
-            self.confirming_cells.insert(local.id.clone());
             self.admit_or_queue_activation(&local.id, &mut cell, effects);
             self.cells.insert(local.id, cell);
         }
@@ -4174,12 +4165,31 @@ impl State {
             self.route_refresh_owner_read(op, now_ms, result, effects);
             return;
         };
-        if matches!(result, Ok(Some(_))) {
+        // Any answer but a lost record ends what loss this node saw.
+        if result.is_ok() {
             self.forget_lost_record(&id);
         }
         let mut cell = self.cells.remove(&id).expect("cell found above");
+        let reconciling = self.resolve_owner_read(&id, &mut cell, now_ms, result, effects);
+        self.cells.insert(id, cell);
+        if reconciling {
+            self.pump_capacity(effects);
+        }
+    }
+
+    /// What a read of `id`'s record, `result`, does to the cell, taken out
+    /// of the map. Returns whether a claim was being reconciled, so the
+    /// caller pumps capacity once the cell is back.
+    fn resolve_owner_read(
+        &mut self,
+        id: &str,
+        cell: &mut Cell,
+        now_ms: u64,
+        result: Result<Option<OwnerRecord>, Failure>,
+        effects: &mut Vec<Effect>,
+    ) -> bool {
         if std::mem::take(&mut cell.confirming) {
-            self.settle_confirmation(&id);
+            self.settle_confirmation(id);
             if cell.requests.is_empty() && !cell.alarm_wake {
                 // Nobody wants the cell: record what the store says and
                 // stop. A record that still names this node leaves the cell
@@ -4194,9 +4204,8 @@ impl State {
                     }
                     _ => Phase::Inactive,
                 };
-                set_phase(&mut self.occupied, &mut cell, phase);
-                self.cells.insert(id, cell);
-                return;
+                set_phase(&mut self.occupied, cell, phase);
+                return false;
             }
         }
         let reconciling_claim = match &cell.phase {
@@ -4237,7 +4246,7 @@ impl State {
                         .as_ref()
                         .is_some_and(|claim| claim.takeover),
                     resume_local: (reconciling_claim.as_ref())
-                        .is_some_and(|claim| self.resumes_local(&cell, claim)),
+                        .is_some_and(|claim| self.resumes_local(cell, claim)),
                     // The ambiguous acquire applied after all, so the prior
                     // owner it displaced is the one the claim carried — the
                     // takeover interlock must see it exactly as if the CAS
@@ -4256,13 +4265,13 @@ impl State {
                 if ownership_only {
                     set_phase(
                         &mut self.occupied,
-                        &mut cell,
+                        cell,
                         Phase::Dormant { epoch: spec.epoch },
                     );
                 } else {
                     self.activate_or_wait(
-                        &id,
-                        &mut cell,
+                        id,
+                        cell,
                         Activation::Restore(spec),
                         WhenFull::ShedToAdmit,
                         effects,
@@ -4270,15 +4279,13 @@ impl State {
                 }
             }
             Ok(Some(record)) if record.node.as_deref() == Some(self.node.as_str()) => {
-                let Some(epoch) = self.next_writer_epoch(&id, &mut cell, record.epoch, effects)
-                else {
-                    self.cells.insert(id, cell);
-                    return;
+                let Some(epoch) = self.next_writer_epoch(id, cell, record.epoch, effects) else {
+                    return false;
                 };
                 let prior = record.node.clone();
                 self.activate_or_wait(
-                    &id,
-                    &mut cell,
+                    id,
+                    cell,
                     Activation::Claim(Claim {
                         guard: CasGuard::Match(record.etag),
                         epoch,
@@ -4291,14 +4298,12 @@ impl State {
                 );
             }
             Ok(Some(record)) if record.node.is_none() => {
-                let Some(epoch) = self.next_writer_epoch(&id, &mut cell, record.epoch, effects)
-                else {
-                    self.cells.insert(id, cell);
-                    return;
+                let Some(epoch) = self.next_writer_epoch(id, cell, record.epoch, effects) else {
+                    return false;
                 };
                 self.place_unowned(
-                    &id,
-                    &mut cell,
+                    id,
+                    cell,
                     Claim {
                         guard: CasGuard::Match(record.etag),
                         epoch,
@@ -4313,8 +4318,8 @@ impl State {
                 let owner = record.node.clone().expect("foreign owner checked above");
                 if let Some(lease) = self.cached_node_lease(&owner) {
                     self.apply_node_lease_result(
-                        &id,
-                        &mut cell,
+                        id,
+                        cell,
                         record,
                         now_ms,
                         Ok(Some(lease)),
@@ -4322,10 +4327,10 @@ impl State {
                     );
                 } else {
                     self.node_lease_cache.remove(&owner);
-                    let next = self.cell_op(&id);
+                    let next = self.cell_op(id);
                     set_phase(
                         &mut self.occupied,
-                        &mut cell,
+                        cell,
                         Phase::ReadingNodeLease {
                             op: next,
                             owner: record,
@@ -4335,15 +4340,15 @@ impl State {
                     );
                     effects.push(Effect::ReadNodeLease {
                         op: next,
-                        cell: id.clone(),
+                        cell: id.to_string(),
                         owner,
                     });
                 }
             }
             Ok(None) => {
                 self.place_unowned(
-                    &id,
-                    &mut cell,
+                    id,
+                    cell,
                     Claim {
                         guard: CasGuard::Absent,
                         epoch: 1,
@@ -4355,14 +4360,11 @@ impl State {
                 );
             }
             Err(_) => {
-                set_phase(&mut self.occupied, &mut cell, Phase::Inactive);
-                self.finish_requests(&id, &mut cell, Err(RequestError::ResolveFailed), effects);
+                set_phase(&mut self.occupied, cell, Phase::Inactive);
+                self.finish_requests(id, cell, Err(RequestError::ResolveFailed), effects);
             }
         }
-        self.cells.insert(id, cell);
-        if reconciling_claim.is_some() {
-            self.pump_capacity(effects);
-        }
+        reconciling_claim.is_some()
     }
 
     fn node_lease_read(
