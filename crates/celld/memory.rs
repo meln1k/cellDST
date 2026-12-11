@@ -334,3 +334,16 @@ pub fn tune_allocator() {
         );
     }
 }
+
+#[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
+mod tests {
+    /// An aarch64 Linux binary must start on 4, 16 and 64 KiB page kernels,
+    /// and jemalloc refuses a kernel page larger than the one it was built
+    /// with. `.cargo/config.toml` sets it.
+    #[test]
+    fn jemalloc_page_covers_every_aarch64_kernel_page() {
+        // SAFETY: `arenas.page` is a read-only `size_t`.
+        let page: usize = unsafe { tikv_jemalloc_ctl::raw::read(b"arenas.page\0") }.unwrap();
+        assert_eq!(page, 64 * 1024);
+    }
+}
