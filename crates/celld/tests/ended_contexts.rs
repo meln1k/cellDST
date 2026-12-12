@@ -50,12 +50,38 @@ const shared = { kick: null, attempts: 0, last: "none", writes: 0, error: "none"
 
 export class Other extends DurableObject {
   ping(value) { return "pong " + value; }
-  // A WebSocket that echoes, as a tool server does.
-  fetch() {
+  // A WebSocket that echoes, as a tool server does, or, on
+  // /waituntil-transactions, the reproduction of denoland/celld#300.
+  fetch(request) {
     const [client, server] = Object.values(new WebSocketPair());
     server.accept();
-    server.addEventListener("message", (event) => server.send(event.data));
+    if (new URL(request.url).pathname === "/waituntil-transactions") {
+      server.addEventListener("message", (event) => {
+        if (event.data === "start") this.ctx.waitUntil(this.transactions(server));
+        else if (event.data === "complete") this.resume();
+      });
+    } else {
+      server.addEventListener("message", (event) => server.send(event.data));
+    }
     return new Response(null, { status: 101, webSocket: client });
+  }
+  // One message's waitUntil() work, resumed by a later message, commits two
+  // transactions one after the other.
+  async transactions(socket) {
+    try {
+      await new Promise((resolve) => {
+        this.resume = resolve;
+        socket.send("waiting");
+      });
+      await this.ctx.storage.transaction(async (tx) => { await tx.put("first", 1); });
+      await this.ctx.storage.transaction(async (tx) => { await tx.put("second", 2); });
+      socket.send(JSON.stringify({
+        first: await this.ctx.storage.get("first"),
+        second: await this.ctx.storage.get("second"),
+      }));
+    } catch (error) {
+      socket.send(JSON.stringify({ error: error.message }));
+    }
   }
 }
 
@@ -367,6 +393,25 @@ export default {
       // Starts waiting on it while /request/hold still runs.
       case "/request/await-held":
         return new Response(await steps.await({ promise: requests.held }));
+      // The client of denoland/celld#300: starts the work, resumes it, and
+      // answers what it reports, waiting at most 5 s.
+      case "/waituntil-transactions": {
+        const response = await env.OTHER.getByName("waituntil").fetch(
+          "http://other/waituntil-transactions",
+          { headers: { Upgrade: "websocket" } },
+        );
+        const socket = response.webSocket;
+        socket.accept();
+        const reply = () => new Promise((resolve) => {
+          socket.addEventListener("message", (event) => resolve(event.data), { once: true });
+        });
+        const waiting = reply();
+        socket.send("start");
+        await waiting;
+        const report = reply();
+        socket.send("complete");
+        return new Response(await Promise.race([report, sleep(5000).then(() => "no answer")]));
+      }
     }
     return env.PARENT.getByName("only").fetch(request);
   },
@@ -563,6 +608,12 @@ fn an_aborted_runs_leftover_work_does_no_io() {
 /// Background work its event no longer holds commits a transaction once a
 /// later event of its instance resumes it.
 fn check_background(port: u16) {
+    // denoland/celld#300's reproduction: the work a WebSocket message keeps
+    // with waitUntil(), resumed by the next message.
+    assert_eq!(
+        body(port, "/waituntil-transactions"),
+        r#"{"first":1,"second":2}"#
+    );
     assert_eq!(body(port, "/arm-transaction"), "armed");
     assert_eq!(body(port, "/resume-transaction"), "resumed");
     assert_eq!(settled_transaction(port), "committed");
