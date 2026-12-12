@@ -584,6 +584,10 @@ release, so keep operator tooling and celld releases together.
   peer protocol are unchanged, so a mixed fleet serves, and a rollback to
   v0.7.2 can also roll. v0.7.3 confines each Durable Object operation to the
   cell whose event is running ([security](security.md)).
+- **v0.7.3 to v0.7.4: rolling.** The bucket layout, node lease and peer
+  protocol are unchanged. A rollback can also roll. Upgrade every node
+  to get the ownership proof age limit during lost-record repair
+  ([guarantees](guarantees.md)).
 
 ## Diagnose a fleet
 
