@@ -695,11 +695,6 @@ pub(crate) async fn outbound_websocket_task(
         let _ = reply.send(Err(error));
         return Ok(());
     }
-    // Workers start polling on accept. For a cell the host pushes frames,
-    // so hold the first message until the caller has the fetch response
-    // and accepts its socket. Constructor sockets start on open as before.
-    let mut accepted = (want_response && matches!(sink, OutboundWebSocketSink::Cell { .. }))
-        .then(|| celld::js::ws_defer_until_accept(id));
     if reply
         .send(Ok(celld::js::OutboundWsOpen {
             protocol,
@@ -720,13 +715,7 @@ pub(crate) async fn outbound_websocket_task(
     let (close, _writer) = {
         let sink = &sink;
         pump_cell_socket(socket, &mut outputs, true, move |data| {
-            let wait = accepted.take();
-            async move {
-                if let Some(wait) = wait {
-                    wait.await?;
-                }
-                sink.message(id, data).await
-            }
+            sink.message(id, data)
         })
         .await
     };

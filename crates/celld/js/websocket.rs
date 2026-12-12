@@ -329,6 +329,17 @@ fn dialing_cell(scope: &mut v8::PinScope) -> Result<(String, Option<FacetSocket>
     Ok((storage, Some(facet)))
 }
 
+// Only Workers poll. A background continuation can still belong to a cell
+// after the JavaScript actor stack has unwound.
+fn outbound_queue(id: u64, cell: &str) -> Option<WsPullSender> {
+    cell.is_empty().then(|| {
+        let (tx, rx) = ws_pull_channel();
+        ws_pull_register(id, rx);
+        ws_track_request_socket(id);
+        tx
+    })
+}
+
 /// `fetch(url, { headers: { Upgrade: "websocket" } })`. Returns a JSON
 /// envelope: either an upgraded socket, or the ordinary response a server sent
 /// instead, which the caller returns unchanged.
@@ -379,13 +390,8 @@ pub(super) fn op_ws_upgrade(
         .find(|(name, _)| name.eq_ignore_ascii_case("sec-websocket-protocol"))
         .map(|(_, value)| value.split(',').map(|p| p.trim().to_string()).collect())
         .unwrap_or_default();
-    let polled = cell.is_empty();
-    let pull = polled.then(|| {
-        let (pull_tx, pull_rx) = ws_pull_channel();
-        ws_pull_register(id, pull_rx);
-        ws_track_request_socket(id);
-        pull_tx
-    });
+    let pull = outbound_queue(id, &cell);
+    let polled = pull.is_some();
     let (tx, rx) = tokio::sync::oneshot::channel();
     let origin = storage::cell_lifetime(&cell);
     let sent = outbound_ws_tx().is_some_and(|sender| {
@@ -431,16 +437,6 @@ pub(super) fn op_ws_upgrade(
         })
     });
     rv.set(promise_for(scope, async_id));
-}
-
-pub(super) fn op_ws_accept_upgrade(
-    scope: &mut v8::PinScope,
-    args: v8::FunctionCallbackArguments,
-    _rv: v8::ReturnValue<v8::Value>,
-) {
-    if let Some(id) = args.get(0).to_integer(scope) {
-        ws_accept_upgrade(id.value() as u64);
-    }
 }
 
 /// Await the next inbound event on an isolate-polled socket. Resolves with a
@@ -511,14 +507,8 @@ pub(super) fn op_ws_connect(
                 )
             }
         };
-    // No cell means a Worker socket: the isolate polls it, so register the
-    // queue here on the JS thread and track it against the running request.
-    let pull = cell.is_empty().then(|| {
-        let (pull_tx, pull_rx) = ws_pull_channel();
-        ws_pull_register(id, pull_rx);
-        ws_track_request_socket(id);
-        pull_tx
-    });
+    let pull = outbound_queue(id, &cell);
+    let polled = pull.is_some();
     let (tx, rx) = tokio::sync::oneshot::channel();
     let origin = storage::cell_lifetime(&cell);
     let sent = outbound_ws_tx().is_some_and(|sender| {
@@ -543,7 +533,11 @@ pub(super) fn op_ws_connect(
             return Err("no outbound WebSocket channel".into());
         }
         match rx.await {
-            Ok(Ok(open)) => Ok(open.protocol.unwrap_or_default()),
+            Ok(Ok(open)) => Ok(serde_json::json!({
+                "protocol": open.protocol.unwrap_or_default(),
+                "polled": polled,
+            })
+            .to_string()),
             Ok(Err(error)) => Err(format!("WebSocket connection failed: {error}")),
             Err(error) => Err(format!("WebSocket connector dropped: {error}")),
         }

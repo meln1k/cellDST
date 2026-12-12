@@ -189,30 +189,43 @@ export class Child extends DurableObject {
     return "armed";
   }
   resumeTransaction() { shared.resume(); return "resumed"; }
-  startGreeting(url) {
-    // Dial after the RPC returns, when the JS actor stack no longer names
-    // this facet but its background work still belongs to the cell.
-    this.greeting = sleep(10).then(() => this.greet(url));
+  startGreeting(url, mode) {
+    // The second RPC releases work owned by the first, already ended RPC.
+    const start = new Promise(resolve => { this.resumeGreeting = resolve; });
+    this.greeting = start.then(() => this.greet(url, mode));
     this.ctx.waitUntil(this.greeting);
   }
+  resumeDial() { this.resumeGreeting(); }
   readGreeting() { return this.greeting; }
-  async greet(url) {
-    const { webSocket } = await fetch(url, { headers: { Upgrade: "websocket" } });
-    // Let the peer's greeting reach the host before the caller is ready.
-    await sleep(100);
-    webSocket.accept();
-    webSocket.binaryType = "arraybuffer";
+  async greet(url, mode) {
+    const dial = mode === "dial";
+    const ws = dial ? new WebSocket(url.replace("http:", "ws:"))
+      : (await fetch(url, { headers: { Upgrade: "websocket" } })).webSocket;
     const messages = [];
-    const echoed = new Promise(resolve => {
-      webSocket.addEventListener("message", ({ data }) => {
+    if (!dial && mode !== "echo") {
+      // Wait for actual transport termination, not an assumed network delay.
+      ws.onclose = () => messages.push("early close");
+      ws.onmessage = () => messages.push("early message");
+      while (ws.readyState !== WebSocket.CLOSED) await sleep(10);
+      if (mode === "abandon") return messages.join(",") || "closed";
+    }
+    if (!dial) {
+      ws.accept();
+      ws.accept();
+      // An async opener returns the accepted socket to its caller, which
+      // installs listeners after the promise resolves in this same turn.
+      await Promise.resolve();
+    }
+    ws.binaryType = "arraybuffer";
+    return new Promise(resolve => {
+      ws.onopen = () => { messages.push("open"); ws.send("echo"); };
+      ws.onmessage = ({ data }) => {
         messages.push(typeof data === "string" ? data : new Uint8Array(data)[0]);
-        if (data === "echo") resolve(messages.join(","));
-      });
+        if (data === "echo") ws.close();
+      };
+      ws.onclose = event => resolve([...messages, event.code].join(","));
+      if (mode === "echo") ws.send("echo");
     });
-    webSocket.send("echo");
-    const result = await Promise.race([echoed, sleep(2000).then(() => "timeout")]);
-    webSocket.close();
-    return result;
   }
   // The same work, armed by an event that also opens a WebSocket, as an
   // agent opens one to its tools. The socket keeps the event's context after
@@ -275,8 +288,10 @@ export class Parent extends DurableObject {
       switch (url.pathname) {
         case "/greet": {
           const child = this.facet();
-          await child.startGreeting(url.searchParams.get("url"));
-          return new Response(await child.readGreeting());
+          const mode = url.searchParams.get("mode");
+          await child.startGreeting(url.origin + "/peer?mode=" + mode, mode);
+          await child.resumeDial();
+          return new Response(await Promise.race([child.readGreeting(), sleep(5000).then(() => "timeout")]));
         }
         case "/arm-timer": return new Response(await this.facet().armTimer());
         case "/start-timer": return new Response(await this.facet().startTimer());
@@ -392,9 +407,14 @@ export default {
       case "/peer": {
         const [client, server] = Object.values(new WebSocketPair());
         server.accept();
-        server.send(new Uint8Array([42]));
-        server.send("ready");
-        server.addEventListener("message", event => server.send(event.data));
+        const mode = new URL(request.url).searchParams.get("mode");
+        if (mode !== "close") {
+          server.send(new Uint8Array([42]));
+          server.send("ready");
+        }
+        if (mode === "overflow") server.send(new Uint8Array(1024 * 1024));
+        else if (mode === "echo" || mode === "dial") server.onmessage = event => server.send(event.data);
+        else server.close(1000, "done");
         return new Response(null, { status: 101, webSocket: client });
       }
       // Leaves a promise, and ends 300 ms later.
@@ -595,8 +615,25 @@ fn dev_server(
 #[test]
 fn a_facet_receives_the_upgrade_greeting_after_accept_in_wire_order() {
     let (_project, _server, port) = dev_server(WORKER, WRANGLER, &[]);
-    let path = format!("/greet?url=http://127.0.0.1:{port}/peer");
-    assert_eq!(body(port, &path), "42,ready,echo");
+    for (mode, expected) in [
+        ("echo", "42,ready,echo,1000"),
+        ("greeting", "42,ready,1000"),
+        ("close", "1000"),
+        ("abandon", "closed"),
+        ("overflow", "42,ready,1009"),
+    ] {
+        assert_eq!(
+            body(port, &format!("/greet?mode={mode}")),
+            expected,
+            "{mode}"
+        );
+    }
+}
+
+#[test]
+fn a_background_facet_constructor_receives_host_events_without_polling() {
+    let (_project, _server, port) = dev_server(WORKER, WRANGLER, &[]);
+    assert_eq!(body(port, "/greet?mode=dial"), "open,42,ready,echo,1000");
 }
 
 #[test]
