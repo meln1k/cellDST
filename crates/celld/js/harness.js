@@ -805,11 +805,9 @@ globalThis.fetch = async (input, init) => {
 };
 const __fetchWebSocketUpgrade = __celld.__fetchWebSocketUpgrade =
   async (req) => {
-  const scope = __currentActorScope();
   const id = __ws_alloc();
   const socket = __makeSocket(id);
   socket._outbound = true;
-  socket._polled = !scope;
   socket.url = req.url;
   socket.readyState = WebSocket.READY_STATE_CONNECTING;
   __sockets.set(id, socket);
@@ -843,6 +841,9 @@ const __fetchWebSocketUpgrade = __celld.__fetchWebSocketUpgrade =
     response.url = req.url;
     return response;
   }
+  // Background work can outlive the JS actor stack. Use the delivery mode
+  // the host actually chose for the continuation that opened the socket.
+  socket._polled = raw.polled;
   socket.protocol = raw.protocol ?? "";
   const response = new Response(null, { status: 101 });
   response.webSocket = socket;
@@ -10737,6 +10738,7 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
     }
     // A socket obtained from a `fetch()` upgrade is already connected and
     // delivers nothing until it is accepted; this is where it starts.
+    if (this._outbound && !this._polled) __ws_accept_upgrade(this._id);
     if (this._outbound && this.readyState === WebSocket.READY_STATE_CONNECTING) {
       // Bind before the pump: the op registers this socket's queue on this
       // thread, so the first `__ws_next` cannot run ahead of it.

@@ -189,6 +189,31 @@ export class Child extends DurableObject {
     return "armed";
   }
   resumeTransaction() { shared.resume(); return "resumed"; }
+  startGreeting(url) {
+    // Dial after the RPC returns, when the JS actor stack no longer names
+    // this facet but its background work still belongs to the cell.
+    this.greeting = sleep(10).then(() => this.greet(url));
+    this.ctx.waitUntil(this.greeting);
+  }
+  readGreeting() { return this.greeting; }
+  async greet(url) {
+    const { webSocket } = await fetch(url, { headers: { Upgrade: "websocket" } });
+    // Let the peer's greeting reach the host before the caller is ready.
+    await sleep(100);
+    webSocket.accept();
+    webSocket.binaryType = "arraybuffer";
+    const messages = [];
+    const echoed = new Promise(resolve => {
+      webSocket.addEventListener("message", ({ data }) => {
+        messages.push(typeof data === "string" ? data : new Uint8Array(data)[0]);
+        if (data === "echo") resolve(messages.join(","));
+      });
+    });
+    webSocket.send("echo");
+    const result = await Promise.race([echoed, sleep(2000).then(() => "timeout")]);
+    webSocket.close();
+    return result;
+  }
   // The same work, armed by an event that also opens a WebSocket, as an
   // agent opens one to its tools. The socket keeps the event's context after
   // the event has ended and taken its last claim.
@@ -248,6 +273,11 @@ export class Parent extends DurableObject {
     const url = new URL(request.url);
     try {
       switch (url.pathname) {
+        case "/greet": {
+          const child = this.facet();
+          await child.startGreeting(url.searchParams.get("url"));
+          return new Response(await child.readGreeting());
+        }
         case "/arm-timer": return new Response(await this.facet().armTimer());
         case "/start-timer": return new Response(await this.facet().startTimer());
         case "/timer-status": return new Response(await this.facet().timerStatus());
@@ -359,6 +389,14 @@ export default {
       }
     }
     switch (path) {
+      case "/peer": {
+        const [client, server] = Object.values(new WebSocketPair());
+        server.accept();
+        server.send(new Uint8Array([42]));
+        server.send("ready");
+        server.addEventListener("message", event => server.send(event.data));
+        return new Response(null, { status: 101, webSocket: client });
+      }
       // Leaves a promise, and ends 300 ms later.
       case "/request/hold":
         requests.held = new Promise(() => {});
@@ -552,6 +590,13 @@ fn dev_server(
     std::fs::write(project.path().join("wrangler.jsonc"), wrangler).unwrap();
     let (server, port) = servers::dev(project.path(), env);
     (project, server, port)
+}
+
+#[test]
+fn a_facet_receives_the_upgrade_greeting_after_accept_in_wire_order() {
+    let (_project, _server, port) = dev_server(WORKER, WRANGLER, &[]);
+    let path = format!("/greet?url=http://127.0.0.1:{port}/peer");
+    assert_eq!(body(port, &path), "42,ready,echo");
 }
 
 #[test]

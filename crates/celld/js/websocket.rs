@@ -379,7 +379,8 @@ pub(super) fn op_ws_upgrade(
         .find(|(name, _)| name.eq_ignore_ascii_case("sec-websocket-protocol"))
         .map(|(_, value)| value.split(',').map(|p| p.trim().to_string()).collect())
         .unwrap_or_default();
-    let pull = cell.is_empty().then(|| {
+    let polled = cell.is_empty();
+    let pull = polled.then(|| {
         let (pull_tx, pull_rx) = ws_pull_channel();
         ws_pull_register(id, pull_rx);
         ws_track_request_socket(id);
@@ -423,12 +424,23 @@ pub(super) fn op_ws_upgrade(
             .to_string(),
             None => serde_json::json!({
                 "upgraded": true,
+                "polled": polled,
                 "protocol": open.protocol.unwrap_or_default(),
             })
             .to_string(),
         })
     });
     rv.set(promise_for(scope, async_id));
+}
+
+pub(super) fn op_ws_accept_upgrade(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    if let Some(id) = args.get(0).to_integer(scope) {
+        ws_accept_upgrade(id.value() as u64);
+    }
 }
 
 /// Await the next inbound event on an isolate-polled socket. Resolves with a

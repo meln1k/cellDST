@@ -537,6 +537,7 @@ pub struct WsRegistry {
     pub(crate) outputs: HashMap<u64, tokio::sync::mpsc::UnboundedSender<WsOut>>,
     pub metadata: HashMap<u64, WsMeta>,
     pub(crate) worker_handoffs: HashMap<u64, WsPullSender>,
+    pending_accepts: HashMap<u64, tokio::sync::oneshot::Sender<()>>,
 }
 impl WsRegistry {
     #[doc(hidden)]
@@ -550,6 +551,7 @@ impl WsRegistry {
     }
 
     fn unregister(&mut self, id: u64) -> Option<WsMeta> {
+        self.pending_accepts.remove(&id);
         self.outputs.remove(&id);
         self.metadata.remove(&id)
     }
@@ -747,6 +749,20 @@ pub fn ws_next_id() -> u64 {
 }
 pub fn ws_register(id: u64, tx: tokio::sync::mpsc::UnboundedSender<WsOut>) {
     ws_registry().lock().unwrap().register(id, tx);
+}
+
+/// Install before returning the upgrade response, so even an immediate
+/// `accept()` releases the reader. Unregistering cancels an outstanding wait.
+pub fn ws_defer_until_accept(id: u64) -> tokio::sync::oneshot::Receiver<()> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    ws_registry().lock().unwrap().pending_accepts.insert(id, tx);
+    rx
+}
+
+pub(crate) fn ws_accept_upgrade(id: u64) {
+    if let Some(tx) = ws_registry().lock().unwrap().pending_accepts.remove(&id) {
+        let _ = tx.send(());
+    }
 }
 
 /// Install one hibernatable socket through a cfg-gated execution backend.
