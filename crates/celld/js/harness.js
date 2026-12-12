@@ -3275,6 +3275,8 @@ const __wrapServiceResponse = (res, url) => {
     const server = client._peer;
     client._loopback = server;
     server._loopback = client;
+    client._attachmentBytes = undefined;
+    server._attachmentBytes = undefined;
     for (const frame of server._pending.splice(0)) {
       // "send-binary" joined this queue with outbound sockets; without a case
       // of its own it fell through to the close branch and tore the pair down
@@ -10731,6 +10733,9 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
     if (this._peer && this._peer._accepted && !this._loopback) {
       this._loopback = this._peer;
       this._peer._loopback = this;
+      // An in-isolate pair has no registry handoff to persist snapshots for.
+      this._attachmentBytes = undefined;
+      this._peer._attachmentBytes = undefined;
       this._flushToPeer();
       this._peer._flushToPeer();
     }
@@ -10868,7 +10873,7 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
     // socket needs no second serialized copy (denoland/celld#329).
     const bytes = __sc_encode(value);
     this._attachment = value;
-    this._attachmentBytes = __ws_attachment_set(this._id, bytes)
+    this._attachmentBytes = __ws_attachment_set(this._id, bytes) || this._loopback
       ? undefined : bytes;
   }
   deserializeAttachment() { return this._attachment; }

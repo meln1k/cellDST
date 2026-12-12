@@ -832,3 +832,59 @@ pub(super) fn op_ws_auto_response_ts(
         None => rv.set(v8::null(scope).into()),
     }
 }
+
+#[cfg(all(test, not(celld_internal_tests)))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loopback_attachments_do_not_retain_serialized_copies() {
+        Engine::init();
+        let retained = |phase: &str| {
+            let source = format!(
+                r#"
+                const phase = {phase:?};
+                const payload = "s".repeat(1024 * 1024);
+                const clientPayload = "c".repeat(512 * 1024);
+                const [client, server] = new WebSocketPair();
+                if (phase !== "plain") {{
+                  server.serializeAttachment(payload);
+                  client.serializeAttachment(clientPayload);
+                }}
+                if (phase !== "pending") {{
+                  server.accept();
+                  client.accept();
+                }}
+                if (phase === "updated") {{
+                  server.serializeAttachment(payload + "updated");
+                  client.serializeAttachment(clientPayload + "updated");
+                }}
+                if (phase !== "plain" && (
+                  server.deserializeAttachment() !== payload + (phase === "updated" ? "updated" : "") ||
+                  client.deserializeAttachment() !== clientPayload + (phase === "updated" ? "updated" : "")
+                )) throw new Error("acceptance must preserve attachments and later updates");
+                // Keep both sockets live while the host measures retained memory.
+                export default {{ fetch() {{ return new Response(server.deserializeAttachment() + client.deserializeAttachment()); }} }};
+                "#
+            );
+            let config = WorkerConfig::new(WorkerConfigOptions::for_test(&source, "loopback"));
+            let worker = Worker::load_config(Arc::new(config)).expect("the loopback worker loads");
+            // Loading settles the isolate's heap, so dead encoding buffers
+            // have been collected before these statistics are sampled.
+            worker.heap_bytes().expect("a live isolate").external
+        };
+        let plain = retained("plain");
+        let pending = retained("pending");
+        assert!(
+            pending >= plain + 1536 * 1024,
+            "unaccepted sockets must retain their pending snapshot: plain={plain}, pending={pending}"
+        );
+        for phase in ["accepted", "updated"] {
+            let bytes = retained(phase);
+            assert!(
+                bytes < plain + 64 * 1024,
+                "{phase} loopback sockets must release serialized copies: plain={plain}, retained={bytes}"
+            );
+        }
+    }
+}
