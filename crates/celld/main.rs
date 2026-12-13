@@ -1248,20 +1248,13 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
                         // upgrades, the two splice and the hop copies
                         // bytes. The handshake fields are dropped because
                         // the client-facing 101 regenerates them.
-                        let response_headers = response
-                            .headers()
-                            .iter()
+                        let response_headers = worker_headers(response.headers())
+                            .into_iter()
                             .filter(|(header, _)| {
                                 let header = header.as_str();
                                 header != "upgrade"
                                     && header != "connection"
                                     && header != "sec-websocket-accept"
-                            })
-                            .filter_map(|(header, value)| {
-                                value
-                                    .to_str()
-                                    .ok()
-                                    .map(|value| (header.to_string(), value.to_string()))
                             })
                             .collect();
                         abort.disarm();
@@ -1297,16 +1290,7 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
                             message.to_string(),
                         )));
                     }
-                    let response_headers = response
-                        .headers()
-                        .iter()
-                        .filter_map(|(header, value)| {
-                            value
-                                .to_str()
-                                .ok()
-                                .map(|value| (header.to_string(), value.to_string()))
-                        })
-                        .collect();
+                    let response_headers = worker_headers(response.headers());
                     let stream = forwarder_response_stream(
                         peer_tunnel::response_stream(response.into_body()),
                         abort,
@@ -1555,8 +1539,8 @@ async fn request_payload(
     ))
 }
 
-/// Every request header, as the Worker reads it. A value's bytes decode as
-/// UTF-8, as in workerd, and a byte that is not UTF-8 becomes U+FFFD:
+/// Request and peer-response headers, as the Worker reads them. A value's
+/// bytes decode as UTF-8, as in workerd, and invalid UTF-8 becomes U+FFFD:
 /// `HeaderValue::to_str` accepts only visible ASCII, and a header it refused
 /// was dropped whole, so one `x=café` cookie hid every cookie
 /// (denoland/celld#327).
