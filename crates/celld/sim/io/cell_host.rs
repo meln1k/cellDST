@@ -35,6 +35,9 @@ use std::sync::{Arc, Mutex};
 /// The response header that names the epoch whose runtime answered.
 pub const EPOCH_HEADER: &str = "x-sim-epoch";
 
+/// How long an append's work runs on after its answer, with a drain grace.
+const WAIT_UNTIL_MS: u64 = 1_000;
+
 /// One node's scripted cell host. Clones share the node.
 #[derive(Clone)]
 pub struct SimCellHost {
@@ -203,7 +206,22 @@ impl SimCellHost {
         _name: Option<String>,
         request: crate::engine_api::RuntimeFetch,
         _cancel: Option<tokio::sync::oneshot::Receiver<()>>,
+        settled: crate::js::EventSettled,
     ) -> anyhow::Result<crate::engine_api::HttpResponse> {
+        // With the `grace` extra, an append leaves work running after its
+        // answer, as a `waitUntil` does, so a drain or a move has work to
+        // wait for. Shorter than the shortest grace, so a drain that waits
+        // its grace out never cuts it. Without the extra no task is
+        // spawned, and the run's trace does not change.
+        if request.method == "POST"
+            && crate::env_vars::drain_grace_ms_for_sim().is_some_and(|grace| grace > 0)
+        {
+            crate::asyncrt::spawn(async move {
+                crate::asyncrt::sleep(std::time::Duration::from_millis(WAIT_UNTIL_MS)).await;
+                drop(settled);
+            })
+            .detach();
+        }
         let (connection, epoch) = self.published(&cell)?;
         let RuntimeFetch { method, body, .. } = request;
         if method == "PUT" && self.alarms() {

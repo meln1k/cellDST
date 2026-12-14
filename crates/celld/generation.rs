@@ -94,13 +94,15 @@ pub fn poll_interval() -> std::time::Duration {
 }
 
 /// How long a resident cell may keep running a superseded generation after
-/// the node adopts a new one, before its swap is forced: its activity
-/// cancelled and its regular WebSockets closed with 1012. Zero forces every
-/// resident cell at the flip, which is what a Cloudflare deployment does.
-/// `CELLD_DEPLOY_MAX_AGE_S`, default 60.
+/// the node adopts a new one, waiting to be idle, before its swap is
+/// forced: its activity cancelled and its regular WebSockets closed with
+/// 1012. Zero forces every resident cell at the flip, which is what a
+/// Cloudflare deployment does. An hour lets a request that streams a
+/// model's answer finish instead of paying for it twice.
+/// `CELLD_DEPLOY_MAX_AGE_S`, default 3600.
 pub fn max_age() -> std::time::Duration {
     // Not `positive_or`: zero is meaningful here.
-    let seconds = crate::env_vars::with_default("CELLD_DEPLOY_MAX_AGE_S", 60u64)
+    let seconds = crate::env_vars::with_default("CELLD_DEPLOY_MAX_AGE_S", 3_600u64)
         .expect("validated CELLD_DEPLOY_MAX_AGE_S");
     std::time::Duration::from_secs(seconds)
 }
@@ -409,6 +411,15 @@ impl Generation {
         for pool in self.cell_isolates.values() {
             pool.reap_empty();
         }
+    }
+
+    /// The condemned isolates of this generation's cell pools that still
+    /// hold a cell.
+    pub(crate) fn condemned_heaps(&self) -> Vec<celld_logic::isolate::HeapId> {
+        self.cell_isolates
+            .values()
+            .flat_map(|pool| pool.condemned_heaps())
+            .collect()
     }
 
     /// The isolates this generation holds right now, for `/state`.

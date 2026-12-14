@@ -22,7 +22,9 @@ use celld_logic::{Epoch, Event};
 
 use super::{Pending, Time, Work, World};
 
-/// How long a shutdown may take before the process exits anyway.
+/// How long a shutdown may take before the process exits anyway, beyond a
+/// drain's grace: `main.rs` adds the grace to its stop budget
+/// (`env_vars::shutdown_timing`).
 const SHUTDOWN_DEADLINE_MS: u64 = 20_000;
 /// How often the shell asks whether the shutdown is done.
 const SHUTDOWN_POLL_MS: u64 = 50;
@@ -91,7 +93,11 @@ impl World {
         if p.shutdown.is_some() {
             return;
         }
-        let deadline = self.t + SHUTDOWN_DEADLINE_MS;
+        let grace = match mode {
+            Mode::Drain => self.config.drain_grace_ms,
+            Mode::Preserve => 0,
+        };
+        let deadline = self.t + grace + SHUTDOWN_DEADLINE_MS;
         let phase = match mode {
             Mode::Drain => Phase::Draining,
             Mode::Preserve => Phase::Preserving,
@@ -201,6 +207,7 @@ impl World {
         }
         let clean = marker.is_some();
         self.note(|| format!("exit {who} (clean reload: {clean})"));
+        self.judge_exit_cut(node);
         // Release the drain token whether or not the drain completed.
         self.release_token(node);
         // The graceful drain point: seal the log if the bucket has it all.

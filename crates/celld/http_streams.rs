@@ -37,7 +37,6 @@ pub(crate) const HTTP_TEE_BRANCH_CAPACITY: usize = 16;
 const RESPONSE_STREAM_CONSUMER_CANCELED: &str = "response stream consumer canceled";
 const RESPONSE_STREAM_CLOSE_IN_PROGRESS: &str = "response stream close is already in progress";
 pub(crate) enum HttpStreamSource {
-    Response(reqwest::Response),
     Receiver(tokio::sync::mpsc::Receiver<Result<Vec<u8>, String>>),
     Stream(HttpChunkStream),
 }
@@ -1833,11 +1832,6 @@ pub(crate) async fn next_http_stream_chunk(
     source: &mut HttpStreamSource,
 ) -> Result<Option<Vec<u8>>, String> {
     match source {
-        HttpStreamSource::Response(response) => response
-            .chunk()
-            .await
-            .map(|chunk| chunk.map(|bytes| bytes.to_vec()))
-            .map_err(|error| format!("response stream: {error}")),
         HttpStreamSource::Receiver(receiver) => match receiver.recv().await {
             Some(Ok(bytes)) => Ok(Some(bytes)),
             Some(Err(error)) => Err(error),
@@ -1959,11 +1953,6 @@ pub(crate) async fn response_stream_close(
 /// needed: the eventual HTTP or JS consumer supplies the backpressure.
 fn http_chunk_stream(source: HttpStreamSource) -> HttpChunkStream {
     match source {
-        HttpStreamSource::Response(response) => Box::pin(response.bytes_stream().map(|chunk| {
-            chunk
-                .map(|bytes| bytes.to_vec())
-                .map_err(|error| format!("response stream: {error}"))
-        })),
         HttpStreamSource::Receiver(receiver) => {
             Box::pin(tokio_stream::wrappers::ReceiverStream::new(receiver))
         }

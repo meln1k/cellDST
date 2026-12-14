@@ -343,7 +343,11 @@ ENVIRONMENT:
 TUNING:
   CELLD_TTL_MS                    Node lease lifetime (default: 10000)
   CELLD_OPERATION_DEADLINE_MS     Non-restore operation deadline (default: 15000)
-  CELLD_SHUTDOWN_TOTAL_MS         Complete process stop bound (default: {shutdown_total_ms})
+  CELLD_DRAIN_GRACE_S             How long a drain lets running work finish
+                                  before cancelling it (default: {drain_grace_s})
+  CELLD_SHUTDOWN_TOTAL_MS         Complete process stop bound (default: the drain
+                                  grace plus {shutdown_total_ms}); it caps the grace
+                                  at what it leaves above {shutdown_total_ms}
                                   Internal shutdown waits scale with this bound
   CELLD_READY_FLEET_GATE_MS       First-readiness wait for fleet capacity
                                   (default: 120000; 0 disables)
@@ -366,7 +370,9 @@ TUNING:
   CELLD_ALARM_RESIDENT_MS         Near-alarm residency window
   CELLD_WAKER_TICK_MS             Orphan-alarm scan interval
   CELLD_V8_HEAP_LIMIT_MB          Per-isolate V8 heap limit
-  CELLD_FETCH_TIMEOUT_S           Outbound fetch timeout
+  CELLD_FETCH_TIMEOUT_S           Outbound fetch: wait for response headers (300)
+  CELLD_FETCH_IDLE_TIMEOUT_S      Outbound fetch: silence between body chunks (120)
+  CELLD_FETCH_TOTAL_TIMEOUT_S     Outbound fetch: whole exchange (1800)
   CELLD_HANDLER_BUDGET_S          JavaScript handler budget
   CELLD_TOKIO_THREADS             Tokio runtime worker threads
   CELLD_DURABILITY                `fleet` acks when every follower holds the
@@ -383,6 +389,7 @@ TUNING:
 
 Documentation: https://celld.dev/docs"#,
         shutdown_total_ms = celld::env_vars::DEFAULT_SHUTDOWN_TOTAL_MS,
+        drain_grace_s = celld::env_vars::DEFAULT_DRAIN_GRACE_S,
     );
     celld::cli_output::Output::new(celld::cli_output::Format::Text).help(&help)
 }

@@ -140,6 +140,8 @@ enum Added {
     RecoveryLimits,
     BackgroundAlarms,
     LostRecords,
+    Condemns,
+    DrainGrace,
 }
 
 /// A swarm seed's configuration as it was before `added`: without it and
@@ -165,6 +167,12 @@ fn swarm_before(seed: u64, added: Added) -> SimConfig {
     }
     if added <= Added::LostRecords {
         config.faults.lost_records = 0.0;
+    }
+    if added <= Added::Condemns {
+        config.faults.condemns = 0.0;
+    }
+    if added <= Added::DrainGrace {
+        config.drain_grace_ms = 0;
     }
     config
 }
@@ -295,7 +303,7 @@ fn an_activation_gives_up_after_its_last_failed_log_recovery() {
     // often as the limit allows (356, 470). The core gives up on the
     // activation and fails its callers, and a later request starts over.
     for seed in [356, 470] {
-        let outcome = run(seed, &SimConfig::swarm(seed));
+        let outcome = run(seed, &swarm_before(seed, Added::Condemns));
         assert!(outcome.passed(), "{seed}: {:?}", outcome.violations);
         let gave_up = outcome.probes[celld_logic::Probe::LogRecoveryGaveUp as usize];
         assert!(gave_up > 0, "{seed} no longer gives up a log recovery");
@@ -704,6 +712,8 @@ fn every_planted_bug_is_caught_by_its_check() {
             Mutation::LostFetchRelease => &["unresolved"],
             Mutation::KeepConsumedAlarm => &["alarm-call-repeated"],
             Mutation::RepairWithoutHold => &["answer-after-repair"],
+            Mutation::CondemnedHeapsUnreported => &["condemned-heap-kept"],
+            Mutation::CutWorkEarly => &["work-cut-early"],
         };
         let base = match mutation {
             // Only a drain closes a socket and then evicts its cell.
@@ -864,6 +874,24 @@ fn every_planted_bug_is_caught_by_its_check() {
                     ..SimConfig::crashing(0.0).faults
                 },
                 ..SimConfig::crashing(0.0)
+            },
+            // Only a condemned heap has cells to move off it.
+            Mutation::CondemnedHeapsUnreported => SimConfig {
+                faults: Faults {
+                    condemns: 6.0,
+                    ..crashing_and_pausing().faults
+                },
+                ..crashing_and_pausing()
+            },
+            // Only a drain with a grace or a deploy has work to cut early.
+            Mutation::CutWorkEarly => SimConfig {
+                drain_grace_ms: 10_000,
+                operator: Operator {
+                    drains: 6.0,
+                    deploys: 6.0,
+                    ..crashing_and_pausing().operator
+                },
+                ..crashing_and_pausing()
             },
             // Only a handler that throws answers with an error.
             Mutation::ErrorsBypassGate => SimConfig {

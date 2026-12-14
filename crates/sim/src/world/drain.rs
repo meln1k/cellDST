@@ -250,7 +250,36 @@ impl World {
         }
         donor.handing_off = true;
         self.judge_donors(node);
-        self.drive(node, Event::ReleaseAll);
+        // The grace counts from the stop signal, as in production, and the
+        // judge holds the core to what is left of it. It is set before the
+        // drive, so a cut while the core handles `ReleaseAll` is judged too.
+        let now = self.mono(node);
+        let p = self.machines[node].proc_mut();
+        let started = p
+            .drain
+            .donor
+            .as_ref()
+            .map_or(now, |donor| donor.started_mono);
+        let grace = self.config.drain_grace_ms.saturating_sub(now - started);
+        p.drain_grace = Some((now, grace));
+        // The planted bug cuts what a drain finds running, as celld did.
+        let grace_ms = if self.config.mutation == Some(Mutation::CutWorkEarly) {
+            0
+        } else {
+            grace
+        };
+        self.drive(
+            node,
+            Event::ReleaseAll {
+                grace_ms,
+                now_mono_ms: now,
+            },
+        );
+        if let Some(p) = self.machines[node].proc.as_mut() {
+            if !p.state.draining() {
+                p.drain_grace = None;
+            }
+        }
     }
 
     /// The gate's read came back: open readiness if the fleet is settled.

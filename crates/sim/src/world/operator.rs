@@ -13,6 +13,7 @@ use super::clients::CLIENTS_STOP_BEFORE_END_MS;
 use super::judges::DEPLOY_SLACK_MS;
 use super::shutdown::{Mode, ShutdownWork};
 use super::{Item, Pending, Work, World};
+use crate::Mutation;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Act {
@@ -157,9 +158,19 @@ impl World {
         let event = Event::GenerationChanged {
             generation,
             now_mono_ms: 0,
-            max_age_ms,
+            // The planted bug forces every move at once, as celld did for a
+            // cell still working once its minute was up.
+            max_age_ms: if self.config.mutation == Some(Mutation::CutWorkEarly) {
+                0
+            } else {
+                max_age_ms
+            },
             eager_classes: Vec::new(),
         };
+        // The newest deploy's age is the one that counts, from the moment
+        // the core takes it.
+        let since = self.mono(node);
+        self.machines[node].proc_mut().deploy_age = Some((since, max_age_ms));
         self.drive(node, event);
         // Watched only for a deploy in a quiet fleet: a fault can hold a
         // move back for as long as it lasts.

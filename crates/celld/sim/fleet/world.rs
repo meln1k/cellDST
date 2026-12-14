@@ -496,6 +496,7 @@ pub(super) fn run_in(seed: u64, mutation: Option<Mutation>, options: NodeOptions
         planted: mutation,
         ..options
     };
+    crate::env_vars::set_drain_grace_ms_for_sim(options.extras.drain_grace_ms(seed));
     let sim = Simulation::new(seed);
     let store = SimStore::new(StoreFaults {
         latency_ms: 5..40,

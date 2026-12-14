@@ -90,7 +90,7 @@ impl HandoffLog {
         effects: &[Effect],
     ) {
         match event {
-            celld_logic::Event::ReleaseAll => self.draining = true,
+            celld_logic::Event::ReleaseAll { .. } => self.draining = true,
             celld_logic::Event::SuccessorAdopted {
                 op,
                 result: Ok(adopted),
@@ -208,23 +208,28 @@ pub(super) struct Extras {
     /// Clients arm cells' alarms, and every node runs celld's wake-entry
     /// gate and waker.
     pub(super) alarms: bool,
+    /// A drain lets running work finish for a grace of 2 or 10 s
+    /// (`CELLD_DRAIN_GRACE_S`) before it cancels it. Without it the grace
+    /// is 0, and a drain cancels at once.
+    pub(super) grace: bool,
 }
 
 impl Extras {
-    const NAMES: [&'static str; 3] = ["lost-record", "drain", "alarms"];
+    const NAMES: [&'static str; 4] = ["lost-record", "drain", "alarms", "grace"];
 
     fn set(&mut self, name: &str) {
         match name {
             "lost-record" => self.lost_record = true,
             "drain" => self.drain = true,
             "alarms" => self.alarms = true,
+            "grace" => self.grace = true,
             other => panic!("no extra {other}; there are {:?}", Self::NAMES),
         }
     }
 
     /// The names of the extras that are on.
     pub(super) fn names(&self) -> Vec<&'static str> {
-        let on = [self.lost_record, self.drain, self.alarms];
+        let on = [self.lost_record, self.drain, self.alarms, self.grace];
         (Self::NAMES.into_iter().zip(on))
             .filter_map(|(name, on)| on.then_some(name))
             .collect()
@@ -250,6 +255,20 @@ impl Extras {
             names => names.split(',').for_each(|name| extras.set(name.trim())),
         }
         extras
+    }
+
+    /// The drain grace of the run of `seed`, from a stream of its own.
+    pub(super) fn drain_grace_ms(&self, seed: u64) -> u64 {
+        use rand::{Rng as _, SeedableRng as _};
+        if !self.grace {
+            return 0;
+        }
+        let mut rng = rand::rngs::StdRng::seed_from_u64(seed ^ 0x6ace_d4a1);
+        if rng.gen_bool(0.5) {
+            2_000
+        } else {
+            10_000
+        }
     }
 }
 
@@ -638,11 +657,20 @@ pub(super) async fn graceful_stop(node: StorageNode, name: String) {
     } else {
         "bypassed"
     };
+    // As `main.rs` does: with a grace, a request still open after the
+    // window does not keep the node from handing its cells off.
+    let admitted_drained =
+        admitted_drained || (timing.drain_grace_ms > 0 && asyncrt::mono_ms() < handoff_deadline);
+    // The grace counts from the stop signal, as in `main.rs`.
+    let grace_end = started + timing.drain_grace_ms;
     if admitted_drained {
-        let _ = app.tx.send(crate::actor::Message::ReleaseAll);
+        let _ = app.tx.send(crate::actor::Message::ReleaseAll {
+            grace_ms: grace_end.saturating_sub(asyncrt::mono_ms()),
+        });
     }
-
-    let mut stall_deadline = (asyncrt::mono_ms() + stall_window).min(handoff_deadline);
+    // "the stall window starts only once the grace is over."
+    let grace_end = grace_end.max(asyncrt::mono_ms());
+    let mut stall_deadline = (grace_end + stall_window).min(handoff_deadline);
     let (mut handed_off, mut left) = (0, String::new());
     let drained = admitted_drained
         && loop {
@@ -655,7 +683,8 @@ pub(super) async fn graceful_stop(node: StorageNode, name: String) {
             .and_then(Result::ok);
             if let Some(status) = status.filter(|status| status.handed_off > handed_off) {
                 handed_off = status.handed_off;
-                stall_deadline = (asyncrt::mono_ms() + stall_window).min(handoff_deadline);
+                stall_deadline =
+                    (asyncrt::mono_ms().max(grace_end) + stall_window).min(handoff_deadline);
             }
             if let Some(held) = hold.as_mut() {
                 if drain_token::renew_due(held, crate::ownership_store::now_ms()) {
@@ -768,7 +797,7 @@ pub(super) async fn serve(app: &AppHandle, cell: &str, method: &str, body: &str)
     }
     let completed = app
         .local_request(routed.request, cell.to_string(), None, "sim")
-        .run(async {
+        .run(|settled| async {
             let host = app.execution_host().context("no cell host")?;
             host.fetch_cell(
                 cell.to_string(),
@@ -783,6 +812,7 @@ pub(super) async fn serve(app: &AppHandle, cell: &str, method: &str, body: &str)
                     parent: None,
                 },
                 None,
+                settled,
             )
             .await
         })

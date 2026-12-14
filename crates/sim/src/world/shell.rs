@@ -24,6 +24,7 @@ pub(super) enum Slot {
     Deadline(u64),
     Queued(String, u64),
     Recovery(String, u64),
+    DrainGrace,
 }
 
 impl Slot {
@@ -37,6 +38,7 @@ impl Slot {
             Timer::OwnerLogRecoveryRetry { cell, generation } => {
                 Slot::Recovery(cell.clone(), *generation)
             }
+            Timer::DrainGrace => Slot::DrainGrace,
         }
     }
 }
@@ -309,6 +311,9 @@ impl World {
                 alarm,
                 keep_hibernatable,
             } => {
+                if !requests.is_empty() || alarm.is_some() {
+                    self.judge_cut(node, &cell);
+                }
                 self.abort_requests(node, requests);
                 if let Some(op) = alarm {
                     self.abort_alarm(node, op);
@@ -449,6 +454,8 @@ pub(super) fn stamp(event: &mut Event, wall: u64, mono: u64) {
         | Event::CapacityRequestAt { now_mono_ms, .. }
         | Event::OutputAt { now_mono_ms, .. }
         | Event::LoadSampled { now_mono_ms, .. }
+        | Event::HeapsCondemned { now_mono_ms, .. }
+        | Event::ReleaseAll { now_mono_ms, .. }
         | Event::EvictRequested { now_mono_ms, .. }
         | Event::GateRequestAt { now_mono_ms, .. }
         | Event::GenerationChanged { now_mono_ms, .. }
@@ -487,7 +494,6 @@ pub(super) fn stamp(event: &mut Event, wall: u64, mono: u64) {
         | Event::Evict { .. }
         | Event::InvalidateRemote { .. }
         | Event::NodeFenced
-        | Event::ReleaseAll
         | Event::Rebalance { .. } => {}
     }
 }

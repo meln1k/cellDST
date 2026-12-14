@@ -69,6 +69,8 @@ pub enum TimerSlot {
     /// Keyed like `QueuedActivation`: one pending retry per cell, and a
     /// newer episode's arming supersedes a stale one.
     OwnerLogRecoveryRetry(String, u64),
+    /// One per process: a drain starts once.
+    DrainGrace,
 }
 
 impl TimerSlot {
@@ -84,6 +86,7 @@ impl TimerSlot {
             Timer::OwnerLogRecoveryRetry { cell, generation } => {
                 Self::OwnerLogRecoveryRetry(cell.clone(), *generation)
             }
+            Timer::DrainGrace => Self::DrainGrace,
         }
     }
 }
@@ -477,8 +480,10 @@ pub enum Message {
     /// over immediately. The release writes run as effects inside the
     /// shutdown drain window, and the drain waits for them to complete —
     /// bounded by the drain deadline, so a wedged store still cannot hold
-    /// the exit hostage.
-    ReleaseAll,
+    /// the exit hostage. `grace_ms` is what is left of the drain grace.
+    ReleaseAll {
+        grace_ms: u64,
+    },
     /// Give up to `cells` idle cells to the fleet. The balancing loop sends
     /// this after it has confirmed from the leases that this node is the
     /// densest and a peer has room.
@@ -906,6 +911,14 @@ impl DrainPinRegistry {
         }
     }
 
+    /// The request answered; only its `waitUntil` work still runs.
+    fn waiting_until(&self, core_request: u64) {
+        if let Some(pin) = self.0.lock().unwrap().pins.get_mut(&core_request) {
+            pin.phase = "wait_until";
+            pin.response_body_active = false;
+        }
+    }
+
     fn gate_started(&self, core_request: u64, durable_txid: u64) {
         if let Some(pin) = self.0.lock().unwrap().pins.get_mut(&core_request) {
             pin.durable_txid = Some(durable_txid);
@@ -992,9 +1005,44 @@ pub struct ActivityGuard {
     cell: String,
     drain_pins: DrainPinRegistry,
     cancellation: watch::Receiver<bool>,
+    /// Ends with the cell event behind this activity: it answered and its
+    /// `waitUntil` work settled (`LocalRequest::run`).
+    settled: Option<tokio::sync::oneshot::Receiver<()>>,
+    /// The domain this activity began in, which runs its hold.
+    domain: Option<crate::asyncrt::DomainToken>,
 }
 
+/// The longest an activity holds its cell for `waitUntil` work after its
+/// answer, as long as an outbound fetch may last
+/// (`CELLD_FETCH_TOTAL_TIMEOUT_S`'s default). A promise that never settles
+/// then cannot keep its cell from moving forever.
+const WAIT_UNTIL_HOLD_MS: u64 = 30 * 60 * 1000;
+
 impl ActivityGuard {
+    /// Do not hold the cell for this activity's event. A socket's event
+    /// lasts as long as the socket; its messages are events of their own.
+    pub fn skip_wait_until(&mut self) {
+        self.settled = None;
+    }
+
+    /// Keep the cell active, past this guard's drop, until `ended`
+    /// resolves or `WAIT_UNTIL_HOLD_MS` passes. Work a handler leaves
+    /// running after its answer, such as a turn that streams a model's
+    /// reply into storage, is then what an eviction, a swap or a drain
+    /// waits for, instead of being cut once the answer or its body ended.
+    fn hold_until(self, ended: tokio::sync::oneshot::Receiver<()>) {
+        let Some(domain) = self.domain.clone() else {
+            return;
+        };
+        self.drain_pins.waiting_until(self.request);
+        // A closed domain drops the task, and with it this guard.
+        let _ = domain.spawn_detached("activity wait_until hold", async move {
+            let deadline = crate::asyncrt::mono_ms().saturating_add(WAIT_UNTIL_HOLD_MS);
+            let _ = crate::asyncrt::timeout_at(deadline, ended).await;
+            drop(self);
+        });
+    }
+
     pub fn set_phase(
         &self,
         phase: &'static str,
@@ -1024,6 +1072,26 @@ impl ActivityGuard {
 
 impl Drop for ActivityGuard {
     fn drop(&mut self) {
+        if let Some(mut ended) = self.settled.take() {
+            if matches!(
+                ended.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            ) {
+                // The guard moves into the hold, which finishes it later.
+                let held = ActivityGuard {
+                    tx: self.tx.clone(),
+                    request: self.request,
+                    host: self.host.take(),
+                    cell: std::mem::take(&mut self.cell),
+                    drain_pins: self.drain_pins.clone(),
+                    cancellation: self.cancellation.clone(),
+                    settled: None,
+                    domain: self.domain.take(),
+                };
+                held.hold_until(ended);
+                return;
+            }
+        }
         if let Some(pin) = self.drain_pins.finish(self.request) {
             if let Some(request_id) = pin
                 .request_id
@@ -1611,6 +1679,8 @@ impl AppHandle {
             cell,
             drain_pins: self.drain_pins.clone(),
             cancellation,
+            settled: None,
+            domain: crate::asyncrt::runtime_services().domain_token(),
         }
     }
 
@@ -2686,6 +2756,18 @@ impl Actor {
         };
         let now_mono_ms = crate::asyncrt::mono_ms();
         self.drive(Event::LoadSampled { load, now_mono_ms }, out);
+        // A condemned heap's cells fail what they run until they move, and
+        // only the core can move them. Reported on every sample while one
+        // still holds a cell, so a start that raced the first report moves
+        // on the next.
+        let heaps = self
+            .host
+            .as_ref()
+            .map(CellHost::condemned_heaps)
+            .unwrap_or_default();
+        if !heaps.is_empty() {
+            self.drive(Event::HeapsCondemned { heaps, now_mono_ms }, out);
+        }
         // Report a change of shed reason once. `rss-hard` retains its
         // established name, but in a Linux cgroup it says
         // `memory.current` crossed the absolute cap.
@@ -2863,7 +2945,13 @@ impl Actor {
                 self.pending_workers.insert(request, reply);
                 self.drive(Event::WorkerRequest { request }, out);
             }
-            Message::ReleaseAll => self.drive(Event::ReleaseAll, out),
+            Message::ReleaseAll { grace_ms } => self.drive(
+                Event::ReleaseAll {
+                    grace_ms,
+                    now_mono_ms: crate::asyncrt::mono_ms(),
+                },
+                out,
+            ),
             Message::Rebalance { .. } if self.preserving => {}
             Message::Rebalance { cells } => self.drive(Event::Rebalance { cells }, out),
             Message::GenerationChanged {

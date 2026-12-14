@@ -7,7 +7,8 @@
 //! the skew does: a clock stays where a step put it. Bucket call failures
 //! are drawn per call in `bucket.rs`; a fixed clock skew per node is drawn
 //! in `World::new`.
-//! Slow follower disks and memory surges have streams of their own.
+//! Slow follower disks, memory surges and condemned heaps have streams of
+//! their own.
 
 use super::{mono_ms, Item, World};
 use crate::{Faults, Rng};
@@ -104,6 +105,36 @@ impl World {
             let gap = self.surge_gap();
             self.after(gap, Item::Surge);
         }
+        if self.config.faults.condemns > 0.0 {
+            let gap = self.condemn_gap();
+            self.after(gap, Item::Condemn);
+        }
+    }
+
+    fn condemn_gap(&mut self) -> u64 {
+        let mean = (60_000.0 / self.config.faults.condemns) as u64;
+        self.condemn_rng.range(1, 2 * mean.max(1))
+    }
+
+    /// The shell condemns one of a process's cell heaps, as celld does when
+    /// a heap stays over its V8 limit after a full collection. Nothing that
+    /// runs in it fails here: what the fault tests is that its cells leave.
+    pub(super) fn condemn(&mut self) {
+        if self.t >= self.config.chaos_ms {
+            return;
+        }
+        let node = self.condemn_rng.below(self.machines.len() as u64) as usize;
+        let t = self.t;
+        if let Some(p) = self.machines[node].proc.as_mut() {
+            let housing = p.isolates.housing();
+            if !housing.is_empty() {
+                let heap = housing[self.condemn_rng.below(housing.len() as u64) as usize];
+                p.isolates.condemn(heap, t);
+                self.note(|| format!("n{node}'s heap {heap} is condemned"));
+            }
+        }
+        let gap = self.condemn_gap();
+        self.after(gap, Item::Condemn);
     }
 
     fn surge_gap(&mut self) -> u64 {

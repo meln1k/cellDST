@@ -360,6 +360,31 @@ impl Checker {
         );
     }
 
+    /// Watched: **a condemned heap gives its cells up.** celld condemns a
+    /// heap that stays over its V8 limit; a cell left in it fails
+    /// everything it runs until the process restarts.
+    pub fn condemned_heap_kept(&mut self, t: u64, who: &str, cell: &str, detail: String) {
+        self.watch(
+            t,
+            "condemned-heap-kept",
+            format!("{who} {cell}"),
+            format!("{who} still runs {cell} {detail}"),
+        );
+    }
+
+    /// Watched: **running work finishes before a move.** A drain cuts a
+    /// running request or alarm only once its grace is over, and a deploy
+    /// only once its maximum age is up or the cell's heap is condemned: a
+    /// cut request may be a model call the user already paid for.
+    pub fn work_cut_early(&mut self, t: u64, who: &str, cell: &str, detail: String) {
+        self.watch(
+            t,
+            "work-cut-early",
+            format!("{who} {cell}"),
+            format!("{who} cut work running on {cell} {detail}"),
+        );
+    }
+
     /// Watched: **a deploy finishes.** After `max_age_ms`, celld forces a
     /// resident cell onto the new generation (README).
     pub fn deploy_stuck(&mut self, t: u64, who: &str, cell: &str, detail: String) {

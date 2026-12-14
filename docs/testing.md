@@ -254,6 +254,26 @@ empty, and a heap is freed, with its memory, when its last cell leaves.
 Production lets a heap hold 32 cells, which a fleet this small never fills,
 so the swarm also draws a limit of 1, 2 or 3.
 
+In half the swarm seeds the shell also condemns heaps during the faults
+(`Faults::condemns`, 2 or 6 a minute), as celld condemns a heap that stays
+over its V8 limit after a full collection: placement skips the heap, every
+load sample reports it to the core (`Event::HeapsCondemned`) while it holds
+a cell, and it is freed once the last has left. The core moves each cell
+off it through the swap pump at once, cancelling what the cell runs. A
+deploy moves a cell before its maximum age only at a safe point, so it
+holds no room a condemned heap's cell waits on
+(`a_condemned_heap_moves_while_a_deploy_waits` in `crates/logic`).
+
+In half the swarm seeds a drain has a grace (`SimConfig::drain_grace_ms`,
+2 or 10 s, as `CELLD_DRAIN_GRACE_S`): a cell in the handoff batch finishes
+the requests and alarm it runs before it is handed off, and only the core's
+`Timer::DrainGrace` cancels what still runs (`DrainGraceCancelled`). As
+in `main.rs`, the stop budget is the grace plus 20 s, so the process does
+not exit inside the grace. Within the grace the core admits the output
+gate of work it waits for (`DrainGraceGateAdmitted`), as a swap does:
+queued behind the cell's own handoff, a turn that wrote before its next
+model call waited until the grace ran out.
+
 A runtime can fail to start during the faults: a swap's restart in half the
 swarm seeds (the new generation's code does not load), and any other start
 in another half (the code does not load, or the database does not open).
@@ -450,6 +470,22 @@ and fires it on a database a handler elsewhere already consumed it from
 (swarm 133: c2 at epoch 9 on n0, consumed at epoch 7 on n3). The suite runs
 swarms 144 and 235.
 
+Graceful moves change what a deploy and a drain do. A deploy moves a cell
+before its maximum age only at a safe point it reaches on its own, so no cell
+quiesces for it until then. A drain with a grace (`SimConfig::drain_grace_ms`,
+drawn from a stream of its own) lets the requests and alarm a cell in its
+handoff batch runs finish, and cancels only what still runs when
+`Timer::DrainGrace` fires (`DrainGraceCancelled`, 2,665 of 100,000 seeds). Of
+61 reference seeds, the 13 with neither deploys nor a grace kept their trace
+hash. No failure kind is new and no watched property fired that had not:
+3,520 seeds fail in a debug build against 3,393, and 25 against 27 with
+validation compiled out. Most of the rise is the known release-ceiling
+invariant (2,422 seeds against 2,293): a batch cell that waits out its work
+keeps the drain open while an eviction from before it finishes (swarm 412:
+n1's drain at t=22386 starts with c4's eviction in flight and trips at
+t=24166). In `known-failures.txt` 93 lines changed, every one a seed that drew
+a deploy or a grace.
+
 They also find a new kind, a known core bug `known-failures.txt` now lists
 (swarms 3706 and 9156): in 22 of 100,000 seeds (23 with validation compiled out) the core evicts a cell
 whose database holds an alarm no wake entry covers (**uncovered-alarm**). An
@@ -488,6 +524,23 @@ core, not to the simulator or to the property itself.
   preserving took a cell that the record did not name that node for.
 - **deploy-stuck**: 10 s after a deploy's maximum age, a cell still runs on an
   older generation.
+- **condemned-heap-kept**: in a quiet fleet, a cell still lives in a heap
+  condemned more than 10 s earlier. Before the core moved cells off a
+  condemned heap, celld failed every call such a cell made until the
+  process restarted.
+- **work-cut-early**: the core cancelled a request or an alarm still
+  running on a cell before its time: within a drain's grace, or in a
+  deploy before its maximum age on a cell whose heap is not condemned. A
+  cut request may be a model call its user already paid for. The planted
+  bug `CutWorkEarly` gives the core no grace and a maximum age of zero, as
+  celld had, while the judge keeps the drawn ones. `SwapAtIdlePoint`
+  counts a deploy that moved a cell early at a safe point it reached on
+  its own (25,055 of 100,000 seeds). A drain's grace counts from the stop
+  signal, as in celld: `ReleaseAll` carries what is left of it, and the
+  judge holds the core to that from the moment it sends the event, so a
+  cut while the core handles `ReleaseAll` counts too. It also judges a draining process that exits within
+  its grace while a cell still runs work: with the stop budget left at
+  20 s, 4 of 3,000 seeds hit it.
 - **idle-not-evicted**: a cell with nothing in flight, no socket and no alarm
   stayed resident long past its idle limit.
 - **released-with-tail**: the core released a cell's owner record while its
@@ -651,15 +704,17 @@ The third group reads an effect against the bookkeeping its step left
 - **wake-reconciled-unowned**: the core reconciled the wake entry of a cell
   it held without a runtime.
 
-**deploy-stuck**, **idle-not-evicted**, **memory-not-relieved**,
-**reopen-stuck**, **ready-stuck**, **zombie-process** and **unresolved**
-judge only once the fleet is quiet, 15 s after the faults end, so that a
+**deploy-stuck**, **condemned-heap-kept**, **idle-not-evicted**,
+**memory-not-relieved**, **reopen-stuck**, **ready-stuck**,
+**zombie-process** and **unresolved** judge only once the fleet is quiet, 15 s after the faults end, so that a
 bucket call lost just before the end has timed out. The others judge at the moment their fact arrives.
 **unclaimed-handoff**, **base-deleted**, **unjustified-loss**,
 **bundle-credit-unheld**, **fleet-proof-unbacked**,
 **credit-before-activation**, **bundle-deleted-uncovered**,
 **unrestorable**, **donors-overlap**, **ready-stuck**, **zombie-process**,
-**unresolved** and **rearm-undiscoverable** have never fired on the
+**unresolved**, **rearm-undiscoverable**, **condemned-heap-kept** and
+**work-cut-early** have
+never fired on the
 current simulator (**bundle-deleted-uncovered** not until the
 1,000,000-seed sweep below), and **alarm-undiscoverable** fires only after
 a known
@@ -2071,6 +2126,14 @@ extra existed. The extras so far:
   each after a forward wall-clock step on the node that fenced, by no more
   than the step: the GC judges expiry by its own clock, as a renewal does,
   and leases already assume bounded skew.
+
+- **grace**: a drain lets running work finish for 2 or 10 s
+  (`CELLD_DRAIN_GRACE_S`, drawn from a stream of its own) before it cancels
+  it; without the extra the grace is 0. The fleet's worlds share one
+  process environment, so the grace reaches `env_vars::shutdown_timing`
+  through a thread-local rather than the variable. With **drain**, it
+  reaches `Timer::DrainGrace` and the shutdown path's grace, which the
+  default of 900 s, longer than a run, never did.
 
 **All extras together, on k3s** (`CELLD_SIM_EXTRAS=all`, at `d0297af`):
 200,000 seeds of each bucket configuration and 150,000 of each fleet one,

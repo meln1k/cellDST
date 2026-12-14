@@ -695,6 +695,10 @@ pub struct State {
     /// released, pumped at most `max_releases` at a time. Sticky -- a
     /// draining node never goes back to serving.
     draining: bool,
+    /// The drain's grace (`Event::ReleaseAll`) is over, so a cell entering the handoff
+    /// batch has what still runs on it cancelled at once. Before that, work
+    /// already running finishes first.
+    drain_grace_over: bool,
     /// Number of cell-table entries inspected by the shutdown release pump.
     /// Instrumentation uses this to enforce a structural work bound instead
     /// of timing a host whose speed is unrelated to the decision.
@@ -879,6 +883,10 @@ pub struct State {
     /// adoption, so the pump reads it where it decides, and no cell can hold
     /// a swap flag it is not swapping under.
     swap_eager_classes: BTreeSet<String>,
+    /// The heaps the shell reported condemned (`Event::HeapsCondemned`) that
+    /// a cell still lives in. The swap pump moves those cells off them; a
+    /// heap leaves once no cell names it.
+    condemned_heaps: BTreeSet<isolate::HeapId>,
     /// The shedding latch. celld kept this in the executor, which meant the
     /// hysteresis -- the part with actual behaviour -- was the one piece the
     /// simulation could not reach. It is carried here so a sample
@@ -906,6 +914,7 @@ impl State {
             config,
             fenced: false,
             draining: false,
+            drain_grace_over: false,
             #[cfg(celld_internal_tests)]
             drain_table_visits: 0,
             quiescing_cells: BTreeSet::new(),
@@ -915,6 +924,7 @@ impl State {
             generation_changed_mono_ms: 0,
             swap_max_age_ms: 0,
             swap_eager_classes: BTreeSet::new(),
+            condemned_heaps: BTreeSet::new(),
             resuming: false,
             resuming_cells: BTreeSet::new(),
             confirming: false,
@@ -1039,6 +1049,12 @@ impl State {
     /// False while a restarted process confirms its local inventory.
     pub fn ownership_confirmed(&self) -> bool {
         !self.confirming
+    }
+
+    /// The monotonic instant of the latest stamped event the core took: the
+    /// clock its deadlines are measured on.
+    pub fn now_mono_ms(&self) -> u64 {
+        self.now_mono_ms
     }
 
     /// Whether this node is handing its cells away. Published in the lease,
@@ -3119,6 +3135,12 @@ impl State {
                 self.retry_owner_log_recovery(&cell, generation, effects);
                 return;
             }
+            // A drain cuts what still runs once its grace is over, whatever
+            // the lease is doing: the process exits soon after either way.
+            Timer::DrainGrace => {
+                self.end_drain_grace(effects);
+                return;
+            }
             timer => timer,
         };
         // A retry has no held lease to validate against, so it is resolved
@@ -3741,8 +3763,11 @@ impl State {
     ///
     /// The cell must have the work that raised the gate: an active request
     /// that is not itself an admitted gate, or a firing alarm. Otherwise the
-    /// gate takes the ordinary route. A drain cancels the cell's work instead
-    /// of waiting for it, so it has no cycle to break.
+    /// gate takes the ordinary route. A drain within its grace waits for the
+    /// cell's work as a swap does, and has the same cycle: a turn that
+    /// writes before its next model call waited for its own handoff until
+    /// the grace ran out. Once the grace is over the drain cancels the work
+    /// instead, so it has no cycle to break.
     ///
     /// A forced swap admits no further gate. It cancels the cell's activity
     /// once, from a snapshot of the active requests, so a gate admitted after
@@ -3751,7 +3776,7 @@ impl State {
     /// gate costs nothing.
     fn gate_request(&mut self, request: RequestId, id: CellId, effects: &mut Vec<Effect>) {
         let admitted = self.node_authoritative()
-            && !self.draining
+            && !(self.draining && self.drain_grace_over)
             && self.cells.get(&id).is_some_and(|cell| {
                 matches!(cell.phase, Phase::Resident { .. })
                     && !cell.swap_cancelled
@@ -3759,6 +3784,9 @@ impl State {
                         || matches!(cell.alarm, Some(AlarmState::Firing { .. })))
             });
         if admitted {
+            if self.draining {
+                self.probe(Probe::DrainGraceGateAdmitted);
+            }
             self.complete_request(&id, request, Ok(Route::Local), effects);
             self.admitted_gates.insert(request);
             *self.admitted_gate_cells.entry(id).or_insert(0) += 1;
@@ -5430,38 +5458,54 @@ impl State {
             && !self.barriers.values().any(|barrier| barrier.cell == id)
     }
 
-    /// The swap pump, run after every event once a generation change has
-    /// been announced: move every resident cell on an older generation to
-    /// the current one, at most `max_releases` at a time.
+    /// The swap pump, run after every event: move every resident cell on an
+    /// older generation, once a generation change has been announced, or on
+    /// a condemned heap, to the current generation, at most `max_releases` at
+    /// a time.
     ///
-    /// A nominated cell quiesces first, exactly as a shutdown handoff does:
-    /// new requests queue for the restarted runtime instead of routing to the
-    /// old one, so continuous traffic cannot keep the cell from ever reaching
-    /// a safe point. Work already admitted finishes. At the safe point the
-    /// cell stops with `StopCause::Swap`, and `runtime_stopped` starts it
-    /// again on the current generation at the same epoch.
+    /// Until the maximum age has passed, a cell moves only once it reaches a
+    /// safe point on its own: nothing runs on it, so the move cuts nothing,
+    /// and a cell still working holds no room another could move in. A
+    /// request can stream a model's answer for minutes, and cutting it pays
+    /// for that answer again.
     ///
-    /// A cell that never reaches a safe point — a regular WebSocket, an
-    /// endless request — is forced once the maximum age has passed, or at
-    /// once when its class is eager: its activity is cancelled, which is what
-    /// a Cloudflare deployment does to every object unconditionally. The
-    /// hibernatable sockets survive either way.
+    /// Past the maximum age, or at once when its class is eager, a nominated
+    /// cell quiesces, exactly as a shutdown handoff does: new requests queue
+    /// for the restarted runtime instead of routing to the old one, so
+    /// continuous traffic cannot keep it from a safe point. Work it still
+    /// runs is cancelled, which is what a Cloudflare deployment does to
+    /// every object unconditionally. At the safe point the cell stops with
+    /// `StopCause::Swap`, and `runtime_stopped` starts it again on the
+    /// current generation at the same epoch. The hibernatable sockets
+    /// survive either way.
+    ///
+    /// A cell on a condemned heap is forced at once. Its heap is over its
+    /// limit and fails what the cell runs, so the age would only prolong the
+    /// outage, and the shell places the restart on another heap.
     fn pump_swap(&mut self, effects: &mut Vec<Effect>) {
-        if self.current_generation == 0
-            || self.draining
-            || self.fenced
-            || !self.node_authoritative()
-        {
+        if self.current_generation == 0 && self.condemned_heaps.is_empty() {
+            return;
+        }
+        if !self.condemned_heaps.is_empty() {
+            let named: BTreeSet<isolate::HeapId> = self
+                .cells
+                .values()
+                .filter_map(|cell| cell.isolate)
+                .collect();
+            self.condemned_heaps.retain(|heap| named.contains(heap));
+        }
+        if self.draining || self.fenced || !self.node_authoritative() {
             return;
         }
         let current = self.current_generation;
-        let forced_by_age = self
-            .now_mono_ms
-            .saturating_sub(self.generation_changed_mono_ms)
-            >= self.swap_max_age_ms;
+        let forced_by_age = current != 0
+            && self
+                .now_mono_ms
+                .saturating_sub(self.generation_changed_mono_ms)
+                >= self.swap_max_age_ms;
         let in_flight = self.cells.values().filter(|cell| cell.swapping).count();
         let room = self.config.max_releases.saturating_sub(in_flight);
-        let stale: Vec<CellId> = self
+        let mut stale: Vec<(CellId, SwapReason)> = self
             .cells
             .iter()
             .filter(|(_, cell)| {
@@ -5469,11 +5513,37 @@ impl State {
                     && !cell.swapping
                     && !cell.quiescing
                     && cell.releasing.is_none()
-                    && cell.generation != current
             })
-            .map(|(id, _)| id.clone())
+            .filter_map(|(id, cell)| {
+                // Before any announcement no cell is on an older generation.
+                // Until the maximum age a cell moves only at a safe point it
+                // reaches on its own, so the move holds no room and cuts
+                // nothing.
+                let reason = if self.on_condemned_heap(cell) {
+                    SwapReason::Condemned
+                } else if current == 0 || cell.generation == current {
+                    return None;
+                } else if forced_by_age {
+                    SwapReason::Aged
+                } else if self.swap_is_eager(id) {
+                    SwapReason::Eager
+                } else if self.swap_safe_point(id) {
+                    SwapReason::SafePoint
+                } else {
+                    return None;
+                };
+                Some((id.clone(), reason))
+            })
             .collect();
-        for id in stale.into_iter().take(room) {
+        // A condemned heap fails what its cells run; an older generation
+        // still serves them.
+        stale.sort_by_key(|(_, reason)| *reason != SwapReason::Condemned);
+        for (id, reason) in stale.into_iter().take(room) {
+            match reason {
+                SwapReason::Condemned => self.probe(Probe::SwapOffCondemnedHeap),
+                SwapReason::SafePoint => self.probe(Probe::SwapAtIdlePoint),
+                SwapReason::Aged | SwapReason::Eager => {}
+            }
             let cell = self.cells.get_mut(&id).expect("stale cell listed above");
             cell.swapping = true;
             cell.quiescing = true;
@@ -5495,7 +5565,8 @@ impl State {
                     Some(AlarmState::Firing { op, .. }) => Some(op),
                     _ => None,
                 };
-                if !(forced_by_age || eager) || cell.swap_cancelled {
+                if !(forced_by_age || eager || self.on_condemned_heap(cell)) || cell.swap_cancelled
+                {
                     continue;
                 }
                 let requests = self
@@ -5549,6 +5620,12 @@ impl State {
                 bounded: false,
             });
         }
+    }
+
+    /// Whether the heap holding this cell's realm is condemned.
+    fn on_condemned_heap(&self, cell: &Cell) -> bool {
+        cell.isolate
+            .is_some_and(|heap| self.condemned_heaps.contains(&heap))
     }
 
     /// The generation a cell's runtime was started on, if it has one.
@@ -5723,9 +5800,65 @@ impl State {
     /// durability proof per resident cell at once -- a node holding
     /// thousands turns its own shutdown into the restore storm the eviction
     /// bound exists to prevent, and trips the `validate` ceiling besides.
-    fn release_all(&mut self, effects: &mut Vec<Effect>) {
-        self.draining = true;
+    fn release_all(&mut self, grace_ms: u64, effects: &mut Vec<Effect>) {
+        if !self.draining {
+            self.draining = true;
+            if grace_ms == 0 {
+                self.drain_grace_over = true;
+            } else {
+                effects.push(Effect::ScheduleTimer {
+                    timer: Timer::DrainGrace,
+                    at_mono_ms: self.now_mono_ms.saturating_add(grace_ms),
+                });
+            }
+        }
         self.pump_release(effects);
+    }
+
+    /// The drain's grace is over: cancel what still runs on every cell in
+    /// the handoff batch, as a cell entering it now has cancelled at once.
+    fn end_drain_grace(&mut self, effects: &mut Vec<Effect>) {
+        if !self.draining || self.drain_grace_over {
+            return;
+        }
+        self.drain_grace_over = true;
+        let quiescing: Vec<CellId> = self.quiescing_cells.iter().cloned().collect();
+        for id in quiescing {
+            if self.is_active(&id)
+                || (self.cells.get(&id))
+                    .is_some_and(|cell| matches!(cell.alarm, Some(AlarmState::Firing { .. })))
+            {
+                self.probe(Probe::DrainGraceCancelled);
+                self.cancel_handoff_activity(&id, effects);
+            }
+        }
+        self.pump_release(effects);
+    }
+
+    /// Cancel what runs on `id`, a cell entering or in the handoff batch:
+    /// its unacknowledged outputs, requests, firing alarm and every socket.
+    fn cancel_handoff_activity(&mut self, id: &str, effects: &mut Vec<Effect>) {
+        let requests = self
+            .active_requests
+            .iter()
+            .filter_map(|(request, cell)| (cell == id).then_some(*request))
+            .collect();
+        let Some(cell) = self.cells.get(id) else {
+            return;
+        };
+        let alarm = match cell.alarm {
+            Some(AlarmState::Firing { op, .. }) => Some(op),
+            _ => None,
+        };
+        let websockets = cell.websockets.keys().copied().collect();
+        self.cancel_cell_outputs(id, effects);
+        effects.push(Effect::CancelCellActivity {
+            cell: id.to_string(),
+            requests,
+            websockets,
+            alarm,
+            keep_hibernatable: false,
+        });
     }
 
     /// Fail every unacknowledged output held on `id` without discarding the
@@ -5863,27 +5996,24 @@ impl State {
             if in_flight >= self.config.max_releases {
                 return;
             }
-            let requests = self
-                .active_requests
-                .iter()
-                .filter_map(|(request, cell)| (cell == &id).then_some(*request))
-                .collect();
             let cell = self.cells.get_mut(&id).expect("resident cell listed above");
-            let alarm = match cell.alarm {
-                Some(AlarmState::Firing { op, .. }) => Some(op),
-                _ => None,
-            };
             cell.quiescing = true;
             self.quiescing_cells.insert(id.clone());
-            let websockets = cell.websockets.keys().copied().collect();
-            self.cancel_cell_outputs(&id, effects);
-            effects.push(Effect::CancelCellActivity {
-                cell: id.clone(),
-                requests,
-                websockets,
-                alarm,
-                keep_hibernatable: false,
-            });
+            if self.drain_grace_over {
+                self.cancel_handoff_activity(&id, effects);
+            } else {
+                // Within the grace, work already running finishes. Sockets
+                // close now: one stays open for as long as its client does,
+                // and every message on it would be new work.
+                let websockets = cell.websockets.keys().copied().collect();
+                effects.push(Effect::CancelCellActivity {
+                    cell: id.clone(),
+                    requests: Vec::new(),
+                    websockets,
+                    alarm: None,
+                    keep_hibernatable: false,
+                });
+            }
             in_flight += 1;
             let _ = self.begin_eviction(&id, true, effects);
         }
@@ -6992,7 +7122,9 @@ fn event_mono_ms(event: &Event) -> Option<u64> {
         | Event::AlarmObserved { now_mono_ms, .. }
         | Event::AlarmFinished { now_mono_ms, .. }
         | Event::LoadSampled { now_mono_ms, .. }
-        | Event::GenerationChanged { now_mono_ms, .. } => Some(*now_mono_ms),
+        | Event::HeapsCondemned { now_mono_ms, .. }
+        | Event::GenerationChanged { now_mono_ms, .. }
+        | Event::ReleaseAll { now_mono_ms, .. } => Some(*now_mono_ms),
         _ => None,
     }
 }
@@ -7196,11 +7328,12 @@ pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
         Event::LoadSampled { load, now_mono_ms } => {
             state.load_sampled(load, now_mono_ms, &mut effects)
         }
+        Event::HeapsCondemned { heaps, .. } => state.condemned_heaps.extend(heaps),
         Event::InvalidateRemote { cell, node, epoch } => {
             state.invalidate_remote(&cell, &node, epoch)
         }
         Event::NodeFenced => state.fence_node(HaltReason::NodeLeaseExpired, &mut effects),
-        Event::ReleaseAll => state.release_all(&mut effects),
+        Event::ReleaseAll { grace_ms, .. } => state.release_all(grace_ms, &mut effects),
         Event::Rebalance { cells } => state.rebalance(cells, &mut effects),
     }
     state.settle_ended_resumes();
@@ -7423,4 +7556,17 @@ fn runtime_epoch(phase: &Phase) -> Option<Epoch> {
         | Phase::Resident { epoch } => Some(*epoch),
         _ => None,
     }
+}
+
+/// Why `pump_swap` moves a cell off its isolate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SwapReason {
+    /// Its heap is over its limit: it moves at once.
+    Condemned,
+    /// Its generation's maximum age is up.
+    Aged,
+    /// It holds nothing a move would cut.
+    Eager,
+    /// It reached a safe point on its own.
+    SafePoint,
 }

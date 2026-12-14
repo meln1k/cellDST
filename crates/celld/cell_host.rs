@@ -22,19 +22,32 @@ impl From<RuntimeManager> for CellHost {
 }
 
 impl CellHost {
+    /// The condemned V8 heaps that still hold a cell (`Event::HeapsCondemned`).
+    pub(crate) fn condemned_heaps(&self) -> Vec<celld_logic::isolate::HeapId> {
+        match self {
+            Self::Engine(runtime) => runtime.condemned_heaps(),
+            // The scripted host's one heap is never condemned.
+            #[cfg(all(test, celld_internal_tests))]
+            Self::Scripted(_) => Vec::new(),
+        }
+    }
+
     pub(crate) async fn fetch_cell(
         &self,
         cell: String,
         name: Option<String>,
         request: crate::engine_api::RuntimeFetch,
         cancel: Option<tokio::sync::oneshot::Receiver<()>>,
+        settled: crate::js::EventSettled,
     ) -> anyhow::Result<crate::engine_api::HttpResponse> {
         match self {
-            Self::Engine(runtime) => runtime.fetch_cell(cell, name, request, cancel).await,
+            Self::Engine(runtime) => {
+                (runtime.fetch_cell(cell, name, request, cancel, settled)).await
+            }
             #[cfg(all(test, celld_internal_tests))]
             Self::Scripted(runtime) => {
                 runtime
-                    .fetch_cell_for_world(cell, name, request, cancel)
+                    .fetch_cell_for_world(cell, name, request, cancel, settled)
                     .await
             }
         }

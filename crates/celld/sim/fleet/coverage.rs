@@ -56,13 +56,13 @@ variant_names!(EVENTS, event_name, Event:
     WakeHintAt OwnerRead OwnerLost OwnerRepaired NodeLogRecovered NudgeNodeLease NodeLeaseRead
     CapacityPeersRead OwnerCasCompleted OwnerReleased SuccessorAdopted RestoreCompleted RuntimeStarted
     GenerationChanged Published DurabilityChecked RuntimeStopped RuntimeStopFailed
-    RuntimeStopCancelled Evict EvictRequested LoadSampled InvalidateRemote NodeFenced
+    RuntimeStopCancelled Evict EvictRequested LoadSampled HeapsCondemned InvalidateRemote NodeFenced
     ReleaseAll Rebalance
 );
 
 variant_names!(TIMERS, timer_name, Timer:
     NodeLeaseRenew NodeLeaseFence CellAlarm OperationDeadline QueuedActivation
-    OwnerLogRecoveryRetry
+    OwnerLogRecoveryRetry DrainGrace
 );
 
 /// Every name `State::phase_census` can give. The core does not export the
