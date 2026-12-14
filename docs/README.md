@@ -595,6 +595,16 @@ release, so keep operator tooling and celld releases together.
   protocol are unchanged. A rollback can also roll. Upgrade every node
   to get the ownership proof age limit during lost-record repair
   ([guarantees](guarantees.md)).
+- **v0.7.4 to v0.7.5: rolling.** The bucket layout, node lease and peer
+  protocol are unchanged. A rollback can also roll. A stop now lets running
+  work finish for up to `CELLD_DRAIN_GRACE_S` (default 900 s), so the default
+  `CELLD_SHUTDOWN_TOTAL_MS` grows from 40 s to 940 s. Raise the orchestrator's
+  stop grace above it, or set `CELLD_SHUTDOWN_TOTAL_MS` lower, which shortens
+  the drain grace. A deploy now waits up to an hour for a busy Durable
+  Object to go idle before it moves it (`CELLD_DEPLOY_MAX_AGE_S`, default
+  3600, was 60). Outbound `fetch()` now fails after 5 minutes without
+  response headers, 2 minutes of silence in the body, or 30 minutes in
+  total.
 
 ## Diagnose a fleet
 
@@ -706,6 +716,9 @@ unset variable selects its default. A Boolean variable accepts only `0` or
 | `CELLD_MAX_CELL_REQUESTS` | Concurrent fetch events for one Durable Object (default: 64) |
 | `CELLD_MAX_REQUEST_BODY_BYTES` | The body limit for a public Worker request or a direct Durable Object request (default: 1 GiB) |
 | `CELLD_MAX_BUFFERED_BODY_BYTES` | Positive byte limit for materializing one Request or Response body with `arrayBuffer()`, `text()`, `json()`, `formData()`, or `blob()` (default: 8388608, 8 MiB). Larger reads reject with `RangeError`; streamed transfers are unaffected. Set on every node and restart to raise or lower it; see [body limits](security.md#limit-request-bodies) |
+| `CELLD_FETCH_TIMEOUT_S` | Seconds an outbound `fetch()` waits for response headers before it fails (default: 300) |
+| `CELLD_FETCH_IDLE_TIMEOUT_S` | Seconds an outbound response body may go silent between chunks before the fetch fails (default: 120) |
+| `CELLD_FETCH_TOTAL_TIMEOUT_S` | Seconds a whole outbound `fetch()` exchange may take, body included (default: 1800) |
 | `CELLD_MAX_RESIDENT_CELLS` | The hard limit for resident cells, enforced at admission |
 | `CELLD_IDLE_EVICT_S` | Seconds after which an idle cell leaves memory and hibernates (unset: only pressure or the residency cap removes an idle cell) |
 | `CELLD_PLACEMENT_WEIGHT` | The ownership share of this node, relative to the other nodes (default: the CPU count) |
