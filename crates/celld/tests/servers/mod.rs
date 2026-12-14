@@ -77,6 +77,15 @@ pub fn dev(project: &Path, env: &[(&str, &str)]) -> (Server, u16) {
     ready(command, port)
 }
 
+/// Write each (path under `root`, contents), creating its directories.
+pub fn write_files(root: &Path, files: &[(&str, &str)]) {
+    for (path, contents) in files {
+        let path = root.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, contents).unwrap();
+    }
+}
+
 /// A Worker deployed to a bucket of a local S3 server, which production
 /// nodes serve.
 pub struct Bucket {
@@ -89,8 +98,14 @@ pub struct Bucket {
 
 impl Bucket {
     /// Start the S3 server and deploy the Worker to bucket `name` with
-    /// `binary`.
-    pub fn deploy(name: &str, binary: PathBuf, wrangler: &str, worker: &str) -> Self {
+    /// `binary`, beside `files`: (path in the project, contents).
+    pub fn deploy(
+        name: &str,
+        binary: PathBuf,
+        wrangler: &str,
+        worker: &str,
+        files: &[(&str, &str)],
+    ) -> Self {
         let gateway =
             std::env::var_os("VERSITYGW").expect("VERSITYGW points to a VersityGW v1.11.0 binary");
         let root = tempfile::tempdir().expect("an isolated fleet directory");
@@ -135,6 +150,7 @@ impl Bucket {
         }
         std::fs::write(root.path().join("wrangler.jsonc"), wrangler).unwrap();
         std::fs::write(root.path().join("index.js"), worker).unwrap();
+        write_files(root.path(), files);
         let bucket = Self {
             binary,
             env,
