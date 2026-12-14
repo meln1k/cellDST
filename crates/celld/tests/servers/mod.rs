@@ -4,20 +4,77 @@
 //! The S3 server is VersityGW v1.11.0
 //! (https://github.com/versity/versitygw/releases), found in `VERSITYGW`.
 
+use std::io::{BufRead, BufReader};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// A process stopped when dropped, even if the test panics.
-pub struct Server(Child);
+/// A process stopped when dropped, even if the test panics. Its output goes
+/// to the test's output and into [`Server::logs`].
+pub struct Server {
+    child: Child,
+    logs: Arc<Mutex<String>>,
+}
+
+impl Server {
+    fn spawn(command: &mut Command) -> Self {
+        let mut child = command
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("the server starts");
+        let logs = Arc::new(Mutex::new(String::new()));
+        // A production node logs to stdout, `celld dev` to stderr.
+        pump(child.stdout.take().expect("piped stdout"), &logs);
+        pump(child.stderr.take().expect("piped stderr"), &logs);
+        Self { child, logs }
+    }
+
+    /// Everything the process wrote so far, even after it stopped.
+    #[allow(dead_code)]
+    pub fn logs(&self) -> String {
+        self.logs.lock().unwrap().clone()
+    }
+
+    /// SIGKILL the process and wait for it; its logs stay readable.
+    pub fn kill(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Copy each line of `stream` to the test's output and to `logs`, decoding
+/// invalid UTF-8 lossily: the reader must drain the pipe until the process
+/// closes it, or the process's next write fails.
+fn pump(stream: impl std::io::Read + Send + 'static, logs: &Arc<Mutex<String>>) {
+    let logs = Arc::clone(logs);
+    std::thread::spawn(move || {
+        let mut stream = BufReader::new(stream);
+        let mut line = Vec::new();
+        while stream
+            .read_until(b'\n', &mut line)
+            .is_ok_and(|read| read > 0)
+        {
+            let text = String::from_utf8_lossy(&line);
+            let text = text.trim_end_matches(['\r', '\n']);
+            eprintln!("{text}");
+            let mut logs = logs.lock().unwrap();
+            logs.push_str(text);
+            logs.push('\n');
+            drop(logs);
+            line.clear();
+        }
+    });
+}
 
 impl Server {
     /// Ask the process to shut down gracefully, as an orchestrator does.
     #[allow(dead_code)]
     pub fn terminate(&self) {
         let status = Command::new("kill")
-            .args(["-TERM", &self.0.id().to_string()])
+            .args(["-TERM", &self.child.id().to_string()])
             .status()
             .expect("kill runs");
         assert!(status.success(), "SIGTERM reaches celld");
@@ -28,7 +85,7 @@ impl Server {
     pub fn exits_within(&mut self, limit: Duration) -> bool {
         let deadline = Instant::now() + limit;
         while Instant::now() < deadline {
-            if self.0.try_wait().expect("celld's status").is_some() {
+            if self.child.try_wait().expect("celld's status").is_some() {
                 return true;
             }
             std::thread::sleep(Duration::from_millis(100));
@@ -39,8 +96,7 @@ impl Server {
 
 impl Drop for Server {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        self.kill();
     }
 }
 
@@ -74,14 +130,33 @@ pub fn get(port: u16, path: &str) -> Option<(u16, String)> {
 }
 
 /// Start `command`, which listens on `port`, and wait until it serves.
+///
+/// `free_port` releases the port before celld binds it, so another test's
+/// process can take it and answer the health check. Only celld's own line
+/// naming the port proves this process listens there.
 fn ready(mut command: Command, port: u16) -> (Server, u16) {
-    let mut server = Server(command.stdout(Stdio::null()).spawn().expect("celld starts"));
+    // The console tests read INFO lines without color codes, whatever the
+    // developer's shell sets.
+    command
+        .env("RUST_LOG", "info")
+        .env("NO_COLOR", "1")
+        .env_remove("FORCE_COLOR");
+    let mut server = Server::spawn(&mut command);
+    let announced = [
+        format!("celld listening on 127.0.0.1:{port} "),
+        format!("ready  http://127.0.0.1:{port}"),
+    ];
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
-        if let Some(status) = server.0.try_wait().expect("celld's status") {
+        if let Some(status) = server.child.try_wait().expect("celld's status") {
             panic!("celld exited with {status}");
         }
-        if get(port, "/.well-known/celld/health").is_some_and(|response| response.0 == 200) {
+        let ours = {
+            let logs = server.logs.lock().unwrap();
+            announced.iter().any(|line| logs.contains(line.as_str()))
+        };
+        if ours && get(port, "/.well-known/celld/health").is_some_and(|response| response.0 == 200)
+        {
             return (server, port);
         }
         assert!(Instant::now() < deadline, "celld did not become ready");
@@ -93,18 +168,30 @@ fn ready(mut command: Command, port: u16) -> (Server, u16) {
 /// in `CELLD_ESBUILD`, with `env` set in its environment.
 #[allow(dead_code)]
 pub fn dev(project: &Path, env: &[(&str, &str)]) -> (Server, u16) {
+    dev_command(project, &[], env)
+}
+
+/// [`dev`] with `--logs`, so [`Server::logs`] holds the node's lines,
+/// `console.log` among them.
+#[allow(dead_code)]
+pub fn dev_with_logs(project: &Path) -> (Server, u16) {
+    dev_command(project, &["--logs"], &[])
+}
+
+fn dev_command(project: &Path, args: &[&str], env: &[(&str, &str)]) -> (Server, u16) {
     let port = free_port();
     let mut command = Command::new(env!("CARGO_BIN_EXE_celld"));
     command
         .arg("dev")
         .arg(project)
         .args(["--no-watch", "--port", &port.to_string()])
+        .args(args)
         .envs(env.iter().copied());
     ready(command, port)
 }
 
-/// A Worker deployed to a bucket of a local S3 server, which production
-/// nodes serve.
+/// A bucket of a local S3 server with a Worker deployed to it, which
+/// production nodes serve.
 pub struct Bucket {
     binary: PathBuf,
     env: Vec<(&'static str, String)>,
@@ -143,7 +230,7 @@ impl Bucket {
             ("S3_ENDPOINT", format!("http://127.0.0.1:{s3_port}")),
             ("CELLD_BUCKET", format!("s3://{name}")),
         ];
-        let mut gateway = Server(
+        let mut gateway = Server::spawn(
             Command::new(gateway)
                 .env("ROOT_ACCESS_KEY_ID", &env[0].1)
                 .env("ROOT_SECRET_ACCESS_KEY", &env[1].1)
@@ -155,15 +242,12 @@ impl Bucket {
                     "--sidecar",
                 ])
                 .arg(&metadata)
-                .arg(&objects)
-                .stdout(Stdio::null())
-                .spawn()
-                .expect("the S3 server starts"),
+                .arg(&objects),
         );
         let deadline = Instant::now() + Duration::from_secs(30);
         while get(s3_port, "/").is_none() {
             assert!(
-                gateway.0.try_wait().unwrap().is_none(),
+                gateway.child.try_wait().unwrap().is_none(),
                 "the S3 server exited"
             );
             assert!(Instant::now() < deadline, "the S3 server did not start");
@@ -197,7 +281,9 @@ impl Bucket {
             .success());
     }
 
-    fn command(&self) -> Command {
+    /// The binary with the bucket's credentials, for a `celld` subcommand
+    /// such as `r2`.
+    pub fn command(&self) -> Command {
         let mut command = Command::new(&self.binary);
         command
             .envs(self.env.iter().map(|(key, value)| (key, value)))
