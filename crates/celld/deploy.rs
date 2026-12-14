@@ -1414,6 +1414,16 @@ fn read_project(path: &Path, root: &Path, overrides: &VarOverrides) -> anyhow::R
             .get("class_name")
             .and_then(Value::as_str)
             .ok_or_else(|| anyhow!("durable object binding {name} has no `class_name`"))?;
+        // The class is counted as this script's own below, so a binding to
+        // another script's class would make two co-hosted scripts export it.
+        if let Some(script) = binding.get("script_name") {
+            if script.as_str() != Some(script_name.as_str()) {
+                bail!(
+                    "durable object binding {name} sets `script_name` {script}; celld binds \
+                     a Durable Object class only in the script that exports it"
+                );
+            }
+        }
         do_classes.push(class_name.to_string());
         bindings.push(json!({
             "type": "durable_object_namespace",
