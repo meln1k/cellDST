@@ -208,23 +208,26 @@ pub(super) struct Extras {
     /// Clients arm cells' alarms, and every node runs celld's wake-entry
     /// gate and waker.
     pub(super) alarms: bool,
+    /// Nodes run additive L1 compaction, and with it L0 GC.
+    pub(super) compaction: bool,
 }
 
 impl Extras {
-    const NAMES: [&'static str; 3] = ["lost-record", "drain", "alarms"];
+    const NAMES: [&'static str; 4] = ["lost-record", "drain", "alarms", "compaction"];
 
     fn set(&mut self, name: &str) {
         match name {
             "lost-record" => self.lost_record = true,
             "drain" => self.drain = true,
             "alarms" => self.alarms = true,
+            "compaction" => self.compaction = true,
             other => panic!("no extra {other}; there are {:?}", Self::NAMES),
         }
     }
 
     /// The names of the extras that are on.
     pub(super) fn names(&self) -> Vec<&'static str> {
-        let on = [self.lost_record, self.drain, self.alarms];
+        let on = [self.lost_record, self.drain, self.alarms, self.compaction];
         (Self::NAMES.into_iter().zip(on))
             .filter_map(|(name, on)| on.then_some(name))
             .collect()
@@ -312,6 +315,7 @@ pub(super) fn start_storage_node(
             &store,
             &disk,
             options.epoch_gc,
+            options.extras.compaction,
             &node,
         )
         .expect("the cell host starts");

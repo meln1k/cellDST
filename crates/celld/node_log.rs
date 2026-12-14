@@ -3929,6 +3929,10 @@ const EPOCH_GC_SETTLED_RETRY_MS: u64 = 60 * 60 * 1000;
 /// still keeps one tick from listing the bucket thousands of times.
 pub(crate) const EPOCH_GC_CELLS_PER_PASS: usize = 32;
 
+/// The most cells one maintenance pass examines for L0 GC, for the reason
+/// epoch GC has its bound: each costs two listings and an owner read.
+const L0_GC_CELLS_PER_PASS: usize = 32;
+
 /// Everything node-log recovery needs from the node: the bucket, the signed
 /// peer client, address resolution, and the raw per-cell upload.
 pub struct NodeLogManager {
@@ -6291,6 +6295,38 @@ impl NodeLogManager {
         Ok(())
     }
 
+    /// The maintenance pass of L0 GC (denoland/celld#303): for each root
+    /// cell this node holds whose compaction folded past the last pass,
+    /// delete the L0 objects of its epoch that an L1 object covers; see
+    /// [`crate::ltx_repl::LtxRepl::gc_compacted_l0`]. A facet stream is
+    /// skipped, as in epoch GC: it has no ownership record to confirm. A
+    /// per-cell failure does not stop the pass.
+    pub async fn gc_compacted_l0(&self) -> anyhow::Result<()> {
+        let due = self.ltx.l0_gc_due();
+        let roots = due
+            .into_iter()
+            .filter(|(cell, _)| !crate::engine_api::is_facet_cell(cell));
+        for (cell, epoch) in roots.take(L0_GC_CELLS_PER_PASS) {
+            match (self.ltx)
+                .gc_compacted_l0(&cell, epoch, || self.owns_epoch(&cell, epoch))
+                .await
+            {
+                Ok(0) => {}
+                Ok(deleted) => info!(
+                    event = "ltx_l0_gc",
+                    cell = %cell,
+                    epoch,
+                    deleted,
+                    "deleted L0 objects an L1 object covers"
+                ),
+                Err(error) => {
+                    warn!(event = "ltx_l0_gc", cell = %cell, epoch, %error, "L0 GC failed")
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub async fn gc_bundles(&self) -> anyhow::Result<()> {
         // Bound both the listing and the work. Restarting at the prefix
         // every tick starved newer, covered bundles behind an undrained
@@ -6561,6 +6597,7 @@ fn spawn_maintenance(
                 phases.push(("bundle GC", manager.gc_bundles().boxed()));
             }
             phases.push(("epoch GC", manager.gc_superseded_epochs().boxed()));
+            phases.push(("L0 GC", manager.gc_compacted_l0().boxed()));
             for (phase, work) in phases {
                 let started = mono_ms();
                 let mut work = work;

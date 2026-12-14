@@ -661,6 +661,11 @@ pub(super) fn run_in(seed: u64, mutation: Option<Mutation>, options: NodeOptions
     for (kind, finding) in props::drain_token(&changes) {
         watched.push(format!("{kind}: {finding}"));
     }
+    if options.extras.compaction {
+        for (kind, finding) in props::l0_covered(&changes) {
+            watched.push(format!("{kind}: {finding}"));
+        }
+    }
     let arms = arms
         .map(|arms| arms.lock().unwrap().clone())
         .unwrap_or_default();
