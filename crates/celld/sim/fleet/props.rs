@@ -332,6 +332,19 @@ pub(super) fn check(
                 }
             }
             leases.insert(node.to_string(), (generation, expires_ms, wire));
+        } else if change.path.starts_with(celld_logic::wake::ENTRY_PREFIX)
+            && body.is_some()
+            && celld_logic::wake::parse_entry_key(&change.path).is_none()
+        {
+            // The collector and the due scan skip a wake entry they cannot
+            // classify, so no retirement ever deletes it.
+            findings.push((
+                "wake-entry-unclassified",
+                format!(
+                    "{} put {} at {}, which no collector pass can classify",
+                    change.domain, change.path, change.at_ms
+                ),
+            ));
         }
     }
 

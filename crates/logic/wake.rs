@@ -188,8 +188,8 @@ pub(crate) fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (yoe + era * 400 + i64::from(m <= 2), m, d)
 }
 
-/// The time bucket a due timestamp falls in: minute precision, UTC,
-/// lexicographically ordered so the waker LISTs due buckets in order.
+/// The time bucket a due timestamp falls in: minute precision, UTC. Buckets
+/// sort in time order only through year 9999, so readers parse every one.
 fn minute_bucket(due_ms: i64) -> String {
     let mins = due_ms.div_euclid(60_000);
     let (y, mo, d) = civil_from_days(mins.div_euclid(1440));
@@ -206,20 +206,23 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468
 }
 
-/// The due-minute floor a `YYYY-MM-DDTHH:MM` bucket names, in ms.
+/// The due-minute floor a `YYYY-MM-DDTHH:MM` bucket names, in ms. The year
+/// has at least four digits: from year 10000 on, `minute_bucket` writes
+/// every digit, up to the nine of the latest minute an `i64` reaches.
 fn parse_minute(minute: &str) -> Option<i64> {
-    if minute.len() != 16 {
+    let (year, rest) = minute.split_at_checked(minute.len().checked_sub(12)?)?;
+    if !(4..=9).contains(&year.len()) {
         return None;
     }
-    let y: i64 = minute.get(0..4)?.parse().ok()?;
-    let mo: u32 = minute.get(5..7)?.parse().ok()?;
-    let d: u32 = minute.get(8..10)?.parse().ok()?;
-    let h: i64 = minute.get(11..13)?.parse().ok()?;
-    let mi: i64 = minute.get(14..16)?.parse().ok()?;
-    if minute.get(4..5)? != "-"
-        || minute.get(7..8)? != "-"
-        || minute.get(10..11)? != "T"
-        || minute.get(13..14)? != ":"
+    let y: i64 = year.parse().ok()?;
+    let mo: u32 = rest.get(1..3)?.parse().ok()?;
+    let d: u32 = rest.get(4..6)?.parse().ok()?;
+    let h: i64 = rest.get(7..9)?.parse().ok()?;
+    let mi: i64 = rest.get(10..12)?.parse().ok()?;
+    if rest.get(0..1)? != "-"
+        || rest.get(3..4)? != "-"
+        || rest.get(6..7)? != "T"
+        || rest.get(9..10)? != ":"
         || !(1..=12).contains(&mo)
         || !(1..=31).contains(&d)
         || !(0..24).contains(&h)
@@ -227,7 +230,8 @@ fn parse_minute(minute: &str) -> Option<i64> {
     {
         return None;
     }
-    let ms = (days_from_civil(y, mo, d) * 1440 + h * 60 + mi) * 60_000;
+    // A nine-digit year can name a minute past the last one an `i64` holds.
+    let ms = (days_from_civil(y, mo, d) * 1440 + h * 60 + mi).checked_mul(60_000)?;
     (minute_bucket(ms) == minute).then_some(ms)
 }
 
@@ -303,5 +307,50 @@ pub fn elected_hint_needed(owner: Option<&str>, node: &str, owner_live: bool) ->
         None => true,
         Some(owner) if owner == node => true,
         Some(_) => !owner_live,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_entry_key_reads_back_and_no_other_minute_does() {
+        let id = PublicationId {
+            epoch: 3,
+            sequence: 7,
+        };
+        // The last four-digit minute, the first five-digit one, the largest
+        // JavaScript `Date`, and `setAlarm(Infinity)`, which saturates.
+        for due_ms in [
+            253_402_300_799_999,
+            253_402_300_800_000,
+            8_640_000_000_000_000,
+            i64::MAX,
+        ] {
+            let key = entry_key(due_ms, "Agent:a", id);
+            let minute_ms = due_ms - due_ms % 60_000;
+            assert_eq!(
+                parse_entry_key(&key),
+                Some(ListedEntry {
+                    minute_ms,
+                    cell: "Agent:a".into(),
+                    id,
+                }),
+                "{key}"
+            );
+            let prefix = &key[..key.len() - "Agent:a/".len() - id.to_string().len()];
+            assert_eq!(parse_minute_prefix(prefix), Some(minute_ms), "{prefix}");
+        }
+        for minute in [
+            "010000-01-01T00:00",
+            "999-12-31T23:59",
+            "292278994-08-17T07:13",
+            "999999999-12-31T23:59",
+            "1000000000-01-01T00:00",
+            "+10000-01-01T00:00",
+        ] {
+            assert_eq!(parse_minute(minute), None, "{minute}");
+        }
     }
 }

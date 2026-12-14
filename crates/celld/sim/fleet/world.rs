@@ -432,16 +432,19 @@ type Arms = Arc<Mutex<Vec<(&'static str, String, i64)>>>;
 
 /// A client: think, pick a cell and a node, append or read, record it.
 /// With `arms`, a fifth of its writes also arm the cell's alarm, for up to
-/// eight seconds later; those draws come from a stream of their own.
+/// eight seconds later; those draws come from a stream of their own. With
+/// `far` too, a tenth of the arms are due past year 9999, from another.
 async fn client(
     index: usize,
     directory: Directory,
     ops: Arc<Mutex<Vec<Op>>>,
     stop: Arc<AtomicBool>,
     arms: Option<Arms>,
+    far: bool,
 ) {
     let mut rng = asyncrt::rng("client");
     let mut alarm_rng = arms.as_ref().map(|_| asyncrt::rng("client-alarm"));
+    let mut far_rng = (arms.is_some() && far).then(|| asyncrt::rng("client-far-alarm"));
     let mut writes = 0;
     while !stop.load(Ordering::SeqCst) {
         asyncrt::sleep(Duration::from_millis(rng.gen_range(20..200))).await;
@@ -452,12 +455,18 @@ async fn client(
             format!("k{index}.{writes}")
         });
         let start_ms = asyncrt::sim::world_wall_ms();
-        let arm_at = match (&write, &mut alarm_rng) {
+        let mut arm_at = match (&write, &mut alarm_rng) {
             (Some(_), Some(alarm_rng)) => alarm_rng
                 .gen_bool(0.2)
                 .then(|| start_ms + alarm_rng.gen_range(500..8_000)),
             _ => None,
         };
+        // The first minute of year 10000 and the largest JavaScript `Date`.
+        if let (Some(at_ms), Some(far_rng)) = (&mut arm_at, &mut far_rng) {
+            if far_rng.gen_bool(0.1) {
+                *at_ms = [253_402_300_800_000, 8_640_000_000_000_000][far_rng.gen_range(0..2)];
+            }
+        }
         let (method, body) = match (&write, arm_at) {
             (Some(value), Some(at_ms)) => ("PUT", format!("{value}@{at_ms}")),
             (Some(value), None) => ("POST", value.clone()),
@@ -541,6 +550,7 @@ pub(super) fn run_in(seed: u64, mutation: Option<Mutation>, options: NodeOptions
                 ops.clone(),
                 stop.clone(),
                 arms.clone(),
+                options.extras.far_alarms,
             ))
             .detach();
     }

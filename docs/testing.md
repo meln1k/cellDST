@@ -1885,9 +1885,11 @@ it left:
   an epoch once, unless it takes an eviction back), **read-unowned**,
   **lease-foreign-writer** (a peer changes only the folded log of a lease),
   **lease-expiry-regress**, **lease-tombstoned-live** (dead-node GC fenced
-  a lease before it ran out), **gc-kept-epoch**, **log-degraded-at-end** and
+  a lease before it ran out), **gc-kept-epoch**, **log-degraded-at-end**,
   **actor-panic** (the actor panicked; the node exits and the supervisor
-  restarts it, as `main` does when the actor's thread is gone).
+  restarts it, as `main` does when the actor's thread is gone) and
+  **wake-entry-unclassified** (a node put a wake entry that
+  `wake::parse_entry_key` rejects, so no collector pass deletes it).
 
 Four planted bugs prove the enforced checks: `EarlyAck` (lost-write),
 `BlindCas` (one-writer, epoch-reuse), `UnverifiedAck` (ack-unowned) and
@@ -2071,6 +2073,15 @@ extra existed. The extras so far:
   each after a forward wall-clock step on the node that fenced, by no more
   than the step: the GC judges expiry by its own clock, as a renewal does,
   and leases already assume bounded skew.
+
+- **far-alarms**: with **alarms**, a tenth of the arms are due at the first
+  minute of year 10000 or at the largest JavaScript `Date` (year 275760),
+  as `setAlarm` accepts. Their wake entries carry a year of five or more
+  digits. Before the parser read such years (denoland/celld#322),
+  **wake-entry-unclassified** hit in 200 of 200 bucket-posture seeds
+  (2,278 entries); since, in none, and nothing enforced fails. The
+  simulated `DelayQueue` accepts any delay, so this extra cannot reach
+  tokio's, which panics on a deadline more than about two years ahead.
 
 **All extras together, on k3s** (`CELLD_SIM_EXTRAS=all`, at `d0297af`):
 200,000 seeds of each bucket configuration and 150,000 of each fleet one,
