@@ -6,6 +6,8 @@ use std::collections::BTreeMap;
 
 use celld_logic::{pressure, Event, NodeLeaseSpec};
 
+use crate::Mutation;
+
 use super::handoff::Answer;
 use super::replicator::Disk;
 use super::{shutdown, Pending, Process, Work, World, LOAD_SAMPLE_MS, PEER_PROTOCOL};
@@ -97,6 +99,18 @@ impl World {
             now_mono_ms: 0,
         };
         self.drive(node, event);
+        // As production's sampler: every condemned heap that still holds a
+        // cell, while there is one.
+        let heaps: Vec<_> = (self.machines[node].proc.as_ref())
+            .map(|p| p.isolates.condemned().keys().copied().collect())
+            .unwrap_or_default();
+        if !heaps.is_empty() && self.config.mutation != Some(Mutation::CondemnedHeapsUnreported) {
+            let event = Event::HeapsCondemned {
+                heaps,
+                now_mono_ms: 0,
+            };
+            self.drive(node, event);
+        }
         let Some(p) = self.machines[node].proc.as_ref() else {
             return;
         };
@@ -104,6 +118,7 @@ impl World {
             self.stats.shedding_samples += 1;
         }
         self.judge_memory(node);
+        self.judge_condemned(node);
         self.judge_ready(node);
         self.judge_reopen(node);
         self.judge_zombie(node);

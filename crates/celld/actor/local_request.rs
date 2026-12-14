@@ -1,7 +1,7 @@
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 
 use super::{ActivityGuard, AppHandle};
-use crate::js::{answer_ticket, GatedAnswer, RequestId};
+use crate::js::{answer_ticket, EventSettled, GatedAnswer, RequestId};
 use celld_logic::RequestError;
 use std::future::Future;
 
@@ -69,11 +69,15 @@ impl LocalRequest<'_> {
     }
 
     /// Execute a handler and hold its answer until its output ticket resolves.
-    pub async fn run<T: GatedAnswer>(
-        self,
-        handler: impl Future<Output = anyhow::Result<T>>,
+    /// The handler passes `EventSettled` to the cell event it runs, and the
+    /// activity holds the cell until that event's `waitUntil` work settled.
+    pub async fn run<T: GatedAnswer, F: Future<Output = anyhow::Result<T>>>(
+        mut self,
+        handler: impl FnOnce(EventSettled) -> F,
     ) -> LocalRequestCompletion<T> {
-        let result = handler.await;
+        let (settled, ended) = tokio::sync::oneshot::channel();
+        self.activity.settled = Some(ended);
+        let result = handler(settled).await;
         // A failed handler can reveal a committed or observed position too.
         // Gating successes alone lets its error escape before that position is
         // durable and leaves later read-only requests without a barrier.

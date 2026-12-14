@@ -1217,7 +1217,7 @@ impl RuntimeManager {
                 scope = %cell,
                 epoch,
                 generation,
-                "cell left its isolate for a generation swap"
+                "cell left its isolate to restart on the current generation and another isolate"
             );
         }
         // Released, so the placements can go back. Dropping each handle drops
@@ -1540,12 +1540,15 @@ impl RuntimeManager {
             .await
     }
 
+    /// Send a request to a cell. `settled` drops once the request's event
+    /// answered and its `waitUntil` work settled (`js::EventSettled`).
     pub async fn fetch_cell(
         &self,
         cell: String,
         name: Option<String>,
         request: RuntimeFetch,
         cancel: Option<tokio::sync::oneshot::Receiver<()>>,
+        settled: js::EventSettled,
     ) -> anyhow::Result<HttpResponse> {
         let RuntimeFetch {
             url,
@@ -1588,6 +1591,7 @@ impl RuntimeManager {
             headers,
             reply,
             order,
+            settled: Some(settled),
         };
         let cancellation = if let Some(request_id) = request_id {
             let mut requests = self
@@ -1833,6 +1837,10 @@ impl RuntimeManager {
         .map(|_| ())
     }
 
+    /// Call a Durable Object method. `settled` drops once the call's event
+    /// answered and its `waitUntil` work settled.
+    /// The caller holds the cell active until then, so no eviction, swap or
+    /// drain cuts the work a method leaves running after it returns.
     pub async fn rpc(
         &self,
         cell: String,
@@ -1840,6 +1848,7 @@ impl RuntimeManager {
         method: String,
         args: js::RpcData,
         request_id: Option<js::RequestId>,
+        settled: js::EventSettled,
     ) -> anyhow::Result<js::RpcOutcome> {
         let (reply, receive) = tokio::sync::oneshot::channel();
         let job = CellJob::Rpc {
@@ -1849,6 +1858,7 @@ impl RuntimeManager {
             method,
             args,
             reply,
+            settled: Some(settled),
         };
         self.cell_event(&cell, job, receive, "cell isolate dropped RPC result")
             .await

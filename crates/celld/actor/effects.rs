@@ -471,6 +471,7 @@ mod tests {
                 headers: vec![],
                 reply,
                 order: None,
+                settled: None,
             }
         }
 

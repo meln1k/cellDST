@@ -178,6 +178,18 @@ probes! {
     /// still open at the epoch the swap stopped without a proof, so a
     /// cleanup stop proves and closes it.
     SwapRestartFailed,
+    /// A cell's heap was condemned, so the swap pump moves it to another
+    /// heap at once.
+    SwapOffCondemnedHeap,
+    /// A drain's grace ran out while work still ran on a cell being handed
+    /// off, so the core cancels it.
+    DrainGraceCancelled,
+    /// A deploy moved a cell before its maximum age, at a safe point the
+    /// cell reached on its own, cutting nothing.
+    SwapAtIdlePoint,
+    /// A drain within its grace admitted the output gate of work it waits
+    /// for, instead of queueing it behind the cell's own handoff.
+    DrainGraceGateAdmitted,
     /// A runtime start failed outside a swap: a cleanup stop closes the
     /// database its restore opened.
     StartFailed,

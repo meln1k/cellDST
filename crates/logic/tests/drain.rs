@@ -65,7 +65,14 @@ fn drain_after_unrestored_claim(found: Option<OwnerRecord>) -> (Vec<Effect>, u64
             .any(|effect| matches!(effect, Effect::Restore { .. })),
         "with no demand left the claim must park, not restore: {effects:?}"
     );
-    let effects = on_event(&mut state, Event::ReleaseAll);
+    let now_mono_ms = state.now_mono_ms();
+    let effects = on_event(
+        &mut state,
+        Event::ReleaseAll {
+            grace_ms: 0,
+            now_mono_ms,
+        },
+    );
     let kept = (state.probes())
         .find(|(probe, _)| *probe == Probe::DormantKeptUnrestored)
         .map_or(0, |(_, times)| times);

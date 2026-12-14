@@ -185,6 +185,9 @@ impl InFlight {
     /// Successful cells keep detached I/O. Recheck after adoption because
     /// unreferenced operations alone cannot keep the driver alive.
     pub(crate) fn cell_progress(&mut self) -> CellProgress {
+        if self.retired() {
+            self.settled = None;
+        }
         if !self.finished() {
             CellProgress::Wait
         } else if self.completed_cell_event && !self.context.close_handed_ops_if_empty() {

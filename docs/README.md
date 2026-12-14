@@ -252,14 +252,14 @@ not build leaves the current one serving, and the node reports the error
 in its log and in the `/reload` response.
 
 An inactive Durable Object runs the new deployment at its next activation.
-A resident one moves when no request, alarm handler, or regular WebSocket
-is active, and it keeps its storage and its hibernatable WebSockets. A
-request that arrives during the move waits for the new code. An outbound
-call from a request that already runs in the object does not wait, so that
-request can finish on the old code. After
-`CELLD_DEPLOY_MAX_AGE_S` seconds (default 60; 0 forces at once), celld
-forces the move: it cancels the running work and closes regular WebSockets
-with code 1012, as Cloudflare does. During the move, a request on one
+A resident one moves once no request, alarm handler, or regular WebSocket
+is active on it, and it keeps its storage and its hibernatable WebSockets.
+Until then it keeps serving on the old code, so a request that streams a
+model's answer for minutes finishes. A request that arrives during the
+move waits for the new code. After `CELLD_DEPLOY_MAX_AGE_S` seconds
+(default 3600; 0 forces at once), celld forces the move: new requests
+wait for the new code, and celld cancels the running work and closes
+regular WebSockets with code 1012, as Cloudflare does. During the move, a request on one
 deployment can call a Durable Object on the other, so two adjacent
 versions must accept each other's calls. `/state` reports the deployment
 of each resident object.
@@ -462,17 +462,24 @@ reports 503 during a drain and before a joining node settles.
 
 celld shuts down gracefully on SIGTERM or SIGINT. The health path reports
 503, new public requests receive 503 with the connection closed, and
-accepted requests finish. The node hands its cells off in batches: it
-cancels running alarms (the successor retries them), proves the data
-durable, publishes a final snapshot, and releases each ownership record to
-a peer. The peer keeps the cell dormant until a request arrives. A
+accepted requests finish. The node hands its cells off in batches. A cell
+in a batch takes no new work: what arrives waits for its successor. Work
+already running on it, a request with its `waitUntil` work or an alarm
+handler, finishes first, for up to `CELLD_DRAIN_GRACE_S` (default 900 seconds) after
+the stop signal, so a request that streams a model's answer is not cut
+and paid for twice. `waitUntil` work a Durable Object RPC method starts
+counts as running work until it settles, or for at most 30 minutes, so an
+eviction or a deploy waits for it too. Past the grace, celld cancels it
+(the successor retries an alarm). The node then proves the data durable, publishes a final
+snapshot, and releases each ownership record to a peer. The peer keeps the cell dormant until a request arrives. A
 database larger than the durability deadline can upload (80 MiB at the
 default 10 seconds) hands off without the snapshot. Busy cells move first.
 `POST /shutdown` on the internal listener starts the same handoff.
 
 | variable | default | effect |
 | --- | --- | --- |
-| `CELLD_SHUTDOWN_TOTAL_MS` | 40000 | The complete stop bound. The drain-token wait is 3/4 of it (30000) and the handoff no-progress interval is 5/8 (25000) |
+| `CELLD_DRAIN_GRACE_S` | 900 | How long a handoff lets running work finish before cancelling it; 0 cancels at once |
+| `CELLD_SHUTDOWN_TOTAL_MS` | the grace plus 40000 | The complete stop bound. Set, it caps the grace at what it leaves above 40000. The drain-token wait is 3/4 of the rest (30000) and the handoff no-progress interval is 5/8 (25000), counted once the grace is over |
 | `CELLD_RELEASES` | 128 | Concurrent complete handoffs |
 | `CELLD_ACTIVATIONS` | see [table](#environment-variables) | Demand-driven restores and startup work |
 | `CELLD_READY_FLEET_GATE_MS` | 120000 | The first-readiness gate deadline; `0` disables the gate |
@@ -694,7 +701,7 @@ unset variable selects its default. A Boolean variable accepts only `0` or
 | `CELLD_ESBUILD` | The path of the esbuild executable |
 | `CELLD_ACTIVATIONS` | Concurrent cold-cell activations (default: 8 per CPU, at least 16, at most 128) |
 | `CELLD_DEPLOY_POLL_S` | The deployment pointer poll interval in seconds (default: 30) |
-| `CELLD_DEPLOY_MAX_AGE_S` | Seconds before celld forces a resident Durable Object onto a new deployment (default: 60; 0 forces at once) |
+| `CELLD_DEPLOY_MAX_AGE_S` | Seconds before celld forces a resident Durable Object onto a new deployment (default: 3600; 0 forces at once) |
 | `CELLD_OPERATION_DEADLINE_MS` | The deadline for a non-restore operation (default: 15000) |
 | `CELLD_MAX_CELL_REQUESTS` | Concurrent fetch events for one Durable Object (default: 64) |
 | `CELLD_MAX_REQUEST_BODY_BYTES` | The body limit for a public Worker request or a direct Durable Object request (default: 1 GiB) |

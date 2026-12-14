@@ -8,7 +8,12 @@
 
 use anyhow::{anyhow, bail};
 
+/// The stop bound without a drain grace: what the handoff itself needs.
 pub const DEFAULT_SHUTDOWN_TOTAL_MS: u64 = 40_000;
+
+/// `CELLD_DRAIN_GRACE_S`: how long a drain lets work already running on a
+/// cell finish before cancelling it.
+pub const DEFAULT_DRAIN_GRACE_S: u64 = 15 * 60;
 
 /// Shared by deployment assembly, managed deployment validation and serving
 /// nodes. Operators must configure the same policy on all three paths.
@@ -33,20 +38,27 @@ pub fn max_asset_file_bytes() -> anyhow::Result<u64> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ShutdownTiming {
     pub total_ms: u64,
+    /// How long the drain lets running work finish, counted from the stop
+    /// signal (`Event::ReleaseAll::grace_ms`). Part of `total_ms`; the waits
+    /// below are derived from the rest.
+    pub drain_grace_ms: u64,
     pub drain_token_wait_ms: u64,
     pub drain_no_progress_ms: u64,
 }
 
 impl ShutdownTiming {
-    fn from_total_ms(total_ms: u64) -> Self {
+    fn from_total_ms(total_ms: u64, drain_grace_ms: u64) -> Self {
         // Preserve the 30-second token wait and 25-second no-progress window
-        // at the default 40-second bound. Derive both when that bound changes:
-        // independent defaults made a shorter supervisor grace fail startup.
-        // Split the arithmetic so even the largest accepted u64 cannot wrap.
-        let drain_token_wait_ms = (total_ms / 4) * 3 + (total_ms % 4) * 3 / 4;
-        let drain_no_progress_ms = ((total_ms / 8) * 5 + (total_ms % 8) * 5 / 8).max(1);
+        // at the default 40-second handoff bound. Derive both when that bound
+        // changes: independent defaults made a shorter supervisor grace fail
+        // startup. Split the arithmetic so even the largest accepted u64
+        // cannot wrap.
+        let handoff_ms = total_ms - drain_grace_ms;
+        let drain_token_wait_ms = (handoff_ms / 4) * 3 + (handoff_ms % 4) * 3 / 4;
+        let drain_no_progress_ms = ((handoff_ms / 8) * 5 + (handoff_ms % 8) * 5 / 8).max(1);
         Self {
             total_ms,
+            drain_grace_ms,
             drain_token_wait_ms,
             drain_no_progress_ms,
         }
@@ -244,6 +256,8 @@ pub fn validate() -> anyhow::Result<()> {
         "CELLD_ACTIVATIONS",
         "CELLD_DEPLOY_POLL_S",
         "CELLD_FETCH_TIMEOUT_S",
+        "CELLD_FETCH_IDLE_TIMEOUT_S",
+        "CELLD_FETCH_TOTAL_TIMEOUT_S",
         "CELLD_HANDLER_BUDGET_S",
         "CELLD_IDLE_EVICT_S",
         "CELLD_LOG_PIPELINE",
@@ -273,6 +287,7 @@ pub fn validate() -> anyhow::Result<()> {
         "CELLD_ALARM_RESIDENT_MS",
         "CELLD_ASSET_CACHE_BYTES",
         "CELLD_DEPLOY_MAX_AGE_S",
+        "CELLD_DRAIN_GRACE_S",
         "CELLD_LOCAL_CACHE_MAX_BYTES",
         "CELLD_LTX_TRUNCATE_PAGES",
         "CELLD_LTX_RETENTION_SECS",
@@ -322,12 +337,49 @@ pub fn validate() -> anyhow::Result<()> {
 }
 
 /// Resolve all shutdown timing from the operator's complete process bound.
-/// Token acquisition consumes at most three quarters of that bound. The
+/// Unset, that bound is the drain grace plus 40 seconds for the handoff.
+/// Set, it wins: the grace is cut to what it leaves above those 40 seconds,
+/// so a supervisor that kills at the bound never cuts the handoff instead.
+/// Token acquisition consumes at most three quarters of the rest. The
 /// no-progress interval is five eighths, with a one-millisecond minimum.
 /// The process deadline still caps every shutdown phase and progress reset.
 pub fn shutdown_timing() -> anyhow::Result<ShutdownTiming> {
-    let total_ms = positive("CELLD_SHUTDOWN_TOTAL_MS")?.unwrap_or(DEFAULT_SHUTDOWN_TOTAL_MS);
-    Ok(ShutdownTiming::from_total_ms(total_ms))
+    let grace_ms = optional::<u64>("CELLD_DRAIN_GRACE_S")?
+        .unwrap_or(DEFAULT_DRAIN_GRACE_S)
+        .saturating_mul(1_000);
+    #[cfg(all(test, celld_internal_tests))]
+    let grace_ms = SIM_DRAIN_GRACE_MS
+        .with(|grace| grace.get())
+        .unwrap_or(grace_ms);
+    Ok(match positive::<u64>("CELLD_SHUTDOWN_TOTAL_MS")? {
+        Some(total_ms) => ShutdownTiming::from_total_ms(
+            total_ms,
+            grace_ms.min(total_ms.saturating_sub(DEFAULT_SHUTDOWN_TOTAL_MS)),
+        ),
+        None => ShutdownTiming::from_total_ms(
+            DEFAULT_SHUTDOWN_TOTAL_MS.saturating_add(grace_ms),
+            grace_ms,
+        ),
+    })
+}
+
+#[cfg(all(test, celld_internal_tests))]
+thread_local! {
+    /// The drain grace of the fleet world running on this thread, in place
+    /// of `CELLD_DRAIN_GRACE_S`: worlds share one process environment.
+    static SIM_DRAIN_GRACE_MS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// The drain grace the fleet world on this thread set, if it set one.
+#[cfg(all(test, celld_internal_tests))]
+pub(crate) fn drain_grace_ms_for_sim() -> Option<u64> {
+    SIM_DRAIN_GRACE_MS.with(|grace| grace.get())
+}
+
+/// Give the fleet world on this thread its own drain grace.
+#[cfg(all(test, celld_internal_tests))]
+pub(crate) fn set_drain_grace_ms_for_sim(grace_ms: u64) {
+    SIM_DRAIN_GRACE_MS.with(|grace| grace.set(Some(grace_ms)));
 }
 
 pub fn value(name: &str) -> anyhow::Result<Option<String>> {

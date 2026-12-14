@@ -565,6 +565,11 @@ fn timer_cancels() -> &'static std::sync::Mutex<HashMap<u64, tokio::sync::onesho
     TIMER_CANCELS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
 
+/// Dropped when a cell event has answered and its `waitUntil` work has
+/// settled. A shell activity holds its cell until then
+/// (`ActivityGuard::hold_until`).
+pub type EventSettled = tokio::sync::oneshot::Sender<()>;
+
 /// Which alarm a dispatch runs, and who owns its bookkeeping.
 pub enum AlarmDispatch {
     /// Claim whatever is due now, and record the outcome.
@@ -595,6 +600,9 @@ pub enum CellJob {
         /// Where this call sits in its caller's order for this cell, if it
         /// came from a script rather than from a peer or the ingress.
         order: Option<CallOrder>,
+        /// Dropped once the event answered and its `waitUntil` work settled
+        /// (`InFlight::settled`).
+        settled: Option<EventSettled>,
     },
     Rpc {
         request_id: Option<RequestId>,
@@ -603,6 +611,8 @@ pub enum CellJob {
         method: String,
         args: RpcData,
         reply: tokio::sync::oneshot::Sender<Result<RpcOutcome>>,
+        /// As on `Fetch`.
+        settled: Option<EventSettled>,
     },
     WsOpen {
         scope: String,
@@ -2232,6 +2242,9 @@ pub struct WorkerIsolate {
     /// cell, which is most of what sharing an isolate saves.
     realm: Realm,
     original_heap_limit: usize,
+    /// The heap's limit state, shared with the pool slot that places work
+    /// on this isolate (`Worker::heap_gauge`).
+    heap: Arc<HeapLimitState>,
     compat: Compat,
     /// Identity used to reclaim every dynamic Worker this isolate created.
     /// Named Worker Loader identity lives in this isolate's JavaScript heap,
@@ -2316,6 +2329,17 @@ impl WorkerIsolate {
             }
             locker.low_memory_notification();
             if heap_share(locker, state.limit) >= HEAP_RECOVERY_SHARE {
+                // A full collection left it over the line, so what fills it
+                // is live: resident cells' state, which nothing here frees.
+                // Waiting for it to drain failed every cell in the heap,
+                // and the stateless requests that call them, until the
+                // process restarted. Retire the isolate instead, as
+                // Cloudflare resets one that runs out of memory: its pool
+                // places nothing new on it and frees it once it drains, and
+                // the core moves its cells to another heap.
+                if let Some(slot) = crate::pool::current_slot() {
+                    slot.condemn("its heap stayed over its V8 limit after a full collection");
+                }
                 return;
             }
         }
@@ -2378,6 +2402,14 @@ const V8_HEAP_EMERGENCY_BYTES: usize = 16 * 1024 * 1024;
 /// fires once it no longer does.
 const HEAP_ADMISSION_SHARE: f64 = 0.9;
 
+/// Share of the heap limit at or past which an isolate takes no new cell and
+/// is the last choice for a stateless request. Cells share their isolate's
+/// heap, and one that fills it fails all of them, so placement spreads them
+/// before it fills rather than by count alone. Under `HEAP_RECOVERY_SHARE`,
+/// so the cells already in an isolate keep room to grow before it is
+/// retired.
+const HEAP_PLACEMENT_SHARE: f64 = 0.6;
+
 /// Share of the heap limit under which a condemned isolate is condemned no
 /// more. Under `HEAP_ADMISSION_SHARE` by enough that recovery does not
 /// immediately re-admit into a heap that is about to fail again.
@@ -2389,8 +2421,11 @@ const HEAP_RECOVERY_SHARE: f64 = 0.75;
 /// condemned isolate on collecting than on serving.
 const HEAP_GC_NUDGE_INTERVAL: Duration = Duration::from_secs(1);
 
-struct HeapLimitState {
+pub(crate) struct HeapLimitState {
     excessively_exceeded: AtomicBool,
+    /// The heap in use when the isolate's last turn ended. Read without the
+    /// isolate lock by placement, which must not wait for a turn to end.
+    used: AtomicUsize,
     /// The limit V8 gave this isolate, before any emergency extension.
     /// Recovery measures against this one because `near_heap_limit` raises
     /// the current one.
@@ -2403,6 +2438,13 @@ struct HeapLimitState {
 }
 
 impl HeapLimitState {
+    /// Whether placement should prefer another isolate: this one is over its
+    /// limit, or was past `HEAP_PLACEMENT_SHARE` when its last turn ended.
+    pub(crate) fn crowded(&self) -> bool {
+        self.excessively_exceeded.load(Ordering::Relaxed)
+            || self.used.load(Ordering::Relaxed) as f64 >= self.limit as f64 * HEAP_PLACEMENT_SHARE
+    }
+
     /// Whether a condemned isolate can pay for another forced collection.
     ///
     /// Rate-limited rather than once for each condemnation: the load can
@@ -3356,6 +3398,10 @@ pub struct InFlight {
     /// The isolate this entry's ops belong to, so `abandon` can drop their
     /// resolvers without a scope to reach the isolate through.
     runtime_state: Arc<ActorRuntimeState>,
+    /// The caller's signal that this event's work is over, dropped once the
+    /// entry retires (`cell_progress`). Detached I/O it left, such as a
+    /// timer, can run on, as in workerd, but no move waits for it.
+    settled: Option<EventSettled>,
 }
 
 impl InFlight {
@@ -4231,6 +4277,23 @@ pub struct HeapBytes {
 }
 
 impl Worker {
+    /// This isolate's heap limit state, for the pool slot that places work on
+    /// it to read without taking the isolate.
+    pub(crate) fn heap_gauge(&self) -> Option<Arc<HeapLimitState>> {
+        Some(self.inner.as_ref()?.heap.clone())
+    }
+
+    /// Record how much of the heap is in use, for the pool's placement
+    /// (`HeapLimitState::crowded`). The pool calls it as each turn ends,
+    /// still holding the turn's permit, so the lock is uncontended.
+    pub(crate) fn record_heap_use(&self) {
+        let Some(inner) = self.inner.as_ref() else {
+            return;
+        };
+        let used = inner.isolate.lock().get_heap_statistics().used_heap_size();
+        inner.heap.used.store(used, Ordering::Relaxed);
+    }
+
     /// The heap V8 reports for this isolate. Takes the isolate lock, so the
     /// caller must hold the pool's permit for this worker, exactly as a turn
     /// does; `None` once the isolate has been freed.
@@ -4729,6 +4792,7 @@ fn begin<'s>(
                 trace: None,
                 failure: None,
                 tail_report,
+                settled: None,
             };
             drop(guard);
             Begun::Running(Box::new(entry))
@@ -4820,6 +4884,7 @@ fn begin_entrypoint_rpc(
                 trace: None,
                 failure: None,
                 tail_report: None,
+                settled: None,
             };
             drop(guard);
             Begun::Running(Box::new(entry))
@@ -5060,6 +5125,7 @@ fn begin_queue(
                 trace: None,
                 failure: None,
                 tail_report: None,
+                settled: None,
             };
             drop(guard);
             Begun::Running(Box::new(entry))
@@ -5243,6 +5309,7 @@ fn start_cell_event<'s>(
                 trace: None,
                 failure: None,
                 tail_report: None,
+                settled: None,
             };
             restore_io_context(tc, previous_io_context);
             drop(guard);
@@ -5298,6 +5365,7 @@ fn start_cell_event<'s>(
                     trace: None,
                     failure: Some(failure),
                     tail_report: None,
+                    settled: None,
                 }))
             };
             restore_io_context(tc, previous_io_context);
@@ -5325,6 +5393,18 @@ fn facet_socket_refusal(scope: &str, facet_opening: Option<u64>) -> Option<anyho
         .then(|| anyhow!("the Durable Object facet that holds this WebSocket is no longer running"))
 }
 
+/// Give a started event the caller's `settled` signal. An event that did
+/// not start drops it here: nothing of it runs on.
+fn settling(settled: Option<EventSettled>, begun: Begun) -> Begun {
+    match begun {
+        Begun::Running(mut entry) => {
+            entry.settled = settled;
+            Begun::Running(entry)
+        }
+        begun => begun,
+    }
+}
+
 /// Start a cell event's first turn.
 ///
 /// The counterpart of `begin` for the events a cell receives. Where the
@@ -5344,51 +5424,57 @@ fn begin_cell(tc: &mut v8::PinScope, job: CellJob, event_time: i64) -> Begun {
             headers,
             reply,
             order: _,
+            settled,
         } => {
             if let Err(error) = register_actor_name(tc, &scope, name.as_deref()) {
                 let _ = reply.send(Err(error));
                 return Begun::Nothing;
             }
             let body_stream_id = body.stream_id();
-            start_cell_event(
-                tc,
-                &scope,
-                Answer::Fetch(reply),
-                request_id,
-                body_stream_id,
-                false,
-                |tc| {
-                    let f = internal_function(tc, "__dispatchTo")?;
-                    // A held body crosses as its bytes; a streamed body crosses as
-                    // its host stream id, so the handler reads it in parts instead
-                    // of the routing seam collecting it first.
-                    let (body_value, stream_id) = match body {
-                        RequestBody::Bytes(bytes) => {
-                            (bytes_value(tc, bytes.into()), v8::null(tc).into())
-                        }
-                        RequestBody::Stream(id) => (
-                            v8::undefined(tc).into(),
-                            v8::Number::new(tc, id as f64).into(),
-                        ),
-                    };
-                    let arguments = [
-                        v8::String::new(tc, &scope).unwrap().into(),
-                        v8::String::new(tc, &url).unwrap().into(),
-                        v8::String::new(tc, &method).unwrap().into(),
-                        body_value,
-                        v8::String::new(tc, &serde_json::to_string(&headers)?)
-                            .unwrap()
-                            .into(),
-                        match request_id {
-                            Some(id) => v8::String::new(tc, &request_id_string(id)).unwrap().into(),
-                            None => v8::null(tc).into(),
-                        },
-                        stream_id,
-                    ];
-                    let recv = v8::undefined(tc).into();
-                    f.call(tc, recv, &arguments)
-                        .ok_or_else(|| anyhow!("dispatchTo threw"))
-                },
+            settling(
+                settled,
+                start_cell_event(
+                    tc,
+                    &scope,
+                    Answer::Fetch(reply),
+                    request_id,
+                    body_stream_id,
+                    false,
+                    |tc| {
+                        let f = internal_function(tc, "__dispatchTo")?;
+                        // A held body crosses as its bytes; a streamed body crosses as
+                        // its host stream id, so the handler reads it in parts instead
+                        // of the routing seam collecting it first.
+                        let (body_value, stream_id) = match body {
+                            RequestBody::Bytes(bytes) => {
+                                (bytes_value(tc, bytes.into()), v8::null(tc).into())
+                            }
+                            RequestBody::Stream(id) => (
+                                v8::undefined(tc).into(),
+                                v8::Number::new(tc, id as f64).into(),
+                            ),
+                        };
+                        let arguments = [
+                            v8::String::new(tc, &scope).unwrap().into(),
+                            v8::String::new(tc, &url).unwrap().into(),
+                            v8::String::new(tc, &method).unwrap().into(),
+                            body_value,
+                            v8::String::new(tc, &serde_json::to_string(&headers)?)
+                                .unwrap()
+                                .into(),
+                            match request_id {
+                                Some(id) => {
+                                    v8::String::new(tc, &request_id_string(id)).unwrap().into()
+                                }
+                                None => v8::null(tc).into(),
+                            },
+                            stream_id,
+                        ];
+                        let recv = v8::undefined(tc).into();
+                        f.call(tc, recv, &arguments)
+                            .ok_or_else(|| anyhow!("dispatchTo threw"))
+                    },
+                ),
             )
         }
         CellJob::Rpc {
@@ -5398,29 +5484,33 @@ fn begin_cell(tc: &mut v8::PinScope, job: CellJob, event_time: i64) -> Begun {
             method,
             args,
             reply,
+            settled,
         } => {
             if let Err(error) = register_actor_name(tc, &scope, name.as_deref()) {
                 let _ = reply.send(Err(error));
                 return Begun::Nothing;
             }
-            start_cell_event(
-                tc,
-                &scope,
-                Answer::CellRpc(reply),
-                request_id,
-                None,
-                false,
-                |tc| {
-                    let f = internal_function(tc, "__dispatchRpc")?;
-                    let arguments = [
-                        v8::String::new(tc, &scope).unwrap().into(),
-                        v8::String::new(tc, &method).unwrap().into(),
-                        rpc_data_value(tc, args),
-                    ];
-                    let recv = v8::undefined(tc).into();
-                    f.call(tc, recv, &arguments)
-                        .ok_or_else(|| anyhow!("dispatchRpc threw"))
-                },
+            settling(
+                settled,
+                start_cell_event(
+                    tc,
+                    &scope,
+                    Answer::CellRpc(reply),
+                    request_id,
+                    None,
+                    false,
+                    |tc| {
+                        let f = internal_function(tc, "__dispatchRpc")?;
+                        let arguments = [
+                            v8::String::new(tc, &scope).unwrap().into(),
+                            v8::String::new(tc, &method).unwrap().into(),
+                            rpc_data_value(tc, args),
+                        ];
+                        let recv = v8::undefined(tc).into();
+                        f.call(tc, recv, &arguments)
+                            .ok_or_else(|| anyhow!("dispatchRpc threw"))
+                    },
+                ),
             )
         }
         CellJob::WsOpen {
@@ -5920,6 +6010,7 @@ impl Worker {
         let original_heap_limit = isolate.get_heap_statistics().heap_size_limit();
         let heap_limit_state = Arc::new(HeapLimitState {
             excessively_exceeded: AtomicBool::new(false),
+            used: AtomicUsize::new(0),
             limit: original_heap_limit,
             last_gc_nudge: Mutex::new(None),
             #[cfg(celld_internal_tests)]
@@ -5936,7 +6027,7 @@ impl Worker {
         let loader_owner = LoaderOwner::fresh(script_name, config.generation);
         let heap_limit_state_ptr =
             Arc::as_ptr(&heap_limit_state) as *mut HeapLimitState as *mut std::ffi::c_void;
-        isolate.set_slot(heap_limit_state);
+        isolate.set_slot(heap_limit_state.clone());
         isolate.set_slot(runtime_state.clone());
         isolate.set_slot(Arc::new(ModuleRegistry::default()));
         isolate.set_slot(loader_owner.clone());
@@ -6215,6 +6306,7 @@ impl Worker {
                 runtime_state,
                 realm: Realm { context, fetch },
                 original_heap_limit,
+                heap: heap_limit_state,
                 compat,
                 loader_owner,
                 cells: storage::Cells::default(),
@@ -8553,6 +8645,7 @@ fn op_facet_rpc(
             method,
             args: RpcData::V8(call_args.into()),
             reply,
+            settled: None,
         };
         let driving = tokio::spawn(crate::runtime::drive_cell(
             facet.slot.affiliate(),
@@ -8662,6 +8755,7 @@ fn op_facet_fetch(
             headers,
             reply,
             order: None,
+            settled: None,
         };
         let driving = tokio::spawn(crate::runtime::drive_cell(
             facet.slot.affiliate(),
@@ -9399,13 +9493,11 @@ fn op_fetch(
             finish(false, None, Some(error.clone()));
         })?;
         let m = reqwest::Method::from_bytes(method.as_bytes()).unwrap_or(reqwest::Method::GET);
-        // a timeout bounds a black-hole host: the future settles (Err) instead
-        // of parking run_loop forever — the hang the Drop guard can't catch.
-        let fetch_timeout = crate::env_vars::positive_or("CELLD_FETCH_TIMEOUT_S", 120)
-            .expect("validated CELLD_FETCH_TIMEOUT_S");
-        let mut rb = client
-            .request(m, &url)
-            .timeout(std::time::Duration::from_secs(fetch_timeout));
+        // Limits bound a black-hole host, so the future settles (Err) instead
+        // of parking run_loop forever — the hang the Drop guard can't catch —
+        // without cutting a model that is still streaming (`fetch_limits`).
+        let limits = crate::fetch_limits::FetchLimits::start();
+        let mut rb = client.request(m, &url);
         // reqwest omits Content-Length for an empty Vec, which collapses the
         // wire representation of `Some([])` into the representation of
         // `None`. Install the zero length here unless the Worker supplied a
@@ -9445,9 +9537,9 @@ fn op_fetch(
                 "a cancel that is ready wins a tie, so an aborted request never \
                  hands back a response and never leaves a body stream nobody reads";
                 _ = cancel => None,
-                result = rb.send() => Some(result),
+                result = limits.head(rb.send()) => Some(result),
             },
-            None => Some(rb.send().await),
+            None => Some(limits.head(rb.send()).await),
         };
         let Some(sent) = sent else {
             let error = "fetch: the request was aborted".to_string();
@@ -9455,7 +9547,11 @@ fn op_fetch(
             return Err(error);
         };
         match sent {
-            Ok(resp) => {
+            Err(error) => {
+                finish(false, None, Some(error.clone()));
+                Err(error)
+            }
+            Ok(Ok(resp)) => {
                 let status = resp.status().as_u16();
                 let headers = resp
                     .headers()
@@ -9470,7 +9566,7 @@ fn op_fetch(
                     })
                     .collect::<Vec<_>>();
                 let Some(stream_id) =
-                    stream_service.register_source(HttpStreamSource::Response(resp))
+                    stream_service.register_source(HttpStreamSource::Stream(limits.body(resp)))
                 else {
                     let error = format!("fetch: {HTTP_STREAM_REGISTRATION_CLOSED}");
                     finish(false, Some(status), Some(error.clone()));
@@ -9482,7 +9578,7 @@ fn op_fetch(
                 })
                 .to_string())
             }
-            Err(e) => {
+            Ok(Err(e)) => {
                 let error = fetch_request_error(&e);
                 finish(false, None, Some(error.clone()));
                 Err(error)

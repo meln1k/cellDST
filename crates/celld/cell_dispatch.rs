@@ -336,9 +336,9 @@ async fn dispatch_local_fetch(
     let mut accepted = None;
     let local = app.local_request(request, scope.clone(), local_request_id, "local");
     let completed = local
-        .run(async {
+        .run(|settled| async {
             let host = app.execution_host().context("no cell runtime")?;
-            let response = host.fetch_cell(scope.clone(), name, fetch, cancel).await?;
+            let response = (host.fetch_cell(scope.clone(), name, fetch, cancel, settled)).await?;
             // `fetch_cell` cannot return a response until the cell
             // has installed its request context. That context now
             // owns an unread tail through its waitUntil work.
@@ -356,9 +356,12 @@ async fn dispatch_local_fetch(
             Ok(response)
         })
         .await;
-    let activity = completed.activity;
+    let mut activity = completed.activity;
     match completed.result.map_err(local_request_error) {
         Ok(mut response) => {
+            if response.websocket.is_some() {
+                activity.skip_wait_until();
+            }
             let body_active = response.stream.is_some();
             activity.set_phase("response_body", true, body_active);
             if let Some(stream) = response.stream.take() {

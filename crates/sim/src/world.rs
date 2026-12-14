@@ -135,6 +135,8 @@ enum Item {
     Surge,
     /// Someone outside the fleet deletes an owner record.
     LoseRecord,
+    /// The shell condemns a cell heap.
+    Condemn,
     /// The next fault of this kind.
     Fault(Fault),
     /// The next act of this kind.
@@ -333,6 +335,12 @@ struct Process {
     isolates: isolates::Pool,
     /// What the judges remember of this process.
     watch: Watch,
+    /// When the core of this process began its drain, on the core's clock,
+    /// and the grace the operator set (`work-cut-early`).
+    drain_grace: Option<(u64, u64)>,
+    /// When the core took the latest deploy, on its clock, and the deploy's
+    /// maximum age (`work-cut-early`).
+    deploy_age: Option<(u64, u64)>,
     /// The log this process leads, in the fleet posture.
     log: Option<Log>,
     /// The memory the last load sample measured.
@@ -370,6 +378,8 @@ impl Process {
             waker: ProcWaker::default(),
             isolates: isolates::Pool::default(),
             watch: Watch::default(),
+            drain_grace: None,
+            deploy_age: None,
             log: None,
             memory: 0,
             surge: None,
@@ -511,6 +521,8 @@ pub struct World {
     background_rng: Rng,
     /// When owner records are lost, and which.
     lost_rng: Rng,
+    /// When, where and which heap the shell condemns.
+    condemn_rng: Rng,
     checker: Checker,
     stats: Stats,
     hash: Fnv,
@@ -551,6 +563,7 @@ impl World {
         let chances = faults::Chances::new(&config.faults, &mut master);
         let background_rng = master.fork();
         let lost_rng = master.fork();
+        let condemn_rng = master.fork();
         let skew = config.faults.max_skew_ms;
         let machines = (0..config.nodes)
             .map(|index| Machine::new(index, fault_rng.range(0, 2 * skew) as i64 - skew as i64))
@@ -589,6 +602,7 @@ impl World {
             chances,
             background_rng,
             lost_rng,
+            condemn_rng,
             checker,
             stats: Stats::default(),
             coverage: Coverage::new(),
@@ -742,6 +756,7 @@ impl World {
             Item::Gray => self.gray(),
             Item::Surge => self.surge(),
             Item::LoseRecord => self.lose_record(),
+            Item::Condemn => self.condemn(),
             Item::Operator(act) => self.operator(act),
             Item::Restart { node } => self.restart(node),
             Item::BootRecover {

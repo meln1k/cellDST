@@ -120,6 +120,15 @@ impl CellRuntime {
         generations.current.id.max(draining) + 1
     }
 
+    /// The condemned cell heaps that still hold a cell, in every generation.
+    pub(crate) fn condemned_heaps(&self) -> Vec<celld_logic::isolate::HeapId> {
+        let generations = self.generations.read().expect("generation lock poisoned");
+        std::iter::once(&generations.current)
+            .chain(&generations.draining)
+            .flat_map(|generation| generation.condemned_heaps())
+            .collect()
+    }
+
     /// The generations still draining, for `/state`. Each one holds its
     /// isolates until the last cell in them moves, so the caller reads the
     /// census from the generation and not only its version.

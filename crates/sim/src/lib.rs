@@ -72,6 +72,10 @@ pub struct SimConfig {
     pub sticky_eviction: bool,
     /// Give back a cell nobody has used for this long.
     pub idle_evict_ms: Option<u64>,
+    /// How long a drain lets work already running on a cell it hands off
+    /// finish before cancelling it (`CELLD_DRAIN_GRACE_S`). Zero cancels at
+    /// nomination.
+    pub drain_grace_ms: u64,
     /// Failed log recoveries in a row after which a cell's activation gives
     /// up (`CELLD_OWNER_LOG_RECOVERY_ATTEMPTS`, 240 by default: four minutes
     /// at one second apart, longer than a run).
@@ -288,10 +292,17 @@ pub enum Mutation {
     /// while the old owner's last ownership read may still vouch for its
     /// outputs. Caught by `answer-after-repair`.
     RepairWithoutHold,
+    /// The shell condemns heaps but never tells the core, so their cells
+    /// stay in them. Caught by `condemned-heap-kept`.
+    CondemnedHeapsUnreported,
+    /// The core gets no drain grace and a deploy maximum age of zero, so it
+    /// cuts the work a drain or a deploy finds running, as celld did.
+    /// Caught by `work-cut-early`.
+    CutWorkEarly,
 }
 
 impl Mutation {
-    pub const ALL: [Mutation; 39] = [
+    pub const ALL: [Mutation; 41] = [
         Mutation::IgnoreCasGuard,
         Mutation::PhantomClaim,
         Mutation::SkipPublish,
@@ -331,6 +342,8 @@ impl Mutation {
         Mutation::LostFetchRelease,
         Mutation::KeepConsumedAlarm,
         Mutation::RepairWithoutHold,
+        Mutation::CondemnedHeapsUnreported,
+        Mutation::CutWorkEarly,
     ];
 }
 
@@ -439,6 +452,11 @@ pub struct Faults {
     /// and repairs the record (`lost_record.rs` in `celld_logic`). Only in
     /// the chaos window.
     pub lost_records: f64,
+    /// Per simulated minute: the shell condemns one of a process's cell
+    /// heaps, as celld does when a heap stays over its V8 limit after a
+    /// full collection. It takes no new cell and frees once its last cell
+    /// has left. Only in the chaos window.
+    pub condemns: f64,
 }
 
 impl SimConfig {
@@ -474,6 +492,7 @@ impl SimConfig {
             max_activations: 4,
             sticky_eviction: false,
             idle_evict_ms: None,
+            drain_grace_ms: 0,
             log_recovery_attempts: 240,
             background_alarms: 0.0,
             fleet: false,
@@ -590,6 +609,13 @@ impl SimConfig {
         if let Some(mut losing) = drawn(seed, 0x4c4f_5354_0000_0000) {
             faults.lost_records = *losing.pick(&[2.0, 6.0]).unwrap();
         }
+        // Condemned heaps.
+        if let Some(mut condemning) = drawn(seed, 0x4845_4150_0000_0000) {
+            faults.condemns = *condemning.pick(&[2.0, 6.0]).unwrap();
+        }
+        // A drain grace: an operator's setting.
+        let drain_grace_ms = drawn(seed, 0x4752_4143_4500_0000)
+            .map_or(0, |mut grace| *grace.pick(&[2_000, 10_000]).unwrap());
         // A low log recovery limit: an operator's setting.
         let log_recovery_attempts = drawn(seed, 0x5245_434f_5600_0000)
             .map_or(240, |mut recovering| *recovering.pick(&[1, 3]).unwrap());
@@ -611,6 +637,7 @@ impl SimConfig {
             max_activations: r.range(1, 4) as usize,
             sticky_eviction: r.chance(0.5),
             idle_evict_ms: r.chance(0.3).then(|| r.range(500, 5_000)),
+            drain_grace_ms,
             log_recovery_attempts,
             background_alarms,
             // Drawn last, so the draws above keep the shapes they had.
@@ -695,6 +722,7 @@ impl Faults {
             publish_failures: 0.0,
             reuse_failures: 0.0,
             lost_records: 0.0,
+            condemns: 0.0,
         }
     }
 }

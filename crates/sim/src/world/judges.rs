@@ -27,6 +27,8 @@ const REOPEN_MS: u64 = 10_000;
 const READY_MS: u64 = 10_000;
 /// How long after a deploy's `max_age_ms` its forced moves may still take.
 pub(super) const DEPLOY_SLACK_MS: u64 = 10_000;
+/// How long a condemned heap may keep a cell in a quiet fleet.
+const CONDEMNED_MOVE_MS: u64 = 10_000;
 /// How long past the operation deadline an operation may stay open.
 const RESOLVE_SLACK_MS: u64 = 5_000;
 
@@ -323,6 +325,84 @@ impl World {
                  max age of {max_age_ms} ms"
             );
             self.checker.deploy_stuck(self.t, &who, &cell, detail);
+        }
+    }
+
+    /// Watched: a condemned heap gives its cells up. In a quiet fleet, no
+    /// cell lives in a heap condemned more than `CONDEMNED_MOVE_MS` ago:
+    /// celld condemns a heap that stays over its V8 limit, so a cell kept
+    /// there fails everything it runs until the process restarts.
+    pub(super) fn judge_condemned(&mut self, node: usize) {
+        let p = self.machines[node].proc();
+        if self.t < self.settled_from() + CONDEMNED_MOVE_MS || p.shutdown.is_some() {
+            return;
+        }
+        let kept: Vec<(String, String)> = (p.isolates.condemned().iter())
+            .filter(|(_, since)| self.t >= **since + CONDEMNED_MOVE_MS)
+            .flat_map(|(heap, since)| {
+                let detail = format!("in heap {heap}, condemned at {since} ms");
+                (p.isolates.cells_in(*heap).into_iter()).map(move |cell| (cell, detail.clone()))
+            })
+            .collect();
+        let who = self.who(node);
+        for (cell, detail) in kept {
+            self.checker
+                .condemned_heap_kept(self.t, &who, &cell, detail);
+        }
+    }
+
+    /// Watched: the core cut a request or an alarm still running on `cell`
+    /// before its time. A drain lets running work finish for its grace; a
+    /// deploy moves a working cell only once its maximum age is up, unless
+    /// its heap is condemned. Called when the core cancels running work.
+    pub(super) fn judge_cut(&mut self, node: usize, cell: &str) {
+        let p = self.machines[node].proc();
+        let now = p.state.now_mono_ms();
+        let detail = if p.state.draining() {
+            match p.drain_grace {
+                Some((since, grace)) if now < since + grace => {
+                    format!("{} ms into a drain with a grace of {grace} ms", now - since)
+                }
+                _ => return,
+            }
+        } else {
+            match p.deploy_age {
+                Some((since, max_age))
+                    if now < since + max_age && !p.isolates.on_condemned(cell) =>
+                {
+                    format!(
+                        "{} ms into a deploy with a maximum age of {max_age} ms",
+                        now - since
+                    )
+                }
+                _ => return,
+            }
+        };
+        let who = self.who(node);
+        self.checker.work_cut_early(self.t, &who, cell, detail);
+    }
+
+    /// Watched: a draining process exited within its grace while a cell
+    /// still ran work, cutting it as an early cancel would.
+    pub(super) fn judge_exit_cut(&mut self, node: usize) {
+        let p = self.machines[node].proc();
+        let now = self.mono(node);
+        let Some((since, grace)) = p.drain_grace.filter(|_| p.state.draining()) else {
+            return;
+        };
+        if now >= since + grace {
+            return;
+        }
+        let busy: Vec<String> = (p.state.residents().into_iter())
+            .filter(|cell| p.state.is_active(cell))
+            .collect();
+        let who = self.who(node);
+        for cell in busy {
+            let detail = format!(
+                "by exiting {} ms into a drain with a grace of {grace} ms",
+                now - since
+            );
+            self.checker.work_cut_early(self.t, &who, &cell, detail);
         }
     }
 

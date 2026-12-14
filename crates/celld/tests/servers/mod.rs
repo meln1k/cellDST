@@ -12,6 +12,31 @@ use std::time::{Duration, Instant};
 /// A process stopped when dropped, even if the test panics.
 pub struct Server(Child);
 
+impl Server {
+    /// Ask the process to shut down gracefully, as an orchestrator does.
+    #[allow(dead_code)]
+    pub fn terminate(&self) {
+        let status = Command::new("kill")
+            .args(["-TERM", &self.0.id().to_string()])
+            .status()
+            .expect("kill runs");
+        assert!(status.success(), "SIGTERM reaches celld");
+    }
+
+    /// Wait up to `limit` for the process to exit; whether it did.
+    #[allow(dead_code)]
+    pub fn exits_within(&mut self, limit: Duration) -> bool {
+        let deadline = Instant::now() + limit;
+        while Instant::now() < deadline {
+            if self.0.try_wait().expect("celld's status").is_some() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        false
+    }
+}
+
 impl Drop for Server {
     fn drop(&mut self) {
         let _ = self.0.kill();
@@ -66,6 +91,7 @@ fn ready(mut command: Command, port: u16) -> (Server, u16) {
 
 /// `celld dev` on `project`, which bundles with esbuild, found on `PATH` or
 /// in `CELLD_ESBUILD`, with `env` set in its environment.
+#[allow(dead_code)]
 pub fn dev(project: &Path, env: &[(&str, &str)]) -> (Server, u16) {
     let port = free_port();
     let mut command = Command::new(env!("CARGO_BIN_EXE_celld"));
@@ -90,7 +116,17 @@ pub struct Bucket {
 impl Bucket {
     /// Start the S3 server and deploy the Worker to bucket `name` with
     /// `binary`.
+    #[allow(dead_code)]
     pub fn deploy(name: &str, binary: PathBuf, wrangler: &str, worker: &str) -> Self {
+        let bucket = Self::start(name, binary);
+        std::fs::write(bucket.root.path().join("wrangler.jsonc"), wrangler).unwrap();
+        bucket.redeploy(worker);
+        bucket
+    }
+
+    /// Start the S3 server with an empty bucket `name`, which `binary`
+    /// deploys to and serves.
+    pub fn start(name: &str, binary: PathBuf) -> Self {
         let gateway =
             std::env::var_os("VERSITYGW").expect("VERSITYGW points to a VersityGW v1.11.0 binary");
         let root = tempfile::tempdir().expect("an isolated fleet directory");
@@ -133,23 +169,32 @@ impl Bucket {
             assert!(Instant::now() < deadline, "the S3 server did not start");
             std::thread::sleep(Duration::from_millis(100));
         }
-        std::fs::write(root.path().join("wrangler.jsonc"), wrangler).unwrap();
-        std::fs::write(root.path().join("index.js"), worker).unwrap();
-        let bucket = Self {
+        eprintln!("S3 server on port {s3_port}");
+        Self {
             binary,
             env,
             _gateway: gateway,
             root,
-        };
-        assert!(bucket
+        }
+    }
+
+    /// Deploy `worker` as the bucket's next version.
+    #[allow(dead_code)]
+    pub fn redeploy(&self, worker: &str) {
+        std::fs::write(self.root.path().join("index.js"), worker).unwrap();
+        self.deploy_project(self.root.path());
+    }
+
+    /// Deploy the project in `dir`, with its own `wrangler.jsonc`, as the
+    /// bucket's next version.
+    pub fn deploy_project(&self, dir: &Path) {
+        assert!(self
             .command()
             .arg("deploy")
-            .arg(bucket.root.path())
+            .arg(dir)
             .status()
             .expect("deploy through S3")
             .success());
-        eprintln!("S3 server on port {s3_port}");
-        bucket
     }
 
     fn command(&self) -> Command {
@@ -161,16 +206,39 @@ impl Bucket {
     }
 
     /// A production node named `node` serving the bucket, in `durability`.
+    #[allow(dead_code)]
     pub fn node(&self, node: &str, durability: &str) -> (Server, u16) {
+        self.node_with(node, durability, &[])
+    }
+
+    /// [`Bucket::node`] with `env` set in its environment.
+    #[allow(dead_code)]
+    pub fn node_with(&self, node: &str, durability: &str, env: &[(&str, &str)]) -> (Server, u16) {
+        let (server, port, _) = self.node_ports(node, durability, env);
+        (server, port)
+    }
+
+    /// [`Bucket::node_with`], also returning the internal port, which
+    /// serves `/state`.
+    #[allow(dead_code)]
+    pub fn node_ports(
+        &self,
+        node: &str,
+        durability: &str,
+        env: &[(&str, &str)],
+    ) -> (Server, u16, u16) {
         let port = free_port();
-        let peer = format!("127.0.0.1:{}", free_port());
+        let internal = free_port();
+        let peer = format!("127.0.0.1:{internal}");
         let mut command = self.command();
         command
             .env("CELLD_NODE", node)
             .env("CELLD_WATCH", self.root.path().join(node))
             .env("CELLD_DURABILITY", durability)
             .args(["--listen", &format!("127.0.0.1:{port}")])
-            .args(["--internal-listen", &peer, "--advertise", &peer]);
-        ready(command, port)
+            .args(["--internal-listen", &peer, "--advertise", &peer])
+            .envs(env.iter().copied());
+        let (server, port) = ready(command, port);
+        (server, port, internal)
     }
 }

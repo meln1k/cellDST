@@ -719,6 +719,9 @@ async fn start_node(
         .env("CELLD_INTERNAL_DEV_STORE", &store.database)
         .env("CELLD_WATCH", state.join("runtime"))
         .env("CELLD_NODE", format!("dev-{}", &project_hash[..12]))
+        // The supervisor kills the node 35 s after its SIGTERM fallback, so
+        // a drain there cannot wait for running work.
+        .env("CELLD_DRAIN_GRACE_S", "0")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit());

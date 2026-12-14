@@ -44,6 +44,7 @@ pub mod drain_token;
 pub mod engine_api;
 pub mod env_vars;
 pub(crate) mod facet_streams;
+pub(crate) mod fetch_limits;
 pub mod fleet;
 pub mod generation;
 pub mod host_channels;

@@ -71,6 +71,11 @@ pub struct IsolateLoad {
     /// The shell has stopped affiliating new work and is draining this
     /// isolate.
     pub retiring: bool,
+    /// The heap is fuller than placement may add to: it was past the
+    /// shell's placement share when the isolate's last turn ended, or it is
+    /// over its limit. Cells share their isolate's heap, and one that fills
+    /// it fails every one of them, so the count alone cannot bound that.
+    pub heap_crowded: bool,
 }
 
 /// Pool-wide limits, built once from configuration by the caller. The core
@@ -135,6 +140,17 @@ pub enum Placement {
     /// than a separate command, because an isolate cannot be addressed
     /// before the shell has built it.
     Grow,
+}
+
+impl IsolateLoad {
+    /// Whether placement should add nothing here while it has a choice: the
+    /// heap is crowded and something already lives in it. An isolate that
+    /// holds nothing is never crowded, because its fullness is the script
+    /// itself: spreading cannot relieve it, and treating it as crowded would
+    /// build an isolate per cell for a script whose bare heap is large.
+    fn crowded(&self) -> bool {
+        self.heap_crowded && (self.cells > 0 || self.requests > 0)
+    }
 }
 
 impl PoolLoad {
@@ -228,10 +244,16 @@ fn place_without_growing(load: &PoolLoad) -> Placement {
 ///
 /// Retiring isolates are skipped: the point of retiring one is that it stops
 /// taking new affiliations.
+///
+/// A crowded heap is the last choice: a request placed on it adds its own
+/// garbage to a heap already near its limit. The pool grows instead while it
+/// may, and otherwise queues on the least busy isolate, crowded or not.
 pub fn place(load: &PoolLoad) -> Placement {
-    match load.live().min_by_key(|(_, l)| l.turns) {
-        // No isolate, or every one of them is draining.
-        None => Placement::Grow,
+    let roomy = load.live().filter(|(_, l)| !l.crowded());
+    match roomy.min_by_key(|(_, l)| l.turns) {
+        None if load.live_count() < load.limits.max_stateless => Placement::Grow,
+        // Every isolate is crowded and the pool is at its ceiling.
+        None => place_without_growing(load),
         Some((id, l)) => {
             if l.turns >= load.limits.grow_at && load.live_count() < load.limits.max_stateless {
                 Placement::Grow
@@ -259,9 +281,12 @@ pub fn place(load: &PoolLoad) -> Placement {
 /// turns alone: an isolate running hot right now may still be the right home
 /// for a cell that will outlive the burst.
 ///
-/// Growth happens at `max_cells` rather than at a busy-ness threshold, and
-/// the ceiling is per-isolate for the reason in [`PoolLimits::max_cells`] —
-/// too many cells in one heap is one OOM that takes all of them.
+/// Growth happens at `max_cells` or at a crowded heap rather than at a
+/// busy-ness threshold. A heap is what one cell's growth can exhaust for
+/// every other cell in it, so a crowded one takes no new cell however few it
+/// holds. The count ceiling is per-isolate for the reason in
+/// [`PoolLimits::max_cells`]: too many cells in one heap is one OOM that takes
+/// all of them.
 ///
 /// There is no separate cell-isolate ceiling. The node-wide resident and RSS
 /// limits decide whether this node can host another cell. Once ownership has
@@ -278,12 +303,12 @@ pub fn place_cell(load: &PoolLoad) -> Placement {
     // refused it, and the node paid an eviction and a cold start per cell for
     // no memory back.
     //
-    // Packing costs nothing that `max_cells` was not already bounding. That
-    // ceiling is what limits how many cells one OOM can take, and it applies
-    // either way.
+    // Packing costs nothing that `max_cells` and a crowded heap were not
+    // already bounding. Those are what limit how many cells one OOM can take,
+    // and they apply either way.
     match load
         .live()
-        .filter(|(_, l)| l.cells < load.limits.max_cells)
+        .filter(|(_, l)| l.cells < load.limits.max_cells && !l.crowded())
         .max_by_key(|(id, l)| (l.cells, std::cmp::Reverse(*id)))
     {
         // No isolate, or every one of them is draining.
@@ -353,4 +378,75 @@ pub fn retire(load: &PoolLoad, keep_live: usize) -> Option<IsolateId> {
         .filter(|(_, l)| l.cells == 0)
         .min_by_key(|(id, l)| (l.requests, std::cmp::Reverse(*id)))
         .map(|(id, _)| id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LIMITS: PoolLimits = PoolLimits {
+        grow_at: 2,
+        shrink_under: 1,
+        max_stateless: 2,
+        max_requests: None,
+        max_cells: 32,
+    };
+
+    fn pool(isolates: Vec<IsolateLoad>) -> PoolLoad {
+        PoolLoad {
+            isolates,
+            limits: LIMITS,
+        }
+    }
+
+    fn crowded(load: IsolateLoad) -> IsolateLoad {
+        IsolateLoad {
+            heap_crowded: true,
+            ..load
+        }
+    }
+
+    fn cells(cells: usize) -> IsolateLoad {
+        IsolateLoad {
+            cells,
+            ..Default::default()
+        }
+    }
+
+    fn serving(turns: usize, requests: usize) -> IsolateLoad {
+        IsolateLoad {
+            turns,
+            requests,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_cell_skips_a_crowded_heap_far_under_max_cells() {
+        assert_eq!(place_cell(&pool(vec![crowded(cells(1))])), Placement::Grow);
+        // Packing would pick the fuller one; the crowded heap loses that.
+        let load = pool(vec![crowded(cells(5)), cells(2)]);
+        assert_eq!(place_cell(&load), Placement::Existing(1));
+    }
+
+    #[test]
+    fn an_empty_heap_takes_a_cell_however_full_the_script_leaves_it() {
+        let load = pool(vec![crowded(cells(0))]);
+        assert_eq!(place_cell(&load), Placement::Existing(0));
+    }
+
+    #[test]
+    fn a_request_prefers_a_roomy_heap_to_an_idler_crowded_one() {
+        let load = pool(vec![crowded(serving(0, 3)), serving(1, 1)]);
+        assert_eq!(place(&load), Placement::Existing(1));
+    }
+
+    #[test]
+    fn a_request_grows_past_crowded_heaps_until_the_ceiling() {
+        let one = pool(vec![crowded(serving(0, 3))]);
+        assert_eq!(place(&one), Placement::Grow);
+        // At `max_stateless` it queues on the least busy, crowded or not.
+        let full = pool(vec![crowded(serving(3, 3)), crowded(serving(1, 1))]);
+        assert_eq!(place(&full), Placement::Existing(1));
+    }
 }

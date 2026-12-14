@@ -154,6 +154,11 @@ fn exit_flushed(code: i32) -> ! {
 /// Await shutdown work only while the orchestrator-compatible process budget
 /// remains. A zero budget does not poll the future, so best-effort store and
 /// diagnostic work cannot begin after the absolute deadline.
+/// What is left of the drain grace, which counts from the stop signal.
+fn drain_grace_remaining_ms(drain_grace_ms: u64, shutdown_started: tokio::time::Instant) -> u64 {
+    drain_grace_ms.saturating_sub(shutdown_started.elapsed().as_millis() as u64)
+}
+
 async fn before_process_deadline<F>(deadline: tokio::time::Instant, future: F) -> Option<F::Output>
 where
     F: std::future::Future,
@@ -1412,14 +1417,15 @@ async fn dispatch_rpc_call(app: AppHandle, call: RpcCallReq) {
                     let local_request_id = local_dispatch_request_id(None);
                     let completed = app
                         .local_request(request, scope.clone(), local_request_id, "local")
-                        .run(async {
+                        .run(|settled| async {
                             app.runtime
                                 .as_ref()
                                 .context("no cell runtime")?
-                                .rpc(scope, name, method, args, local_request_id)
+                                .rpc(scope, name, method, args, local_request_id, settled)
                                 .await
                         })
                         .await;
+                    drop(completed.activity);
                     return Ok(completed.result.map_err(local_request_error)?.data);
                 }
                 Route::Remote {
@@ -2035,7 +2041,7 @@ pub(crate) async fn dispatch_forwarded_fetch(
             let upgrade = requests_websocket_upgrade(&headers);
             let mut accepted = None;
             let completed = local
-                .run(async {
+                .run(|settled| async {
                     let result = runtime
                         .fetch_cell(
                             scope,
@@ -2052,6 +2058,7 @@ pub(crate) async fn dispatch_forwarded_fetch(
                                 parent: None,
                             },
                             None,
+                            settled,
                         )
                         .await;
                     // The handler has answered in both arms; a hang-up during the
@@ -2068,7 +2075,7 @@ pub(crate) async fn dispatch_forwarded_fetch(
                     Ok(response)
                 })
                 .await;
-            let activity = completed.activity;
+            let mut activity = completed.activity;
             // A failure after the cell returned a socket discards the response,
             // which is the socket's only owner.
             if let (Err(failure), Some(target)) = (&completed.result, accepted.as_ref()) {
@@ -2108,6 +2115,7 @@ pub(crate) async fn dispatch_forwarded_fetch(
                         worker_response.websocket.take()
                     {
                         abort.disarm();
+                        activity.skip_wait_until();
                         drop(activity);
                         return ForwardedFetchOutcome::WebSocket {
                             target,
@@ -2243,8 +2251,11 @@ pub(crate) async fn dispatch_forwarded_rpc(
                 return peer_response(response(StatusCode::SERVICE_UNAVAILABLE, "no cell runtime"));
             };
             let completed = local
-                .run(runtime.rpc(scope, name, rpc_method, args, local_request_id))
+                .run(|settled| {
+                    runtime.rpc(scope, name, rpc_method, args, local_request_id, settled)
+                })
                 .await;
+            drop(completed.activity);
             match completed.result {
                 Ok(outcome) => Ok(outcome.data),
                 Err(LocalRequestFailure::Handler(error)) => Err(error),
@@ -4706,6 +4717,18 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
     let drain_ms = shutdown_timing.drain_no_progress_ms;
     let shutdown_total_ms = shutdown_timing.total_ms;
     let drain_token_wait_ms = shutdown_timing.drain_token_wait_ms;
+    let drain_grace_ms = shutdown_timing.drain_grace_ms;
+    let asked_grace_s = celld::env_vars::optional::<u64>("CELLD_DRAIN_GRACE_S")?
+        .unwrap_or(celld::env_vars::DEFAULT_DRAIN_GRACE_S);
+    if asked_grace_s.saturating_mul(1_000) > drain_grace_ms {
+        tracing::warn!(
+            event = "drain_grace_clamped",
+            asked_grace_s,
+            drain_grace_ms,
+            shutdown_total_ms,
+            "CELLD_SHUTDOWN_TOTAL_MS leaves less drain grace than CELLD_DRAIN_GRACE_S asks for"
+        );
+    }
     // A hung connection must not consume the whole preserve budget: the
     // semantic drain and the clean-reload certificate come out of the same
     // deadline.
@@ -5130,9 +5153,16 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
             Some(celld::drain_token::Outcome::Acquired(hold)) => Some(hold),
             _ => None,
         };
+        // A public request still open after the window waits, most often,
+        // on a Durable Object call that has pinned its cell. With a grace
+        // the handoff lets such a call finish, so it starts anyway; without
+        // one it would cut the call, and the node exits without a handoff.
+        let release = admitted_drained
+            || (drain_grace_ms > 0 && tokio::time::Instant::now() < handoff_deadline);
         if !admitted_drained {
             tracing::warn!(
                 event = "shutdown_pre_drain_forced",
+                handoff = release,
                 public_in_flight = app.public_in_flight(),
                 do_calls = do_calls.len(),
                 gate_calls = gate_calls.len(),
@@ -5143,10 +5173,14 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                 "shutdown reached its admitted-request deadline before cell handoff"
             );
         }
-        if admitted_drained {
-            let _ = app.tx.send(Message::ReleaseAll);
+        if release {
+            // The grace counts from the stop signal, so a pre-drain that
+            // ran long has already spent part of it.
+            let _ = app.tx.send(Message::ReleaseAll {
+                grace_ms: drain_grace_remaining_ms(drain_grace_ms, shutdown_started),
+            });
         }
-        admitted_drained
+        release
     } else {
         let _ = connection_drain_tx.send(true);
         let _ = app.tx.send(Message::BeginPreserve);
@@ -5155,7 +5189,19 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
     // Progress extends the stall deadline, but never the complete process
     // deadline. A deadline-cut cell keeps its durable owner record and follows
     // the same lease-expiry recovery path as an abrupt process loss.
-    let mut stall_deadline = (tokio::time::Instant::now() + stall_window).min(handoff_deadline);
+    //
+    // A handoff waits out the drain grace for cells still running work
+    // (`Event::ReleaseAll::grace_ms`) without handing any off, so the stall
+    // window starts only once the grace is over. The grace counts from the
+    // stop signal.
+    let grace_end = match shutdown_mode {
+        ShutdownMode::Handoff => {
+            shutdown_started + std::time::Duration::from_millis(drain_grace_ms)
+        }
+        ShutdownMode::Preserve => tokio::time::Instant::now(),
+    }
+    .max(tokio::time::Instant::now());
+    let mut stall_deadline = (grace_end + stall_window).min(handoff_deadline);
     let mut handed_off = 0;
     let mut process_deadline_fired = false;
     let mut handoff = tokio::time::interval(std::time::Duration::from_millis(50));
@@ -5183,7 +5229,8 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                 && status.is_some_and(|status| status.handed_off > handed_off)
             {
                 handed_off = status.expect("checked drain status").handed_off;
-                stall_deadline = (tokio::time::Instant::now() + stall_window).min(handoff_deadline);
+                stall_deadline = (tokio::time::Instant::now().max(grace_end) + stall_window)
+                    .min(handoff_deadline);
             }
             // A drain that makes progress can outlive the token TTL, so the
             // holder renews and only a dead holder lets the token lapse.

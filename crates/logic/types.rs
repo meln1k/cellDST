@@ -448,6 +448,9 @@ pub enum Timer {
         cell: CellId,
         generation: u64,
     },
+    /// A shutdown handoff's grace (`Event::ReleaseAll`) is over: cancel what still runs
+    /// on the cells being handed off.
+    DrainGrace,
 }
 
 /// Every way a cell's state can leave this process, and the one promise the
@@ -953,6 +956,19 @@ pub enum Event {
         load: pressure::Load,
         now_mono_ms: u64,
     },
+    /// The shell condemned these V8 heaps: one went over its limit and a
+    /// full collection did not bring it back, or its guest condemned it. A
+    /// condemned heap takes no new cell, so every cell resident in one is
+    /// moved to another heap at once, cancelling what it is running, as
+    /// Cloudflare resets the objects of an isolate that ran out of memory.
+    ///
+    /// Sent with every load sample while a condemned heap still holds a
+    /// cell, so a cell whose start landed in one after the first report
+    /// moves on a later one.
+    HeapsCondemned {
+        heaps: Vec<crate::isolate::HeapId>,
+        now_mono_ms: u64,
+    },
     /// Retire an exact cached remote route after a dispatch failure which is
     /// known not to have executed the request. Newer route generations are
     /// unaffected by delayed failure reports.
@@ -967,7 +983,20 @@ pub enum Event {
     /// releases, whatever `ownership_on_evict` is set to. Complete handoffs
     /// run at most `max_releases` at a time, and a cell that is active when
     /// the drain begins is picked up once its activity finishes.
-    ReleaseAll,
+    ///
+    /// Work already running on a cell in the handoff batch finishes for
+    /// `grace_ms` from `now_mono_ms`; `Timer::DrainGrace` then cancels what
+    /// still runs. The shell owns the stop budget, so it passes the grace
+    /// that budget has left, not the configured one: time spent before the
+    /// drain began, waiting on admitted requests or the drain token, comes
+    /// out of it. Zero cancels at once. A cell in the handoff batch takes no
+    /// new work meanwhile; what arrives waits for its successor. A request
+    /// can stream a model's answer for minutes, and cancelling it pays for
+    /// that answer again on the successor.
+    ReleaseAll {
+        grace_ms: u64,
+        now_mono_ms: u64,
+    },
     /// Give up to `cells` idle cells to the fleet through the shutdown
     /// handoff pipeline without draining. The core picks dormant cells
     /// first, then hibernatable residents, and skips any cell with work.

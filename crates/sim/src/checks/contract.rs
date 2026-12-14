@@ -151,9 +151,10 @@ impl Core {
             | Event::Evict { .. }
             | Event::EvictRequested { .. }
             | Event::LoadSampled { .. }
+            | Event::HeapsCondemned { .. }
             | Event::InvalidateRemote { .. }
             | Event::NodeFenced
-            | Event::ReleaseAll
+            | Event::ReleaseAll { .. }
             | Event::Rebalance { .. } => {}
         }
         asked
