@@ -263,6 +263,10 @@ pub struct Compat {
     /// Queue bodies default to JSON on compatibility dates after 2024-03-18;
     /// older deployments retain the V8 structured-clone default.
     pub queue_json_messages: bool,
+    /// `nodejs_compat_populate_process_env` with Node.js compatibility on:
+    /// `process.env` holds the Worker's text vars before the module
+    /// evaluates (Workerd compatibility-date.capnp).
+    pub populate_process_env: bool,
 }
 
 /// A non-main module the worker's main module may import, tagged by how the

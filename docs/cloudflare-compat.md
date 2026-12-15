@@ -163,6 +163,10 @@ execution.
 - The global `process` matches workerd for each field that it defines, such
   as `process.execPath`, `process.argv`, and `process.title`. Other fields,
   such as `process.kill` and `process.features`, are undefined.
+- `process.env` holds the Worker's `vars` before the module evaluates, under
+  the same flags as workerd: `nodejs_compat` (or a date from 2026-08-04)
+  with `nodejs_compat_populate_process_env` (or a date from 2025-04-01), and
+  without `disallow_importable_env`. `node:process` is the global `process`.
 - The celld bundler supports a synchronous CommonJS `require()` of a Node.js
   built-in module. A raw ESM Worker has no global `require()`.
 - A Node.js built-in module object is writable, so a dependency such as
@@ -197,6 +201,7 @@ celld honors these compatibility flags:
 - `fetcher_no_get_put_delete`
 - `sqlite_vec`
 - `websocket_standard_binary_type`
+- `nodejs_compat_populate_process_env`, with `nodejs_compat`
 - The static-assets navigation flags
 
 celld accepts every other flag without effect.
