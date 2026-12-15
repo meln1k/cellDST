@@ -1,0 +1,17 @@
+{
+  "name": "queue-features",
+  "main": "index.js",
+  "compatibility_date": "2026-01-01",
+  "queues": {
+    "producers": [
+      { "binding": "TYPES", "queue": "features-types" },
+      { "binding": "BATCH", "queue": "features-batch" },
+      { "binding": "EACH", "queue": "features-each" }
+    ],
+    "consumers": [
+      { "queue": "features-types", "max_batch_size": 10, "max_batch_timeout": 1 },
+      { "queue": "features-batch", "max_batch_size": 10, "max_batch_timeout": 1, "max_retries": 3 },
+      { "queue": "features-each", "max_batch_size": 10, "max_batch_timeout": 1, "max_retries": 3 }
+    ]
+  }
+}

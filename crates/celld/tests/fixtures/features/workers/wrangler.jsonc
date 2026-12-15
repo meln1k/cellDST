@@ -1,0 +1,12 @@
+{
+  "name": "worker-features",
+  "main": "index.js",
+  "compatibility_date": "2026-01-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "vars": { "GREETING": "hej", "EMPTY": "" },
+  "services": [
+    { "binding": "SELF", "service": "worker-features" },
+    { "binding": "MATH", "service": "worker-features", "entrypoint": "MathService" }
+  ],
+  "kv_namespaces": [{ "binding": "KV", "id": "worker-features" }]
+}

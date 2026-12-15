@@ -1,0 +1,8 @@
+{
+  "name": "loader-features",
+  "main": "index.js",
+  "compatibility_date": "2026-01-01",
+  "worker_loaders": [{ "binding": "LOADER" }],
+  "durable_objects": { "bindings": [{ "name": "HOST", "class_name": "Host" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Host"] }]
+}

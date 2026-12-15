@@ -100,6 +100,65 @@ impl Drop for Server {
     }
 }
 
+/// VersityGW on a free port, serving `objects` with credentials of its own
+/// for bucket `name`, and the environment a client of it needs; `None` if
+/// another process took the port first.
+fn start_gateway(
+    gateway: &std::ffi::OsStr,
+    name: &str,
+    metadata: &Path,
+    objects: &Path,
+) -> Option<(Server, Vec<(&'static str, String)>)> {
+    let s3_port = free_port();
+    // Disposable credentials for this loopback-only server, never a real account.
+    let env = vec![
+        ("AWS_ACCESS_KEY_ID", format!("{name}-test")),
+        ("AWS_SECRET_ACCESS_KEY", format!("{name}-test-local-only")),
+        ("AWS_REGION", "us-east-1".to_string()),
+        ("S3_ENDPOINT", format!("http://127.0.0.1:{s3_port}")),
+        ("CELLD_BUCKET", format!("s3://{name}")),
+    ];
+    let mut server = Server::spawn(
+        Command::new(gateway)
+            .env("ROOT_ACCESS_KEY_ID", &env[0].1)
+            .env("ROOT_SECRET_ACCESS_KEY", &env[1].1)
+            .args([
+                "--port",
+                &format!("127.0.0.1:{s3_port}"),
+                "posix",
+                "--fsync",
+                "--sidecar",
+            ])
+            .arg(metadata)
+            .arg(objects),
+    );
+    let deadline = Instant::now() + Duration::from_secs(30);
+    // Another process may answer on the port while the gateway fails to
+    // bind it, so the gateway must still run after the port answers; it
+    // exits at once when its bind fails.
+    let mut answered = false;
+    loop {
+        if server.child.try_wait().unwrap().is_some() {
+            // Let the pump take the last lines.
+            std::thread::sleep(Duration::from_millis(200));
+            let logs = server.logs().to_lowercase();
+            assert!(
+                logs.contains("address already in use"),
+                "the S3 server exited"
+            );
+            return None;
+        }
+        if answered {
+            break;
+        }
+        answered = get(s3_port, "/").is_some();
+        assert!(Instant::now() < deadline, "the S3 server did not start");
+        std::thread::sleep(Duration::from_millis(if answered { 300 } else { 100 }));
+    }
+    eprintln!("S3 server on port {s3_port}");
+    Some((server, env))
+}
+
 fn free_port() -> u16 {
     TcpListener::bind("127.0.0.1:0")
         .and_then(|listener| listener.local_addr())
@@ -129,65 +188,76 @@ pub fn get(port: u16, path: &str) -> Option<(u16, String)> {
         })
 }
 
-/// Start `command`, which listens on `port`, and wait until it serves.
+/// Start `command` and wait until it serves; `None` if it exited because
+/// another process took its port first.
 ///
-/// `free_port` releases the port before celld binds it, so another test's
-/// process can take it and answer the health check. Only celld's own line
-/// naming the port proves this process listens there.
-fn ready(mut command: Command, port: u16) -> (Server, u16) {
-    // The console tests read INFO lines without color codes, whatever the
-    // developer's shell sets.
+/// The port is the one the process names on its own line starting with
+/// `announced`, so a health check never reaches another test's process.
+fn ready(mut command: Command, announced: &str) -> Option<(Server, u16)> {
+    // The tests read `console` lines at INFO, without color codes, whatever
+    // the developer's shell sets; a developer's own `RUST_LOG` still applies
+    // to everything else.
+    let filter = match std::env::var("RUST_LOG") {
+        Ok(filter) if !filter.is_empty() => format!("{filter},cell_console=info"),
+        _ => "info".to_string(),
+    };
     command
-        .env("RUST_LOG", "info")
+        .env("RUST_LOG", filter)
         .env("NO_COLOR", "1")
         .env_remove("FORCE_COLOR");
     let mut server = Server::spawn(&mut command);
-    let announced = [
-        format!("celld listening on 127.0.0.1:{port} "),
-        format!("ready  http://127.0.0.1:{port}"),
-    ];
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         if let Some(status) = server.child.try_wait().expect("celld's status") {
+            // The pump may still hold the last lines; let it finish.
+            std::thread::sleep(Duration::from_millis(200));
+            if server
+                .logs()
+                .to_lowercase()
+                .contains("address already in use")
+            {
+                return None;
+            }
             panic!("celld exited with {status}");
         }
-        let ours = {
-            let logs = server.logs.lock().unwrap();
-            announced.iter().any(|line| logs.contains(line.as_str()))
-        };
-        if ours && get(port, "/.well-known/celld/health").is_some_and(|response| response.0 == 200)
-        {
-            return (server, port);
+        let port = announced_port(&server.logs(), announced);
+        if let Some(port) = port {
+            if get(port, "/.well-known/celld/health").is_some_and(|response| response.0 == 200) {
+                return Some((server, port));
+            }
         }
         assert!(Instant::now() < deadline, "celld did not become ready");
         std::thread::sleep(Duration::from_millis(200));
     }
 }
 
-/// `celld dev` on `project`, which bundles with esbuild, found on `PATH` or
-/// in `CELLD_ESBUILD`, with `env` set in its environment.
+/// The port right after the first `prefix` in `logs`.
+fn announced_port(logs: &str, prefix: &str) -> Option<u16> {
+    let after = &logs[logs.find(prefix)? + prefix.len()..];
+    let digits = after.split(|c: char| !c.is_ascii_digit()).next()?;
+    digits.parse().ok()
+}
+
+/// `celld dev --logs` on `project`, which bundles with esbuild, found on
+/// `PATH` or in `CELLD_ESBUILD`, with `env` set in its environment.
+/// [`Server::logs`] holds the node's lines, `console.log` among them.
 #[allow(dead_code)]
 pub fn dev(project: &Path, env: &[(&str, &str)]) -> (Server, u16) {
-    dev_command(project, &[], env)
-}
-
-/// [`dev`] with `--logs`, so [`Server::logs`] holds the node's lines,
-/// `console.log` among them.
-#[allow(dead_code)]
-pub fn dev_with_logs(project: &Path) -> (Server, u16) {
-    dev_command(project, &["--logs"], &[])
-}
-
-fn dev_command(project: &Path, args: &[&str], env: &[(&str, &str)]) -> (Server, u16) {
-    let port = free_port();
-    let mut command = Command::new(env!("CARGO_BIN_EXE_celld"));
-    command
-        .arg("dev")
-        .arg(project)
-        .args(["--no-watch", "--port", &port.to_string()])
-        .args(args)
-        .envs(env.iter().copied());
-    ready(command, port)
+    // `celld dev` takes no port 0, so a port can be gone by the time it
+    // binds; then it starts again on another.
+    for _ in 0..5 {
+        let port = free_port();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_celld"));
+        command
+            .arg("dev")
+            .arg(project)
+            .args(["--no-watch", "--logs", "--port", &port.to_string()])
+            .envs(env.iter().copied());
+        if let Some(started) = ready(command, "ready  http://127.0.0.1:") {
+            return started;
+        }
+    }
+    panic!("celld dev found no free port in five tries");
 }
 
 /// A bucket of a local S3 server with a Worker deployed to it, which
@@ -221,39 +291,11 @@ impl Bucket {
         let metadata = root.path().join("metadata");
         std::fs::create_dir_all(objects.join(name)).unwrap();
         std::fs::create_dir(&metadata).unwrap();
-        let s3_port = free_port();
-        // Disposable credentials for this loopback-only server, never a real account.
-        let env = vec![
-            ("AWS_ACCESS_KEY_ID", format!("{name}-test")),
-            ("AWS_SECRET_ACCESS_KEY", format!("{name}-test-local-only")),
-            ("AWS_REGION", "us-east-1".to_string()),
-            ("S3_ENDPOINT", format!("http://127.0.0.1:{s3_port}")),
-            ("CELLD_BUCKET", format!("s3://{name}")),
-        ];
-        let mut gateway = Server::spawn(
-            Command::new(gateway)
-                .env("ROOT_ACCESS_KEY_ID", &env[0].1)
-                .env("ROOT_SECRET_ACCESS_KEY", &env[1].1)
-                .args([
-                    "--port",
-                    &format!("127.0.0.1:{s3_port}"),
-                    "posix",
-                    "--fsync",
-                    "--sidecar",
-                ])
-                .arg(&metadata)
-                .arg(&objects),
-        );
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while get(s3_port, "/").is_none() {
-            assert!(
-                gateway.child.try_wait().unwrap().is_none(),
-                "the S3 server exited"
-            );
-            assert!(Instant::now() < deadline, "the S3 server did not start");
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        eprintln!("S3 server on port {s3_port}");
+        // VersityGW names no port it bound, so the test picks one, and
+        // another process can take it first; then the gateway starts again.
+        let (gateway, env) = (0..5)
+            .find_map(|_| start_gateway(&gateway, name, &metadata, &objects))
+            .expect("the S3 server found a free port in five tries");
         Self {
             binary,
             env,
@@ -313,18 +355,20 @@ impl Bucket {
         durability: &str,
         env: &[(&str, &str)],
     ) -> (Server, u16, u16) {
-        let port = free_port();
-        let internal = free_port();
-        let peer = format!("127.0.0.1:{internal}");
+        // Both listeners bind port 0 and the node names the ports it got,
+        // advertising the internal one to its peers.
         let mut command = self.command();
         command
             .env("CELLD_NODE", node)
             .env("CELLD_WATCH", self.root.path().join(node))
             .env("CELLD_DURABILITY", durability)
-            .args(["--listen", &format!("127.0.0.1:{port}")])
-            .args(["--internal-listen", &peer, "--advertise", &peer])
+            .args(["--listen", "127.0.0.1:0"])
+            .args(["--internal-listen", "127.0.0.1:0"])
             .envs(env.iter().copied());
-        let (server, port) = ready(command, port);
+        let (server, port) =
+            ready(command, "celld listening on 127.0.0.1:").expect("port 0 is always free");
+        let internal = announced_port(&server.logs(), "celld internal listening on 127.0.0.1:")
+            .expect("the node names its internal port");
         (server, port, internal)
     }
 }

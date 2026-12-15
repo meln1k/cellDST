@@ -1,0 +1,9 @@
+{
+  "name": "scheduling-features",
+  "main": "index.js",
+  "compatibility_date": "2026-01-01",
+  "triggers": { "crons": ["* * * * *"] },
+  "kv_namespaces": [{ "binding": "KV", "id": "scheduling-features" }],
+  "durable_objects": { "bindings": [{ "name": "CLOCK", "class_name": "Clock" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Clock"] }]
+}

@@ -40,8 +40,8 @@ jobs:
         run: nix develop -c cargo test -p celld --locked
       # Ignored by plain `cargo test` because they need VersityGW; they run
       # two production nodes on a local S3 server: the peer-response
-      # regressions (denoland/celld#327), and every example in both
-      # durabilities.
+      # regressions (denoland/celld#327), and the end-to-end tests of every
+      # example and service feature in both durabilities.
       - name: Tests on S3
         env:
           CARGO_PROFILE_DEV_DEBUG: "0"
@@ -53,7 +53,7 @@ jobs:
           tar -xzf "$RUNNER_TEMP/versitygw.tar.gz" -C "$RUNNER_TEMP"
           export VERSITYGW="$RUNNER_TEMP/versitygw_v1.11.0_Linux_x86_64/versitygw"
           nix develop -c cargo test -p celld --locked --test request_headers peer_ -- --ignored
-          nix develop -c cargo test -p celld --locked --test examples -- --ignored
+          nix develop -c cargo test -p celld --locked --test e2e -- --ignored
       - name: System DST
         env:
           RUSTFLAGS: --cfg celld_internal_tests

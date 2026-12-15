@@ -1,0 +1,11 @@
+{
+  "name": "asset-features",
+  "main": "index.js",
+  "compatibility_date": "2026-01-01",
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*", "!/api/static/*"]
+  }
+}

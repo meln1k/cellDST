@@ -1,0 +1,9 @@
+{
+  "name": "d1-features",
+  "main": "index.js",
+  "compatibility_date": "2026-01-01",
+  "d1_databases": [
+    { "binding": "DB", "database_name": "features-main" },
+    { "binding": "OTHER", "database_name": "features-other" }
+  ]
+}
