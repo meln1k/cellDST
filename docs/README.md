@@ -605,6 +605,12 @@ release, so keep operator tooling and celld releases together.
   3600, was 60). Outbound `fetch()` now fails after 5 minutes without
   response headers, 2 minutes of silence in the body, or 30 minutes in
   total.
+- **v0.7.5 to v0.7.6: rolling.** The bucket layout, node lease and peer
+  protocol are unchanged. A rollback can also roll. A Worker's
+  `request.signal` now follows the `enable_request_signal` compatibility
+  flag, as on Cloudflare: a Worker dated before 2026-11-17 without the flag
+  no longer sees the signal abort when its client disconnects. Set the date
+  to 2026-11-17 or later, or add the flag, to keep it.
 
 ## Diagnose a fleet
 
