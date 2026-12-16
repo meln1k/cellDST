@@ -45,9 +45,9 @@ RUN npm install --global esbuild@0.28.2
 FROM build AS test
 ARG TARGETARCH
 RUN rustup component add clippy
-# The facet integration test copies the example and bundles it with esbuild;
-# the ltx fault-injection oracle diffs databases with the sqlite3 CLI.
-COPY examples/facets ./examples/facets
+# The end-to-end tests run every example and bundle it with esbuild; the ltx
+# fault-injection oracle diffs databases with the sqlite3 CLI.
+COPY examples ./examples
 COPY --from=esbuild /usr/local/lib/node_modules/esbuild/bin/esbuild /usr/local/bin/esbuild
 RUN apt-get update && \
     apt-get install -y --no-install-recommends sqlite3 && \
