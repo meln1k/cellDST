@@ -215,5 +215,32 @@ pub fn worker_compat(metadata: &serde_json::Value) -> js::Compat {
         sqlite_vec: has_flag("sqlite_vec"),
         websocket_standard_binary_type: has_flag("websocket_standard_binary_type"),
         queue_json_messages: switch("queue_json_messages", "queue_v8_messages", "2024-03-18"),
+        request_signal: switch(
+            "enable_request_signal",
+            "disable_request_signal",
+            "2026-11-17",
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    /// workerd's compatibility-date-test.c++, "incoming Request.signal
+    /// defaults on at 2026-11-17".
+    #[test]
+    fn request_signal_defaults_on_at_2026_11_17() {
+        let on = |date: &str, flags: &[&str]| {
+            super::worker_compat(&json!({
+                "compatibility_date": date,
+                "compatibility_flags": flags,
+            }))
+            .request_signal
+        };
+        assert!(!on("2026-11-16", &[]));
+        assert!(on("2026-11-17", &[]));
+        assert!(on("2026-11-16", &["enable_request_signal"]));
+        assert!(!on("2026-11-17", &["disable_request_signal"]));
     }
 }

@@ -319,18 +319,20 @@ pub(super) fn install_harness<'s>(
     // Resolving the event hooks belongs to installing the harness, not to the
     // first event: the harness is what defines them, and a caller that
     // installed the harness without them would silently fall back to nothing
-    // at all. `harness.js` has just run, so all four globals exist here.
+    // at all. `harness.js` has just run, so all of its globals exist here.
     install_event_hooks(scope)
 }
 
 /// Resolve the per-event harness hooks once and hold them for the isolate.
-/// See [`EventHooks`] for why all four resolve together.
+/// See [`EventHooks`] for why they resolve together.
 fn install_event_hooks(scope: &mut v8::PinScope) -> Result<()> {
     let hooks = EventHooks {
         begin_event: internal_global(scope, "__beginEvent")?,
         end_event: internal_global(scope, "__endEvent")?,
         advance_io_time: internal_global(scope, "__advanceIoTime")?,
         abort_incoming_request: internal_global(scope, "__abortIncomingRequest")?,
+        register_incoming_request: internal_global(scope, "__registerIncomingRequest")?,
+        finish_incoming_request: internal_global(scope, "__finishIncomingRequest")?,
     };
     actor_runtime_state(scope)
         .event_hooks
@@ -599,6 +601,7 @@ pub(super) fn inject_compatibility_flags(scope: &mut v8::PinScope, compat: Compa
     );
     set_flag(scope, "js_rpc", compat.js_rpc);
     set_flag(scope, "sqlite_vec", compat.sqlite_vec);
+    set_flag(scope, "enable_request_signal", compat.request_signal);
     set_flag(
         scope,
         "fetcher_no_get_put_delete",
@@ -1049,12 +1052,14 @@ pub(super) fn inject_storage_compatibility(scope: &mut v8::PinScope, compat: Com
          c.compat.jsRpc = {};\n\
          c.compat.fetcherGetPutDelete = {};\n\
          c.compat.websocketStandardBinaryType = {};\n\
-         c.compat.queueJsonMessages = {};",
+         c.compat.queueJsonMessages = {};\n\
+         c.compat.requestSignal = {};",
         compat.delete_all_deletes_alarm,
         compat.js_rpc,
         compat.fetcher_get_put_delete,
         compat.websocket_standard_binary_type,
         compat.queue_json_messages,
+        compat.request_signal,
     );
     run_internal_snippet(scope, &source).ok_or_else(|| anyhow!("compatibility install failed"))?;
     Ok(())

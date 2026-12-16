@@ -193,6 +193,7 @@ The class exists so that a bundle can load, but its constructor throws.
 celld honors these compatibility flags:
 
 - `delete_all_deletes_alarm`
+- `enable_request_signal`
 - `js_rpc`
 - `fetcher_no_get_put_delete`
 - `sqlite_vec`

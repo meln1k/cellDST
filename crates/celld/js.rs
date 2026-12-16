@@ -2532,14 +2532,14 @@ struct ActorRuntimeState {
 /// The harness functions the host calls on the boundary of every cell event.
 ///
 /// `harness.js` installs `__beginEvent`, `__endEvent`, `__advanceIoTime`, and
-/// `__abortIncomingRequest` on the internals object once per isolate and
+/// the incoming-request hooks on the internals object once per isolate and
 /// never replaces them. Reading each one back by name per event costs a fresh
 /// `v8::String` plus a lookup for a result that cannot change; holding the
 /// functions removes the string and the lookup together.
 ///
-/// The four are resolved together on purpose. A partial resolution would
-/// leave one hook still reached by name, so `install_harness` builds all four
-/// or the isolate fails to load, and no caller has to remember which of them
+/// They are resolved together on purpose. A partial resolution would
+/// leave one hook still reached by name, so `install_harness` builds all of
+/// them or the isolate fails to load, and no caller has to remember which of them
 /// is cached.
 ///
 /// A `v8::Global` is only valid in the isolate that created it, which is why
@@ -2550,12 +2550,14 @@ struct EventHooks {
     end_event: v8::Global<v8::Function>,
     advance_io_time: v8::Global<v8::Function>,
     abort_incoming_request: v8::Global<v8::Function>,
+    register_incoming_request: v8::Global<v8::Function>,
+    finish_incoming_request: v8::Global<v8::Function>,
 }
 
 /// One cached hook, opened into `scope`.
 ///
-/// `pick` names the hook rather than a getter per hook, so the four call
-/// sites stay one line each.
+/// `pick` names the hook rather than a getter per hook, so each call site
+/// stays one line.
 fn event_hook<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     pick: fn(&EventHooks) -> &v8::Global<v8::Function>,
@@ -4754,9 +4756,9 @@ fn begin<'s>(
         failure: None,
     });
     let promise = match started {
-        Ok(Started::Running(ret, active)) => match ret.try_cast::<v8::Promise>() {
-            Ok(promise) => Ok((promise, active)),
-            Err(_) => resolved_promise(tc, ret).map(|promise| (promise, active)),
+        Ok(Started::Running(ret)) => match ret.try_cast::<v8::Promise>() {
+            Ok(promise) => Ok(promise),
+            Err(_) => resolved_promise(tc, ret),
         },
         Ok(Started::Threw) => {
             let cpu_error = context.finish_cpu_turn().err();
@@ -4770,7 +4772,7 @@ fn begin<'s>(
         Err(error) => Err(error),
     };
     match promise {
-        Ok((promise, active_request_id)) => {
+        Ok(promise) => {
             instances::perform_microtask_checkpoint(tc);
             let entry = InFlight {
                 runtime_state,
@@ -4779,7 +4781,8 @@ fn begin<'s>(
                 scope: None,
                 writes_before: None,
                 request_id,
-                active_request_id,
+                // `start_fetch` registered it.
+                active_request_id: request_id,
                 reply: Some(Answer::Fetch(reply)),
                 gated_reply: None,
                 background: None,
@@ -5790,18 +5793,16 @@ fn cancelled(tc: &mut v8::PinScope, entry: &mut InFlight) {
 /// V8 — and only then enters to act on it.
 fn cancel(tc: &mut v8::PinScope, entry: &mut InFlight, shutdown: bool) {
     let guard = CurrentGuard::enter(entry.context.clone());
-    // The id that names this request to the JS side. A stateless handler is
-    // registered by the shell, and only once it suspends, so the shell holds
-    // the id; a cell's dispatcher registers the request itself, so the job's
-    // own id is the one to abort. Aborting the wrong one — or neither —
-    // leaves the target's `request.signal` unfired while the caller is told
-    // the client has gone.
-    if let Some(id) = entry.active_request_id.or(entry.request_id) {
+    // A stateless handler's request is registered by the shell under the
+    // job's id; a cell's dispatcher registers the request itself under the
+    // same id. Aborting another id leaves the target's `request.signal`
+    // unfired while the caller is told the client has gone.
+    if let Some(id) = entry.request_id {
         let _ = abort_incoming_request(tc, id);
     }
     // Finishing is the shell's to undo only where the shell registered.
     if let Some(id) = entry.active_request_id {
-        finish_incoming_request(tc, id);
+        finish_incoming_request(tc, id, None);
     }
     let background = end_event_context(tc).ok().flatten();
     entry.background = background.map(|promise| v8::Global::new(tc, promise));
@@ -5839,10 +5840,12 @@ fn settle(tc: &mut v8::PinScope, entry: &mut InFlight) {
             v8::PromiseState::Fulfilled => {
                 let guard = CurrentGuard::enter(entry.context.clone());
                 let value = promise.result(tc);
-                entry.answer_settled(tc, value);
+                // Before the answer reads the response: a body JavaScript
+                // still writes keeps the signal armed until it ends.
                 if let Some(request_id) = entry.active_request_id {
-                    finish_incoming_request(tc, request_id);
+                    finish_incoming_request(tc, request_id, Some(value));
                 }
+                entry.answer_settled(tc, value);
                 drop(guard);
             }
             v8::PromiseState::Rejected => {
@@ -5855,7 +5858,7 @@ fn settle(tc: &mut v8::PinScope, entry: &mut InFlight) {
                 let _ = end_event_context(tc);
                 entry.context.seal_wait_until();
                 if let Some(request_id) = entry.active_request_id {
-                    finish_incoming_request(tc, request_id);
+                    finish_incoming_request(tc, request_id, None);
                 }
                 drop(guard);
                 entry.fail_in_turn(anyhow!("rejected: {reason}"));
@@ -5947,35 +5950,31 @@ fn start_fetch<'s>(
             None => Ok(Started::Threw),
         };
     };
-    // A handler that suspends must be reachable by an abort: register it as an
-    // incoming request so a client disconnect can cancel it. One that already
-    // settled cannot be cancelled, so its registration is cleared instead.
-    let active_request_id = match request_id {
-        Some(request_id)
-            if ret
-                .try_cast::<v8::Promise>()
-                .is_ok_and(|promise| promise.state() == v8::PromiseState::Pending) =>
+    // Register the incoming request so a client disconnect can abort its
+    // signal: while a suspended handler runs, and, once it settles, while
+    // JavaScript writes its response body (`settle`). A handler that has
+    // already settled is past cancelling, so a disconnect that raced it is
+    // dropped; its response body still notices the client is gone.
+    if let Some(request_id) = request_id {
+        if !ret
+            .try_cast::<v8::Promise>()
+            .is_ok_and(|promise| promise.state() == v8::PromiseState::Pending)
         {
-            if let Err(error) = register_incoming_request(tc, request_id, req) {
-                clear_request_cancellation(request_id);
-                let _ = end_event_context(tc);
-                return Err(error);
-            }
-            Some(request_id)
-        }
-        Some(request_id) => {
             clear_request_cancellation(request_id);
-            None
         }
-        None => None,
-    };
-    Ok(Started::Running(ret, active_request_id))
+        if let Err(error) = register_incoming_request(tc, request_id, req) {
+            clear_request_cancellation(request_id);
+            let _ = end_event_context(tc);
+            return Err(error);
+        }
+    }
+    Ok(Started::Running(ret))
 }
 
 /// What `start_fetch` produced: a running handler, or a synchronous throw
 /// whose exception only the caller's `TryCatch` can read.
 enum Started<'s> {
-    Running(v8::Local<'s, v8::Value>, Option<RequestId>),
+    Running(v8::Local<'s, v8::Value>),
     Threw,
 }
 
@@ -12973,7 +12972,7 @@ fn register_incoming_request(
     request_id: RequestId,
     request: v8::Local<v8::Value>,
 ) -> Result<()> {
-    let function = internal_function(tc, "__registerIncomingRequest")?;
+    let function = event_hook(tc, |hooks| &hooks.register_incoming_request)?;
     let id = v8::String::new(tc, &request_id_string(request_id)).unwrap();
     let recv = v8::undefined(tc).into();
     function
@@ -12982,13 +12981,21 @@ fn register_incoming_request(
     Ok(())
 }
 
-fn finish_incoming_request(tc: &mut v8::PinScope, request_id: RequestId) {
-    let Ok(function) = internal_function(tc, "__finishIncomingRequest") else {
+/// Unregister an incoming request. Given the handler's response, the harness
+/// hands the request's signal to the response body, which aborts it if a
+/// disconnect cancels the body.
+fn finish_incoming_request(
+    tc: &mut v8::PinScope,
+    request_id: RequestId,
+    response: Option<v8::Local<v8::Value>>,
+) {
+    let Ok(function) = event_hook(tc, |hooks| &hooks.finish_incoming_request) else {
         return;
     };
     let id = v8::String::new(tc, &request_id_string(request_id)).unwrap();
+    let response = response.unwrap_or_else(|| v8::undefined(tc).into());
     let recv = v8::undefined(tc).into();
-    let _ = function.call(tc, recv, &[id.into()]);
+    let _ = function.call(tc, recv, &[id.into(), response]);
 }
 
 fn make_request<'s>(

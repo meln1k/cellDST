@@ -3111,11 +3111,37 @@ const __abortIncomingRequest = __celld.__abortIncomingRequest = (requestId) => {
   }
   return false;
 };
+// The signal an incoming request exposes. Without `enable_request_signal`
+// (the default before 2026-11-17) it never aborts, as in workerd, which then
+// gives the request no abort controller: the stateless path does not register
+// it, and the paths that abort `controller` hand the request a fresh signal.
+const __incomingSignal = (controller) => __cell.compat.requestSignal
+  ? controller.signal
+  : new AbortController().signal;
 __celld.__registerIncomingRequest = (requestId, request) => {
-  __incomingRequestSignals.set(String(requestId), request.signal);
+  if (__cell.compat.requestSignal)
+    __incomingRequestSignals.set(String(requestId), request.signal);
 };
-__celld.__finishIncomingRequest = (requestId) => {
+// A response whose body is a host stream that nothing watches for
+// cancellation: the host takes the stream as it is, and no JavaScript pumps it.
+const __bodyPassesThrough = (response) =>
+  typeof response.body?.__celldStreamId === "number" &&
+  !response.__celldRequestControllers;
+// The handler has settled. workerd keeps the abort armed until the response
+// is sent, so a body that JavaScript still writes takes the signal and aborts
+// it when a disconnect cancels the body. A body that passes through is
+// proxied natively, as workerd's deferred proxy is, without the signal.
+__celld.__finishIncomingRequest = (requestId, response) => {
+  const signal = __incomingRequestSignals.get(String(requestId));
   __incomingRequestSignals.delete(String(requestId));
+  if (signal === undefined || !(response instanceof Response) ||
+      __bodyPassesThrough(response)) {
+    return;
+  }
+  __attachResponseRequestCancellation(response, {
+    signal,
+    abort: (reason) => __abortSignal(signal, reason),
+  }, false);
 };
 __celld.__retireInputGateContext = (context) => {
   for (const [scope, block] of __cellBlocks) {
@@ -3738,7 +3764,7 @@ const __makeServiceBinding = __celld.__makeServiceBinding =
       const dispatch = __dispatchEntrypointFetch(
         entrypoint,
         new Request(req, {
-          signal: requestController.signal,
+          signal: __incomingSignal(requestController),
           __celldIncomingSignal: true,
         }));
       const response = signal
@@ -5547,7 +5573,7 @@ const __dispatchTo = __celld.__dispatchTo = async (
           method,
           body,
           headersJson,
-          requestController.signal,
+          __incomingSignal(requestController),
           true,
         )));
     })();
@@ -6185,7 +6211,12 @@ const __cell = __celld.__cell = {
   namespaceKeys: {},
   node: "",
   deleteAllDeletesAlarm: false,
-  compat: { jsRpc: false, fetcherGetPutDelete: false, queueJsonMessages: false },
+  compat: {
+    jsRpc: false,
+    fetcherGetPutDelete: false,
+    queueJsonMessages: false,
+    requestSignal: false,
+  },
   makeNamespace,
   release: __cellRelease,
 };
@@ -11648,8 +11679,7 @@ __celld.__readResponse = (r) => {
     }
   }
   const bodyStreamId = r._bodyBytes === null
-    ? typeof r.body?.__celldStreamId === "number" &&
-        !r.__celldRequestControllers
+    ? __bodyPassesThrough(r)
       ? r.body.__celldStreamId
       : __pumpBody(
         r.body,

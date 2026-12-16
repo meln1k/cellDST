@@ -107,6 +107,7 @@ mod features {
     mod loader;
     mod queues;
     mod r2;
+    mod request_signal;
     mod scheduling;
     mod static_site;
     mod websockets;

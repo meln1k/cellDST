@@ -1,0 +1,9 @@
+{
+  "name": "request-signal",
+  "main": "index.js",
+  // The first date on which a client disconnect aborts `request.signal`
+  // without the `enable_request_signal` flag.
+  "compatibility_date": "2026-11-17",
+  "durable_objects": { "bindings": [{ "name": "LOG", "class_name": "Log" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Log"] }]
+}

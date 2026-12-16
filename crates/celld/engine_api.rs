@@ -263,6 +263,11 @@ pub struct Compat {
     /// Queue bodies default to JSON on compatibility dates after 2024-03-18;
     /// older deployments retain the V8 structured-clone default.
     pub queue_json_messages: bool,
+    /// `enable_request_signal` (off = `disable_request_signal`, default on
+    /// for dates >= 2026-11-17): a client disconnect aborts an incoming
+    /// request's `signal` (Workerd worker-entrypoint.c++). Without it the
+    /// signal never aborts.
+    pub request_signal: bool,
 }
 
 /// A non-main module the worker's main module may import, tagged by how the
