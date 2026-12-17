@@ -375,6 +375,52 @@ fn alarms_fire_and_survive_faults() {
     assert!(caught, "SilentAlarm passed alarm-lost for two seeds");
 }
 
+/// denoland/celld#308: a node arms a cell's alarm for early in the next
+/// minute, crashes just before the minute turns and restarts at once. Its
+/// boot scan used to open only the minutes already begun, so the alarm's
+/// entry waited for the first periodic scan, a waker tick later, and the
+/// alarm fired seconds late. The boot scan now reaches as far as that
+/// first periodic one, and the alarm fires on time.
+#[test]
+fn an_alarm_due_next_minute_fires_on_time_after_a_restart() {
+    const CELL: &str = "do:c0";
+    // The simulation's wall clock starts on a minute.
+    const MINUTE_MS: u64 = 60_000;
+    let options = NodeOptions {
+        extras: Extras {
+            alarms: true,
+            ..Default::default()
+        },
+        ..Posture::Bucket.into()
+    };
+    let sim = Simulation::new(0);
+    let store = SimStore::new(StoreFaults::default());
+    let (history, directory, disk) = (History::default(), Directory::default(), SimDisk::new());
+    let start = || start_storage_node(&sim, "n0", &store, &disk, &history, &directory, options);
+    let n0 = start();
+    sim.run_for(MINUTE_MS - 5_000);
+    let at_ms = asyncrt::sim::WALL_EPOCH_MS + (MINUTE_MS + 1_000) as i64;
+    let app = n0.app.clone();
+    sim.block_on(&n0.domain, async move {
+        super::super::node::call(&app, CELL, "PUT", &format!("a1@{at_ms}")).await
+    })
+    .expect("the alarm is armed");
+    sim.run_for(MINUTE_MS - 1_500 - sim.now_ms());
+    disk.crash();
+    n0.domain.crash();
+    let n0 = start();
+    sim.run_for(MINUTE_MS + 8_000 - sim.now_ms());
+    let host = (n0.app.scripted_activity_host.as_ref()).expect("a storage node has a host");
+    let fired: Vec<i64> = (host.fired().iter())
+        .filter(|fire| fire.token == "a1")
+        .map(|fire| fire.world_ms - fire.at_ms)
+        .collect();
+    assert!(
+        matches!(fired[..], [late_ms] if late_ms < 500),
+        "the alarm due at {at_ms} fired late by {fired:?} ms after the restart"
+    );
+}
+
 /// A cell reset while its node's log degrades leaves a tail that only a
 /// fold uploads, and the log reopens only once that tail is folded. When
 /// every follower that held the tail then loses its disk, the fold used to

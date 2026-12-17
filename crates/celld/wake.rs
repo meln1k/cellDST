@@ -30,22 +30,29 @@ pub fn resident_ms() -> i64 {
     })
 }
 
-/// Scan the due wake buckets: used by the boot-time orphan scan and the
-/// periodic waker tick.
+/// Scan the wake buckets due before the next scan, `tick_ms` after `now_ms`:
+/// used by the boot-time orphan scan and the periodic waker tick.
 ///
-/// A delimiter listing enumerates armed minutes, then opens only due minutes.
-/// Cleanup separately pages through all publications, including future ones.
-/// Parsing every prefix avoids relying on provider ordering for discovery.
+/// A delimiter listing enumerates armed minutes, then opens only the minutes
+/// that start by the next scan. Cleanup separately pages through all
+/// publications, including future ones. Parsing every prefix avoids relying
+/// on provider ordering for discovery.
+///
+/// An entry is filed under the minute its alarm falls in, so a minute that
+/// starts after this scan but before the next one can hold an alarm due
+/// before the next scan opens it. Its cell, woken now, holds the alarm
+/// resident and fires it on time (denoland/celld#308).
 ///
 /// The returned minute bounds an Actor wake hint; SQLite supplies the actual
 /// deadline and delivery authority. Malformed entries cannot reach ownership
 /// or cleanup, because deleting an unclassified name could destroy live work.
-pub async fn due_scan(bucket: &Bucket, now_ms: i64) -> Vec<(String, i64)> {
+pub async fn due_scan(bucket: &Bucket, now_ms: i64, tick_ms: u64) -> Vec<(String, i64)> {
     /// Bounded like every other fan-out against the store: a long outage can
     /// leave one due bucket per minute of backlog, and opening them all at
     /// once is the thundering herd the eviction bound exists to prevent.
     const BUCKET_READ_CONCURRENCY: usize = 16;
 
+    let horizon_ms = now_ms.saturating_add(i64::try_from(tick_ms).unwrap_or(i64::MAX));
     let mut due = Vec::new();
     let minutes = match bucket.common_prefixes(ENTRY_PREFIX).await {
         Ok(minutes) => minutes,
@@ -54,15 +61,15 @@ pub async fn due_scan(bucket: &Bucket, now_ms: i64) -> Vec<(String, i64)> {
             return due;
         }
     };
-    let overdue: Vec<String> = minutes
+    let due_minutes: Vec<String> = minutes
         .into_iter()
         .filter(|minute| {
-            celld_logic::wake::parse_minute_prefix(minute).is_some_and(|ms| ms <= now_ms)
+            celld_logic::wake::parse_minute_prefix(minute).is_some_and(|ms| ms <= horizon_ms)
         })
         .collect();
 
     let mut listings = futures_util::stream::iter(
-        overdue
+        due_minutes
             .into_iter()
             .map(|minute| async move { (bucket.list(&minute).await, minute) }),
     )
@@ -77,7 +84,7 @@ pub async fn due_scan(bucket: &Bucket, now_ms: i64) -> Vec<(String, i64)> {
         };
         for object in objects {
             if let Some(entry) = parse_entry_key(object.location.as_ref()) {
-                if entry.minute_ms <= now_ms {
+                if entry.minute_ms <= horizon_ms {
                     due.push((entry.cell, entry.minute_ms));
                 }
             }
@@ -259,7 +266,7 @@ async fn run_due_scans(
     loop {
         tick.tick().await;
         let elected = dead_node_gc.run_elected_pass(&bucket, &node, tick_ms).await;
-        let due = due_scan(&bucket, crate::asyncrt::wall_ms()).await;
+        let due = due_scan(&bucket, crate::asyncrt::wall_ms(), tick_ms).await;
         let (scope, due) = match elected {
             Some(live) => (
                 celld_logic::WakeHintScope::Fleet,
