@@ -2372,7 +2372,15 @@ What it finds on `main`:
   cell from an owner that still holds its lease, and the owner answers a
   read without the peer's writes.
 - **lease-expiry-regress** hits only after a backward wall-clock step on the
-  node itself: the next renewal stamps an earlier expiry.
+  node itself: the next renewal stamps an earlier expiry. With every extra,
+  all 142 hits in fleet seeds 0..1600 are on a stepped node, and none
+  regresses further than that node's backward steps add up to. The extras
+  raise the rate only by adding renewals off the 3.3 s cycle, when a
+  partition or a storage fault changes the node's log state, so more of them
+  land within a step of the last one (fleet seed 3: a −969 ms step, then a
+  renewal 568 ms later, 394 ms short). A renewal is a CAS on the lease's
+  etag, so a late renewal cannot land over a newer one: the check sees only
+  clock steps.
 - **The core's `State::validate` panics, through the real shell**
   (**actor-panic**): `confirming cell … left the owner read in Fenced` and
   `indexed cell op N has no owning slot`, both listed above.
