@@ -467,7 +467,11 @@ core that cleaned it up instead fails **liveness** (11 of 400 swarm seeds).
 The planted bug `StartFailureUnreported` is the shell bug system DST seed 91
 found: a start that failed on the database without reporting it first
 (celld 266be71). With the discard in place no clean stop meets an
-unreadable database, and 300 reference seeds kept their trace hash.
+unreadable database, and 300 reference seeds kept their trace hash. A
+100k swarm sweep against 443fd37, before the change, found no new failure
+kind in either mode (seeds 0..100000 less 18000..20000): validated 3,331
+failing seeds against 3,374, unvalidated 28 against 27, the same kinds in
+about the same numbers.
 
 A low recovery limit reaches `LogRecoveryGaveUp`. Production reads the limit
 on failed log recoveries in a row from `CELLD_OWNER_LOG_RECOVERY_ATTEMPTS`,
