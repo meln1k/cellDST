@@ -111,27 +111,35 @@ impl World {
         let gathered = self.gather(&session, Some(cell));
         self.judge_activated(&session);
         let entry = self.session(&session);
-        // The shipper can still send at the record's log epoch: a member
-        // that answered without the whole epoch may yet receive it. The
-        // answer can outlive the process that asked; then no restore takes
-        // it, a dead session's loss is recovery's to declare, and the fold
-        // stays as conservative as a shipping one.
-        let m = &self.machines[node];
-        let shipping = match m.proc.as_ref().filter(|_| m.inc == inc) {
-            None => true,
-            Some(p) => p.log.as_ref().is_some_and(|log| {
-                log.session == session
-                    && log.epoch == entry.epoch
-                    && (log.posture == Posture::Shipping || self.outstanding(node))
-            }),
-        };
+        // The shipper can still send at the record's log epoch: while a
+        // round is out, a member that answered without the whole epoch may
+        // yet receive it. With none out, it missed rows only a later frame's
+        // refusal would reveal, and this cell may be the only writer, so
+        // the shell's `fold_cell` degrades the shipper now, as a missed
+        // frame does, and the verdict no longer waits on it. The answer can
+        // outlive the process that asked; then no restore takes it, a dead
+        // session's loss is recovery's to declare, and the fold stays as
+        // conservative as a shipping one.
         let wait = self.config.mutation != Some(Mutation::LossWithoutWaiting);
-        let verdict = log_tier::fold_verdict(
-            entry.proved,
-            gathered.witnessed,
-            gathered.undecided && wait,
-            shipping,
-        );
+        let undecided = gathered.undecided && wait;
+        let (epoch, proved, witnessed) = (entry.epoch, entry.proved, gathered.witnessed);
+        let m = &self.machines[node];
+        let live = (m.proc.as_ref().filter(|_| m.inc == inc)).map(|p| {
+            (p.log.as_ref()).is_some_and(|log| log.session == session && log.epoch == epoch)
+        });
+        let shipping = match live {
+            None => true,
+            Some(false) => false,
+            Some(true) if self.outstanding(node) => true,
+            Some(true) => {
+                if !undecided && !witnessed {
+                    self.degrade(node, "a fold found no member holding the log epoch");
+                }
+                let log = self.machines[node].proc().log.as_ref();
+                log.is_some_and(|log| log.posture == Posture::Shipping)
+            }
+        };
+        let verdict = log_tier::fold_verdict(proved, witnessed, undecided, shipping);
         if verdict == FoldVerdict::Refuse {
             self.note(|| format!("fold of {cell} in {session} finds no complete follower"));
             return Err(Failure::Ambiguous);

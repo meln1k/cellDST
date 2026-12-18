@@ -1679,7 +1679,13 @@ epoch. Retransmission resends only unanswered frames, so with no round
 out, a member that lacks acknowledged rows never receives them. The
 shell's `fold_cell` now degrades an active shipper in that case, as a
 missed frame does, and declares the loss. The core simulator's `fold_tail`
-still models the old rule.
+does the same: with no round out, every member decided and none a complete
+witness, it degrades the shipper before the verdict, whether or not the
+epoch has fleet acks, as the shell does. Of swarm seeds 0..400, 64 and 344
+take it, each on an epoch without fleet acks, so the fold folds; in seeds
+0..10000 only 1913 changes, from a known `handoffs 3 exceeds release
+ceiling 2` panic to a pass, because the degraded log reroutes the run
+after t=29532.
 
 A failed activation used to hand its cell away. A cell epoch that ended
 without its final upload leaves acknowledged writes that only its node's
