@@ -718,7 +718,7 @@ fn every_planted_bug_is_caught_by_its_check() {
             Mutation::RepairWithoutHold => &["answer-after-repair"],
             Mutation::CondemnedHeapsUnreported => &["condemned-heap-kept"],
             Mutation::CutWorkEarly => &["work-cut-early"],
-            Mutation::StartFailureUnreported => &["liveness"],
+            Mutation::CleanupRetriesUnreadable => &["liveness"],
         };
         let base = match mutation {
             // Only a drain closes a socket and then evicts its cell.
@@ -898,9 +898,13 @@ fn every_planted_bug_is_caught_by_its_check() {
                 },
                 ..crashing_and_pausing()
             },
-            // Only a database with a bad sector fails a start on it.
-            Mutation::StartFailureUnreported => SimConfig {
+            // Only a start or a publish that failed for another reason
+            // leaves a cleanup, and only a database with a bad sector fails
+            // its capture.
+            Mutation::CleanupRetriesUnreadable => SimConfig {
                 faults: Faults {
+                    cold_start_failures: 0.1,
+                    publish_failures: 0.1,
                     storage_failures: 0.05,
                     ..crashing_and_pausing().faults
                 },

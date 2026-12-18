@@ -922,9 +922,12 @@ pub enum Event {
     RuntimeStopped {
         op: OpId,
     },
-    /// A stop returned an error after its retry deadline. The runtime is
-    /// gone, the database stays open, and the cell restarts on it at the
-    /// same epoch, as a generation swap does. A pending stop emits no result.
+    /// A bounded stop returned an error after its retry deadline: the
+    /// runtime is gone, the database stays open, and the cell restarts on it
+    /// at the same epoch, as a generation swap does. Or a cleanup stop's
+    /// final capture could not read the database, which fails every attempt
+    /// the same way: the core discards it with a reset stop. A pending stop
+    /// emits no result.
     RuntimeStopFailed {
         op: OpId,
     },
@@ -1356,7 +1359,9 @@ pub enum Effect {
         /// After a returned error, the shell stops retrying at its deadline
         /// and reports `RuntimeStopFailed`. An in-flight release has no
         /// timeout. A drain and a fence keep retrying returned errors until
-        /// the process ends, because their node is leaving.
+        /// the process ends, because their node is leaving. A cleanup,
+        /// bounded or not, reports `RuntimeStopFailed` at once when its
+        /// final capture cannot read the database.
         bounded: bool,
     },
     /// Give the cell back instead of finishing this eviction stop.

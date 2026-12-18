@@ -252,7 +252,7 @@ impl World {
                     delay += self.chances.slow_start.rng.range(1, max);
                     self.disturbed_until(self.t + delay);
                 }
-                if unreadable && self.config.mutation != Some(Mutation::StartFailureUnreported) {
+                if unreadable {
                     let failed = Event::StorageFailed {
                         cell: cell.clone(),
                         epoch,

@@ -461,17 +461,24 @@ and 3 with validation compiled out, every one a seed that drew the fault,
 each to a known kind (traced: swarm 6797's **uncovered-alarm** is the
 eviction and alarm-observation race, on a cell that saw no storage failure).
 A clean stop's final capture reads the database, so on an unreadable one
-every attempt fails, and an unbounded stop retries forever: the simulated
-shell's stop does the same. Only the discard lets such a cell go, and a
-core that cleaned it up instead fails **liveness** (11 of 400 swarm seeds).
-The planted bug `StartFailureUnreported` is the shell bug system DST seed 91
-found: a start that failed on the database without reporting it first
-(celld 266be71). With the discard in place no clean stop meets an
-unreadable database, and 300 reference seeds kept their trace hash. A
-100k swarm sweep against 443fd37, before the change, found no new failure
-kind in either mode (seeds 0..100000 less 18000..20000): validated 3,331
-failing seeds against 3,374, unvalidated 28 against 27, the same kinds in
-about the same numbers.
+every attempt fails, and a stop that kept retrying would hold its cell in
+`Cleaning` for good. A start that failed for another reason leaves a
+cleanup whose capture may be the first read to hit the bad sector, as
+system DST seed 91 found. So a cleanup reports `RuntimeStopFailed` at once
+when its capture cannot read the database, and the core answers with a
+reset stop that discards it (probe `CleanupUnreadableDiscards`); the next
+activation restores from the bucket. Here a cleanup's capture draws from
+`Faults::storage_failures` too, and a swarm sweep takes the branch in about
+one seed in a hundred. The planted bug `CleanupRetriesUnreadable` keeps
+retrying instead, and fails **liveness**. In seeds 0..10000, 82 lines of
+`known-failures.txt` changed in a debug build and 3 with validation compiled
+out, every one a seed that draws storage faults, each to a known kind or to
+a pass. A shell that does not report a start's storage failure (celld
+266be71) now costs a cleanup attempt, not the cell. A 100k swarm sweep
+against 443fd37, before `StorageFailed`, found no new failure kind in either
+mode (seeds 0..100000 less 18000..20000): validated 3,331 failing seeds
+against 3,374, unvalidated 28 against 27, the same kinds in about the same
+numbers.
 
 A low recovery limit reaches `LogRecoveryGaveUp`. Production reads the limit
 on failed log recoveries in a row from `CELLD_OWNER_LOG_RECOVERY_ATTEMPTS`,

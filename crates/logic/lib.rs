@@ -5330,9 +5330,35 @@ impl State {
         let Phase::Cleaning { epoch, cause, .. } = cell.phase else {
             unreachable!()
         };
+        if cause == StopCause::Cleanup {
+            // The cleanup's final capture could not read the database, and
+            // every attempt would fail the same way. Nothing on it is the
+            // only copy of an acknowledged write, so discard it as a failed
+            // proof does: the next activation restores from the bucket.
+            self.probe(Probe::CleanupUnreadableDiscards);
+            let next = self.cell_op(&id);
+            set_phase(
+                &mut self.occupied,
+                &mut cell,
+                Phase::Cleaning {
+                    op: next,
+                    epoch,
+                    cause: StopCause::Reset,
+                },
+            );
+            effects.push(Effect::StopRuntime {
+                op: next,
+                cell: id.clone(),
+                epoch,
+                cause: StopCause::Reset,
+                bounded: false,
+            });
+            self.cells.insert(id, cell);
+            return;
+        }
         assert!(
             matches!(cause, StopCause::Evict { .. }),
-            "only an eviction stop is bounded"
+            "only an eviction or a cleanup stop fails"
         );
         self.finish_eviction(op, Err(error), effects);
         self.probe(Probe::StopFailedRestarts);

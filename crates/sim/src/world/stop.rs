@@ -13,6 +13,7 @@
 use celld_logic::{Epoch, Event, OpId, StopCause};
 
 use super::{AgendaKey, Work, World, OPERATION_DEADLINE_MS};
+use crate::Mutation;
 
 /// `CELL_RELEASE_RETRY_BASE_MS`: the pause before a failed stop tries again.
 const RELEASE_RETRY_MS: u64 = 50;
@@ -28,6 +29,8 @@ pub(super) struct Stop {
     /// An eviction captures a snapshot before it publishes; a cleanup
     /// does not.
     evict: bool,
+    /// A cleanup gives up at once on a database it cannot read.
+    cleanup: bool,
     /// Whether the closed database stays on the node as an eviction
     /// snapshot.
     pub(super) snapshot: bool,
@@ -91,6 +94,7 @@ impl World {
         self.replica_mut(node, cell, epoch).stop = Some(Stop {
             op,
             evict,
+            cleanup: cause == StopCause::Cleanup,
             snapshot: cause != (StopCause::Evict { rebalance: true }),
             abandonable: evict && bounded,
             deadline_mono,
@@ -181,9 +185,20 @@ impl World {
         };
         self.stop_step(node, cell, epoch, delay, work);
         // The final capture reads the database, even with nothing new to
-        // upload. One with a bad sector (`Faults::storage_failures`) fails
-        // it every attempt: only a stop that discards it lets the cell go.
-        if self.replica_mut(node, cell, epoch).unreadable {
+        // upload, and a cleanup's may be the first read to hit a bad sector
+        // (`Faults::storage_failures`). One with a bad sector fails every
+        // attempt: only a stop that discards it lets the cell go. A cleanup
+        // says so at once (`LtxRepl::release`'s storage error), and the core
+        // discards the database.
+        let cleanup = self.stop_mut(node, cell, epoch).expect("a stop").cleanup;
+        let unreadable = match cleanup {
+            true => self.reads_bad_sector(node, cell, epoch),
+            false => self.replica_mut(node, cell, epoch).unreadable,
+        };
+        if unreadable {
+            if cleanup && self.config.mutation != Some(Mutation::CleanupRetriesUnreadable) {
+                return self.stop_failed(node, cell, epoch);
+            }
             return self.stop_attempt_failed(node, cell, epoch);
         }
         self.settle_proofs(node, cell, epoch);
@@ -208,13 +223,8 @@ impl World {
     fn stop_attempt_failed(&mut self, node: usize, cell: &str, epoch: Epoch) {
         let mono = self.mono(node);
         let stop = self.stop_mut(node, cell, epoch).expect("a stop");
-        let op = stop.op;
         if stop.deadline_mono.is_some_and(|deadline| mono >= deadline) {
-            let stop = self.replica_mut(node, cell, epoch).stop.take();
-            if let Some(step) = stop.and_then(|stop| stop.step) {
-                self.cancel(step);
-            }
-            return self.deliver(node, 1, Event::RuntimeStopFailed { op });
+            return self.stop_failed(node, cell, epoch);
         }
         stop.phase = Phase::Retrying;
         self.stats.stop_retries += 1;
@@ -223,6 +233,15 @@ impl World {
             epoch,
         };
         self.stop_step(node, cell, epoch, RELEASE_RETRY_MS, work);
+    }
+
+    /// The stop ends without letting the cell go: `RuntimeStopFailed`.
+    fn stop_failed(&mut self, node: usize, cell: &str, epoch: Epoch) {
+        let stop = (self.replica_mut(node, cell, epoch).stop.take()).expect("a stop");
+        if let Some(step) = stop.step {
+            self.cancel(step);
+        }
+        self.deliver(node, 1, Event::RuntimeStopFailed { op: stop.op });
     }
 
     /// `EvictionAbandoned`: the cell stays open at its epoch, and the core

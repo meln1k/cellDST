@@ -78,6 +78,9 @@ probes! {
     /// A runtime whose database failed an I/O call failed to start or
     /// publish, and its stop discards the database instead of proving it.
     CleanupDiscardsFailedStorage,
+    /// A cleanup's final capture could not read its database, and the core
+    /// discards it with a reset stop instead.
+    CleanupUnreadableDiscards,
 
     // Alarms.
     /// A handler's commit finished after its cell left the epoch it fired at.
