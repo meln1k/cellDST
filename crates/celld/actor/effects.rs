@@ -571,4 +571,41 @@ mod tests {
             assert_eq!(delivered, (0..800).collect());
         });
     }
+
+    /// An unbounded cleanup whose release cannot read the database reports
+    /// the stop failed at once, so the core can discard it, instead of
+    /// retrying an attempt that fails the same way forever.
+    #[test]
+    fn an_unreadable_cleanup_reports_its_stop_failed() {
+        runtime().block_on(async {
+            let mut attempts = 0;
+            let stop = super::super::report_stopped_when_released(
+                9,
+                "c".into(),
+                1,
+                "stop_runtime_retry",
+                None,
+                || {
+                    attempts += 1;
+                    async {
+                        Err(anyhow::anyhow!("final durability failed").context(
+                            crate::replication::DatabaseUnreadable {
+                                cell: "c".into(),
+                                epoch: 1,
+                            },
+                        ))
+                    }
+                },
+            );
+            // Without the report, the loop retries forever.
+            let completed = crate::asyncrt::timeout(std::time::Duration::from_secs(5), stop)
+                .await
+                .expect("the stop reports instead of retrying");
+            assert!(matches!(
+                completed.event,
+                Event::RuntimeStopFailed { op: 9 }
+            ));
+            assert_eq!(attempts, 1);
+        });
+    }
 }

@@ -1308,6 +1308,18 @@ where
             );
             return CompletedEffect::plain(Event::RuntimeStopCancelled { op });
         }
+        // Only a cleanup's release returns this. Every attempt would fail the
+        // same way, so the core decides instead: it discards the database.
+        if let Some(unreadable) = error.downcast_ref::<crate::replication::DatabaseUnreadable>() {
+            tracing::warn!(
+                event,
+                %cell,
+                epoch,
+                reason = %unreadable,
+                "the cleanup cannot read the database; the core discards it"
+            );
+            return CompletedEffect::plain(Event::RuntimeStopFailed { op });
+        }
         if deadline_mono_ms.is_some_and(|deadline| crate::asyncrt::mono_ms() >= deadline) {
             tracing::warn!(
                 event,

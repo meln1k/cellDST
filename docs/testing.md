@@ -467,7 +467,15 @@ cleanup whose capture may be the first read to hit the bad sector, as
 system DST seed 91 found. So a cleanup reports `RuntimeStopFailed` at once
 when its capture cannot read the database, and the core answers with a
 reset stop that discards it (probe `CleanupUnreadableDiscards`); the next
-activation restores from the bucket. Here a cleanup's capture draws from
+activation restores from the bucket. The shell's capture marks a cell
+whose database failed an I/O call or lost frames, and `LtxRepl::release`
+then names the failure (`DatabaseUnreadable`), which the stop loop reports
+as `RuntimeStopFailed` (the production test
+`an_unreadable_cleanup_reports_its_stop_failed`). The system DST does not
+reach it yet: in 3,200 seeds with every extra, a start that read a bad
+sector was discarded 267 times, but no start failed for another reason over
+one, and the scripted host has no way to fail a start. In this simulator a
+cleanup's capture draws from
 `Faults::storage_failures` too, and a swarm sweep takes the branch in about
 one seed in a hundred. The planted bug `CleanupRetriesUnreadable` keeps
 retrying instead, and fails **liveness**. In seeds 0..10000, 82 lines of
@@ -1692,7 +1700,9 @@ epoch has fleet acks, as the shell does. Of swarm seeds 0..400, 64 and 344
 take it, each on an epoch without fleet acks, so the fold folds; in seeds
 0..10000 only 1913 changes, from a known `handoffs 3 exceeds release
 ceiling 2` panic to a pass, because the degraded log reroutes the run
-after t=29532.
+after t=29532. Over seeds 0..100000 the failing seeds went from 3,454 to
+3,448 with validation on, six known invariants turning to passes and no
+new kind, and stayed the same 28 with it off.
 
 A failed activation used to hand its cell away. A cell epoch that ended
 without its final upload leaves acknowledged writes that only its node's

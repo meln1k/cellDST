@@ -908,6 +908,10 @@ struct Cell {
     /// holds what it committed, and no capture can reach a later commit, so
     /// every durability wait fails from now on; the core resets the cell.
     frames_lost: AtomicBool,
+    /// A capture failed an I/O call on the database or found frames lost.
+    /// A bad sector fails every later capture the same way, so a cleanup
+    /// stops retrying (`DatabaseUnreadable`).
+    unreadable: AtomicBool,
     compaction: Option<CellCompaction>,
 }
 type CellHandle = Arc<Cell>;
@@ -955,9 +959,16 @@ fn ship_batch_covered(cells: &[(CellHandle, u64)]) -> bool {
 
 /// Capture `handle`'s WAL into `db`'s next L0 file. A capture that found
 /// frames lost fails every durability wait on the cell from now on
-/// ([`Cell::frames_lost`]).
+/// ([`Cell::frames_lost`]), and one that failed an I/O call or lost frames
+/// marks the database unreadable ([`Cell::unreadable`]).
 fn capture(handle: &Cell, db: &mut Db) -> celld_ltx::Result<()> {
     let captured = db.sync();
+    if matches!(
+        captured,
+        Err(celld_ltx::Error::LostFrames | celld_ltx::Error::Io(_))
+    ) {
+        handle.unreadable.store(true, Ordering::SeqCst);
+    }
     if matches!(captured, Err(celld_ltx::Error::LostFrames)) {
         handle.frames_lost.store(true, Ordering::SeqCst);
         handle.ready.notify_waiters();
@@ -2604,6 +2615,7 @@ impl LtxRepl {
             syncing: AtomicBool::new(false),
             ready: Notify::new(),
             frames_lost: AtomicBool::new(false),
+            unreadable: AtomicBool::new(false),
             compaction: self.compaction_queue.as_ref().map(|queue| {
                 let fetcher = Arc::new(SinkFetcher {
                     registration: self.registration.clone(),
@@ -3012,7 +3024,17 @@ impl LtxRepl {
     /// downloads the same older snapshot again (#479). Use [`Self::close_in_place`]
     /// only when the caller cannot authorize a final durability pass.
     pub async fn release(self: &Arc<Self>, cell: &str, epoch: u64) -> anyhow::Result<()> {
-        self.final_durability_barrier(cell, epoch).await?;
+        if let Err(error) = self.final_durability_barrier(cell, epoch).await {
+            let unreadable = (self.cells.lock().unwrap().get(&(cell.to_string(), epoch)))
+                .is_some_and(|handle| handle.unreadable.load(Ordering::SeqCst));
+            if unreadable {
+                return Err(error.context(crate::replication::DatabaseUnreadable {
+                    cell: cell.to_string(),
+                    epoch,
+                }));
+            }
+            return Err(error);
+        }
 
         // Cleanup does not transfer ownership, so it does not need the L9
         // handoff snapshot that eviction publishes. The durable L0 chain and

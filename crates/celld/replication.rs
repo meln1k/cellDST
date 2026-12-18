@@ -71,6 +71,28 @@ impl std::fmt::Display for EvictionAbandoned {
 
 impl std::error::Error for EvictionAbandoned {}
 
+/// A cleanup's final capture could not read the cell's database: it failed
+/// an I/O call or found frames a commit wrote gone. Every attempt would fail
+/// the same way, so the shell reports the stop failed instead of retrying,
+/// and the core discards the database.
+#[derive(Debug)]
+pub struct DatabaseUnreadable {
+    pub cell: String,
+    pub epoch: u64,
+}
+
+impl std::fmt::Display for DatabaseUnreadable {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "the final capture of {} epoch {} cannot read its database",
+            self.cell, self.epoch
+        )
+    }
+}
+
+impl std::error::Error for DatabaseUnreadable {}
+
 /// Outcome of a blocking replication wait on one cell db.
 pub enum SyncWait {
     /// The latest local commit is in the bucket.
