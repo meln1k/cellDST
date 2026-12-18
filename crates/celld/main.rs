@@ -3484,14 +3484,7 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
             });
     let (tx, rx) = mpsc::unbounded_channel();
     let sample_tx = tx.clone();
-    let alarm_tx = tx.clone();
-    let alarm_observer: celld::runtime::AlarmObserver = Arc::new(move |cell, alarm| {
-        let _ = alarm_tx.send(Message::AlarmObserved {
-            cell,
-            alarm,
-            covered: false,
-        });
-    });
+    let alarm_observer = alarm_observer(tx.clone());
     let (fence_tx, mut fence_rx) = mpsc::unbounded_channel();
     let node = std::env::var("CELLD_NODE").unwrap_or_else(|_| random_node_session_id());
     let clean_reload_node = node.clone();

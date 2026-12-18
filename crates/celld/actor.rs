@@ -446,6 +446,19 @@ pub enum ResidentWork {
     OutputGate,
 }
 
+/// The runtime's alarm observer: it reports to the actor each alarm a cell
+/// starts with or a turn moves, apart from the one an activity's end
+/// carries. The wake entry's coverage is the core's to learn later.
+pub fn alarm_observer(tx: mpsc::UnboundedSender<Message>) -> crate::engine_api::AlarmObserver {
+    Arc::new(move |cell, alarm| {
+        let _ = tx.send(Message::AlarmObserved {
+            cell,
+            alarm,
+            covered: false,
+        });
+    })
+}
+
 pub enum Message {
     /// A periodic resource sample. The measuring is the shell's job; every
     /// decision that follows belongs to the core.

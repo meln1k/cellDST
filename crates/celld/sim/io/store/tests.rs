@@ -112,29 +112,23 @@ fn a_world_link_request_takes_world_time_and_fails_at_named_sites() {
         unavailable_per_mille: 1_000,
         lost_response_per_mille: 1_000,
         slow_per_mille: 0,
-        hang_per_mille: 1_000,
+        hang_per_mille: 0,
     });
     let client = store.client(WorldLink::new(world.downgrade(), "n0"));
     moonpool_sim::buggify_init(1.0);
     moonpool_sim::set_activation("celld.store.slow", false);
     moonpool_sim::set_activation("celld.store.unavailable", true);
     moonpool_sim::set_activation("celld.store.lost-response", false);
-    moonpool_sim::set_activation("celld.store.hang", false);
     let unavailable = world.block_on(1, client.put(&Path::from("a"), "x".into()));
     moonpool_sim::set_activation("celld.store.unavailable", false);
     moonpool_sim::set_activation("celld.store.lost-response", true);
     let lost = world.block_on(1, client.put(&Path::from("b"), "x".into()));
     moonpool_sim::set_activation("celld.store.lost-response", false);
     let answered = world.block_on(1, client.put(&Path::from("c"), "x".into()));
+    moonpool_sim::buggify_reset();
+    assert!(unavailable.is_err() && lost.is_err() && answered.is_ok());
     // Half of the failed request, then two whole ones.
     assert_eq!(world.now(), std::time::Duration::from_millis(25));
-    moonpool_sim::set_activation("celld.store.hang", true);
-    let hung = world.block_on(1, client.put(&Path::from("d"), "x".into()));
-    moonpool_sim::buggify_reset();
-    assert!(unavailable.is_err() && lost.is_err() && answered.is_ok() && hung.is_err());
-    // A hang outlasts the core's 15 s operation deadline.
-    let hung_ms = world.now().as_millis() - 30;
-    assert!((15_000..30_000).contains(&hung_ms), "hung {hung_ms} ms");
     let applied: Vec<(String, bool, i64)> = store
         .mutations()
         .into_iter()
@@ -189,4 +183,67 @@ fn a_first_claim_does_not_land_over_a_lost_record() {
         "{outcome:?}"
     );
     assert!(record.is_none(), "the claim wrote a record over a lost one");
+}
+
+/// A stalled endpoint, as production's client meets it: a retried request
+/// answers late, or fails before or after the store applied it, each after
+/// the 30 s budget at most; a conditional write is never retried, so it
+/// fails once its 15 s attempt times out, applied or not. Each outcome's
+/// time and effect on the store must agree.
+#[test]
+fn a_stalled_request_answers_late_or_fails_applied_or_not() {
+    let mut world = moonpool_sim::SimWorld::new();
+    let store = SimStore::new(StoreFaults {
+        latency_ms: 10..11,
+        hang_per_mille: 1_000,
+        ..Default::default()
+    });
+    let client = store.client(WorldLink::new(world.downgrade(), "n0"));
+    moonpool_sim::buggify_init(1.0);
+    moonpool_sim::set_activation("celld.store.hang", true);
+    let mut seen = BTreeSet::new();
+    for (i, conditional) in (0..80).map(|i| (i, i % 2 == 1)) {
+        let key = Path::from(format!("k{i}"));
+        let start = world.now().as_millis();
+        let result = world.block_on(1, async {
+            match conditional {
+                true => {
+                    client
+                        .put_opts(&key, "x".into(), put_mode(PutMode::Create))
+                        .await
+                }
+                false => client.put(&key, "x".into()).await,
+            }
+        });
+        let took = world.now().as_millis() - start;
+        let applied = store
+            .mutations()
+            .into_iter()
+            .find(|m| m.path == key.as_ref());
+        let outcome = match (&result, &applied) {
+            (Ok(_), Some(m)) if m.answered && (15_010..30_010).contains(&took) => "late",
+            (Err(_), None) if took == 5 + if conditional { 15_000 } else { 30_000 } => "unapplied",
+            (Err(_), Some(m))
+                if !m.answered && took == 10 + if conditional { 15_000 } else { 30_000 } =>
+            {
+                "applied"
+            }
+            _ => panic!("request {i}: {result:?} after {took} ms, applied {applied:?}"),
+        };
+        assert!(
+            !(conditional && outcome == "late"),
+            "a conditional write was retried"
+        );
+        seen.insert((conditional, outcome));
+    }
+    moonpool_sim::buggify_reset();
+    let all: BTreeSet<_> = [
+        (false, "late"),
+        (false, "unapplied"),
+        (false, "applied"),
+        (true, "unapplied"),
+        (true, "applied"),
+    ]
+    .into();
+    assert_eq!(seen, all);
 }

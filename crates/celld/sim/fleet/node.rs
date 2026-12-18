@@ -216,8 +216,10 @@ impl Life {
         };
         host.set_wait_until(options.extras.drain_grace_ms > 0);
         host.set_ack_before_proof(options.planted(Mutation::EarlyAck));
+        let (messages, inbox) = mpsc::unbounded_channel();
         if options.extras.alarms {
             host.set_alarms(true);
+            host.set_alarm_observer(crate::actor::alarm_observer(messages.clone()));
             host.set_silent_alarm(options.planted(Mutation::SilentAlarm));
             // `main.rs` installs the arm gate beside the bucket client.
             crate::wake_entry::set_arm_gate(crate::wake_entry::ArmGate {
@@ -239,19 +241,6 @@ impl Life {
         }
         let ownership = Arc::new(ownership);
         let advertise = format!("{ip}:{}", wire::PORT);
-        let (messages, inbox) = mpsc::unbounded_channel();
-        if options.extras.alarms {
-            // `main.rs` builds the runtime's alarm observer on the same
-            // channel.
-            let alarms = messages.clone();
-            host.set_alarm_observer(Arc::new(move |cell, alarm| {
-                let _ = alarms.send(crate::actor::Message::AlarmObserved {
-                    cell,
-                    alarm,
-                    covered: false,
-                });
-            }));
-        }
         let (fence, mut fenced) = mpsc::unbounded_channel();
         let peer_auth = Arc::new(crate::peer_auth::PeerAuth::new([0; 32], &node).unwrap());
         let drain_pins = DrainPinRegistry::default();

@@ -264,15 +264,13 @@ impl SimCellHost {
     /// Report alarms to the actor as the engine does, apart from the
     /// observation an activity's end carries: the one a cell starts with,
     /// and each one a turn moves to another time (`runtime.rs`,
-    /// `turn_reporter`). With alarms on only.
+    /// `turn_reporter`).
     pub fn set_alarm_observer(&self, observer: crate::engine_api::AlarmObserver) {
         *self.inner.observer.lock().unwrap() = Some(observer);
     }
 
     fn observer(&self) -> Option<crate::engine_api::AlarmObserver> {
-        self.alarms()
-            .then(|| self.inner.observer.lock().unwrap().clone())
-            .flatten()
+        self.inner.observer.lock().unwrap().clone()
     }
 
     /// Plant the silent-alarm bug; see `HostInner`.
@@ -702,12 +700,31 @@ impl SimCellHost {
         }
     }
 
-    pub(crate) fn alarm(&self, cell: &str) -> (celld_logic::wake::AlarmSnapshot, bool) {
-        if !self.alarms() {
-            return (celld_logic::wake::AlarmSnapshot::without_wake(None), true);
-        }
-        let alarm = self.snapshot(cell);
-        (alarm, self.covered(cell, alarm))
+    /// Call `f` with the cell's alarm and whether a wake entry covers it,
+    /// under the alarm's cache lock, which a turn reports under (`moved`),
+    /// as `CellRuntime::with_alarm_snapshot` holds the engine's registry
+    /// lock: an activity's end sent from `f` cannot overtake a newer report.
+    pub(crate) fn with_alarm<T>(
+        &self,
+        cell: &str,
+        f: impl FnOnce(celld_logic::wake::AlarmSnapshot, bool) -> T,
+    ) -> T {
+        let none = celld_logic::wake::AlarmSnapshot::without_wake(None);
+        let cache = (self.alarms())
+            .then(|| {
+                self.inner
+                    .cells
+                    .lock()
+                    .unwrap()
+                    .get(cell)
+                    .map(|r| r.alarm.clone())
+            })
+            .flatten();
+        let Some(cache) = cache else {
+            return f(none, true);
+        };
+        let alarm = cache.lock().unwrap();
+        f(*alarm, self.covered(cell, *alarm))
     }
 
     pub(crate) fn observes_activity_alarms(&self) -> bool {
@@ -927,8 +944,12 @@ impl crate::cell_host::HostedCells for SimCellHost {
         SimCellHost::stop_cell(self, cell, epoch, mode).await
     }
 
-    fn alarm(&self, cell: &str) -> (celld_logic::wake::AlarmSnapshot, bool) {
-        SimCellHost::alarm(self, cell)
+    fn with_alarm(
+        &self,
+        cell: &str,
+        f: Box<dyn FnOnce(celld_logic::wake::AlarmSnapshot, bool) + '_>,
+    ) {
+        SimCellHost::with_alarm(self, cell, f)
     }
 
     fn observes_activity_alarms(&self) -> bool {

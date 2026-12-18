@@ -3673,23 +3673,20 @@ impl LtxRepl {
                 budget,
             }) {
                 Ok(position) => position,
-                Err(_) if data.len() >= budget => {
-                    snapshot_handle
-                        .snapshot_declined
-                        .store(true, Ordering::Relaxed);
-                    return Ok(None);
-                }
-                // A page the snapshot cannot read, such as one on a latent
-                // bad sector, fails every later attempt the same way, and a
-                // retried eviction held the node's capacity until its
-                // deadline only to restart the cell on that database. The
-                // L0 chain proves the handoff without reading the database.
+                // A database too large for the deadline, or one with a page
+                // the snapshot cannot read, such as one on a latent bad
+                // sector, fails every later attempt the same way; a retried
+                // eviction held the node's capacity until its deadline only
+                // to restart the cell on that database. The L0 chain proves
+                // the handoff without reading the database.
                 Err(error) => {
-                    warn!(
-                        event = "eviction_snapshot_unreadable",
-                        %error,
-                        "the handoff snapshot could not read the database, so the handoff requires its L0 chain"
-                    );
+                    if data.len() < budget {
+                        warn!(
+                            event = "eviction_snapshot_unreadable",
+                            %error,
+                            "the handoff snapshot could not read the database, so the handoff requires its L0 chain"
+                        );
+                    }
                     snapshot_handle
                         .snapshot_declined
                         .store(true, Ordering::Relaxed);

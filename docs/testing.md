@@ -2298,13 +2298,16 @@ The extras so far:
   database is declined, as one too large for the deadline is, and the
   eviction proves the handoff through the L0 chain, which never reads the
   database file.
-- **hang**: a bucket request now and then hangs for 15 to 30 s and then
-  fails without the bucket applying it (`StoreFaults::hang_per_mille`, 2
-  per thousand), as a stalled endpoint holds a request until production's
-  client gives up: a 15 s attempt and a retry within its 30 s budget
-  (`bucket.rs`). It outlasts the core's 15 s operation deadline, which the
-  base faults' slowest request, about 300 ms, never does. Hangs stop when
-  the chaos window closes.
+- **hang**: now and then a bucket request meets a stalled endpoint
+  (`StoreFaults::hang_per_mille`, 2 per thousand), as production's client
+  (`bucket.rs`) meets one: it gives up on an attempt after 15 s and retries
+  within a 30 s budget, but never retries a conditional write. A retried
+  request answers late, 15 to 30 s on, or fails at 30 s; a conditional
+  write fails at 15 s. A request that fails may have stalled before the
+  bucket applied it or after, so a write can land without its answer.
+  Every hang outlasts the core's 15 s operation deadline, which the base
+  faults' slowest request, about 300 ms, never does. Hangs stop when the
+  chaos window closes, as every bucket fault does.
 
 **All extras together, on k3s** (`CELLD_SIM_EXTRAS=all`, at `d0297af`):
 200,000 seeds of each bucket configuration and 150,000 of each fleet one,

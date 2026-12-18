@@ -49,9 +49,13 @@ pub(crate) trait HostedCells: Send + Sync + 'static {
         position: u64,
     ) -> anyhow::Result<(u64, celld_logic::ProofSource)>;
     async fn stop_cell(&self, cell: &str, epoch: u64, mode: StopMode) -> anyhow::Result<()>;
-    /// The cell's alarm and whether a wake entry covers it. A hosted engine
-    /// reports alarms from no other thread, so it needs no reporter lock.
-    fn alarm(&self, cell: &str) -> (celld_logic::wake::AlarmSnapshot, bool);
+    /// Call `f` with the cell's alarm and whether a wake entry covers it,
+    /// under the lock the host reports alarms under.
+    fn with_alarm(
+        &self,
+        cell: &str,
+        f: Box<dyn FnOnce(celld_logic::wake::AlarmSnapshot, bool) + '_>,
+    );
     /// Whether the host reports alarms through the activity path.
     fn observes_activity_alarms(&self) -> bool;
     /// The epoch at which `cell`'s database failed an I/O call, if the
@@ -204,8 +208,12 @@ impl CellHost {
             Self::Engine(runtime) => runtime
                 .with_alarm_snapshot(cell, |alarm| f(alarm, runtime.alarm_covered(cell, alarm))),
             Self::Hosted(host) => {
-                let (alarm, covered) = host.alarm(cell);
-                f(alarm, covered)
+                let mut out = None;
+                host.with_alarm(
+                    cell,
+                    Box::new(|alarm, covered| out = Some(f(alarm, covered))),
+                );
+                out.expect("a host calls `f` once")
             }
         }
     }

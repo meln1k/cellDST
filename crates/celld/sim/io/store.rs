@@ -37,10 +37,7 @@ pub struct StoreFaults {
     /// Requests per thousand that take ten times their drawn latency, as a
     /// store's tail does.
     pub slow_per_mille: u32,
-    /// Requests per thousand that hang for 15 to 30 s and then fail without
-    /// the store applying them: a stalled endpoint holds a request until
-    /// production's client gives up, after a 15 s attempt and a retry
-    /// within its 30 s budget (`bucket.rs`).
+    /// Requests per thousand that meet a stalled endpoint ([`Hang`]).
     pub hang_per_mille: u32,
 }
 
@@ -264,8 +261,42 @@ struct Trip {
     unavailable: bool,
     /// The store applies the request and the response is lost.
     lost: bool,
-    /// The request hangs this long and then fails unapplied.
-    hang_ms: Option<u64>,
+    hang: Option<Hang>,
+}
+
+/// A request that met a stalled endpoint, as production's client
+/// (`bucket.rs`) sees it: it gives up on an attempt after 15 s and retries
+/// within a 30 s budget, except a conditional write, which it never
+/// retries. A retry can answer late; a request that runs out of time fails,
+/// and the attempt that stalled may have stalled before the store applied
+/// it or after.
+#[derive(Clone, Copy, Debug)]
+struct Hang {
+    ms: u64,
+    /// The store applied the request before it stalled.
+    applied: bool,
+    /// A retry answered after the stall.
+    answered: bool,
+}
+
+impl Hang {
+    /// Drawn only when the hang fires, so a run without the hang extra
+    /// keeps its trace.
+    fn draw(retried: bool) -> Self {
+        let coin = || moonpool_sim::sim_random_range_or_default(0..2_u64) == 1;
+        let answered = retried && coin();
+        let applied = !answered && coin();
+        let ms = match (retried, answered) {
+            (false, _) => 15_000,
+            (true, true) => moonpool_sim::sim_random_range_or_default(15_000..30_000),
+            (true, false) => 30_000,
+        };
+        Self {
+            ms,
+            applied,
+            answered,
+        }
+    }
 }
 
 /// How one node reaches the bucket: who it is, how long each request takes,
@@ -296,7 +327,7 @@ impl WorldLink {
         crate::sim::moonpool::clock::world_wall_ms(&self.time)
     }
 
-    fn trip(&self, faults: &StoreFaults) -> Trip {
+    fn trip(&self, faults: &StoreFaults, retried: bool) -> Trip {
         let per = |per_mille: u32| f64::from(per_mille) / 1_000.0;
         let mut latency_ms = moonpool_sim::sim_random_range_or_default(faults.latency_ms.clone());
         if moonpool_sim::buggify_named!("celld.store.slow", per(faults.slow_per_mille)) {
@@ -313,13 +344,13 @@ impl WorldLink {
             );
         // Drawn last, and with no draw at all while the rate is 0, so a run
         // without the hang extra keeps its trace.
-        let hang_ms = moonpool_sim::buggify_named!("celld.store.hang", per(faults.hang_per_mille))
-            .then(|| moonpool_sim::sim_random_range_or_default(15_000..30_000));
+        let hang = moonpool_sim::buggify_named!("celld.store.hang", per(faults.hang_per_mille))
+            .then(|| Hang::draw(retried));
         Trip {
             latency_ms,
             unavailable,
             lost,
-            hang_ms,
+            hang,
         }
     }
 
@@ -354,19 +385,25 @@ impl std::fmt::Display for StoreClient {
 
 impl StoreClient {
     /// One request over the node's link: travel, apply, travel back.
+    /// `retried` says whether production's client retries it: all but a
+    /// conditional write.
     async fn request<T: Send + 'static>(
         &self,
         op: &'static str,
+        retried: bool,
         apply: Apply<T>,
     ) -> object_store::Result<T> {
         let (link, store) = (&self.link, &self.store);
         let domain = link.domain();
         let faults = store.inner.lock().unwrap().faults.clone();
-        let trip = link.trip(&faults);
+        let trip = link.trip(&faults, retried);
+        let timed_out = || unreachable_error(op, "the request timed out");
         link.sleep(Duration::from_millis(trip.latency_ms / 2)).await;
-        if let Some(hang_ms) = trip.hang_ms {
-            link.sleep(Duration::from_millis(hang_ms)).await;
-            return Err(unreachable_error(op, "the request timed out"));
+        if let Some(hang) = trip.hang.filter(|hang| !hang.applied) {
+            link.sleep(Duration::from_millis(hang.ms)).await;
+            if !hang.answered {
+                return Err(timed_out());
+            }
         }
         let (applied, first_mutation) = {
             let mut state = store.inner.lock().unwrap();
@@ -383,6 +420,10 @@ impl StoreClient {
         };
         link.sleep(Duration::from_millis(trip.latency_ms - trip.latency_ms / 2))
             .await;
+        if let Some(hang) = trip.hang.filter(|hang| hang.applied) {
+            link.sleep(Duration::from_millis(hang.ms)).await;
+            return Err(timed_out());
+        }
         let mut state = store.inner.lock().unwrap();
         if trip.lost || state.partitioned.contains(&domain) {
             return Err(unreachable_error(op, "the response was lost"));
@@ -515,8 +556,10 @@ impl ObjectStore for StoreClient {
     ) -> object_store::Result<PutResult> {
         let location = location.clone();
         let data = Bytes::from(payload);
+        let conditional = !matches!(opts.mode, PutMode::Overwrite);
         self.request(
             "put",
+            !conditional,
             Box::new(move |state, stamp| {
                 let put = state.put_opts(&location, data, opts, stamp)?;
                 if location.filename() == Some("own.json") {
@@ -552,6 +595,7 @@ impl ObjectStore for StoreClient {
         let location = location.clone();
         self.request(
             "get",
+            true,
             Box::new(move |state, stamp| {
                 let cached = (state.stale_owner_reads.as_ref())
                     .and_then(|cache| cache.get(&(stamp.domain.clone(), location.clone())));
@@ -592,6 +636,7 @@ impl ObjectStore for StoreClient {
         let location = location.clone();
         self.request(
             "delete",
+            true,
             Box::new(move |state, stamp| {
                 if state.objects.remove(&location).is_some() {
                     state.record(stamp, &location, None);
@@ -609,6 +654,7 @@ impl ObjectStore for StoreClient {
             client
                 .request(
                     "list",
+                    true,
                     Box::new(move |state, _| {
                         let hidden = state.hide_ltx
                             && prefix
@@ -634,6 +680,7 @@ impl ObjectStore for StoreClient {
         let prefix = prefix.cloned();
         self.request(
             "list",
+            true,
             Box::new(move |state, _| Ok(state.list_with_delimiter(prefix.as_ref()))),
         )
         .await
@@ -643,6 +690,7 @@ impl ObjectStore for StoreClient {
         let (from, to) = (from.clone(), to.clone());
         self.request(
             "copy",
+            true,
             Box::new(move |state, stamp| {
                 let object = state.get(&from)?.clone();
                 state.put(&to, object.data, object.attributes, stamp);
@@ -656,6 +704,7 @@ impl ObjectStore for StoreClient {
         let (from, to) = (from.clone(), to.clone());
         self.request(
             "copy",
+            true,
             Box::new(move |state, stamp| {
                 let object = state.get(&from)?.clone();
                 if state.objects.contains_key(&to) {
@@ -701,6 +750,7 @@ impl MultipartUpload for SimUpload {
         self.client
             .request(
                 "put",
+                true,
                 Box::new(move |state, stamp| {
                     let e_tag = state.put(&location, data.into(), attributes, stamp);
                     Ok(PutResult {

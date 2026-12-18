@@ -8,13 +8,11 @@
 //! The extras that act on the world are here too, drawn from the same
 //! stream only when they are on: the `drain` operator's SIGTERMs, which
 //! are moonpool's graceful reboots, and the `lost-record` operator's
-//! deletion of an owner record. The `hang` extra's bucket hangs heal with
-//! the rest.
+//! deletion of an owner record.
 
 use super::operator::lose_record;
 use super::run::{Config, Run};
 use super::RUN_MS;
-use crate::sim::io::store::StoreFaults;
 use crate::sim::moonpool::clock::world_wall_ms;
 use async_trait::async_trait;
 use moonpool_sim::{
@@ -242,13 +240,6 @@ impl FaultInjector for Faults {
         }
         for due in agenda.due.values() {
             Self::heal(&run, due);
-        }
-        if self.config.options.extras.hang {
-            // A hang already in flight runs out on its own.
-            run.store().set_faults(StoreFaults {
-                hang_per_mille: 0,
-                ..self.config.store.clone()
-            });
         }
         run.note("every fault healed".into());
         Ok(())
