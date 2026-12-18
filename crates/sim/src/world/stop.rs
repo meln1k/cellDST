@@ -180,6 +180,12 @@ impl World {
             epoch,
         };
         self.stop_step(node, cell, epoch, delay, work);
+        // The final capture reads the database, even with nothing new to
+        // upload. One with a bad sector (`Faults::storage_failures`) fails
+        // it every attempt: only a stop that discards it lets the cell go.
+        if self.replica_mut(node, cell, epoch).unreadable {
+            return self.stop_attempt_failed(node, cell, epoch);
+        }
         self.settle_proofs(node, cell, epoch);
         self.upload(node, cell, epoch);
     }

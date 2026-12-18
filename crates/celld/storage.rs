@@ -16,7 +16,7 @@ use crate::opaque_id::{IdKind, OpaqueIds};
 use anyhow::Context as _;
 use rusqlite::{Connection, OptionalExtension};
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{CStr, CString};
 use std::ops::Bound;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -59,20 +59,24 @@ pub(crate) fn alarm_snapshot(scope: &str) -> anyhow::Result<celld_logic::wake::A
 /// instead.
 #[derive(Default)]
 pub struct Cells {
-    dbs: RefCell<HashMap<String, OpenCell>>,
-    active_alarms: RefCell<HashMap<String, ActiveAlarm>>,
+    dbs: RefCell<BTreeMap<String, OpenCell>>,
+    active_alarms: RefCell<BTreeMap<String, ActiveAlarm>>,
     /// Committed alarm mutations no turn has taken yet, `-1` for a delete.
-    /// The turn that committed one drains it (`take_alarm_moves`) and the
+    /// The turn that committed one drains it (`take_turn_report`) and the
     /// drive reports it to the host: the alarm move is a turn *output*,
     /// like the ops a turn starts, not a side channel to poll.
-    alarm_moves: RefCell<HashMap<String, celld_logic::wake::AlarmSnapshot>>,
-    alarm_dirty: RefCell<HashSet<String>>,
-    sync_list_cursors: RefCell<HashMap<u64, SyncListCursor>>,
-    sql_cursors: RefCell<HashMap<u64, SqlCursor>>,
-    sql_statement_caches: RefCell<HashMap<String, SqlStatementCache>>,
-    sql_critical_errors: RefCell<HashMap<String, String>>,
+    alarm_moves: RefCell<BTreeMap<String, celld_logic::wake::AlarmSnapshot>>,
+    alarm_dirty: RefCell<BTreeSet<String>>,
+    sync_list_cursors: RefCell<BTreeMap<u64, SyncListCursor>>,
+    sql_cursors: RefCell<BTreeMap<u64, SqlCursor>>,
+    sql_statement_caches: RefCell<BTreeMap<String, SqlStatementCache>>,
+    sql_critical_errors: RefCell<BTreeMap<String, String>>,
+    /// Root cells whose database, or a facet's, failed an I/O call since the
+    /// last turn report, and the epoch it was open at
+    /// (`take_turn_report`).
+    storage_failures: RefCell<BTreeMap<String, u64>>,
     /// The schema cookie last read for a cell, and what it was read against.
-    schema_cookies: RefCell<HashMap<String, SchemaCookie>>,
+    schema_cookies: RefCell<BTreeMap<String, SchemaCookie>>,
 }
 
 /// The database and the ownership epoch that authorized its activation.
@@ -194,13 +198,6 @@ const KV_PUT_SQL: &str = "INSERT INTO _cf_KV(scope,k,v) VALUES(?1,?2,?3) \
      ON CONFLICT(scope,k) DO UPDATE SET v=excluded.v";
 const KV_DELETE_SQL: &str = "DELETE FROM _cf_KV WHERE scope=?1 AND k=?2";
 
-/// The number of SQL compilations so far, for a test assertion: a
-/// warm cell's gets and puts must not move it.
-#[cfg(celld_internal_tests)]
-pub fn sql_prepares_for_test() -> u64 {
-    SQL_PREPARES.load(Ordering::Relaxed)
-}
-
 /// SAFETY: the cursors and statement caches hold raw SQLite handles, so this
 /// is not `Send` by inference. It is `Send` in fact: the handles move
 /// between threads only with the isolate that owns them, and a thread
@@ -215,8 +212,6 @@ thread_local! {
     /// for one turn, so the pointer is live exactly when a turn is running.
     static CURRENT_CELLS: std::cell::Cell<*const Cells> =
         const { std::cell::Cell::new(std::ptr::null()) };
-    #[cfg(celld_internal_tests)]
-    static THREAD_OWNS_CELLS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 impl Cells {
@@ -226,10 +221,6 @@ impl Cells {
     /// blocking cell run loop still does — leaves the outer turn's cells in
     /// place on the way out.
     pub fn install(&self) -> Installed {
-        #[cfg(celld_internal_tests)]
-        if THREAD_OWNS_CELLS.get() {
-            return Installed(CURRENT_CELLS.get());
-        }
         Installed(CURRENT_CELLS.replace(self))
     }
 }
@@ -240,15 +231,6 @@ impl Drop for Installed {
     fn drop(&mut self) {
         CURRENT_CELLS.set(self.0);
     }
-}
-
-#[cfg(celld_internal_tests)]
-pub fn install_for_test() {
-    thread_local! {
-        static OWN: Cells = Cells::default();
-    }
-    OWN.with(|cells| CURRENT_CELLS.set(cells));
-    THREAD_OWNS_CELLS.set(true);
 }
 
 /// Reach the current isolate's cells.
@@ -263,37 +245,39 @@ fn cells<T>(f: impl FnOnce(&Cells) -> T) -> T {
 
 // One accessor per map, so a call site names the state it wants and nothing
 // else. Each takes the closure the thread-local `with` took, unchanged.
-fn dbs<T>(f: impl FnOnce(&RefCell<HashMap<String, OpenCell>>) -> T) -> T {
+fn dbs<T>(f: impl FnOnce(&RefCell<BTreeMap<String, OpenCell>>) -> T) -> T {
     cells(|c| f(&c.dbs))
 }
 
-fn active_alarms<T>(f: impl FnOnce(&RefCell<HashMap<String, ActiveAlarm>>) -> T) -> T {
+fn active_alarms<T>(f: impl FnOnce(&RefCell<BTreeMap<String, ActiveAlarm>>) -> T) -> T {
     cells(|c| f(&c.active_alarms))
 }
 
 fn alarm_moves<T>(
-    f: impl FnOnce(&RefCell<HashMap<String, celld_logic::wake::AlarmSnapshot>>) -> T,
+    f: impl FnOnce(&RefCell<BTreeMap<String, celld_logic::wake::AlarmSnapshot>>) -> T,
 ) -> T {
     cells(|c| f(&c.alarm_moves))
 }
 
-fn alarm_dirty<T>(f: impl FnOnce(&RefCell<HashSet<String>>) -> T) -> T {
+fn alarm_dirty<T>(f: impl FnOnce(&RefCell<BTreeSet<String>>) -> T) -> T {
     cells(|c| f(&c.alarm_dirty))
 }
 
-fn sync_list_cursors<T>(f: impl FnOnce(&RefCell<HashMap<u64, SyncListCursor>>) -> T) -> T {
+fn sync_list_cursors<T>(f: impl FnOnce(&RefCell<BTreeMap<u64, SyncListCursor>>) -> T) -> T {
     cells(|c| f(&c.sync_list_cursors))
 }
 
-fn sql_cursors<T>(f: impl FnOnce(&RefCell<HashMap<u64, SqlCursor>>) -> T) -> T {
+fn sql_cursors<T>(f: impl FnOnce(&RefCell<BTreeMap<u64, SqlCursor>>) -> T) -> T {
     cells(|c| f(&c.sql_cursors))
 }
 
-fn sql_statement_caches<T>(f: impl FnOnce(&RefCell<HashMap<String, SqlStatementCache>>) -> T) -> T {
+fn sql_statement_caches<T>(
+    f: impl FnOnce(&RefCell<BTreeMap<String, SqlStatementCache>>) -> T,
+) -> T {
     cells(|c| f(&c.sql_statement_caches))
 }
 
-fn sql_critical_errors<T>(f: impl FnOnce(&RefCell<HashMap<String, String>>) -> T) -> T {
+fn sql_critical_errors<T>(f: impl FnOnce(&RefCell<BTreeMap<String, String>>) -> T) -> T {
     cells(|c| f(&c.sql_critical_errors))
 }
 
@@ -332,7 +316,7 @@ struct SqlCursor {
 
 #[derive(Default)]
 struct SqlStatementCache {
-    entries: HashMap<Arc<str>, CachedSqlStatement>,
+    entries: BTreeMap<Arc<str>, CachedSqlStatement>,
     total_size: usize,
     clock: u64,
 }
@@ -687,18 +671,6 @@ fn without_sql_authorizer<T>(connection: &Connection, callback: impl FnOnce() ->
     result
 }
 
-fn without_sql_authorizer_mut<T>(
-    connection: &mut Connection,
-    callback: impl FnOnce(&mut Connection) -> T,
-) -> T {
-    use rusqlite::hooks::{AuthContext, Authorization};
-
-    connection.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
-    let result = callback(connection);
-    connection.authorizer(Some(authorize_sql));
-    result
-}
-
 /// Install sqlite-vec on one cell connection. Other SQLite users in the
 /// process do not need the module and must not inherit it through a global
 /// `sqlite3_auto_extension` hook.
@@ -777,22 +749,6 @@ pub(crate) fn open_at_epoch(
         epoch,
         replicated_wake,
         sqlite_vec,
-        StorageBacking::File {
-            path: path.to_string(),
-            root_scope: scope.to_string(),
-            facet_path: Vec::new(),
-        },
-    )
-}
-
-#[cfg(celld_internal_tests)]
-pub fn open_with_fault_vfs_for_test(scope: &str, path: &str) -> anyhow::Result<()> {
-    finish_open(
-        scope,
-        crate::sim::io::sqlite_fault::open_database(path)?,
-        1,
-        true,
-        false,
         StorageBacking::File {
             path: path.to_string(),
             root_scope: scope.to_string(),
@@ -918,15 +874,118 @@ pub fn close(scope: &str) {
 }
 
 fn with<T>(scope: &str, f: impl FnOnce(&Connection) -> T) -> Option<T> {
-    dbs(|d| d.borrow().get(scope).map(|cell| f(&cell.connection)))
+    dbs(|d| {
+        d.borrow().get(scope).map(|cell| {
+            let result = f(&cell.connection);
+            note_io_failure(scope, cell);
+            result
+        })
+    })
 }
 
 fn with_mut<T>(scope: &str, f: impl FnOnce(&mut Connection) -> T) -> Option<T> {
     dbs(|d| {
-        d.borrow_mut()
-            .get_mut(scope)
-            .map(|cell| f(&mut cell.connection))
+        d.borrow_mut().get_mut(scope).map(|cell| {
+            let result = f(&mut cell.connection);
+            note_io_failure(scope, cell);
+            result
+        })
     })
+}
+
+/// Whether the last SQLite call on `connection` failed an I/O call: a read
+/// that hit a bad sector, a failed write, sync or truncate. A failed call
+/// leaves its code until the next call, and a failed statement's reset
+/// reports it again, so a check after the caller's last call sees it. An
+/// out-of-memory error SQLite files under I/O is not one.
+///
+/// A statement after the failed call resets its code, so an unwind keeps
+/// the failure on the connection first ([`keep_io_failure`]); it counts
+/// here once, and clears.
+pub(crate) fn failed_io(connection: &Connection) -> bool {
+    // SAFETY: the handle belongs to this live connection, and the client
+    // data under `IO_FAILED` is a marker SQLite never dereferences.
+    unsafe {
+        let database = connection.handle();
+        let kept = !rusqlite::ffi::sqlite3_get_clientdata(database, IO_FAILED.as_ptr()).is_null();
+        if kept {
+            rusqlite::ffi::sqlite3_set_clientdata(
+                database,
+                IO_FAILED.as_ptr(),
+                std::ptr::null_mut(),
+                None,
+            );
+        }
+        kept || io_code(rusqlite::ffi::sqlite3_extended_errcode(database))
+    }
+}
+
+/// The client data that marks a connection whose failed I/O call a later
+/// statement would hide.
+const IO_FAILED: &std::ffi::CStr = c"celld_io_failed";
+
+/// Before a statement that undoes a failed call: keep the failure on the
+/// connection if it failed an I/O call, as `failed` or the connection's code
+/// says, because the statement resets that code. [`failed_io`] finds it.
+pub(crate) fn keep_io_failure(connection: &Connection, failed: bool) {
+    // SAFETY: the handle belongs to this live connection; the marker is a
+    // static address SQLite stores and never frees or dereferences.
+    unsafe {
+        let database = connection.handle();
+        if failed || io_code(rusqlite::ffi::sqlite3_extended_errcode(database)) {
+            static MARKER: u8 = 0;
+            rusqlite::ffi::sqlite3_set_clientdata(
+                database,
+                IO_FAILED.as_ptr(),
+                std::ptr::from_ref(&MARKER).cast_mut().cast(),
+                None,
+            );
+        }
+    }
+}
+
+/// Whether `error` came from a SQLite call that failed an I/O call, as
+/// [`failed_io`] judges a connection, or from a capture that found a
+/// commit's frames lost to a failed writeback.
+pub(crate) fn is_io_failure(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<celld_ltx::Error>(),
+            Some(celld_ltx::Error::LostFrames)
+        ) || matches!(
+            cause.downcast_ref::<rusqlite::Error>(),
+            Some(rusqlite::Error::SqliteFailure(failure, _)) if io_code(failure.extended_code)
+        )
+    })
+}
+
+/// Whether a SQLite extended result code reports a failed I/O call. An
+/// out-of-memory error SQLite files under I/O is not one.
+fn io_code(code: std::ffi::c_int) -> bool {
+    code & 0xff == rusqlite::ffi::SQLITE_IOERR && code != rusqlite::ffi::SQLITE_IOERR_NOMEM
+}
+
+/// After a call on `scope`'s database: if it failed an I/O call, fail the
+/// cell closed, as a destroyed transaction does, and record its root cell
+/// for the core, which resets the cell (`Event::StorageFailed`). A
+/// database the node cannot read or write answers nothing more, and a
+/// latent sector error would fail every later read of its page.
+fn note_io_failure(scope: &str, cell: &OpenCell) {
+    if !failed_io(&cell.connection) {
+        return;
+    }
+    let root = match &cell.backing {
+        StorageBacking::File { root_scope, .. } | StorageBacking::Embedded { root_scope, .. } => {
+            root_scope.clone()
+        }
+    };
+    sql_critical_errors(|errors| {
+        errors
+            .borrow_mut()
+            .entry(scope.to_string())
+            .or_insert_with(|| format!("{scope}'s database failed an I/O call"));
+    });
+    cells(|c| c.storage_failures.borrow_mut().insert(root, cell.epoch));
 }
 
 /// Return the epoch installed with the active cell database.
@@ -1213,25 +1272,44 @@ static NEXT_FACET_OPENING: AtomicU64 = AtomicU64::new(1);
 static NEXT_SYNC_LIST_CURSOR: OpaqueIds = OpaqueIds::new(IdKind::ListCursor);
 static NEXT_SQL_CURSOR: OpaqueIds = OpaqueIds::new(IdKind::SqlCursor);
 
-fn with_batch_savepoint<T>(
+/// Run `write` as one unit: in a savepoint inside an open transaction, else
+/// in a transaction of its own. A failure undoes what it did ([`unwind`]).
+pub(crate) fn atomically<T>(
     connection: &Connection,
-    callback: impl FnOnce(&Connection) -> anyhow::Result<T>,
+    write: impl FnOnce(&Connection) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
-    without_sql_authorizer(connection, || {
+    let (begin, end, undo) = if connection.is_autocommit() {
+        ("BEGIN IMMEDIATE".into(), "COMMIT".into(), "ROLLBACK".into())
+    } else {
         let sequence = NEXT_BATCH_SAVEPOINT.fetch_add(1, Ordering::Relaxed);
         let name = format!("cells_batch_{sequence}");
-        connection.execute_batch(&format!("SAVEPOINT {name};"))?;
-        match callback(connection) {
-            Ok(value) => {
-                connection.execute_batch(&format!("RELEASE {name};"))?;
-                Ok(value)
-            }
-            Err(error) => {
-                let _ = connection.execute_batch(&format!("ROLLBACK TO {name}; RELEASE {name};"));
-                Err(error)
-            }
-        }
-    })
+        (
+            format!("SAVEPOINT {name}"),
+            format!("RELEASE {name}"),
+            format!("ROLLBACK TO {name}; RELEASE {name}"),
+        )
+    };
+    connection.execute_batch(&begin)?;
+    let result = write(connection).and_then(|value| {
+        connection.execute_batch(&end)?;
+        Ok(value)
+    });
+    if let Err(error) = &result {
+        unwind(connection, error, &undo);
+    }
+    result
+}
+
+/// Undo what a write that failed with `error` did, with `undo`, without
+/// hiding the failure. An I/O error can make SQLite roll the whole
+/// transaction back, savepoints with it: then nothing is left to undo, and
+/// `ROLLBACK TO` would only fail. A failure to undo leaves the error the
+/// caller already has.
+pub(crate) fn unwind(connection: &Connection, error: &anyhow::Error, undo: &str) {
+    keep_io_failure(connection, is_io_failure(error));
+    if !connection.is_autocommit() {
+        let _ = connection.execute_batch(undo);
+    }
 }
 
 pub(crate) fn json_to_sql(v: &serde_json::Value) -> rusqlite::types::Value {
@@ -1415,12 +1493,14 @@ pub fn sync_sample(scope: &str) -> anyhow::Result<Option<SyncSample>> {
             .get(scope)
             .map(|cell| {
                 ensure_no_unfinished_write_cursor(&cell.connection)?;
-                Ok(SyncSample {
+                let sample = SyncSample {
                     in_transaction: !cell.connection.is_autocommit(),
                     position: total_changes(&cell.connection)
                         + schema_cookie(scope, &cell.connection),
                     epoch: cell.epoch,
-                })
+                };
+                note_io_failure(scope, cell);
+                Ok(sample)
             })
             .transpose()
     })
@@ -1760,7 +1840,7 @@ fn cached_sql_statement_size(query: &str, statement: *mut rusqlite::ffi::sqlite3
 /// statement it holds, and a later use of that query compiles it again.
 /// `discard_cached_sql_statement()` removes an empty cache too, so the two
 /// paths that can empty a cache leave the same state behind.
-fn evict_cached_sql_statements(caches: &mut HashMap<String, SqlStatementCache>, scope: &str) {
+fn evict_cached_sql_statements(caches: &mut BTreeMap<String, SqlStatementCache>, scope: &str) {
     let Some(cache) = caches.get_mut(scope) else {
         return;
     };
@@ -2890,16 +2970,6 @@ fn d1_poison_transaction(scope: &str, error: String) {
 }
 
 fn d1_rollback_after_commit_failure(scope: &str, connection: &Connection) -> Result<(), String> {
-    #[cfg(celld_internal_tests)]
-    if let Some(result_code) = D1_ROLLBACK_FAULT.with(std::cell::Cell::take) {
-        // SAFETY: the handle belongs to this live connection.
-        let database = unsafe { connection.handle() };
-        return Err(d1_critical_transaction_failure(
-            scope,
-            database,
-            result_code,
-        ));
-    }
     without_sql_authorizer(connection, || connection.execute_batch("ROLLBACK")).map_err(|error| {
         if let rusqlite::Error::SqliteFailure(sqlite, _) = &error {
             // SAFETY: the handle belongs to this live connection.
@@ -2917,41 +2987,25 @@ fn d1_transaction_control(
     operation: D1TransactionOperation,
     failure: fn(String) -> D1Failure,
 ) -> Result<(), D1Failure> {
-    #[cfg(celld_internal_tests)]
-    let injected = if operation == D1TransactionOperation::Commit {
-        D1_COMMIT_FAULT.with(std::cell::Cell::take)
-    } else {
-        None
-    };
-    #[cfg(not(celld_internal_tests))]
-    let injected: Option<i32> = None;
-
-    let result = if let Some(result_code) = injected {
-        Err((result_code, None))
-    } else {
-        without_sql_authorizer(connection, || connection.execute_batch(operation.sql())).map_err(
-            |error| {
-                let code = match &error {
-                    rusqlite::Error::SqliteFailure(sqlite, _) => Some(sqlite.extended_code),
-                    _ => None,
-                };
-                (code.unwrap_or(rusqlite::ffi::SQLITE_ERROR), Some(error))
-            },
-        )
-    };
-
-    result.map_err(|(result_code, error)| {
+    // A batch rolls back after a statement failed, and the rollback resets
+    // the code that says whether the statement failed an I/O call.
+    if operation == D1TransactionOperation::Rollback {
+        keep_io_failure(connection, false);
+    }
+    let result = without_sql_authorizer(connection, || connection.execute_batch(operation.sql()));
+    result.map_err(|error| {
+        // So does the rollback after a failed COMMIT.
+        keep_io_failure(connection, false);
         let message = match error {
-            Some(error) if operation == D1TransactionOperation::Begin => error.to_string(),
-            Some(error) if !matches!(error, rusqlite::Error::SqliteFailure(_, _)) => {
-                error.to_string()
-            }
-            _ => {
+            rusqlite::Error::SqliteFailure(sqlite, _)
+                if operation != D1TransactionOperation::Begin =>
+            {
                 // SAFETY: the handle belongs to this live connection. A failed
                 // COMMIT or ROLLBACK can leave transaction state uncertain.
                 let database = unsafe { connection.handle() };
-                d1_critical_transaction_failure(scope, database, result_code)
+                d1_critical_transaction_failure(scope, database, sqlite.extended_code)
             }
+            error => error.to_string(),
         };
 
         if operation == D1TransactionOperation::Commit && !connection.is_autocommit() {
@@ -2994,22 +3048,6 @@ fn d1_critical_transaction_failure(
         });
     }
     error
-}
-
-#[cfg(celld_internal_tests)]
-thread_local! {
-    static D1_COMMIT_FAULT: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
-    static D1_ROLLBACK_FAULT: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
-}
-
-#[cfg(celld_internal_tests)]
-pub fn set_d1_commit_fault_for_test(result_code: i32) {
-    D1_COMMIT_FAULT.with(|fault| fault.set(Some(result_code)));
-}
-
-#[cfg(celld_internal_tests)]
-pub fn set_d1_rollback_fault_for_test(result_code: i32) {
-    D1_ROLLBACK_FAULT.with(|fault| fault.set(Some(result_code)));
 }
 
 /// Run one D1 request against a cell's SQLite: the binding's single seam
@@ -3345,121 +3383,6 @@ pub fn transaction_control(
     result
 }
 
-#[cfg(celld_internal_tests)]
-pub fn set_query_only_for_test(scope: &str, enabled: bool) -> anyhow::Result<()> {
-    with(scope, |connection| {
-        without_sql_authorizer(connection, || {
-            connection
-                .pragma_update(None, "query_only", enabled)
-                .map_err(Into::into)
-        })
-    })
-    .unwrap_or_else(|| Err(anyhow::anyhow!("no db for {scope}")))
-}
-
-#[cfg(celld_internal_tests)]
-pub fn set_max_page_count_for_test(scope: &str, pages: u32) -> anyhow::Result<()> {
-    with(scope, |connection| {
-        without_sql_authorizer(connection, || {
-            connection
-                .pragma_update(None, "max_page_count", pages)
-                .map_err(Into::into)
-        })
-    })
-    .unwrap_or_else(|| Err(anyhow::anyhow!("no db for {scope}")))
-}
-
-#[cfg(celld_internal_tests)]
-pub fn set_write_fault_for_test(enabled: bool) {
-    crate::sim::io::sqlite_fault::set_write_fault(enabled);
-}
-
-/// Shrink the page cache so a large write spills to disk mid-statement.
-#[cfg(celld_internal_tests)]
-pub fn set_cache_size_for_test(scope: &str, pages: i32) -> anyhow::Result<()> {
-    with(scope, |connection| {
-        without_sql_authorizer(connection, || {
-            connection
-                .pragma_update(None, "cache_size", pages)
-                .map_err(Into::into)
-        })
-    })
-    .unwrap_or_else(|| Err(anyhow::anyhow!("no db for {scope}")))
-}
-
-/// Interrupt the next statement on `scope` through SQLite's real interrupt
-/// machinery: a progress handler that aborts on its first callback.
-#[cfg(celld_internal_tests)]
-pub fn set_interrupt_fault_for_test(scope: &str, enabled: bool) -> anyhow::Result<()> {
-    unsafe extern "C" fn interrupt(_: *mut std::ffi::c_void) -> std::ffi::c_int {
-        1
-    }
-    with(scope, |connection| {
-        // SAFETY: the handle belongs to this live connection.
-        unsafe {
-            let database = connection.handle();
-            if enabled {
-                rusqlite::ffi::sqlite3_progress_handler(
-                    database,
-                    1,
-                    Some(interrupt),
-                    std::ptr::null_mut(),
-                );
-            } else {
-                rusqlite::ffi::sqlite3_progress_handler(database, 0, None, std::ptr::null_mut());
-            }
-        }
-        Ok(())
-    })
-    .unwrap_or_else(|| Err(anyhow::anyhow!("no db for {scope}")))
-}
-
-/// Register `cells_nomem_for_test()`, a scalar that reports allocation failure
-/// through SQLite's own OOM path (`sqlite3_result_error_nomem`).
-#[cfg(celld_internal_tests)]
-pub fn register_nomem_function_for_test(scope: &str) -> anyhow::Result<()> {
-    unsafe extern "C" fn nomem(
-        context: *mut rusqlite::ffi::sqlite3_context,
-        _argc: std::ffi::c_int,
-        _argv: *mut *mut rusqlite::ffi::sqlite3_value,
-    ) {
-        rusqlite::ffi::sqlite3_result_error_nomem(context);
-    }
-    with(scope, |connection| {
-        // SAFETY: the handle belongs to this live connection; the function is
-        // stateless.
-        let rc = unsafe {
-            rusqlite::ffi::sqlite3_create_function_v2(
-                connection.handle(),
-                c"cells_nomem_for_test".as_ptr(),
-                0,
-                rusqlite::ffi::SQLITE_UTF8,
-                std::ptr::null_mut(),
-                Some(nomem),
-                None,
-                None,
-                None,
-            )
-        };
-        anyhow::ensure!(
-            rc == rusqlite::ffi::SQLITE_OK,
-            "create nomem function: {rc}",
-        );
-        Ok(())
-    })
-    .unwrap_or_else(|| Err(anyhow::anyhow!("no db for {scope}")))
-}
-
-#[cfg(celld_internal_tests)]
-pub fn get(scope: &str, key: &str) -> Option<String> {
-    with(scope, |c| {
-        c.prepare_cached(KV_GET_SQL)
-            .ok()?
-            .query_row([scope, key], |r| r.get::<_, String>(0))
-            .ok()
-    })?
-}
-
 pub fn get_stored(scope: &str, key: &str) -> anyhow::Result<Option<StoredValue>> {
     with(scope, |c| {
         c.prepare_cached(KV_GET_SQL)?
@@ -3468,32 +3391,6 @@ pub fn get_stored(scope: &str, key: &str) -> anyhow::Result<Option<StoredValue>>
             .map_err(Into::into)
     })
     .unwrap_or_else(|| Err(anyhow::anyhow!("no db for {scope}")))
-}
-
-#[cfg(celld_internal_tests)]
-pub fn key_names_for_test(scope: &str) -> anyhow::Result<Vec<String>> {
-    with(scope, |connection| {
-        let mut statement = connection.prepare("SELECT k FROM _cf_KV WHERE scope=?1 ORDER BY k")?;
-        let rows = statement.query_map([scope], |row| row.get(0))?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(Into::into)
-    })
-    .unwrap_or_else(|| Err(anyhow::anyhow!("no db for {scope}")))
-}
-
-/// Fetch multiple keys in storage order, omitting absent keys. Duplicate input
-/// keys are coalesced, matching Durable Object storage's map-like result.
-#[cfg(celld_internal_tests)]
-pub fn get_many(scope: &str, keys: &[String]) -> anyhow::Result<Vec<(String, String)>> {
-    get_many_stored(scope, keys)?
-        .into_iter()
-        .map(|(key, value)| match value {
-            StoredValue::LegacyJson(value) => Ok((key, value)),
-            StoredValue::V8(_) => Err(anyhow::anyhow!(
-                "structured-clone value cannot be read as legacy JSON",
-            )),
-        })
-        .collect()
 }
 
 pub fn get_many_stored(scope: &str, keys: &[String]) -> anyhow::Result<Vec<(String, StoredValue)>> {
@@ -3516,14 +3413,6 @@ pub fn get_many_stored(scope: &str, keys: &[String]) -> anyhow::Result<Vec<(Stri
         Ok(values)
     })
     .unwrap_or_else(|| Err(anyhow::anyhow!("no db for {scope}")))
-}
-
-#[cfg(celld_internal_tests)]
-pub fn put(scope: &str, key: &str, val: &str) {
-    with(scope, |c| {
-        c.prepare_cached(KV_PUT_SQL)
-            .and_then(|mut statement| statement.execute([scope, key, val]))
-    });
 }
 
 /// Run an application-visible storage write and preserve a critical SQLite
@@ -3572,59 +3461,19 @@ pub fn put_serialized(scope: &str, key: &str, value: &[u8]) -> anyhow::Result<()
     })
 }
 
-/// Atomically apply a multi-key put.
-#[cfg(celld_internal_tests)]
-pub fn put_many(scope: &str, entries: &[(String, String)]) -> anyhow::Result<()> {
-    if entries.is_empty() {
-        return with(scope, |_| ()).ok_or_else(|| anyhow::anyhow!("no db for {scope}"));
-    }
-    with_mut(scope, |c| {
-        without_sql_authorizer_mut(c, |c| {
-            if !c.is_autocommit() {
-                return with_batch_savepoint(c, |c| {
-                    let mut statement = c.prepare_cached(KV_PUT_SQL)?;
-                    for (key, value) in entries {
-                        statement.execute(rusqlite::params![scope, key, value])?;
-                    }
-                    Ok(())
-                });
-            }
-            let transaction =
-                c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            {
-                let mut statement = transaction.prepare_cached(KV_PUT_SQL)?;
-                for (key, value) in entries {
-                    statement.execute(rusqlite::params![scope, key, value])?;
-                }
-            }
-            transaction.commit()?;
-            Ok(())
-        })
-    })
-    .unwrap_or_else(|| Err(anyhow::anyhow!("no db for {scope}")))
-}
-
 pub fn put_many_serialized(scope: &str, entries: &[(String, Vec<u8>)]) -> anyhow::Result<()> {
     if entries.is_empty() {
         return with(scope, |_| ()).ok_or_else(|| anyhow::anyhow!("no db for {scope}"));
     }
     with_application_storage_write(scope, |c| {
-        without_sql_authorizer_mut(c, |c| {
-            let write = |c: &Connection| -> anyhow::Result<()> {
+        without_sql_authorizer(c, || {
+            atomically(c, |c| {
                 let mut statement = c.prepare_cached(KV_PUT_SQL)?;
                 for (key, value) in entries {
                     statement.execute(rusqlite::params![scope, key, value])?;
                 }
                 Ok(())
-            };
-            if !c.is_autocommit() {
-                return with_batch_savepoint(c, write);
-            }
-            let transaction =
-                c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            write(&transaction)?;
-            transaction.commit()?;
-            Ok(())
+            })
         })
     })
 }
@@ -3644,65 +3493,17 @@ pub fn delete_many(scope: &str, keys: &[String]) -> anyhow::Result<usize> {
         return with(scope, |_| 0).ok_or_else(|| anyhow::anyhow!("no db for {scope}"));
     }
     with_application_storage_write(scope, |c| {
-        without_sql_authorizer_mut(c, |c| {
-            if !c.is_autocommit() {
-                return with_batch_savepoint(c, |c| {
-                    let mut statement = c.prepare_cached(KV_DELETE_SQL)?;
-                    let mut deleted = 0;
-                    for key in keys {
-                        deleted += statement.execute(rusqlite::params![scope, key])?;
-                    }
-                    Ok(deleted)
-                });
-            }
-            let transaction =
-                c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            let mut deleted = 0;
-            {
-                let mut statement = transaction.prepare_cached(KV_DELETE_SQL)?;
+        without_sql_authorizer(c, || {
+            atomically(c, |c| {
+                let mut statement = c.prepare_cached(KV_DELETE_SQL)?;
+                let mut deleted = 0;
                 for key in keys {
                     deleted += statement.execute(rusqlite::params![scope, key])?;
                 }
-            }
-            transaction.commit()?;
-            Ok(deleted)
+                Ok(deleted)
+            })
         })
     })
-}
-
-/// List a half-open key range in bytewise SQLite text order.
-#[cfg(celld_internal_tests)]
-pub fn list(
-    scope: &str,
-    begin: Option<&str>,
-    end: Option<&str>,
-    limit: Option<usize>,
-    reverse: bool,
-) -> anyhow::Result<Vec<(String, String)>> {
-    list_with_options(scope, begin, end, None, None, limit, reverse)
-}
-
-/// List storage using the full Durable Object key-filter surface. Predicates
-/// stay in SQLite so large objects are not materialized and filtered in V8.
-#[cfg(celld_internal_tests)]
-pub fn list_with_options(
-    scope: &str,
-    begin: Option<&str>,
-    end: Option<&str>,
-    start_after: Option<&str>,
-    prefix: Option<&str>,
-    limit: Option<usize>,
-    reverse: bool,
-) -> anyhow::Result<Vec<(String, String)>> {
-    list_stored_with_options(scope, begin, end, start_after, prefix, limit, reverse)?
-        .into_iter()
-        .map(|(key, value)| match value {
-            StoredValue::LegacyJson(value) => Ok((key, value)),
-            StoredValue::V8(_) => Err(anyhow::anyhow!(
-                "structured-clone value cannot be read as legacy JSON",
-            )),
-        })
-        .collect()
 }
 
 pub fn list_stored_with_options(
@@ -4002,150 +3803,6 @@ fn prefix_upper_bound(prefix: &str) -> Option<String> {
     None
 }
 
-/// A local SQLite transaction implementing the portable portion of Workerd's
-/// ActorCache transaction contract.
-#[cfg(celld_internal_tests)]
-pub struct KvTransaction<'connection> {
-    scope: String,
-    transaction: rusqlite::Transaction<'connection>,
-}
-
-#[cfg(celld_internal_tests)]
-impl KvTransaction<'_> {
-    pub fn get(&self, key: &str) -> anyhow::Result<Option<String>> {
-        match self
-            .transaction
-            .prepare_cached(KV_GET_SQL)?
-            .query_row(rusqlite::params![self.scope, key], |row| row.get(0))
-        {
-            Ok(value) => Ok(Some(value)),
-            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
-            Err(error) => Err(error.into()),
-        }
-    }
-
-    pub fn get_many(&self, keys: &[String]) -> anyhow::Result<Vec<(String, String)>> {
-        let mut keys = keys.to_vec();
-        keys.sort();
-        keys.dedup();
-        let mut statement = self.transaction.prepare_cached(KV_GET_SQL)?;
-        let mut values = Vec::new();
-        for key in keys {
-            if let Some(value) = statement
-                .query_row(rusqlite::params![self.scope, key], |row| {
-                    row.get::<_, String>(0)
-                })
-                .optional()?
-            {
-                values.push((key, value));
-            }
-        }
-        Ok(values)
-    }
-
-    pub fn put(&self, key: &str, value: &str) -> anyhow::Result<()> {
-        self.transaction
-            .prepare_cached(KV_PUT_SQL)?
-            .execute(rusqlite::params![self.scope, key, value])?;
-        Ok(())
-    }
-
-    pub fn put_many(&self, entries: &[(String, String)]) -> anyhow::Result<()> {
-        let mut statement = self.transaction.prepare_cached(KV_PUT_SQL)?;
-        for (key, value) in entries {
-            statement.execute(rusqlite::params![self.scope, key, value])?;
-        }
-        Ok(())
-    }
-
-    pub fn delete_many(&self, keys: &[String]) -> anyhow::Result<usize> {
-        let mut statement = self.transaction.prepare_cached(KV_DELETE_SQL)?;
-        let mut deleted = 0;
-        for key in keys {
-            deleted += statement.execute(rusqlite::params![self.scope, key])?;
-        }
-        Ok(deleted)
-    }
-
-    pub fn get_alarm(&self) -> anyhow::Result<Option<i64>> {
-        Ok(self
-            .transaction
-            .query_row(
-                "SELECT at_ms FROM _cf_ALARM WHERE scope=?1",
-                [self.scope.as_str()],
-                |row| row.get(0),
-            )
-            .optional()?)
-    }
-
-    pub fn set_alarm(&self, at_ms: i64) -> anyhow::Result<()> {
-        self.transaction.execute(
-            "INSERT INTO _cf_ALARM(scope,at_ms,retry,counted_retry,generation) \
-             VALUES(?1,?2,0,0,random()) \
-             ON CONFLICT(scope) DO UPDATE SET \
-               at_ms=excluded.at_ms, retry=0, counted_retry=0, generation=random()",
-            rusqlite::params![self.scope, at_ms],
-        )?;
-        Ok(())
-    }
-
-    pub fn delete_alarm(&self) -> anyhow::Result<()> {
-        self.transaction.execute(
-            "DELETE FROM _cf_ALARM WHERE scope=?1",
-            [self.scope.as_str()],
-        )?;
-        Ok(())
-    }
-
-    pub fn list(
-        &self,
-        begin: Option<&str>,
-        end: Option<&str>,
-        limit: Option<usize>,
-        reverse: bool,
-    ) -> anyhow::Result<Vec<(String, String)>> {
-        let order = if reverse { "DESC" } else { "ASC" };
-        let query = format!(
-            "SELECT k,v FROM _cf_KV \
-             WHERE scope=?1 AND (?2 IS NULL OR k>=?2) AND (?3 IS NULL OR k<?3) \
-             ORDER BY k {order} LIMIT ?4",
-        );
-        let mut statement = self.transaction.prepare(&query)?;
-        let rows = statement.query_map(
-            rusqlite::params![
-                self.scope,
-                begin,
-                end,
-                limit.unwrap_or(usize::MAX).min(i64::MAX as usize) as i64,
-            ],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
-        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
-    }
-}
-
-/// Run a KV transaction and commit only if the callback succeeds.
-#[cfg(celld_internal_tests)]
-pub fn transaction<T>(
-    scope: &str,
-    callback: impl FnOnce(&KvTransaction<'_>) -> anyhow::Result<T>,
-) -> anyhow::Result<T> {
-    with_mut(scope, |connection| {
-        without_sql_authorizer_mut(connection, |connection| {
-            let transaction =
-                connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            let transaction = KvTransaction {
-                scope: scope.to_string(),
-                transaction,
-            };
-            let value = callback(&transaction)?;
-            transaction.transaction.commit()?;
-            Ok(value)
-        })
-    })
-    .unwrap_or_else(|| Err(anyhow::anyhow!("no db for {scope}")))
-}
-
 /// Persist the optional human-readable name associated with an idFromName()
 /// actor. This is runtime identity metadata, not user storage, so deleteAll()
 /// must not remove it.
@@ -4222,8 +3879,8 @@ pub fn delete_all_with_alarm(scope: &str, delete_alarm: bool) -> anyhow::Result<
                 schema(c)?;
                 Ok(())
             })();
-            if result.is_err() {
-                let _ = c.execute_batch("ROLLBACK;");
+            if let Err(error) = &result {
+                unwind(c, error, "ROLLBACK;");
             }
             let _ = c.execute_batch("PRAGMA foreign_keys=ON;");
             result
@@ -4244,18 +3901,46 @@ pub fn delete_all_with_alarm(scope: &str, delete_alarm: bool) -> anyhow::Result<
 // acking. `None` means the write is deferred inside an explicit transaction;
 // the gate runs at that transaction's commit instead.
 pub fn set_alarm(scope: &str, at_ms: i64) -> anyhow::Result<Option<i64>> {
+    let generation = alarm_generation();
     with_application_storage_write(scope, |c| {
-        c.execute(
-            "INSERT INTO _cf_ALARM(scope,at_ms,retry,counted_retry,generation) \
-             VALUES(?1,?2,0,0,random()) \
-             ON CONFLICT(scope) DO UPDATE SET \
-               at_ms=excluded.at_ms, retry=0, counted_retry=0, generation=random()",
-            rusqlite::params![scope, at_ms],
-        )
-        .map(|_| ())
-        .map_err(Into::into)
+        arm_alarm(c, scope, at_ms, generation).map_err(Into::into)
     })?;
     Ok(publish_alarm(scope))
+}
+
+/// A new alarm installation's generation, from the node's generator. Not
+/// SQLite's `random()`: its generator belongs to the process, which a
+/// simulated node shares with the others. Draw it where the node's
+/// generator is current, not in a storage job.
+pub(crate) fn alarm_generation() -> i64 {
+    rand::RngCore::next_u64(&mut crate::asyncrt::rng()) as i64
+}
+
+/// Arm `scope`'s alarm at `at_ms` as a new installation, `generation`.
+pub(crate) fn arm_alarm(
+    c: &Connection,
+    scope: &str,
+    at_ms: i64,
+    generation: i64,
+) -> rusqlite::Result<()> {
+    c.execute(
+        "INSERT INTO _cf_ALARM(scope,at_ms,retry,counted_retry,generation) \
+         VALUES(?1,?2,0,0,?3) \
+         ON CONFLICT(scope) DO UPDATE SET \
+           at_ms=excluded.at_ms, retry=0, counted_retry=0, generation=?3",
+        rusqlite::params![scope, at_ms, generation],
+    )
+    .map(|_| ())
+}
+
+/// Consume the alarm that fired at `at_ms`. One the handler re-armed for
+/// another time stays.
+pub(crate) fn consume_alarm(c: &Connection, scope: &str, at_ms: i64) -> rusqlite::Result<()> {
+    c.execute(
+        "DELETE FROM _cf_ALARM WHERE scope=?1 AND at_ms=?2",
+        rusqlite::params![scope, at_ms],
+    )
+    .map(|_| ())
 }
 
 pub fn get_alarm(scope: &str) -> Option<i64> {
@@ -4283,13 +3968,31 @@ pub fn delete_alarm(scope: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Drain the alarm moves committed since the last take, in this isolate.
+/// What a cell turn hands the host when it returns.
+#[derive(Default)]
+pub struct TurnReport {
+    /// The alarm moves the turn committed.
+    pub alarm_moves: Vec<(String, celld_logic::wake::AlarmSnapshot)>,
+    /// The root cells whose database, or a facet's, failed an I/O call in
+    /// the turn, with the epoch each was open at.
+    pub storage_failures: Vec<(String, u64)>,
+}
+
+/// Drain what the turns since the last take committed and failed, in this
+/// isolate.
 ///
 /// Called at the end of every cell turn, under the isolate lock like all
-/// storage. Only an alarm mutation fills the map, so the ordinary request
-/// path pays one empty-map read and no SQLite.
-pub fn take_alarm_moves() -> Vec<(String, celld_logic::wake::AlarmSnapshot)> {
-    alarm_moves(|moves| moves.borrow_mut().drain().collect())
+/// storage. Only an alarm mutation or a failed I/O call fills the maps, so
+/// the ordinary request path pays two empty-map reads and no SQLite.
+pub fn take_turn_report() -> TurnReport {
+    cells(|c| TurnReport {
+        alarm_moves: std::mem::take(&mut *c.alarm_moves.borrow_mut())
+            .into_iter()
+            .collect(),
+        storage_failures: std::mem::take(&mut *c.storage_failures.borrow_mut())
+            .into_iter()
+            .collect(),
+    })
 }
 
 /// Publish committed alarm state to the watcher. Returns the committed value
@@ -4457,27 +4160,12 @@ pub fn finish_alarm_handler_with_retry_policy(
     }
     if succeeded {
         with(scope, |connection| {
-            connection.execute(
-                "DELETE FROM _cf_ALARM WHERE scope=?1 AND at_ms=?2",
-                rusqlite::params![scope, active.fired_at_ms],
-            )
+            consume_alarm(connection, scope, active.fired_at_ms)
         });
         publish_alarm(scope);
     } else {
         bump_alarm_with_policy(scope, now_ms, retry_counts_against_limit);
     }
-}
-
-/// Delete the fired alarm unless the handler re-armed it to the future.
-#[cfg(celld_internal_tests)]
-pub fn clear_alarm_if_due(scope: &str, fired_at_ms: i64) {
-    with(scope, |c| {
-        c.execute(
-            "DELETE FROM _cf_ALARM WHERE scope=?1 AND at_ms<=?2",
-            rusqlite::params![scope, fired_at_ms],
-        )
-    });
-    publish_alarm(scope);
 }
 
 pub fn bump_alarm_with_policy(scope: &str, now_ms: i64, counts_against_limit: bool) {

@@ -2,7 +2,7 @@
 
 // Asset download and cache maintenance execute outside the Actor execution
 // domain.
-#![allow(clippy::disallowed_methods, clippy::disallowed_types)]
+#![allow(clippy::disallowed_methods)]
 
 use crate::bucket::Bucket;
 use crate::js;
@@ -18,7 +18,7 @@ use futures_util::StreamExt;
 use percent_encoding::percent_decode_str;
 use rand::RngCore;
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
@@ -87,7 +87,7 @@ struct AssetResolverInner {
     fallback_state: std::sync::Mutex<FallbackState>,
     cache_root: PathBuf,
     cache_max_bytes: u64,
-    download_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    download_locks: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
     cleanup_lock: Mutex<()>,
     header_rules: Vec<HeaderRule>,
     redirect_rules: Vec<RedirectRule>,
@@ -177,7 +177,7 @@ impl AssetResolver {
                 fallback_state: std::sync::Mutex::new(FallbackState::default()),
                 cache_root,
                 cache_max_bytes,
-                download_locks: Mutex::new(HashMap::new()),
+                download_locks: Mutex::new(BTreeMap::new()),
                 cleanup_lock: Mutex::new(()),
                 header_rules,
                 redirect_rules,
@@ -466,7 +466,7 @@ impl AssetResolver {
         host: Option<&str>,
         path: &str,
     ) -> anyhow::Result<()> {
-        let mut custom = std::collections::HashSet::new();
+        let mut custom = std::collections::BTreeSet::new();
         for rule in &self.inner.header_rules {
             let Some(captures) = rule.pattern.matches(host, path) else {
                 continue;
@@ -794,8 +794,8 @@ impl RulePattern {
         })
     }
 
-    fn matches(&self, host: Option<&str>, path: &str) -> Option<HashMap<String, String>> {
-        let mut values = HashMap::new();
+    fn matches(&self, host: Option<&str>, path: &str) -> Option<BTreeMap<String, String>> {
+        let mut values = BTreeMap::new();
         if let Some(pattern) = &self.host {
             let captures = pattern.captures(host?)?;
             collect_captures(pattern, &captures, &mut values);
@@ -809,7 +809,7 @@ impl RulePattern {
 fn compile_rule_component(value: &str, delimiter: char) -> anyhow::Result<regex::Regex> {
     let mut expression = String::from("^");
     let mut characters = value.chars().peekable();
-    let mut captures = std::collections::HashSet::new();
+    let mut captures = std::collections::BTreeSet::new();
     while let Some(character) = characters.next() {
         if character == '*' {
             if !captures.insert("splat".to_string()) {
@@ -848,7 +848,7 @@ fn compile_rule_component(value: &str, delimiter: char) -> anyhow::Result<regex:
 fn collect_captures(
     pattern: &regex::Regex,
     captures: &regex::Captures<'_>,
-    values: &mut HashMap<String, String>,
+    values: &mut BTreeMap<String, String>,
 ) {
     for name in pattern.capture_names().flatten() {
         if let Some(value) = captures.name(name) {
@@ -857,7 +857,7 @@ fn collect_captures(
     }
 }
 
-fn substitute(template: &str, captures: &HashMap<String, String>) -> String {
+fn substitute(template: &str, captures: &BTreeMap<String, String>) -> String {
     let mut result = String::with_capacity(template.len());
     let mut characters = template.chars().peekable();
     while let Some(character) = characters.next() {
@@ -1363,7 +1363,7 @@ fn validate_index(index: &AssetIndex, reference: &AssetManifestRef) -> anyhow::R
             return Err(anyhow!("invalid asset worker-first route count"));
         }
         let mut positive = false;
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = std::collections::BTreeSet::new();
         for route in routes {
             if route.starts_with('/') {
                 positive = true;

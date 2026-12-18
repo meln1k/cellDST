@@ -51,12 +51,16 @@ about five minutes on 32 cores.
 ## Running the system DST
 
 The system DST runs the real `celld` shell (`Actor::run`, `LtxRepl`, the node
-log, `BucketOwnership`, SQLite) on a simulated runtime, bucket, disk and peer
-network. It lives in `crates/celld/sim/` (`crates/celld/sim.rs` maps it)
-and builds only with `--cfg celld_internal_tests`, in its own target
-directory. Run it on every change to `crates/celld` or `crates/ltx`.
-celld links a V8 that Nix builds (`nix/README.md`): run cargo for it in
-`nix develop`, which points cargo at that V8.
+log, `BucketOwnership`, SQLite, the peer routes) on moonpool: each node is a
+moonpool process whose runtime, clock, disk, network and random stream are
+moonpool's providers, and the shell's code runs unchanged on them. Read
+moonpool's book (Parts II to IV and its "Sim Compatibility Checklist")
+before changing how a node runs. It lives in `crates/celld/sim/`
+(`crates/celld/sim.rs` maps it) and builds only with
+`--cfg celld_internal_tests`, in its own target directory. Run it on every
+change to `crates/celld` or `crates/ltx`. celld links a V8 that Nix builds
+(`nix/README.md`): run cargo for it in `nix develop`, which points cargo at
+that V8.
 
 ```sh
 export RUSTFLAGS='--cfg celld_internal_tests' CARGO_TARGET_DIR=target/internal \
@@ -68,35 +72,51 @@ CELLD_SIM_POSTURE=fleet CELLD_SIM_EPOCH_GC=1 \
 crates/celld/sim/sweep.sh 0 24 blind-cas           # with a planted bug
 CELLD_SIM_EXTRAS=drain \
   crates/celld/sim/sweep.sh 0 400                  # with an extra: lost-record,
-                                                   # drain, alarms, grace, a list, all
-                                                   # or swarm
+                                                   # drain, alarms, grace, network,
+                                                   # storage, hang, a list, all or
+                                                   # swarm
 CELLD_SIM_POSTURE=fleet CELLD_SIM_SEEDS=9..10 CELLD_SIM_TRACE=1 \
   cargo test --locked -p celld --lib \
-  sim::fleet::world::sweep::fleet_sweep -- --ignored --nocapture   # replay
+  sim::fleet::sweep::fleet_sweep -- --ignored --nocapture   # replay
 ```
 
-A sweep prints `FAIL` per violated enforced property and `WATCH` per hit of a
-watched one, with the seed's faults. `CELLD_SIM_BRIEF=1` prints one line per
-seed with a finding, for sweeps too large to keep. Replay a **liveness**
-failure with `CELLD_SIM_HEAL_MS=600000`: a node that then serves was slow,
-one that does not is wedged. A sweep ends with a `NEVER` line per class of
-what no seed reached: core effects, events, timers, probes and phases, and
-peer requests (`sim/fleet/coverage.rs`).
-`CELLD_SIM_COVERAGE=1` prints every count. A property over an effect, a
-phase or a probe on a `NEVER` line passes without testing anything: extend
-what the fleet generates first, and check that a sweep reaches it.
+A sweep prints `WATCH` per finding and `LOSS` per log epoch a node
+declared lost, with the path that declared it (`recovery` or `fold`);
+`SWEEP_LOG` keeps the rest: a line per seed with its trace hash, and the
+`FAULT` lines of each seed with a finding. Until
+a 100k sweep on moonpool is clean, every finding prints as `WATCH`, the
+enforced ones too. Replay a **liveness** failure with
+`CELLD_SIM_HEAL_MS=600000`: a node that then serves was slow, one that does
+not is wedged. A sweep ends with a `NEVER` line per class of what no seed
+reached: core effects, events, timers, probes and phases, peer requests and
+`hint!` sites (`sim/fleet/coverage.rs`). `CELLD_SIM_COVERAGE=1` prints every
+count. A property over an effect, a phase or a probe on a `NEVER` line
+passes without testing anything: extend what the fleet generates first, and
+check that a sweep reaches it.
 
-What a run generates beyond its base faults and clients is an *extra*
-(`Extras` in `sim/fleet/node.rs`), off unless `CELLD_SIM_EXTRAS` names it. A new
-extra draws from a stream of its own and adds nothing to a run it is off
-in: the trace hash a sweep prints per seed must not change for seeds
-without it. Compare the hashes of a set of seeds in the four configurations
-before and after. The properties are in
-`sim/fleet/world/checks.rs` (what clients saw) and `props.rs`
+Faults come from moonpool's chaos surfaces where moonpool has one
+(`run` in `sim/fleet/sweep.rs`): attrition (crashes, wiped machines,
+restarts), the CPU model and gray failures, and its network and storage
+faults with the **network** and **storage** extras, with the families
+celld claims nothing against masked. Their hits stay watched until a 100k
+sweep with them is clean. The fleet adds only what moonpool has no surface for
+(`sim/fleet/faults.rs`): a pause, a partition from the bucket, a
+wall-clock step, and the bucket's own faults (`sim/io/store.rs`). Do not
+reimplement in the harness what moonpool provides.
+
+A run draws from moonpool's one random stream; only the choice of extras
+and the drain grace come before it, from streams seeded by the seed. What
+a run generates beyond its base faults and clients is an *extra* (`Extras`
+in `sim/fleet/options.rs`), off unless `CELLD_SIM_EXTRAS` names it. A new
+extra draws nothing from the run's stream while it is off: the trace hash a sweep prints per seed
+must not change for seeds without it. Compare the hashes of a set of seeds
+in the four configurations before and after. The properties are in
+`sim/fleet/judge/checks.rs` (what clients saw) and `sim/fleet/props.rs`
 (the bucket's history). The rules for a new check are the core DST's: it
 starts watched, and is enforced only with a planted bug (`Mutation` in
-`sim/fleet/world.rs`) that it catches. `docs/testing.md` lists what the harness does
-not run.
+`sim/fleet/options.rs`) that it catches, in `every_planted_bug_is_caught`
+or a scripted run in `sim/fleet/scenarios.rs`. `docs/testing.md` lists
+what the harness does not run.
 
 ## When a change touches the core
 

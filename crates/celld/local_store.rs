@@ -596,21 +596,14 @@ fn precondition(path: &str) -> Error {
     }
 }
 
-#[cfg(test)]
+// The real SQLite backend on the host's disk, which a simulated build has
+// no domain for: these run in the ordinary build.
+#[cfg(all(test, not(celld_internal_tests)))]
 mod tests {
     use super::*;
     use futures_util::TryStreamExt as _;
 
-    // Exercise the real SQLite backend in both builds. The simulated build
-    // still needs a domain for put_sync's clock, not a Tokio fallback.
     fn run(test: impl std::future::Future<Output = ()> + Send + 'static) {
-        #[cfg(celld_internal_tests)]
-        {
-            let sim = crate::asyncrt::sim::Simulation::new(328);
-            let domain = sim.domain("local-store");
-            sim.block_on(&domain, test);
-        }
-        #[cfg(not(celld_internal_tests))]
         tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap()

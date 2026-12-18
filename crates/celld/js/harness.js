@@ -1537,33 +1537,6 @@ class SqlStorage {
     this._storage._assertTransactionActive("sql.databaseSize");
     return __sql_database_size(this._scope);
   }
-  setMaxPageCountForTest(pages) {
-    if (typeof __sql_set_max_page_count_for_test !== "function")
-      throw new Error("setMaxPageCountForTest is only available in tests");
-    __sql_set_max_page_count_for_test(this._scope, Number(pages));
-  }
-  setWriteFaultForTest(enabled) {
-    if (typeof __sql_set_write_fault_for_test !== "function")
-      throw new Error("setWriteFaultForTest is only available in tests");
-    __sql_set_write_fault_for_test(!!enabled);
-  }
-  setCacheSizeForTest(pages) {
-    if (typeof __sql_set_cache_size_for_test !== "function")
-      throw new Error("setCacheSizeForTest is only available in tests");
-    __sql_set_cache_size_for_test(this._scope, Number(pages));
-  }
-  setInterruptFaultForTest(enabled) {
-    if (typeof __sql_set_interrupt_fault_for_test !== "function")
-      throw new Error(
-        "setInterruptFaultForTest is only available in tests");
-    __sql_set_interrupt_fault_for_test(this._scope, !!enabled);
-  }
-  registerNomemFunctionForTest() {
-    if (typeof __sql_register_nomem_function_for_test !== "function")
-      throw new Error(
-        "registerNomemFunctionForTest is only available in tests");
-    __sql_register_nomem_function_for_test(this._scope);
-  }
 }
 function __readStoredValue(scope, key, read) {
   try {
@@ -6403,18 +6376,6 @@ const __queueEncode = (body, requestedType) => {
   return { body: bytes, contentType, size: bytes.byteLength };
 };
 
-// A lease-scoped read must seek, not walk the backlog. The plan is the only
-// evidence that says which, and it is cheap to ask for, so a gated test seam
-// reads it from the shipped query rather than from a copy that can drift.
-const __queueReportLeaseLookupPlan = (sql, query, leaseId) => {
-  if (typeof __test_queue_lease_lookup_plan !== "function") return;
-  const plan = sql.exec(`EXPLAIN QUERY PLAN ${query}`, leaseId)
-    .toArray()
-    .map((row) => row.detail)
-    .join("; ");
-  __test_queue_lease_lookup_plan(plan);
-};
-
 const __queueMetricsView = (metrics) => ({
   backlogCount: metrics.backlogCount,
   backlogBytes: metrics.backlogBytes,
@@ -6694,9 +6655,6 @@ class __QueueCell {
       };
     }
     if (!waitingOnly) {
-      if (typeof __test_queue_metrics_materialized === "function") {
-        __test_queue_metrics_materialized();
-      }
       return {
         backlogCount: stats.backlog_count,
         backlogBytes: stats.backlog_bytes,
@@ -6787,12 +6745,6 @@ class __QueueCell {
       ready = [...visibleReady, ...expiredReady]
         .sort((left, right) => left.ready_at - right.ready_at || left.seq - right.seq)
         .slice(0, consumer.maxBatchSize);
-    }
-    if (typeof __test_queue_rearm_bounded === "function") {
-      __test_queue_rearm_bounded(
-        ready.length <= (consumer?.maxBatchSize ?? 0),
-        ready.length > 0,
-      );
     }
     const earliestVisible = hasCapacity
       ? sql.exec(
@@ -6912,9 +6864,6 @@ class __QueueCell {
       });
       await this._rearm(now, true);
       const metrics = this._metrics(now);
-      if (typeof __test_queue_producer_group === "function") {
-        __test_queue_producer_group(group.calls.length, group.entries.length);
-      }
       for (const call of group.calls) call.resolve(metrics);
     } catch (error) {
       for (const call of group.calls) call.reject(error);
@@ -7187,7 +7136,6 @@ class __QueueCell {
          FROM ${__QUEUE_MESSAGES}
         WHERE lease_id = ?
         ORDER BY visible_at, seq`;
-    __queueReportLeaseLookupPlan(sql, leasedQuery, leaseId);
     const leased = sql.exec(leasedQuery, leaseId).toArray();
     if (leased.length !== installs.length) {
       throw __queueError("the Queue lease transaction changed fewer rows than its plan");
@@ -7312,9 +7260,6 @@ class __QueueCell {
           },
         })),
       });
-      if (typeof __test_queue_dlq_accepted === "function") {
-        __test_queue_dlq_accepted();
-      }
       // The target committed every receipt before this reply. Delete the
       // corresponding source marks together; a stop before this transaction
       // leaves the whole group replayable through those stable receipts.
@@ -7396,7 +7341,6 @@ class __QueueCell {
          FROM ${__QUEUE_MESSAGES}
         WHERE lease_id = ?
         ORDER BY seq`;
-    __queueReportLeaseLookupPlan(this._open(), matchQuery, body.leaseId);
     const rows = this._open().exec(matchQuery, body.leaseId).toArray();
     for (const lease of body.leases) {
       if (typeof lease?.message_id !== "string" ||

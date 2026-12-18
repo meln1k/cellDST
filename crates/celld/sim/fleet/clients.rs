@@ -1,0 +1,157 @@
+//! The fleet's clients, as one moonpool workload: they append to and read
+//! cells through whichever node they pick, then, once the faults heal,
+//! check that every node serves every cell.
+
+use super::judge::{judge, FleetRun, Op};
+use super::run::{Bundle, Config, Run};
+use super::{heal_ms, CELLS, CLIENTS, NODES, RUN_MS};
+use crate::sim::moonpool::clock::world_wall_ms;
+use crate::sim::moonpool::wire::{call_cell, Wire};
+use async_trait::async_trait;
+use axum::http::Method;
+use moonpool_sim::Providers as _;
+use moonpool_sim::{
+    RandomProvider as _, SimContext, SimTimeProvider, SimulationResult, TimeProvider as _, Workload,
+};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// Where a run's verdict goes, for the sweep that asked for it.
+pub(super) type Verdict = Arc<Mutex<Option<FleetRun>>>;
+
+pub(super) struct Clients {
+    pub(super) config: Config,
+    pub(super) verdict: Verdict,
+}
+
+/// A client's view of the world: the wire, and the world's clock.
+#[derive(Clone)]
+struct Client {
+    run: Run,
+    wire: Wire,
+    world: SimTimeProvider,
+    random: moonpool_sim::SimRandomProvider,
+}
+
+impl Client {
+    fn wall_ms(&self) -> i64 {
+        world_wall_ms(&self.world)
+    }
+
+    async fn sleep_ms(&self, ms: u64) {
+        let _ = self.world.sleep(Duration::from_millis(ms)).await;
+    }
+
+    async fn request(
+        &self,
+        node: String,
+        cell: &str,
+        method: &Method,
+        body: &str,
+    ) -> Result<(String, String, u64), String> {
+        let addr_of = |node: &str| self.run.addr_of(node);
+        call_cell(&self.wire, addr_of, node, cell, method, body).await
+    }
+
+    /// Think, pick a cell and a node, append or read, record it. With
+    /// alarms, a fifth of the writes also arm the cell's alarm, for up to
+    /// eight seconds later.
+    async fn work(self, index: usize, alarms: bool, stop: Arc<AtomicBool>) {
+        let mut writes = 0;
+        while !stop.load(Ordering::SeqCst) {
+            self.sleep_ms(self.random.random_range(20..200)).await;
+            let cell = CELLS[self.random.random_range(0..CELLS.len())];
+            let node = NODES[self.random.random_range(0..NODES.len())].to_string();
+            let write = self.random.random_bool(0.7).then(|| {
+                writes += 1;
+                format!("k{index}.{writes}")
+            });
+            let start_ms = self.wall_ms();
+            let arm_at = (alarms && write.is_some() && self.random.random_bool(0.2))
+                .then(|| start_ms + self.random.random_range(500..8_000_i64));
+            let (method, body) = match (&write, arm_at) {
+                (Some(value), Some(at_ms)) => (Method::PUT, format!("{value}@{at_ms}")),
+                (Some(value), None) => (Method::POST, value.clone()),
+                (None, _) => (Method::GET, String::new()),
+            };
+            if let (Some(value), Some(at_ms)) = (&write, arm_at) {
+                self.run.arm(cell, value.clone(), at_ms);
+            }
+            let answered = self.request(node, cell, &method, &body).await;
+            let end_ms = self.wall_ms();
+            (self.run).record_op(Op::answered(cell, write, start_ms, end_ms, answered));
+        }
+    }
+
+    /// Liveness: once the faults heal, each node serves each cell.
+    async fn check_liveness(&self) {
+        for node in NODES {
+            for cell in CELLS {
+                let start_ms = self.wall_ms();
+                let deadline = start_ms + 20_000;
+                let served = loop {
+                    let answer = self.request(node.to_string(), cell, &Method::GET, "").await;
+                    if answer.is_ok() || self.wall_ms() >= deadline {
+                        break answer;
+                    }
+                    self.sleep_ms(500).await;
+                };
+                if let Err(error) = &served {
+                    self.run.violation(format!(
+                        "liveness: {node} never served {cell} after healing: {error}"
+                    ));
+                }
+                let end_ms = self.wall_ms();
+                (self.run).record_op(Op::answered(cell, None, start_ms, end_ms, served));
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl Workload<Bundle> for Clients {
+    fn name(&self) -> &'static str {
+        "clients"
+    }
+
+    async fn run(&mut self, ctx: &SimContext<Bundle>) -> SimulationResult<()> {
+        let bundle = ctx.providers();
+        let client = Client {
+            run: Run::shared(ctx.state(), &self.config),
+            wire: Wire {
+                net: bundle.providers.network().clone(),
+                time: bundle.providers.time().clone(),
+            },
+            world: SimTimeProvider::new(bundle.world.clone()),
+            random: bundle.providers.random().clone(),
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let clients = (0..CLIENTS).map(|index| {
+            client
+                .clone()
+                .work(index, self.config.options.extras.alarms, stop.clone())
+        });
+        let timer = async {
+            client.sleep_ms(RUN_MS).await;
+            stop.store(true, Ordering::SeqCst);
+        };
+        futures_util::future::join(futures_util::future::join_all(clients), timer).await;
+        // The faults heal as the chaos window closes, at `RUN_MS`, and the
+        // fleet runs healed until `RUN_MS + heal_ms()`, as the old one does.
+        let now_ms = client.world.now().as_millis() as u64;
+        client
+            .sleep_ms((RUN_MS + heal_ms()).saturating_sub(now_ms))
+            .await;
+        client.check_liveness().await;
+        client.run.end();
+        Ok(())
+    }
+
+    async fn check(&mut self, ctx: &SimContext<Bundle>) -> SimulationResult<()> {
+        let run = Run::shared(ctx.state(), &self.config);
+        run.catch_up(ctx.observability());
+        *self.verdict.lock().unwrap() = Some(judge(run.record(), self.config.options));
+        Ok(())
+    }
+}

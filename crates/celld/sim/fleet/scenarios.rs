@@ -1,0 +1,531 @@
+//! Scripted runs on moonpool that a planted bug needs and the random fleet
+//! seldom draws.
+//!
+//! A stale owner: n0 serves a cell to a steady writer and keeps its lease
+//! throughout. n1's wall clock steps 9.9 s ahead, so it reads n0's 10 s
+//! lease as expired and takes the cell, and nothing tells n0. Each gate
+//! ends with a fresh read of the owner record, which says the cell is gone,
+//! so n0 acknowledges nothing more; with that read stale
+//! (`Mutation::UnverifiedAck`) it goes on acknowledging writes the new
+//! owner never restores, which `ack-unowned` and `lost-write` see.
+//!
+//! A pause cannot make this owner: a node that stops past its lease fences
+//! on its first timer when it runs again, before any proof completes.
+//!
+//! A fold that declares a loss: n0 leads a fleet-posture log whose only
+//! follower is n1, and serves a steady writer. n0 is cut off from the
+//! bucket. Its writes are still proven by n1, and an ownership read under
+//! `OWNERSHIP_PROOF_MAX_AGE_MS` old vouches for them; once that read ages
+//! out, the next gate reads the owner record, fails, and resets the cell
+//! with a tail that only n1's fragment holds. Then n1's machine is wiped.
+//! Once the partition heals, the restore's fold finds no member with the
+//! fragment and no round out, degrades n0's log, declares the epoch's loss
+//! (`log/<session>.e<epoch>.loss.json`, cause `fold`), and the cell is
+//! served again. The cell is n0's only writer, so nothing else ships to
+//! show that n1 lost its fragment: before the fold degraded the log
+//! itself, it refused forever, waiting on a shipper still active at that
+//! epoch.
+//!
+//! A bad sector: n0 serves a cell to a steady writer, and every read of
+//! its database at epoch 1 starts to fail, as behind a latent sector error.
+//! The shell reports the failed read, the core resets the cell, and the
+//! restore from the bucket serves it again.
+
+use super::clients::Verdict;
+use super::judge::{judge, kind_of, Op};
+use super::node::CelldNode;
+use super::options::NodeOptions;
+use super::run::{Bundle, Config, Run};
+use super::sweep::{simulate, SeedRun};
+use crate::sim::io::store::StoreFaults;
+use crate::sim::moonpool::clock::world_wall_ms;
+use crate::sim::moonpool::wire::{call_cell, Wire};
+use async_trait::async_trait;
+use axum::http::Method;
+use moonpool_sim::Providers as _;
+use moonpool_sim::{
+    FaultContext, FaultInjector, RandomProvider as _, RebootKind, SimContext, SimTimeProvider,
+    SimulationBuilder, SimulationResult, TimeProvider as _, Workload,
+};
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+const CELL: &str = "do:c0";
+
+/// How far n1's wall clock steps ahead: just short of the 10 s lease.
+const STEP_MS: i64 = 9_900;
+
+/// The stale-owner run of seed `seed`, with `options`' planted bug.
+pub(super) fn stale_owner(seed: u64, options: NodeOptions) -> SeedRun {
+    let verdict = Verdict::default();
+    let judged = verdict.clone();
+    let builder = SimulationBuilder::with_providers(Bundle::from_env)
+        .processes(2, move || {
+            Box::new(CelldNode {
+                config: config(options),
+            })
+        })
+        .workload_factory(move || {
+            Box::new(StaleOwner {
+                options,
+                verdict: judged.clone(),
+            })
+        })
+        .fault_factory(move || Box::new(StepN1 { options }))
+        .chaos_duration(Duration::from_millis(CHAOS_MS));
+    simulate(seed, builder, &verdict)
+}
+
+/// Long enough for the step, which comes 2 to 5 s in.
+const CHAOS_MS: u64 = 6_000;
+
+/// How long n0's writer goes on once n1 has taken the cell.
+const AFTER_TAKEOVER_MS: u64 = 5_000;
+
+fn config(options: NodeOptions) -> Config {
+    Config {
+        options,
+        store: StoreFaults::default(),
+    }
+}
+
+/// The scenario's one fault: n1's wall clock steps ahead, 2 to 5 s in.
+struct StepN1 {
+    options: NodeOptions,
+}
+
+#[async_trait]
+impl FaultInjector for StepN1 {
+    fn name(&self) -> &'static str {
+        "step-n1"
+    }
+
+    async fn inject(&mut self, ctx: &FaultContext) -> SimulationResult<()> {
+        let run = Run::shared(ctx.state(), &config(self.options));
+        let at_ms = ctx.random().random_range(2_000..5_000_u64);
+        let _ = ctx.time().sleep(Duration::from_millis(at_ms)).await;
+        run.clock("n1")
+            .offset_ms
+            .fetch_add(STEP_MS, Ordering::SeqCst);
+        run.note(format!("step n1's wall clock by {STEP_MS} ms"));
+        Ok(())
+    }
+}
+
+struct StaleOwner {
+    options: NodeOptions,
+    verdict: Verdict,
+}
+
+/// Wait until n1's wall clock has stepped.
+async fn stepped(run: &Run, world: &SimTimeProvider) {
+    while run.clock("n1").offset_ms.load(Ordering::SeqCst) == 0 {
+        let _ = world.sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// One request to `node`, recorded as the fleet's clients record theirs.
+async fn request(
+    run: &Run,
+    wire: &Wire,
+    world: &SimTimeProvider,
+    node: &str,
+    write: Option<String>,
+) -> bool {
+    let start_ms = world_wall_ms(world);
+    let (method, body) = match &write {
+        Some(value) => (Method::POST, value.clone()),
+        None => (Method::GET, String::new()),
+    };
+    let addr_of = |node: &str| run.addr_of(node);
+    let answered = call_cell(wire, addr_of, node.to_string(), CELL, &method, &body).await;
+    let ok = answered.is_ok();
+    run.record_op(Op::answered(
+        CELL,
+        write,
+        start_ms,
+        world_wall_ms(world),
+        answered,
+    ));
+    ok
+}
+
+/// Read the cell through `node` until it answers, for up to 20 s, and
+/// say whether it did.
+async fn read(run: &Run, wire: &Wire, world: &SimTimeProvider, node: &str) -> bool {
+    let deadline = world_wall_ms(world) + 20_000;
+    loop {
+        if request(run, wire, world, node, None).await {
+            return true;
+        }
+        if world_wall_ms(world) >= deadline {
+            return false;
+        }
+        let _ = world.sleep(Duration::from_millis(500)).await;
+    }
+}
+
+#[async_trait]
+impl Workload<Bundle> for StaleOwner {
+    fn name(&self) -> &'static str {
+        "stale-owner"
+    }
+
+    async fn run(&mut self, ctx: &SimContext<Bundle>) -> SimulationResult<()> {
+        let run = Run::shared(ctx.state(), &config(self.options));
+        let bundle = ctx.providers();
+        let wire = Wire {
+            net: bundle.providers.network().clone(),
+            time: bundle.providers.time().clone(),
+        };
+        let world = SimTimeProvider::new(bundle.world.clone());
+        // Each write runs to its answer: a write cut off mid-request could
+        // land unrecorded.
+        let writer = async {
+            let mut stop_ms = None;
+            for write in 1.. {
+                let now_ms = world.now().as_millis() as u64;
+                if run.clock("n1").offset_ms.load(Ordering::SeqCst) != 0 {
+                    stop_ms.get_or_insert(now_ms + AFTER_TAKEOVER_MS);
+                }
+                if stop_ms.is_some_and(|stop_ms| now_ms >= stop_ms) {
+                    return;
+                }
+                if !request(&run, &wire, &world, "n0", Some(format!("w{write}"))).await {
+                    let _ = world.sleep(Duration::from_millis(50)).await;
+                }
+            }
+        };
+        let takeover = async {
+            stepped(&run, &world).await;
+            read(&run, &wire, &world, "n1").await;
+        };
+        futures_util::future::join(writer, takeover).await;
+        let _ = read(&run, &wire, &world, "n1").await;
+        run.end();
+        Ok(())
+    }
+
+    async fn check(&mut self, ctx: &SimContext<Bundle>) -> SimulationResult<()> {
+        let run = Run::shared(ctx.state(), &config(self.options));
+        run.catch_up(ctx.observability());
+        *self.verdict.lock().unwrap() = Some(judge(run.record(), self.options));
+        Ok(())
+    }
+}
+
+/// The fold-loss run of seed `seed`, nodes configured by `options`.
+pub(super) fn fold_loss(seed: u64, options: NodeOptions) -> SeedRun {
+    let verdict = Verdict::default();
+    let judged = verdict.clone();
+    let builder = SimulationBuilder::with_providers(Bundle::from_env)
+        .processes(2, move || {
+            Box::new(CelldNode {
+                config: config(options),
+            })
+        })
+        .workload_factory(move || {
+            Box::new(FoldLoss {
+                options,
+                verdict: judged.clone(),
+            })
+        })
+        .fault_factory(move || Box::new(CutN0WipeN1 { options }))
+        .chaos_duration(Duration::from_millis(FOLD_CHAOS_MS));
+    simulate(seed, builder, &verdict)
+}
+
+/// The cut starts 3 to 5 s in and lasts `CUT_MS`: past the 5 s an
+/// ownership read vouches for, and short of the node lease's trusted 6.7 s.
+const FOLD_CHAOS_MS: u64 = 12_000;
+const CUT_MS: u64 = 6_500;
+/// How far into the cut n1's machine crashes, after the gate's ownership
+/// read has failed; it is back as the cut heals.
+const WIPE_MS: u64 = 5_500;
+/// How long n0's writer runs.
+const WRITE_MS: u64 = 16_000;
+
+/// The fold-loss faults: n0 is cut off from the bucket for `CUT_MS`, inside
+/// its lease, and `WIPE_MS` into the cut n1's machine crashes and comes back
+/// with an empty disk.
+struct CutN0WipeN1 {
+    options: NodeOptions,
+}
+
+#[async_trait]
+impl FaultInjector for CutN0WipeN1 {
+    fn name(&self) -> &'static str {
+        "cut-n0-wipe-n1"
+    }
+
+    async fn inject(&mut self, ctx: &FaultContext) -> SimulationResult<()> {
+        let run = Run::shared(ctx.state(), &config(self.options));
+        let at_ms = ctx.random().random_range(3_000..5_000_u64);
+        let _ = ctx.time().sleep(Duration::from_millis(at_ms)).await;
+        run.store().set_partitioned("n0", true);
+        run.note(format!("partition n0 for {CUT_MS} ms"));
+        let _ = ctx.time().sleep(Duration::from_millis(WIPE_MS)).await;
+        if let Some(ip) = ctx
+            .process_ips()
+            .into_iter()
+            .find(|ip| run.node_at(ip).as_deref() == Some("n1"))
+        {
+            ctx.reboot_with_delays(&ip, RebootKind::CrashAndWipe, &(1_000..1_001), &(0..1))?;
+            run.note("n1's machine crashes and comes back with an empty disk".into());
+        }
+        let _ = ctx
+            .time()
+            .sleep(Duration::from_millis(CUT_MS - WIPE_MS))
+            .await;
+        run.store().set_partitioned("n0", false);
+        Ok(())
+    }
+}
+
+struct FoldLoss {
+    options: NodeOptions,
+    verdict: Verdict,
+}
+
+#[async_trait]
+impl Workload<Bundle> for FoldLoss {
+    fn name(&self) -> &'static str {
+        "fold-loss"
+    }
+
+    async fn run(&mut self, ctx: &SimContext<Bundle>) -> SimulationResult<()> {
+        let run = Run::shared(ctx.state(), &config(self.options));
+        let bundle = ctx.providers();
+        let wire = Wire {
+            net: bundle.providers.network().clone(),
+            time: bundle.providers.time().clone(),
+        };
+        let world = SimTimeProvider::new(bundle.world.clone());
+        for write in 1.. {
+            if world.now().as_millis() as u64 >= WRITE_MS {
+                break;
+            }
+            if !request(&run, &wire, &world, "n0", Some(format!("w{write}"))).await {
+                let _ = world.sleep(Duration::from_millis(50)).await;
+            }
+        }
+        if !read(&run, &wire, &world, "n0").await {
+            run.violation(format!("liveness: n0 did not serve {CELL} again"));
+        }
+        run.end();
+        Ok(())
+    }
+
+    async fn check(&mut self, ctx: &SimContext<Bundle>) -> SimulationResult<()> {
+        let run = Run::shared(ctx.state(), &config(self.options));
+        run.catch_up(ctx.observability());
+        *self.verdict.lock().unwrap() = Some(judge(run.record(), self.options));
+        Ok(())
+    }
+}
+
+/// The bad-sector run of seed `seed`, nodes configured by `options`.
+pub(super) fn bad_sector(seed: u64, options: NodeOptions) -> SeedRun {
+    let verdict = Verdict::default();
+    let judged = verdict.clone();
+    let builder = SimulationBuilder::with_providers(Bundle::from_env)
+        .processes(2, move || {
+            Box::new(CelldNode {
+                config: config(options),
+            })
+        })
+        .workload_factory(move || {
+            Box::new(BadSector {
+                options,
+                verdict: judged.clone(),
+            })
+        })
+        .fault_factory(move || Box::new(UnreadableDatabase { options }))
+        .chaos_duration(Duration::from_millis(SECTOR_CHAOS_MS));
+    simulate(seed, builder, &verdict)
+}
+
+/// Long enough for the database to go bad, 2 to 4 s in.
+const SECTOR_CHAOS_MS: u64 = 6_000;
+/// How long the writer runs.
+const SECTOR_WRITE_MS: u64 = 10_000;
+
+/// The bad-sector fault: 2 to 4 s in, every read of the cell's database at
+/// epoch 1 fails on the node that holds it, as behind a latent sector
+/// error.
+struct UnreadableDatabase {
+    options: NodeOptions,
+}
+
+#[async_trait]
+impl FaultInjector for UnreadableDatabase {
+    fn name(&self) -> &'static str {
+        "unreadable-database"
+    }
+
+    async fn inject(&mut self, ctx: &FaultContext) -> SimulationResult<()> {
+        let run = Run::shared(ctx.state(), &config(self.options));
+        let at_ms = ctx.random().random_range(2_000..4_000_u64);
+        let _ = ctx.time().sleep(Duration::from_millis(at_ms)).await;
+        // moonpool fails only the sectors the file has, so plant it once
+        // the cell's database is there, and whole.
+        let path = format!("/data/{CELL}/ltx/e1/db.sqlite");
+        loop {
+            for ip in ctx.process_ips() {
+                let target = moonpool_sim::EioTarget::Read;
+                if ctx
+                    .fail_file_with_eio(&ip, &path, 0..1 << 16, target)
+                    .is_ok()
+                {
+                    let node = run.node_at(&ip).unwrap_or(ip);
+                    run.note(format!("every read of {path} on {node} fails"));
+                    return Ok(());
+                }
+            }
+            let _ = ctx.time().sleep(Duration::from_millis(100)).await;
+        }
+    }
+}
+
+struct BadSector {
+    options: NodeOptions,
+    verdict: Verdict,
+}
+
+#[async_trait]
+impl Workload<Bundle> for BadSector {
+    fn name(&self) -> &'static str {
+        "bad-sector"
+    }
+
+    async fn run(&mut self, ctx: &SimContext<Bundle>) -> SimulationResult<()> {
+        let run = Run::shared(ctx.state(), &config(self.options));
+        let bundle = ctx.providers();
+        let wire = Wire {
+            net: bundle.providers.network().clone(),
+            time: bundle.providers.time().clone(),
+        };
+        let world = SimTimeProvider::new(bundle.world.clone());
+        for write in 1.. {
+            if world.now().as_millis() as u64 >= SECTOR_WRITE_MS {
+                break;
+            }
+            if !request(&run, &wire, &world, "n0", Some(format!("w{write}"))).await {
+                let _ = world.sleep(Duration::from_millis(50)).await;
+            }
+        }
+        if !read(&run, &wire, &world, "n0").await {
+            run.violation(format!("liveness: n0 did not serve {CELL} again"));
+        }
+        run.end();
+        Ok(())
+    }
+
+    async fn check(&mut self, ctx: &SimContext<Bundle>) -> SimulationResult<()> {
+        let run = Run::shared(ctx.state(), &config(self.options));
+        run.catch_up(ctx.observability());
+        *self.verdict.lock().unwrap() = Some(judge(run.record(), self.options));
+        Ok(())
+    }
+}
+
+/// A cell whose local database fails every read is reset and restored from
+/// the bucket: it serves again, and nothing enforced fails. Before the
+/// reset, every request on it failed with SQLite error 266, and the drain
+/// at the end stalled.
+#[test]
+fn a_cell_whose_database_fails_its_reads_is_restored_from_the_bucket() {
+    use super::options::Posture;
+    let mut resets = 0;
+    for seed in 0..SEEDS {
+        let outcome = bad_sector(seed, Posture::Bucket.into());
+        let fleet = outcome.fleet.expect("a verdict");
+        let reset = super::tests::reached(&fleet, "probe", "ResetOnStorageFailure");
+        eprintln!(
+            "seed {seed}: resets {reset}, violations {:?}, moonpool {:?}",
+            fleet.violations, outcome.moonpool
+        );
+        assert!(
+            fleet.violations.is_empty() && outcome.moonpool.is_empty(),
+            "seed {seed}: {:?} {:?}\nfaults: {:#?}",
+            fleet.violations,
+            outcome.moonpool,
+            fleet.faults
+        );
+        resets += reset;
+    }
+    assert!(resets > 0, "no seed reset a cell on a failed read");
+}
+
+/// Once its only follower's disk is wiped, a leader whose cell was reset
+/// with a tail no member holds declares the loss of that log epoch through
+/// its fold, and serves the cell again; nothing enforced fails.
+#[test]
+fn a_fold_whose_followers_lost_the_tail_declares_the_loss() {
+    use super::options::Posture;
+    let options = NodeOptions {
+        epoch_gc: true,
+        ..Posture::Fleet.into()
+    };
+    let mut declared = 0;
+    for seed in 0..SEEDS {
+        let outcome = fold_loss(seed, options);
+        let fleet = outcome.fleet.expect("a verdict");
+        let causes: Vec<_> = fleet
+            .losses
+            .iter()
+            .map(|loss| loss["cause"].clone())
+            .collect();
+        eprintln!(
+            "seed {seed}: losses {causes:?}, violations {:?}, moonpool {:?}",
+            fleet.violations, outcome.moonpool
+        );
+        assert!(
+            fleet.violations.is_empty(),
+            "seed {seed}: {:?}\nfaults: {:#?}",
+            fleet.violations,
+            fleet.faults
+        );
+        declared += usize::from(causes.iter().any(|cause| cause == "fold"));
+    }
+    assert!(declared > 0, "no fold declared a loss in {SEEDS} seeds");
+}
+
+const SEEDS: u64 = 6;
+
+/// Without the bug, n0 acknowledges nothing after n1 takes the cell, and
+/// n1 restores every write n0 acknowledged; with `UnverifiedAck`,
+/// `ack-unowned` sees n0's acknowledgments.
+#[test]
+fn a_stale_owner_acknowledges_nothing_after_a_takeover() {
+    use super::options::{Mutation, Posture};
+    let kind = |finding: &String| kind_of(finding).to_string();
+    let (mut acknowledged, mut caught) = (0, 0);
+    for seed in 0..12 {
+        let clean = stale_owner(seed, Posture::Bucket.into());
+        let fleet = clean.fleet.expect("a verdict");
+        eprintln!(
+            "seed {seed}: {} acknowledged, violations {:?}, moonpool {:?}",
+            fleet.acknowledged,
+            fleet.violations.iter().map(kind).collect::<Vec<_>>(),
+            clean.moonpool
+        );
+        acknowledged += fleet.acknowledged;
+        let planted = stale_owner(
+            seed,
+            NodeOptions {
+                planted: Some(Mutation::UnverifiedAck),
+                ..Posture::Bucket.into()
+            },
+        );
+        let fleet = planted.fleet.expect("a verdict");
+        let kinds: Vec<_> = fleet.violations.iter().map(kind).collect();
+        eprintln!("seed {seed} with UnverifiedAck: {kinds:?}");
+        caught += usize::from(kinds.iter().any(|kind| kind == "ack-unowned"));
+    }
+    eprintln!("{acknowledged} acknowledged; UnverifiedAck caught by ack-unowned in {caught} of 12");
+    assert!(
+        caught > 0,
+        "UnverifiedAck passed ack-unowned for twelve seeds"
+    );
+}

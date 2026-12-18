@@ -36,7 +36,7 @@
 use crate::ltx::lock_pgno;
 use crate::paged::PageSource;
 use rusqlite::ffi;
-use std::collections::HashSet;
+use std::collections::BTreeSet;
 use std::ffi::{c_void, CStr, CString};
 use std::os::raw::{c_char, c_int};
 use std::path::Path;
@@ -92,7 +92,7 @@ struct VfsAppData {
     /// page another connection already checkpointed — silent data rollback.
     /// One registration serves one database, so registration scope is
     /// database scope.
-    hydrated: Arc<Mutex<HashSet<u32>>>,
+    hydrated: Arc<Mutex<BTreeSet<u32>>>,
 }
 
 /// Our `sqlite3_file` subclass: SQLite reads `methods` (first field); the rest is
@@ -110,7 +110,7 @@ struct FileState {
     /// `Some` only for the main db; other files (WAL, journal) forward untouched.
     reader: Option<Arc<dyn PageReader>>,
     /// The registration's shared hydration set (see [`VfsAppData::hydrated`]).
-    hydrated: Arc<Mutex<HashSet<u32>>>,
+    hydrated: Arc<Mutex<BTreeSet<u32>>>,
     page_size: u32,
 }
 
@@ -491,7 +491,7 @@ pub fn register_paged_vfs(
             base,
             path,
             reader,
-            hydrated: Arc::new(Mutex::new(HashSet::new())),
+            hydrated: Arc::new(Mutex::new(BTreeSet::new())),
             open_files: std::sync::atomic::AtomicUsize::new(0),
             retired: std::sync::atomic::AtomicBool::new(false),
         }));

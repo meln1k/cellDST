@@ -45,7 +45,7 @@ const PEER_CONNECT_TIMEOUT_MS: u64 = 3_000;
 /// waits for it. Its answer removes it from `World::ops`, so work for a
 /// request that is no longer there finds nobody waiting.
 pub(super) struct Op {
-    cell: String,
+    pub(super) cell: String,
     write: bool,
     /// The node the client sent it to.
     ingress: usize,
@@ -53,7 +53,7 @@ pub(super) struct Op {
     /// The liveness goal this request is an attempt at.
     goal: Option<usize>,
     /// When the client sent it.
-    sent_at: Time,
+    pub(super) sent_at: Time,
     /// The socket it was sent on, which lives on its ingress.
     socket: Option<WebSocketId>,
     /// Its handler upgrades it to a WebSocket.
@@ -606,7 +606,15 @@ impl World {
             let delay = self.net_rng.range(0, 3);
             if routed {
                 let cell = req.cell;
-                self.work(node, delay, Work::ActivityDone { request, cell });
+                self.work(
+                    node,
+                    delay,
+                    Work::ActivityDone {
+                        request,
+                        cell,
+                        storage_failed: None,
+                    },
+                );
             } else {
                 self.deliver(node, delay, Event::Cancel { request });
             }
@@ -661,6 +669,21 @@ impl World {
             self.settle(op, false);
             return;
         };
+        if self.reads_bad_sector(node, &cell, epoch) {
+            // The handler throws `SQLITE_IOERR` in its first turn, and the
+            // shell reports the database with the activity's end, as a
+            // message of its own after the step that routed it.
+            self.machines[node].proc_mut().take_client(request);
+            self.settle(op, false);
+            let delay = self.work_rng.range(1, 10);
+            let work = Work::ActivityDone {
+                request,
+                cell,
+                storage_failed: Some(epoch),
+            };
+            self.work(node, delay, work);
+            return;
+        }
         let t = self.t;
         let req = self.machines[node].proc_mut().client_mut(request).unwrap();
         (req.epoch, req.admitted) = (Some(epoch), t);
@@ -724,11 +747,26 @@ impl World {
         }
     }
 
+    /// Whether a read of `cell`'s open database at `epoch`, by a handler or
+    /// a start, hits a bad sector: one an earlier read hit, or a new one
+    /// (`Faults::storage_failures`).
+    pub(super) fn reads_bad_sector(&mut self, node: usize, cell: &str, epoch: Epoch) -> bool {
+        let chaos = self.in_chaos();
+        let key = (cell.to_string(), epoch);
+        let Some(replica) = self.machines[node].proc_mut().replicas.get_mut(&key) else {
+            return false;
+        };
+        if !replica.unreadable && self.storage_failure.fires(chaos) {
+            replica.unreadable = true;
+        }
+        replica.unreadable
+    }
+
     /// The handler threw: the request fails and its activity ends.
     fn handler_failed(&mut self, node: usize, request: RequestId) {
         let req = self.machines[node].proc_mut().take_client(request).unwrap();
         self.settle(req.op, false);
-        self.activity_done(node, request, &req.cell);
+        self.activity_done(node, request, &req.cell, None);
     }
 
     /// The handler returns, or throws inside its turn. Either answer goes to
@@ -749,7 +787,7 @@ impl World {
         if req.error && self.config.mutation == Some(Mutation::ErrorsBypassGate) {
             let req = self.machines[node].proc_mut().take_client(request).unwrap();
             self.error_answered(node, req, OwnershipBasis::Read);
-            return self.activity_done(node, request, &cell);
+            return self.activity_done(node, request, &cell, None);
         }
         if req.upgrade {
             // The handler accepts a WebSocket before it answers.
@@ -766,7 +804,7 @@ impl World {
                 now_mono_ms: 0,
             },
         );
-        self.activity_done(node, request, &cell);
+        self.activity_done(node, request, &cell, None);
     }
 
     /// The gate released or refused the response: the client hears back.

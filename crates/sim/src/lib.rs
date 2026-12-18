@@ -299,10 +299,15 @@ pub enum Mutation {
     /// cuts the work a drain or a deploy finds running, as celld did.
     /// Caught by `work-cut-early`.
     CutWorkEarly,
+    /// A start fails on a database with a bad sector without reporting
+    /// `StorageFailed` first, as when a rollback's error hid the I/O error
+    /// (celld 266be71). The core cleans the cell up instead of discarding
+    /// it, and the cleanup's upload fails forever. Caught by `liveness`.
+    StartFailureUnreported,
 }
 
 impl Mutation {
-    pub const ALL: [Mutation; 41] = [
+    pub const ALL: [Mutation; 42] = [
         Mutation::IgnoreCasGuard,
         Mutation::PhantomClaim,
         Mutation::SkipPublish,
@@ -344,6 +349,7 @@ impl Mutation {
         Mutation::RepairWithoutHold,
         Mutation::CondemnedHeapsUnreported,
         Mutation::CutWorkEarly,
+        Mutation::StartFailureUnreported,
     ];
 }
 
@@ -446,6 +452,13 @@ pub struct Faults {
     /// production's `restore_cell` renames and opens that file, and either
     /// can fail. The file stays where it was. Only in the chaos window.
     pub reuse_failures: f64,
+    /// Chance that a handler's read of its cell's open database hits a bad
+    /// sector, as a disk's latent sector error does: the handler fails
+    /// with `SQLITE_IOERR`, and every later handler on that database fails
+    /// too. The shell reports `Event::StorageFailed`, and the core resets
+    /// the cell. The mark goes with the database when it closes. Only in
+    /// the chaos window.
+    pub storage_failures: f64,
     /// Someone outside the fleet deletes the owner record of a cell, as a
     /// lifecycle rule can, once the record's epoch has LTX in the bucket.
     /// A read then answers `Event::OwnerLost`, and the core holds the cell
@@ -605,6 +618,10 @@ impl SimConfig {
         if let Some(mut reusing) = drawn(seed, 0x5245_5553_4500_0000) {
             faults.reuse_failures = *reusing.pick(&[0.1, 0.5]).unwrap();
         }
+        // Unreadable local databases.
+        if let Some(mut failing) = drawn(seed, 0x4549_4f00_0000_0000) {
+            faults.storage_failures = *failing.pick(&[0.002, 0.02]).unwrap();
+        }
         // Lost owner records.
         if let Some(mut losing) = drawn(seed, 0x4c4f_5354_0000_0000) {
             faults.lost_records = *losing.pick(&[2.0, 6.0]).unwrap();
@@ -721,6 +738,7 @@ impl Faults {
             max_slow_start_ms: 0,
             publish_failures: 0.0,
             reuse_failures: 0.0,
+            storage_failures: 0.0,
             lost_records: 0.0,
             condemns: 0.0,
         }

@@ -9,7 +9,7 @@
 //! activation epoch are the caller's authority: one activation cannot prove
 //! another activation's live set, so it collects only from its own prefix.
 
-use std::collections::HashSet;
+use std::collections::BTreeSet;
 
 use crate::host_channels::kv_blob_store;
 
@@ -79,7 +79,7 @@ pub(crate) async fn run(
                 .get("live")
                 .and_then(serde_json::Value::as_array)
                 .ok_or_else(|| "request has no live blob reference list".to_string())?;
-            let mut live = HashSet::new();
+            let mut live = BTreeSet::new();
             for value in values {
                 let reference = value.as_str().ok_or_else(|| {
                     "the live blob reference list contains a non-string".to_string()

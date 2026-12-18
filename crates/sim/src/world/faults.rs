@@ -21,7 +21,7 @@ pub(super) struct Chance {
 }
 
 impl Chance {
-    fn new(rate: f64, master: &mut Rng) -> Self {
+    pub(super) fn new(rate: f64, master: &mut Rng) -> Self {
         let rng = master.fork();
         Self { rate, rng }
     }

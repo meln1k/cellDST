@@ -72,6 +72,12 @@ probes! {
     ResetWhileAlarmFiring,
     /// A reset fails an alarm handler's commit still at the gate.
     ResetFailsAlarmCommit,
+    /// The cell's local database failed an I/O call, and the core resets
+    /// the cell.
+    ResetOnStorageFailure,
+    /// A runtime whose database failed an I/O call failed to start or
+    /// publish, and its stop discards the database instead of proving it.
+    CleanupDiscardsFailedStorage,
 
     // Alarms.
     /// A handler's commit finished after its cell left the epoch it fired at.
@@ -159,6 +165,9 @@ probes! {
     /// Demand selected an idle resident, but its imminent alarm refused
     /// the eviction even though another cell is waiting for room.
     CapacityShedAlarmImminent,
+    /// A queued cell's deadline refused its requests, but an alarm wake or a
+    /// record confirmation keeps the cell parked behind the gate.
+    QueuedKeptParked,
 
     // Memory pressure.
     /// A latched node's last cut landed, and the futility stop judged that

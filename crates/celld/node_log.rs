@@ -24,7 +24,6 @@
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
-use std::collections::HashMap;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -52,6 +51,9 @@ mod recovery_progress;
 /// Production installs the signed `reqwest` implementation below. A
 /// scheduler-controlled implementation can replace the transport while all
 /// codecs and follower handlers remain the shipping ones.
+/// The follower's append endpoint.
+pub const APPEND_PATH: &str = "/peer/log/append";
+
 pub trait LogTransport: Send + Sync + 'static {
     fn post<'a>(
         &'a self,
@@ -1293,16 +1295,6 @@ fn follower_batch_range(name: &str, suffix: &str) -> Option<(u64, u64)> {
     Some((first.parse().ok()?, last.parse().ok()?))
 }
 
-#[cfg(celld_internal_tests)]
-#[doc(hidden)]
-pub fn sync_directory(path: &Path) -> std::io::Result<()> {
-    let filesystem = celld_ltx::DirectFileSystem;
-    celld_ltx::FileSystem::sync_all(&filesystem, path)
-}
-
-#[cfg(celld_internal_tests)]
-type DirectorySyncForTest = dyn Fn(&Path) -> std::io::Result<()> + Send + Sync;
-
 #[derive(Default)]
 struct FollowerPersistTiming {
     write_us: u64,
@@ -1325,12 +1317,12 @@ pub struct FollowerStore {
     /// A fresh process can recover a smaller end after it finds a damaged
     /// batch or a gap between valid batches. Keep that evidence beside the
     /// recovered state, so an empty recovered range cannot certify completeness.
-    logs: Mutex<HashMap<String, LoadedFollowerState>>,
+    logs: Mutex<BTreeMap<String, LoadedFollowerState>>,
     /// Per-leader mutual exclusion over the whole read-modify-write of a
     /// fragment. Without it, an append that loaded state before a seal
     /// persists writes the stale `sealed_to` back afterwards — the seal
     /// mark is atomic in the model and must be atomic here.
-    guards: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    guards: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Leaders whose directory chain this process has already fsynced to
     /// the data root. Ancestor directory entries only change when the
     /// leader directory is created, so re-syncing them on every state
@@ -1338,65 +1330,22 @@ pub struct FollowerStore {
     /// floor the 2026-08-25 gate decomposition landed on. A restart
     /// starts empty and conservatively re-syncs each chain once.
     synced_namespaces: Mutex<std::collections::BTreeSet<String>>,
-    #[cfg(celld_internal_tests)]
-    directory_sync_for_test: Arc<DirectorySyncForTest>,
 }
 
 impl FollowerStore {
     pub fn new(root: &Path, bucket: Option<Arc<Bucket>>, node: &str) -> Self {
         let filesystem = crate::asyncrt::fs();
-        #[cfg(celld_internal_tests)]
-        let directory_filesystem = filesystem.clone();
         Self {
             root: root.join("peerlog"),
             filesystem,
             bucket,
             node: node.to_string(),
-            logs: Mutex::new(HashMap::new()),
-            guards: Mutex::new(HashMap::new()),
+            logs: Mutex::new(BTreeMap::new()),
+            guards: Mutex::new(BTreeMap::new()),
             synced_namespaces: Mutex::new(std::collections::BTreeSet::new()),
-            #[cfg(celld_internal_tests)]
-            directory_sync_for_test: Arc::new(move |path| directory_filesystem.sync_all(path)),
         }
     }
 
-    #[cfg(celld_internal_tests)]
-    #[doc(hidden)]
-    pub fn new_with_directory_sync_for_test(
-        root: &Path,
-        bucket: Option<Arc<Bucket>>,
-        node: &str,
-        directory_sync: impl Fn(&Path) -> std::io::Result<()> + Send + Sync + 'static,
-    ) -> Self {
-        let mut store = Self::new(root, bucket, node);
-        store.directory_sync_for_test = Arc::new(directory_sync);
-        store
-    }
-
-    /// A store over an injected filesystem, so a test can count every
-    /// fsync the serve path issues — the directory sync included, which is
-    /// why the directory seam is wired to the same filesystem here.
-    #[cfg(celld_internal_tests)]
-    #[doc(hidden)]
-    pub fn new_with_filesystem_for_test(
-        root: &Path,
-        bucket: Option<Arc<Bucket>>,
-        node: &str,
-        filesystem: Arc<dyn celld_ltx::FileSystem>,
-    ) -> Self {
-        let mut store = Self::new(root, bucket, node);
-        let directory_filesystem = filesystem.clone();
-        store.filesystem = filesystem;
-        store.directory_sync_for_test = Arc::new(move |path| directory_filesystem.sync_all(path));
-        store
-    }
-
-    #[cfg(celld_internal_tests)]
-    fn sync_directory(&self, path: &Path) -> std::io::Result<()> {
-        (self.directory_sync_for_test)(path)
-    }
-
-    #[cfg(not(celld_internal_tests))]
     fn sync_directory(&self, path: &Path) -> std::io::Result<()> {
         self.filesystem.sync_all(path)
     }
@@ -1458,6 +1407,17 @@ impl FollowerStore {
         }
         self.sync_directory(dir)?;
         Ok(())
+    }
+
+    /// Run `job`, a synchronous step over this store's files, from one of its
+    /// async methods: every such step goes through `asyncrt::on_disk`.
+    async fn disk<T, F>(self: &Arc<Self>, job: F) -> T
+    where
+        T: Send + 'static,
+        F: FnOnce(&Self) -> T + Send + 'static,
+    {
+        let this = self.clone();
+        crate::asyncrt::on_disk(move || job(&this)).await
     }
 
     fn guard(&self, leader: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -1748,7 +1708,7 @@ impl FollowerStore {
     /// invent one above our seal mark and talk past the fence, so the view
     /// change is verified against `log/<leader>.json` before any entry at
     /// the new epoch is accepted.
-    async fn adopt(&self, leader: &str, epoch: u64, first_seq: u64) -> bool {
+    async fn adopt(self: &Arc<Self>, leader: &str, epoch: u64, first_seq: u64) -> bool {
         let Some(bucket) = &self.bucket else {
             return false;
         };
@@ -1757,7 +1717,8 @@ impl FollowerStore {
             _ => return false,
         };
         let member = record.ensemble.contains(&self.node);
-        let Ok(state) = self.load(leader) else {
+        let owned = leader.to_owned();
+        let Ok(state) = self.disk(move |store| store.load(&owned)).await else {
             return false;
         };
         if record.epoch != epoch
@@ -1775,20 +1736,24 @@ impl FollowerStore {
         // A damaged old batch has no readable epoch. If cleanup fails, its
         // range can poison the new fragment's completeness evidence. Refuse
         // adoption until cleanup succeeds; persist also syncs these deletions.
-        if let Err(error) = self.remove_entries_below(leader, u64::MAX) {
+        let owned = leader.to_owned();
+        let removed = self
+            .disk(move |store| store.remove_entries_below(&owned, u64::MAX))
+            .await;
+        if let Err(error) = removed {
             warn!(leader, epoch, %error, "fragment adoption could not remove the old files");
             return false;
         }
-        self.persist(
-            leader,
-            FollowerState {
-                fragment_epoch: epoch,
-                base: first_seq.saturating_sub(1),
-                end: first_seq.saturating_sub(1),
-                sealed_to: state.sealed_to,
-            },
-        )
-        .is_ok()
+        let owned = leader.to_owned();
+        let adopted = FollowerState {
+            fragment_epoch: epoch,
+            base: first_seq.saturating_sub(1),
+            end: first_seq.saturating_sub(1),
+            sealed_to: state.sealed_to,
+        };
+        self.disk(move |store| store.persist(&owned, adopted))
+            .await
+            .is_ok()
     }
 
     fn remove_entries_below(&self, leader: &str, seq: u64) -> anyhow::Result<()> {
@@ -1827,7 +1792,7 @@ impl FollowerStore {
     /// One frame through the batch commit: the stream and the one-shot
     /// `/peer/log/append` share a single implementation, so an answer
     /// means the same thing on both transports.
-    pub async fn append(&self, req: AppendReq) -> AppendResp {
+    pub async fn append(self: &Arc<Self>, req: AppendReq) -> AppendResp {
         let mut answers = self.append_batch(AppendBatch::new(req)).await;
         debug_assert_eq!(answers.len(), 1, "one frame in, one answer out");
         answers.pop().expect("append_batch answers every frame")
@@ -1842,7 +1807,7 @@ impl FollowerStore {
     /// batch's entries in the order the frames arrived and a refusal stops
     /// the batch where a lone frame would have been refused. The cost this
     /// removes is one fsync chain per frame; see `serve_log_stream`.
-    pub async fn append_batch(&self, batch: AppendBatch) -> Vec<AppendResp> {
+    pub async fn append_batch(self: &Arc<Self>, batch: AppendBatch) -> Vec<AppendResp> {
         fn refusals(count: usize, state: FollowerState) -> Vec<AppendResp> {
             (0..count)
                 .map(|_| AppendResp {
@@ -1866,7 +1831,8 @@ impl FollowerStore {
             guard_us,
             entries: total_entries,
         };
-        let mut state = match self.load(&leader) {
+        let owned = leader.clone();
+        let mut state = match self.disk(move |store| store.load(&owned)).await {
             Ok(state) => state,
             Err(error) => {
                 warn!(leader, %error, "append could not recover the follower state");
@@ -1900,7 +1866,8 @@ impl FollowerStore {
                 return refusals(frames.len(), state);
             }
             // Successful adoption installed its state in the cache.
-            state = match self.load(&leader) {
+            let owned = leader.clone();
+            state = match self.disk(move |store| store.load(&owned)).await {
                 Ok(state) => state,
                 Err(_) => return refusals(frames.len(), state),
             };
@@ -1915,7 +1882,12 @@ impl FollowerStore {
             sealed_to: state.sealed_to,
         };
         let dir = self.dir(&leader);
-        if self.filesystem.create_dir_all(&dir).is_err() {
+        let created = dir.clone();
+        if self
+            .disk(move |store| store.filesystem.create_dir_all(&created))
+            .await
+            .is_err()
+        {
             return refusals(frames.len(), state);
         }
         // The accepted prefix of every frame in the burst persists as ONE
@@ -2014,19 +1986,31 @@ impl FollowerStore {
             let path = dir.join(format!("{first}-{last}.batch"));
             let encoded = encode_committed_batch(new_state, &accepted);
             let write_started = mono_us();
-            let write = self.filesystem.write(&path, &encoded);
+            let written = path.clone();
+            let write = self
+                .disk(move |store| store.filesystem.write(&written, &encoded))
+                .await;
             entry_write_us = mono_us().saturating_sub(write_started);
-            let write = write.and_then(|()| {
-                let fsync_started = mono_us();
-                let result = self.filesystem.sync_all(&path);
-                entry_fsync_us = mono_us().saturating_sub(fsync_started);
-                result
-            });
+            let write = match write {
+                Ok(()) => {
+                    let fsync_started = mono_us();
+                    let result = self
+                        .disk(move |store| store.filesystem.sync_all(&path))
+                        .await;
+                    entry_fsync_us = mono_us().saturating_sub(fsync_started);
+                    result
+                }
+                Err(error) => Err(error),
+            };
             if write.is_err() {
                 commit_ok = false;
             } else {
                 let directory_started = mono_us();
-                if let Err(error) = self.sync_leader_directory(&leader, &dir) {
+                let (owned, synced) = (leader.clone(), dir.clone());
+                let directory = self
+                    .disk(move |store| store.sync_leader_directory(&owned, &synced))
+                    .await;
+                if let Err(error) = directory {
                     // The complete file can survive despite a failed barrier.
                     // Recovering it is safe because its own fsync finished; if
                     // its name disappears, the failed append was never acked.
@@ -2042,6 +2026,11 @@ impl FollowerStore {
                 entry_directory_us = mono_us().saturating_sub(directory_started);
             }
         }
+        if commit_ok {
+            // The batch is durable here and the leader has no answer yet: a
+            // crash now leaves the leader to retry against a durable copy.
+            moonpool_buggify::hint!("follower append: batch synced, not answered").await;
+        }
         let handle_ms = mono_us().saturating_sub(_emit.handled) / 1000;
         let persist_ms = mono_ms().saturating_sub(persist_started);
         let state_started = mono_ms();
@@ -2052,12 +2041,17 @@ impl FollowerStore {
             // Reclaim committed ranges only after the new base is durable.
             // The deletion is best-effort and needs no second directory sync:
             // a crash can retain covered files, which `tail` already hides.
-            let _ = self.remove_entries_below(&leader, new_state.base);
+            let (owned, base) = (leader.clone(), new_state.base);
+            let _ = self
+                .disk(move |store| store.remove_entries_below(&owned, base))
+                .await;
             Ok(FollowerPersistTiming::default())
         } else if new_state != state {
             // A duplicate append can still advance only the bucket watermark.
             // With no new batch to carry it, retain the ordinary state chain.
-            self.persist_timed(&leader, new_state)
+            let owned = leader.clone();
+            self.disk(move |store| store.persist_timed(&owned, new_state))
+                .await
         } else {
             Ok(FollowerPersistTiming::default())
         };
@@ -2100,10 +2094,11 @@ impl FollowerStore {
     /// Persist the seal mark BEFORE answering: once the response leaves,
     /// this follower must refuse the sealed epoch forever, including across
     /// a restart.
-    pub async fn seal(&self, req: &SealReq) -> anyhow::Result<SealResp> {
+    pub async fn seal(self: &Arc<Self>, req: &SealReq) -> anyhow::Result<SealResp> {
         let guard = self.guard(&req.leader);
         let _held = guard.lock().await;
-        let state = self.load(&req.leader)?;
+        let leader = req.leader.clone();
+        let state = self.disk(move |store| store.load(&leader)).await?;
         let mut log = log_tier::FollowerLog {
             fragment_epoch: state.fragment_epoch,
             base: state.base,
@@ -2111,22 +2106,23 @@ impl FollowerStore {
             sealed_to: state.sealed_to,
         };
         let end = log.seal(req.epoch);
-        self.persist(
-            &req.leader,
-            FollowerState {
-                sealed_to: log.sealed_to,
-                ..state
-            },
-        )?;
+        let sealed = FollowerState {
+            sealed_to: log.sealed_to,
+            ..state
+        };
+        let leader = req.leader.clone();
+        self.disk(move |store| store.persist(&leader, sealed))
+            .await?;
         // `fragment_epoch` is the field that older recovery callers already
         // use as their certificate. Inspect the frozen tail before returning
         // it, so a torn current fragment fails closed even when the caller
         // ignores the newer range fields. The actual epoch travels
         // separately so a new caller can still gather the readable prefix
         // and classify the incomplete fragment conclusively.
-        let tail = self.read_tail(&TailReq {
+        let request = TailReq {
             leader: req.leader.clone(),
-        })?;
+        };
+        let tail = self.disk(move |store| store.read_tail(&request)).await?;
         let range = tail.range;
         let retained_complete = range.fragment_epoch == state.fragment_epoch
             && range.base == state.base
@@ -2162,9 +2158,9 @@ impl FollowerStore {
     /// write-all). The deletion runs under the per-leader guard, keeps the
     /// state file, and extends the seal mark over the closed epoch, so a
     /// straggling append at it is refused rather than resurrected.
-    pub async fn gc_fragments(&self) {
+    pub async fn gc_fragments(self: &Arc<Self>) {
         let Some(bucket) = &self.bucket else { return };
-        let leaders = self.followed_sessions();
+        let leaders = self.disk(Self::followed_sessions).await;
         for leader in leaders {
             let Ok(Some(folded)) = read_record(bucket, &leader).await else {
                 continue;
@@ -2172,7 +2168,8 @@ impl FollowerStore {
             let record = folded.record;
             let guard = self.guard(&leader);
             let _held = guard.lock().await;
-            let Ok(state) = self.load(&leader) else {
+            let owned = leader.clone();
+            let Ok(state) = self.disk(move |store| store.load(&owned)).await else {
                 continue;
             };
             if state.fragment_epoch == 0 {
@@ -2182,36 +2179,41 @@ impl FollowerStore {
             if !closed {
                 continue;
             }
-            if state.base == state.end
+            let owned = leader.clone();
+            let empty = state.base == state.end
                 && self
-                    .filesystem
-                    .metadata(&self.dir(&leader).join("state.json"))
-                    .is_ok_and(|metadata| metadata.is_file)
-            {
+                    .disk(move |store| {
+                        store
+                            .filesystem
+                            .metadata(&store.dir(&owned).join("state.json"))
+                            .is_ok_and(|metadata| metadata.is_file)
+                    })
+                    .await;
+            if empty {
                 // Already empty; nothing to remove, and the state file
                 // stays as the seal-mark carrier.
-                let _ = self.persist(
-                    &leader,
-                    FollowerState {
-                        sealed_to: state.sealed_to.max(state.fragment_epoch),
-                        ..state
-                    },
-                );
+                let owned = leader.clone();
+                let sealed = FollowerState {
+                    sealed_to: state.sealed_to.max(state.fragment_epoch),
+                    ..state
+                };
+                let _ = self.disk(move |store| store.persist(&owned, sealed)).await;
                 continue;
             }
-            let _ = self.remove_entries_below(&leader, u64::MAX);
-            if self
-                .persist(
-                    &leader,
-                    FollowerState {
-                        fragment_epoch: state.fragment_epoch,
-                        base: state.end,
-                        end: state.end,
-                        sealed_to: state.sealed_to.max(state.fragment_epoch),
-                    },
-                )
-                .is_ok()
-            {
+            let owned = leader.clone();
+            let collected = FollowerState {
+                fragment_epoch: state.fragment_epoch,
+                base: state.end,
+                end: state.end,
+                sealed_to: state.sealed_to.max(state.fragment_epoch),
+            };
+            let persisted = self
+                .disk(move |store| {
+                    let _ = store.remove_entries_below(&owned, u64::MAX);
+                    store.persist(&owned, collected)
+                })
+                .await;
+            if persisted.is_ok() {
                 info!(
                     leader,
                     epoch = state.fragment_epoch,
@@ -2224,10 +2226,11 @@ impl FollowerStore {
     /// Return the range and its entries while append, seal, adoption, and GC
     /// cannot change the fragment. The range and the data therefore describe
     /// one follower state rather than two observations around a concurrent write.
-    pub async fn tail(&self, req: &TailReq) -> anyhow::Result<TailResp> {
+    pub async fn tail(self: &Arc<Self>, req: &TailReq) -> anyhow::Result<TailResp> {
         let guard = self.guard(&req.leader);
         let _held = guard.lock().await;
-        self.read_tail(req)
+        let request = req.clone();
+        self.disk(move |store| store.read_tail(&request)).await
     }
 
     fn read_tail(&self, req: &TailReq) -> anyhow::Result<TailResp> {
@@ -2479,13 +2482,13 @@ fn tail_covers_sealed_range(base: u64, end: u64, entries: &[Entry]) -> bool {
 
 /// The signed production implementation. It preserves the previous request
 /// construction, authentication, response validation, and timeout behavior.
-struct SignedPeerTransport {
+pub struct SignedPeerTransport {
     http: reqwest::Client,
     auth: Arc<PeerAuth>,
 }
 
 impl SignedPeerTransport {
-    fn new(auth: Arc<PeerAuth>) -> Self {
+    pub fn new(auth: Arc<PeerAuth>) -> Self {
         Self {
             http: reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(10))
@@ -2515,15 +2518,7 @@ impl LogTransport for SignedPeerTransport {
             }
             let request = self.auth.sign(builder, "POST", path, &body, node)?;
             let response = request.body(body).send().await?;
-            // Status before response-auth: an older peer can answer an
-            // unsigned route error, and callers need that status to classify
-            // a protocol-incapable member separately from transport failure.
-            if !response.status().is_success() {
-                let status = response.status();
-                return Err(anyhow::Error::new(PeerHttpError { status })
-                    .context(format!("peer {node} answered {status}")));
-            }
-            crate::peer_auth::validate_response(response.headers())?;
+            check_peer_answer(node, response.status(), response.headers())?;
             Ok(response.bytes().await?)
         })
     }
@@ -2561,6 +2556,22 @@ impl LogTransport for SignedPeerTransport {
             Ok(Box::new(response.upgrade().await?) as LogStreamIo)
         })
     }
+}
+
+/// What a peer transport makes of an answer before its body. Status comes
+/// before response auth: an older peer can answer an unsigned route error,
+/// and callers need that status to classify a protocol-incapable member
+/// separately from transport failure.
+pub fn check_peer_answer(
+    node: &str,
+    status: reqwest::StatusCode,
+    headers: &axum::http::HeaderMap,
+) -> anyhow::Result<()> {
+    if !status.is_success() {
+        return Err(anyhow::Error::new(PeerHttpError { status })
+            .context(format!("peer {node} answered {status}")));
+    }
+    crate::peer_auth::validate_response(headers)
 }
 
 /// A peer answered with an HTTP error status: typed so callers can tell
@@ -2706,12 +2717,6 @@ impl StreamWindow {
             .unwrap_or(0);
         let prior = self.watermark.fetch_max(minimum, Ordering::SeqCst);
         (minimum > prior).then_some(minimum)
-    }
-
-    #[cfg(celld_internal_tests)]
-    #[doc(hidden)]
-    pub fn watermark(&self) -> u64 {
-        self.watermark.load(Ordering::SeqCst)
     }
 }
 
@@ -3960,7 +3965,7 @@ pub struct NodeLogManager {
     /// a permanent tombstone (dead-lease GC never deletes a folded
     /// record) must not cost a bundle LIST on every sweep tick forever
     /// Process-local; a restart re-confirms once.
-    gc_confirmed_empty: Mutex<std::collections::HashSet<String>>,
+    gc_confirmed_empty: Mutex<std::collections::BTreeSet<String>>,
     /// When each resident (cell, epoch) pair is next due for an epoch-GC
     /// attempt, in monotonic milliseconds. A pair enters at the time a pass
     /// first sees it, so it waits behind the overdue pairs. A
@@ -4000,22 +4005,6 @@ pub struct NodeLogManager {
     /// A bundle flush between its PUT and its credit; the graceful seal
     /// waits this out after latching `closing`.
     flush_in_flight: std::sync::atomic::AtomicBool,
-    #[cfg(all(test, celld_internal_tests))]
-    close_transition_pause: Mutex<Option<Arc<NodeLogTransitionPause>>>,
-    #[cfg(all(test, celld_internal_tests))]
-    maintenance_install_pause: Mutex<Option<Arc<NodeLogTransitionPause>>>,
-    #[cfg(all(test, celld_internal_tests))]
-    maintenance_publish_pause: Mutex<Option<Arc<NodeLogTransitionPause>>>,
-    #[cfg(all(test, celld_internal_tests))]
-    shipper_injection_calls: std::sync::atomic::AtomicU64,
-    /// The gather window budget. A test override lowers it to fold a
-    /// small session in several windows.
-    #[cfg(all(test, celld_internal_tests))]
-    recovery_gather_window_bytes: std::sync::atomic::AtomicU64,
-    /// The most row bytes one gather window held at once, the measure of
-    /// the memory a recovery costs.
-    #[cfg(all(test, celld_internal_tests))]
-    recovery_gather_peak_bytes: std::sync::atomic::AtomicU64,
     /// Every predecessor session's log is proven recovered; see
     /// `ensure_predecessors_recovered` for why this can latch.
     predecessors_clean: std::sync::atomic::AtomicBool,
@@ -4073,7 +4062,8 @@ impl DurabilityOwner {
     ///
     /// The function panics if another owner controls the LTX task set. It also
     /// panics if a fleet registration targets a stopped LTX service.
-    pub fn new(manager: Arc<NodeLogManager>, fleet: bool) -> Self {
+    pub fn new(log: crate::node_boot::RecoveredLog, fleet: bool) -> Self {
+        let manager = log.0;
         let ltx = manager.ltx.clone();
         // Claim the unique lifecycle capability before changing the coupled
         // registration. A duplicate construction fails here, so its unwind
@@ -4081,27 +4071,6 @@ impl DurabilityOwner {
         let ltx_tasks = ltx.take_task_owner();
         let registration = fleet.then(|| {
             ltx.register_durability(manager.clone())
-                .expect("a new durability owner cannot install on a stopped LTX service")
-        });
-        Self::from_claimed_registration(manager, fleet, ltx, ltx_tasks, registration)
-    }
-
-    /// Installs a gated shipper decorator at the shipping registration seam.
-    /// The lifecycle owner still retains the real manager, so the decorator
-    /// cannot replace its maintenance, shutdown, or bundle ownership.
-    #[cfg(all(test, celld_internal_tests))]
-    pub(crate) fn new_with_shipper_for_world(
-        manager: Arc<NodeLogManager>,
-        fleet: bool,
-        shipper: Arc<dyn crate::ltx_repl::Shipper>,
-    ) -> Self {
-        manager
-            .shipper_injection_calls
-            .fetch_add(1, Ordering::SeqCst);
-        let ltx = manager.ltx.clone();
-        let ltx_tasks = ltx.take_task_owner();
-        let registration = fleet.then(|| {
-            ltx.register_durability_for_world(manager.clone(), shipper)
                 .expect("a new durability owner cannot install on a stopped LTX service")
         });
         Self::from_claimed_registration(manager, fleet, ltx, ltx_tasks, registration)
@@ -4409,49 +4378,9 @@ impl crate::ltx_repl::Shipper for NodeLogManager {
 }
 
 impl NodeLogManager {
-    #[cfg(all(test, celld_internal_tests))]
-    pub fn reset_shipper_injection_calls_for_world(&self) {
-        self.shipper_injection_calls.store(0, Ordering::SeqCst);
-    }
-
-    #[cfg(all(test, celld_internal_tests))]
-    pub fn shipper_injection_calls_for_world(&self) -> u64 {
-        self.shipper_injection_calls.load(Ordering::SeqCst)
-    }
-
-    /// `session` is the process's full log identity, `<node>/<generation>`,
-    /// with the generation taken from the node lease record.
+    /// A node log for `session` (`node/generation`) that reaches its peers
+    /// through `transport`: [`SignedPeerTransport`] in production.
     pub fn new(
-        session: &str,
-        bucket: Arc<Bucket>,
-        own_log: Arc<OwnLog>,
-        ltx: Arc<crate::ltx_repl::LtxRepl>,
-        auth: Arc<PeerAuth>,
-        policy: celld_logic::log_evict::EvictionPolicy,
-    ) -> Self {
-        Self::new_with_log_transport(
-            session,
-            bucket,
-            own_log,
-            ltx,
-            Arc::new(SignedPeerTransport::new(auth)),
-            policy,
-        )
-    }
-
-    #[cfg(all(test, celld_internal_tests))]
-    pub(crate) fn new_with_transport(
-        session: &str,
-        bucket: Arc<Bucket>,
-        own_log: Arc<OwnLog>,
-        ltx: Arc<crate::ltx_repl::LtxRepl>,
-        transport: Arc<dyn LogTransport>,
-        policy: celld_logic::log_evict::EvictionPolicy,
-    ) -> Self {
-        Self::new_with_log_transport(session, bucket, own_log, ltx, transport, policy)
-    }
-
-    fn new_with_log_transport(
         session: &str,
         bucket: Arc<Bucket>,
         own_log: Arc<OwnLog>,
@@ -4482,23 +4411,9 @@ impl NodeLogManager {
             shortfall_logged_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             closing: std::sync::atomic::AtomicBool::new(false),
             flush_in_flight: std::sync::atomic::AtomicBool::new(false),
-            #[cfg(all(test, celld_internal_tests))]
-            close_transition_pause: Mutex::new(None),
-            #[cfg(all(test, celld_internal_tests))]
-            maintenance_install_pause: Mutex::new(None),
-            #[cfg(all(test, celld_internal_tests))]
-            maintenance_publish_pause: Mutex::new(None),
-            #[cfg(all(test, celld_internal_tests))]
-            shipper_injection_calls: std::sync::atomic::AtomicU64::new(0),
-            #[cfg(all(test, celld_internal_tests))]
-            recovery_gather_window_bytes: std::sync::atomic::AtomicU64::new(
-                RECOVERY_GATHER_WINDOW_BYTES,
-            ),
-            #[cfg(all(test, celld_internal_tests))]
-            recovery_gather_peak_bytes: std::sync::atomic::AtomicU64::new(0),
             predecessors_clean: std::sync::atomic::AtomicBool::new(false),
             recovery_locks: Mutex::new(BTreeMap::new()),
-            gc_confirmed_empty: Mutex::new(std::collections::HashSet::new()),
+            gc_confirmed_empty: Mutex::new(std::collections::BTreeSet::new()),
             epoch_gc_due: Mutex::new(BTreeMap::new()),
             declared_bundle_losses: Mutex::new(BTreeSet::new()),
             task_stop,
@@ -5313,9 +5228,6 @@ impl NodeLogManager {
                 .await
                 .with_context(|| format!("list retained recovery bundles for {dead}"))?;
             let bundles_read = bundle_metas.len();
-            #[cfg(all(test, celld_internal_tests))]
-            let window_bytes = self.recovery_gather_window_bytes.load(Ordering::SeqCst);
-            #[cfg(not(all(test, celld_internal_tests)))]
             let window_bytes = RECOVERY_GATHER_WINDOW_BYTES;
             let windows = gather_windows(
                 bundle_metas
@@ -5373,9 +5285,6 @@ impl NodeLogManager {
                 }
                 bundles_ms += mono_ms().saturating_sub(fetch_started);
                 let held: u64 = gathered.values().map(|bytes| bytes.len() as u64).sum();
-                #[cfg(all(test, celld_internal_tests))]
-                self.recovery_gather_peak_bytes
-                    .fetch_max(held, Ordering::SeqCst);
                 gathered_bytes += held;
                 // Skip rows the drain points already folded into the
                 // per-cell prefix: one listing per cell bounds uploads to
@@ -5533,15 +5442,6 @@ impl NodeLogManager {
                 break;
             }
             crate::asyncrt::sleep(std::time::Duration::from_millis(100)).await;
-        }
-        #[cfg(all(test, celld_internal_tests))]
-        {
-            // Capture the real folded record before the test pause. The
-            // final transition deliberately re-reads it under a fresh guard.
-            let transition = self.live_log.lock().await;
-            let _captured = transition.current();
-            drop(transition);
-            self.pause_close_transition_for_world().await;
         }
         let transition = self.live_log.lock().await;
         debug_assert!(!transition.is_running());
@@ -5816,8 +5716,6 @@ impl NodeLogManager {
         // flips through the lease chain before its first fleet credit. The
         // open itself rides an immediate renewal; a failure means our lease
         // is not applying and the posture stays bucket.
-        #[cfg(all(test, celld_internal_tests))]
-        self.pause_maintenance_publish_for_world().await;
         // Keep this check under the transition guard and immediately before
         // the remote write. A pass stopped before this point cannot publish.
         // A write admitted here can finish after fallback, so dead-session
@@ -5826,8 +5724,9 @@ impl NodeLogManager {
             return Ok(());
         }
         transition.write(Some(log_to_wire(&record, false))).await?;
-        #[cfg(all(test, celld_internal_tests))]
-        self.pause_maintenance_install_for_world().await;
+        // The bucket names the new epoch and this node has not installed
+        // it: a crash now leaves a published ensemble no shipper serves.
+        moonpool_buggify::hint!("node log: epoch published, not installed").await;
         info!(
             epoch = record.epoch,
             members = ?record.ensemble,
@@ -6065,7 +5964,7 @@ impl NodeLogManager {
         });
         let mut lookups =
             futures_util::stream::iter(lookups).buffer_unordered(COVERAGE_READ_CONCURRENCY);
-        let mut covered: HashMap<(String, u64), u64> = HashMap::new();
+        let mut covered: BTreeMap<(String, u64), u64> = BTreeMap::new();
         while let Some((cell, watermark)) = lookups.next().await {
             covered.insert(cell, watermark);
         }
@@ -6309,7 +6208,7 @@ impl NodeLogManager {
                 None,
             )
             .await?;
-        let mut covered: HashMap<(String, u64), u64> = HashMap::new();
+        let mut covered: BTreeMap<(String, u64), u64> = BTreeMap::new();
         let mut deletable: Vec<(String, usize)> = Vec::new();
         let mut exhausted = true;
         for (examined, meta) in page.objects.into_iter().enumerate() {
@@ -7032,11 +6931,23 @@ impl NodeLogManager {
                     .or_insert(entry.bytes);
             }
         }
-        // While the shipper can still send at the record's epoch, a member
-        // that answered without the whole fragment may yet receive it.
+        // While a round is out at the record's epoch, a member that answered
+        // without the whole fragment may yet receive it. With none out, it
+        // missed rows that only a later frame's refusal would reveal, and
+        // this cell may be the only writer, so that frame may never come:
+        // degrade now, as a missed frame does. Acks then fall to the bucket,
+        // and the verdict below no longer waits on this shipper.
         let shipping = self.inner.lock().unwrap().as_ref().is_some_and(|shipper| {
-            shipper.epoch == record.epoch
-                && (shipper.is_active() || shipper.outstanding.load(Ordering::SeqCst) > 0)
+            if shipper.epoch != record.epoch {
+                return false;
+            }
+            if shipper.outstanding.load(Ordering::SeqCst) > 0 {
+                return true;
+            }
+            if shipper.is_active() && !undecided && complete_witnesses == 0 {
+                shipper.degrade("a fold found no member holding the log epoch");
+            }
+            shipper.is_active()
         });
         match log_tier::fold_verdict(
             folded.may_have_fleet_acks,
@@ -7078,6 +6989,3 @@ impl NodeLogManager {
 
 #[cfg(all(test, not(celld_internal_tests)))]
 mod tests;
-
-#[cfg(all(test, celld_internal_tests))]
-include!("sim/hooks/node_log.rs");

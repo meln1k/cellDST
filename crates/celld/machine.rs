@@ -47,7 +47,7 @@ pub fn default_max_activations(available_parallelism: usize) -> usize {
 
 pub fn random_node_session_id() -> String {
     let mut bytes = [0_u8; 16];
-    crate::asyncrt::rng("session").fill_bytes(&mut bytes);
+    crate::asyncrt::rng().fill_bytes(&mut bytes);
     let suffix = bytes
         .iter()
         .map(|byte| format!("{byte:02x}"))
@@ -57,13 +57,13 @@ pub fn random_node_session_id() -> String {
 
 pub fn random_peer_key() -> [u8; 32] {
     let mut key = [0_u8; 32];
-    crate::asyncrt::rng("peer_key").fill_bytes(&mut key);
+    crate::asyncrt::rng().fill_bytes(&mut key);
     key
 }
 
 pub fn random_process_generation() -> String {
     let mut generation = [0_u8; 32];
-    crate::asyncrt::rng("generation").fill_bytes(&mut generation);
+    crate::asyncrt::rng().fill_bytes(&mut generation);
     generation
         .iter()
         .map(|byte| format!("{byte:02x}"))

@@ -20,7 +20,7 @@ use lol_html::AsciiCompatibleEncoding;
 use lol_html::HtmlRewriter;
 use lol_html::Selector;
 use lol_html::Settings;
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::collections::VecDeque;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
@@ -73,8 +73,8 @@ struct Rewriter {
     output: Arc<Mutex<VecDeque<u8>>>,
 }
 
-fn registry() -> &'static Mutex<HashMap<u64, Rewriter>> {
-    static REWRITERS: OnceLock<Mutex<HashMap<u64, Rewriter>>> = OnceLock::new();
+fn registry() -> &'static Mutex<BTreeMap<u64, Rewriter>> {
+    static REWRITERS: OnceLock<Mutex<BTreeMap<u64, Rewriter>>> = OnceLock::new();
     REWRITERS.get_or_init(Default::default)
 }
 

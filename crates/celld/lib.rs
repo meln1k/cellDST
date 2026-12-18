@@ -12,18 +12,9 @@ mod tokio_select;
 #[doc(hidden)]
 pub use tokio_select::__asyncrt_select_support;
 
+pub mod accept_backoff;
 pub mod actor;
 pub mod assets;
-#[cfg(not(celld_internal_tests))]
-pub mod asyncrt;
-// The internal test flag alone selects the simulated asyncrt, so an external
-// test harness built with the flag sees the same simulated world the
-// in-crate suites see. `test` must not be part of the gate:
-// a dependency never has it, and the harness binary builds unflagged,
-// so the shipped and harness builds keep the real asyncrt.
-#[cfg(celld_internal_tests)]
-#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
-#[path = "sim/asyncrt.rs"]
 pub mod asyncrt;
 pub mod bucket;
 pub mod cell_cli;
@@ -35,10 +26,13 @@ pub mod cli_options;
 pub mod cli_output;
 pub mod container;
 pub mod control_plane;
+pub mod core_audit;
 pub mod d1_cli;
 pub mod dead_node_gc;
 pub mod deploy;
 pub mod dev;
+#[cfg(celld_internal_tests)]
+pub(crate) mod disk_bridge;
 pub mod docker;
 pub mod drain_token;
 pub mod engine_api;
@@ -58,6 +52,9 @@ pub mod ltx_repl;
 pub mod ltx_replication;
 pub mod machine;
 pub mod memory;
+pub mod node_boot;
+#[cfg(celld_internal_tests)]
+pub mod node_disk;
 pub mod node_log;
 pub(crate) mod opaque_id;
 pub(crate) mod operator_cell;
@@ -66,6 +63,7 @@ pub mod otlp;
 pub mod ownership_store;
 pub mod peer_auth;
 pub mod peer_probe;
+pub mod peer_routes;
 pub mod pool;
 pub mod protocol;
 pub(crate) mod queue_batching;
@@ -75,6 +73,7 @@ pub mod r2_cli;
 pub(crate) mod r2_store;
 pub mod replication;
 pub mod runtime;
+pub mod shutdown_drain;
 pub mod startup;
 pub mod storage;
 pub mod telemetry;

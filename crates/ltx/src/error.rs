@@ -58,6 +58,13 @@ pub enum Error {
     /// Underlying I/O error.
     #[error("io error: {0}")]
     Io(#[from] io::Error),
+    /// The WAL file and SQLite's WAL index disagree on what was committed: a
+    /// failed writeback lost committed frames, or an earlier capture shipped
+    /// frames whose commit failed. The database or its replica no longer
+    /// holds what SQLite committed, so only a restore repairs it.
+    #[error("the WAL and its index disagree on what was committed")]
+    LostFrames,
+
     /// The object store refused the credential (HTTP 403).
     #[error("the object store refused the credential")]
     Forbidden,

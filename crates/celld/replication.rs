@@ -461,13 +461,3 @@ pub(crate) fn sqlite_snapshot(
     }
     Ok(())
 }
-
-#[cfg(celld_internal_tests)]
-#[doc(hidden)]
-pub fn sqlite_snapshot_on_vfs_for_test(
-    source: &std::path::Path,
-    destination: &std::path::Path,
-    vfs: &str,
-) -> anyhow::Result<()> {
-    sqlite_snapshot(source, destination, Some(vfs))
-}

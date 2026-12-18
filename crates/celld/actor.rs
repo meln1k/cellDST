@@ -21,7 +21,7 @@ use celld_logic::{
     WebSocketKind, WorkerRoute,
 };
 use futures_util::stream::FuturesUnordered;
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -175,17 +175,6 @@ impl<V> TimerSlots<V> {
 
     fn clear_slot(&mut self, slot: &TimerSlot) {
         self.armed.remove(slot);
-    }
-
-    /// Every slot this map still retains, across all of its bookkeeping.
-    ///
-    /// `TimerSlot::OperationDeadline` carries a unique `OpId`, so a per-slot
-    /// entry that outlives its arm grows once per operation and never
-    /// shrinks. The count exists so a test can prove the map returns to the
-    /// armed set. A map added beside `armed` must be counted here.
-    #[cfg(all(test, celld_internal_tests))]
-    pub fn retained_slots(&self) -> usize {
-        self.armed.len()
     }
 }
 
@@ -527,6 +516,9 @@ pub enum Message {
         cell: String,
         alarm: celld_logic::wake::AlarmSnapshot,
         alarm_covered: bool,
+        /// The epoch at which the cell's database failed an I/O call, if
+        /// the runtime running it saw one.
+        storage_failed: Option<u64>,
     },
     /// An outbound effect is ready to leave on `channel`. A write opens a
     /// durability barrier, and a read trails the newest barrier already open on
@@ -614,42 +606,6 @@ pub struct Routed {
     pub route: Route,
 }
 
-/// A test-only receipt for three request-path outcomes. `AppHandle::request`
-/// deliberately maps both channel failures to `NodeFenced`, so its public
-/// result cannot identify which asynchronous seam failed.
-#[cfg(all(test, celld_internal_tests))]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum RequestPathReceiptForTest {
-    SubmissionFailure {
-        request: u64,
-    },
-    ReplyChannelClosed {
-        request: u64,
-    },
-    Returned {
-        allocated_request: u64,
-        result: Result<(u64, Route), RequestError>,
-    },
-}
-
-/// A test-only receipt for three output-gate outcomes. The public gate maps
-/// both channel failures to `NodeFenced`, so its result cannot identify which
-/// asynchronous seam failed.
-#[cfg(all(test, celld_internal_tests))]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum OutputGateReceiptForTest {
-    SubmissionFailure {
-        request: u64,
-    },
-    ReplyChannelClosed {
-        request: u64,
-    },
-    Returned {
-        request: u64,
-        result: Result<(), RequestError>,
-    },
-}
-
 enum RequestPathOutcome {
     SubmissionFailure,
     ReplyChannelClosed,
@@ -681,6 +637,19 @@ pub struct DrainStatus {
     /// Monotonic ownership acknowledgements. A progressing handoff can
     /// take longer than one stall interval when the node owns many cells.
     pub handed_off: u64,
+}
+
+impl DrainStatus {
+    /// Whether a handoff drain is done: nothing occupied, moving or waiting
+    /// for a successor.
+    pub fn handed_off_all(&self) -> bool {
+        self.occupied == 0
+            && self.activating == 0
+            && self.quiescing == 0
+            && self.evicting == 0
+            && self.releasing == 0
+            && self.adopting == 0
+    }
 }
 
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -825,7 +794,7 @@ pub struct DrainPinRegistry(Arc<std::sync::Mutex<DrainPinState>>);
 #[derive(Default)]
 struct DrainPinState {
     pins: BTreeMap<u64, DrainPinTrace>,
-    requests: HashMap<crate::js::RequestId, u64>,
+    requests: BTreeMap<crate::js::RequestId, u64>,
 }
 
 struct DrainPinTrace {
@@ -1122,12 +1091,20 @@ impl Drop for ActivityGuard {
         // delete the wake entry (`alarm_reporter` documents the ordering).
         // The cache also retains the source revision: this notification can
         // still wait in the mailbox while an admitted handler arms the cell.
+        // The activity also reports a database that failed an I/O call
+        // under it, so the core resets the cell before it releases the
+        // activity that may have been the cell's last.
+        let storage_failed = self
+            .host
+            .as_ref()
+            .and_then(|host| host.storage_failed(&self.cell));
         let send = |tx: &mpsc::UnboundedSender<Message>, alarm, covered| {
             let _ = tx.send(Message::ActivityFinished {
                 request: self.request,
                 cell: self.cell.clone(),
                 alarm,
                 alarm_covered: covered,
+                storage_failed,
             });
         };
         match &self.host {
@@ -1161,13 +1138,24 @@ struct EffectTiming {
 }
 
 pub struct CompletedEffect {
+    /// What the effect's work found beside its own event.
+    finding: Option<Finding>,
     event: Event,
     timing: Option<EffectTiming>,
+}
+
+/// An event an effect's work found, and when the core must hear it.
+enum Finding {
+    /// Ahead of the effect's own event.
+    First(Event),
+    /// Once the effect's own event has settled where the cell stands.
+    Then(Event),
 }
 
 impl CompletedEffect {
     fn plain(event: Event) -> Self {
         Self {
+            finding: None,
             event,
             timing: None,
         }
@@ -1175,6 +1163,7 @@ impl CompletedEffect {
 
     fn timed(event: Event, cell: String, stage: RouteStage, started_mono_ms: u64) -> Self {
         Self {
+            finding: None,
             event,
             timing: Some(EffectTiming {
                 cell,
@@ -1182,6 +1171,18 @@ impl CompletedEffect {
                 elapsed_us: mono_elapsed_us(started_mono_ms),
             }),
         }
+    }
+
+    /// Drive `before` ahead of the effect's own event.
+    fn after(mut self, before: Option<Event>) -> Self {
+        self.finding = before.map(Finding::First);
+        self
+    }
+
+    /// Drive `then` behind the effect's own event.
+    fn before(mut self, then: Option<Event>) -> Self {
+        self.finding = then.map(Finding::Then);
+        self
     }
 }
 
@@ -1381,12 +1382,18 @@ pub struct SwapCensus {
     pub generations: Vec<(String, u64)>,
 }
 
+/// The host of a node's cells when the engine does not run them: the
+/// system simulator's scripted host. Empty in production.
+#[derive(Clone, Default)]
+pub struct HostedCellsHandle(pub(crate) Option<Arc<dyn crate::cell_host::HostedCells>>);
+
 #[derive(Clone)]
 pub struct AppHandle {
     pub tx: mpsc::UnboundedSender<Message>,
     pub runtime: Option<RuntimeManager>,
-    #[cfg(all(test, celld_internal_tests))]
-    pub(crate) scripted_activity_host: Option<crate::sim::io::cell_host::SimCellHost>,
+    /// A host of cells other than the engine, when one runs this node's
+    /// cells (`CellHost::Hosted`). `main` runs the engine and leaves it empty.
+    pub hosted_cells: HostedCellsHandle,
     /// Asks the pointer watcher to adopt the current deployment now. Sending
     /// fails on a node with no pointer to watch, such as a local-script node.
     pub reload: crate::generation::ReloadSender,
@@ -1438,29 +1445,6 @@ impl AppHandle {
     pub async fn gate_request(&self, cell: String) -> Result<Routed, RequestError> {
         self.request_with_mode(cell, false, Some(ResidentWork::OutputGate))
             .await
-    }
-
-    /// Route one test request and retain which asynchronous seam produced the
-    /// result. The shipping method keeps its compact public result, while this
-    /// receipt prevents an inference from `NodeFenced` or an error string.
-    #[cfg(all(test, celld_internal_tests))]
-    pub(crate) async fn request_with_receipt_for_test(
-        &self,
-        cell: String,
-    ) -> RequestPathReceiptForTest {
-        let (request, outcome) = self.request_path(cell, false, None).await;
-        match outcome {
-            RequestPathOutcome::SubmissionFailure => {
-                RequestPathReceiptForTest::SubmissionFailure { request }
-            }
-            RequestPathOutcome::ReplyChannelClosed => {
-                RequestPathReceiptForTest::ReplyChannelClosed { request }
-            }
-            RequestPathOutcome::Returned(result) => RequestPathReceiptForTest::Returned {
-                allocated_request: request,
-                result: result.map(|routed| (routed.request, routed.route)),
-            },
-        }
     }
 
     pub async fn capacity_request(&self, cell: String) -> Result<Routed, RequestError> {
@@ -1653,10 +1637,10 @@ impl AppHandle {
     }
 
     pub(crate) fn execution_host(&self) -> Option<CellHost> {
-        let host = self.runtime.clone().map(CellHost::Engine);
-        #[cfg(all(test, celld_internal_tests))]
-        let host = host.or_else(|| self.scripted_activity_host.clone().map(CellHost::Scripted));
-        host
+        self.runtime
+            .clone()
+            .map(CellHost::Engine)
+            .or_else(|| self.hosted_cells.0.clone().map(CellHost::Hosted))
     }
 
     pub fn activity(&self, request: u64, cell: String) -> ActivityGuard {
@@ -1725,28 +1709,6 @@ impl AppHandle {
             "output gate resolved"
         );
         outcome
-    }
-
-    /// Run one test output gate without collapsing its two channel failures
-    /// into a returned engine rejection. The request travels in every arm, so
-    /// a consumer cannot attach the receipt to another caller.
-    #[cfg(all(test, celld_internal_tests))]
-    pub(crate) async fn gate_output_with_receipt_for_test(
-        &self,
-        request: u64,
-        ticket: GateTicket,
-    ) -> OutputGateReceiptForTest {
-        match self.gate_output_path(request, ticket).await {
-            OutputGateOutcome::SubmissionFailure => {
-                OutputGateReceiptForTest::SubmissionFailure { request }
-            }
-            OutputGateOutcome::ReplyChannelClosed => {
-                OutputGateReceiptForTest::ReplyChannelClosed { request }
-            }
-            OutputGateOutcome::Returned(result) => {
-                OutputGateReceiptForTest::Returned { request, result }
-            }
-        }
     }
 
     pub async fn gate_write(&self, request: u64, position: u64) -> Result<(), RequestError> {
@@ -2057,9 +2019,9 @@ impl HeldOutputKey {
 }
 
 pub struct Actor {
-    state: ActorState,
+    state: State,
     pub ownership: Ownership,
-    peer_http: reqwest::Client,
+    handoff: Arc<dyn HandoffTransport>,
     peer_auth: Arc<PeerAuth>,
     operation_deadline_ms: u64,
     /// The abandon signal of every eviction stop now in flight, by its op.
@@ -2075,9 +2037,9 @@ pub struct Actor {
     /// Per-cell handoff pipeline timings, one entry per quiesce nomination.
     /// Each phase is measured from effect dispatch to its answering event,
     /// so queue time counts because that is the serial cost of the drain.
-    handoff_timings: HashMap<String, HandoffCellTiming>,
+    handoff_timings: BTreeMap<String, HandoffCellTiming>,
     /// The in-flight pipeline step for each timed handoff operation.
-    handoff_phase_ops: HashMap<OpId, (String, HandoffPhase, u64)>,
+    handoff_phase_ops: BTreeMap<OpId, (String, HandoffPhase, u64)>,
     /// The node-log manager, filled at boot once the log tier exists:
     /// the executor's RecoverNodeLog effect runs through it directly.
     pub node_log: Arc<std::sync::Mutex<Option<Arc<crate::node_log::NodeLogManager>>>>,
@@ -2298,30 +2260,22 @@ pub enum HandoffAttempt {
 }
 
 async fn request_peer_handoff(
-    http: &reqwest::Client,
+    transport: &dyn HandoffTransport,
     auth: &PeerAuth,
     peer: &AdoptedCell,
     request: &HandoffRequest,
 ) -> anyhow::Result<HandoffAttempt> {
     let path = "/peer/handoff";
     let body = serde_json::to_vec(request)?;
-    let outbound = auth.sign(
-        http.post(format!("http://{}{path}", peer.addr)),
-        "POST",
-        path,
-        &body,
-        &peer.node,
-    )?;
-    let request = outbound.body(body).build()?;
-    // Keep response decoding after transport selection so a test transport
-    // cannot bypass the donor contract with an invented typed acceptance.
-    #[cfg(all(test, celld_internal_tests))]
-    let response = match crate::asyncrt::services().handoff_transport_for_test() {
-        Some(transport) => transport.send(request).await?,
-        None => http.execute(request).await?,
-    };
-    #[cfg(not(all(test, celld_internal_tests)))]
-    let response = http.execute(request).await?;
+    let mut outbound = reqwest::Request::new(
+        reqwest::Method::POST,
+        format!("http://{}{path}", peer.addr).parse()?,
+    );
+    *outbound.headers_mut() = auth.signed_headers("POST", path, &body, &peer.node)?;
+    *outbound.body_mut() = Some(body.into());
+    // The donor decodes the response itself, so a transport can answer
+    // only as a peer could.
+    let response = transport.send(outbound).await?;
     peer_auth::validate_response(response.headers())?;
     let status = response.status();
     let response: HandoffResponse = match response.json().await {
@@ -2343,11 +2297,14 @@ async fn request_peer_handoff(
     }
 }
 
+/// Evictions a node runs at once. Each eviction proves durability, so this
+/// bounds the node's background bucket I/O.
+pub const MAX_EVICTIONS: usize = 4;
+
 pub struct AdmissionLimits {
     pub resident: usize,
     pub activations: usize,
-    // Private worlds vary admission pressure; production fixes this in the core config.
-    #[cfg(all(test, celld_internal_tests))]
+    /// [`MAX_EVICTIONS`] on a production node.
     pub evictions: usize,
     pub releases: usize,
     /// The ownership share this node publishes for rebalancing.
@@ -2360,32 +2317,36 @@ pub struct ActorIdentity {
     pub region: String,
 }
 
-/// The test-only decision state that must be installed as one unit.
-///
-/// A scripted Actor cannot read process-wide configuration while concurrent
-/// Worlds construct other nodes. The resume generation and the core
-/// configuration therefore travel together to the private constructor.
-#[cfg(all(test, celld_internal_tests))]
-pub(crate) struct ScriptedActorDecisionState {
-    pub(crate) resume_generation: Option<String>,
-    pub(crate) placement_weight: u64,
-    pub(crate) config: Config,
-}
-
+/// The services an actor shares with the request shell.
 pub struct ActorServices {
-    pub runtime: Option<RuntimeManager>,
     pub drain_pins: DrainPinRegistry,
     pub ownership: Option<Ownership>,
-    pub peer_http: reqwest::Client,
     pub peer_auth: Arc<PeerAuth>,
 }
 
-struct ActorHostServices {
-    host: Option<CellHost>,
-    drain_pins: DrainPinRegistry,
-    ownership: Option<Ownership>,
-    peer_http: reqwest::Client,
-    peer_auth: Arc<PeerAuth>,
+/// What an actor runs on: its cell host, its handoff transport, and the
+/// services it shares with the request shell. Production hosts cells on the
+/// engine and hands off over its peer HTTP client; the simulator passes a
+/// scripted host and its own transport.
+pub struct ActorHostServices {
+    pub(crate) host: Option<CellHost>,
+    pub(crate) handoff: Arc<dyn HandoffTransport>,
+    pub(crate) shared: ActorServices,
+}
+
+impl ActorHostServices {
+    /// Production's: the engine, if any, and handoffs over `peer_http`.
+    pub fn engine(
+        runtime: Option<RuntimeManager>,
+        peer_http: reqwest::Client,
+        shared: ActorServices,
+    ) -> Self {
+        Self {
+            host: runtime.map(CellHost::Engine),
+            handoff: Arc::new(peer_http),
+            shared,
+        }
+    }
 }
 
 impl Actor {
@@ -2421,17 +2382,19 @@ impl Actor {
         resume_generation: Option<String>,
     ) -> anyhow::Result<Self> {
         let peer_auth = Arc::new(PeerAuth::new([0; 32], identity.node.clone())?);
-        Self::from_environment_with_cell_host(
+        Self::from_environment_with_services(
             limits,
             fail_publish_once,
             fence,
-            ActorHostServices {
-                host: runtime.map(CellHost::Engine),
-                drain_pins: DrainPinRegistry::default(),
-                ownership,
-                peer_http: reqwest::Client::new(),
-                peer_auth,
-            },
+            ActorHostServices::engine(
+                runtime,
+                reqwest::Client::new(),
+                ActorServices {
+                    drain_pins: DrainPinRegistry::default(),
+                    ownership,
+                    peer_auth,
+                },
+            ),
             identity,
             resume_generation,
         )
@@ -2442,142 +2405,19 @@ impl Actor {
         limits: AdmissionLimits,
         fail_publish_once: bool,
         fence: mpsc::UnboundedSender<i32>,
-        services: ActorServices,
-        identity: ActorIdentity,
-        resume_generation: Option<String>,
-    ) -> anyhow::Result<Self> {
-        let ActorServices {
-            runtime,
-            drain_pins,
-            ownership,
-            peer_http,
-            peer_auth,
-        } = services;
-        Self::from_environment_with_cell_host(
-            limits,
-            fail_publish_once,
-            fence,
-            ActorHostServices {
-                host: runtime.map(CellHost::Engine),
-                drain_pins,
-                ownership,
-                peer_http,
-                peer_auth,
-            },
-            identity,
-            resume_generation,
-        )
-        .await
-    }
-
-    /// Build an Actor on the scripted cell host with the caller's peer client.
-    ///
-    /// `main` passes one client to both the Actor and the AppHandle of a node,
-    /// and the caller of this constructor can do the same. The arguments are
-    /// those of `from_environment`, with the scripted host in place of the
-    /// runtime and with that client added. The added client puts the
-    /// constructor one argument over the Clippy limit.
-    #[cfg(all(test, celld_internal_tests))]
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn from_environment_with_scripted_host(
-        limits: AdmissionLimits,
-        fail_publish_once: bool,
-        fence: mpsc::UnboundedSender<i32>,
-        host: crate::sim::io::cell_host::SimCellHost,
-        ownership: Option<Ownership>,
-        peer_http: reqwest::Client,
-        identity: ActorIdentity,
-        resume_generation: Option<String>,
-    ) -> anyhow::Result<Self> {
-        let peer_auth = Arc::new(PeerAuth::new([0; 32], identity.node.clone())?);
-        Self::from_environment_with_cell_host(
-            limits,
-            fail_publish_once,
-            fence,
-            ActorHostServices {
-                host: Some(CellHost::Scripted(host)),
-                drain_pins: DrainPinRegistry::default(),
-                ownership,
-                peer_http,
-                peer_auth,
-            },
-            identity,
-            resume_generation,
-        )
-        .await
-    }
-
-    /// Build the scripted Actor with one recorded core configuration.
-    ///
-    /// Concurrent node construction cannot safely mutate process-wide
-    /// environment variables. Build the ordinary scripted shell first, then
-    /// install the supplied configuration in both the unstarted decision core
-    /// and the shell fields that consume it. The shell services, ownership,
-    /// and host boundary stay identical to the ordinary constructor.
-    #[cfg(all(test, celld_internal_tests))]
-    pub(crate) async fn from_environment_with_scripted_host_and_config(
-        fail_publish_once: bool,
-        fence: mpsc::UnboundedSender<i32>,
-        host: crate::sim::io::cell_host::SimCellHost,
-        ownership: Option<Ownership>,
-        peer_http: reqwest::Client,
-        identity: ActorIdentity,
-        decision_state: ScriptedActorDecisionState,
-    ) -> anyhow::Result<Self> {
-        let ScriptedActorDecisionState {
-            resume_generation,
-            placement_weight,
-            config,
-        } = decision_state;
-        let operation_deadline_ms = config
-            .operation_deadline_ms
-            .filter(|deadline| *deadline > 0)
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "the scripted Actor configuration requires a positive operation deadline"
-                )
-            })?;
-        let limits = AdmissionLimits {
-            resident: config.max_resident,
-            activations: config.max_activations,
-            evictions: config.max_evictions,
-            releases: config.max_releases,
-            placement_weight,
-        };
-        let node = identity.node.clone();
-        let mut actor = Self::from_environment_with_scripted_host(
-            limits,
-            fail_publish_once,
-            fence,
-            host,
-            ownership,
-            peer_http,
-            identity,
-            resume_generation,
-        )
-        .await?;
-        // The shell uses this deadline for handoff and stop retries while the
-        // core uses the same value to arm operation timers. Installing only
-        // the core configuration creates two different clocks in one Actor.
-        actor.operation_deadline_ms = operation_deadline_ms;
-        actor.state = ActorState::from(State::new(node, config));
-        Ok(actor)
-    }
-
-    async fn from_environment_with_cell_host(
-        limits: AdmissionLimits,
-        fail_publish_once: bool,
-        fence: mpsc::UnboundedSender<i32>,
         services: ActorHostServices,
         identity: ActorIdentity,
         resume_generation: Option<String>,
     ) -> anyhow::Result<Self> {
         let ActorHostServices {
             host,
-            drain_pins,
-            ownership,
-            peer_http,
-            peer_auth,
+            handoff,
+            shared:
+                ActorServices {
+                    drain_pins,
+                    ownership,
+                    peer_auth,
+                },
         } = services;
         let ActorIdentity {
             node,
@@ -2626,15 +2466,11 @@ impl Actor {
         };
         Ok(Self {
             node_log: Arc::new(std::sync::Mutex::new(None)),
-            state: ActorState::from(State::new(
+            state: State::new(
                 node,
                 Config {
                     max_resident: limits.resident,
                     max_activations: limits.activations,
-                    // Each eviction proves durability, so bound background bucket I/O.
-                    #[cfg(not(all(test, celld_internal_tests)))]
-                    max_evictions: 4,
-                    #[cfg(all(test, celld_internal_tests))]
                     max_evictions: limits.evictions,
                     max_releases: limits.releases,
                     alarm_resident_ms: crate::wake::resident_ms().max(0) as u64,
@@ -2666,17 +2502,17 @@ impl Actor {
                         Ownership::Bucket(_) => ownership_on_evict_from_environment()?,
                     },
                 },
-            )),
+            ),
             ownership,
-            peer_http,
+            handoff,
             peer_auth,
             operation_deadline_ms,
             eviction_abandons: BTreeMap::new(),
             handoff_directory: Arc::new(Mutex::new(HandoffDirectory::default())),
             host,
             drain_pins,
-            handoff_timings: HashMap::new(),
-            handoff_phase_ops: HashMap::new(),
+            handoff_timings: BTreeMap::new(),
+            handoff_phase_ops: BTreeMap::new(),
             region,
             pending: BTreeMap::new(),
             request_cells: BTreeMap::new(),
@@ -2837,11 +2673,22 @@ impl Actor {
                 if let Some(timing) = completed.timing {
                     self.record_effect_timing(timing);
                 }
+                let then = match completed.finding {
+                    Some(Finding::First(before)) => {
+                        self.drive(before, out);
+                        None
+                    }
+                    Some(Finding::Then(then)) => Some(then),
+                    None => None,
+                };
                 // A completion can wait in the mailbox, or the process can
                 // stall, after its work finished.
                 let mut event = completed.event;
                 event.stamp_delivery(crate::asyncrt::mono_ms());
                 self.drive(event, out);
+                if let Some(then) = then {
+                    self.drive(then, out);
+                }
                 if let Some(cell) = route_cell {
                     self.observe_capacity_wait(&cell);
                 }
@@ -3068,12 +2915,13 @@ impl Actor {
                 cell,
                 alarm,
                 alarm_covered,
+                storage_failed,
             } => {
                 // Observe the alarm before releasing the activity. The core
                 // reports whether that observation cancels an eviction proof.
                 self.drive(
                     Event::AlarmObserved {
-                        cell,
+                        cell: cell.clone(),
                         alarm,
                         covered: alarm_covered,
                         now_ms: now_ms(),
@@ -3081,6 +2929,9 @@ impl Actor {
                     },
                     out,
                 );
+                if let Some(epoch) = storage_failed {
+                    self.drive(Event::StorageFailed { cell, epoch }, out);
+                }
                 self.drive(Event::ActivityFinished { request }, out);
             }
             Message::WebSocketOpened {
@@ -3331,7 +3182,12 @@ impl Actor {
             {
                 self.eviction_abandons.remove(op);
             }
-            let effects = apply_core_event(&mut self.state, event);
+            let audited = crate::core_audit::enabled().then(|| event.clone());
+            let effects = on_event(&mut self.state, event);
+            if let Some(event) = audited {
+                let facts = crate::core_audit::facts(&self.state, &event, &effects);
+                crate::core_audit::emit(&facts);
+            }
             for effect in effects {
                 self.execute(effect, &mut events, out);
             }
@@ -3596,7 +3452,7 @@ impl Actor {
                 }
                 let ownership = self.ownership.clone();
                 let directory = self.handoff_directory.clone();
-                let http = self.peer_http.clone();
+                let handoff = self.handoff.clone();
                 let auth = self.peer_auth.clone();
                 let source = self.state.node().to_string();
                 // A drain retries until the process deadline ends it. A
@@ -3634,7 +3490,7 @@ impl Actor {
                                     break;
                                 }
                                 attempts = attempts.saturating_add(1);
-                                match request_peer_handoff(&http, &auth, &target, &request).await {
+                                match request_peer_handoff(&*handoff, &auth, &target, &request).await {
                                     Ok(HandoffAttempt::Accepted(adopted))
                                         if adopted.epoch > released_epoch =>
                                     {
@@ -3889,11 +3745,18 @@ impl Actor {
                     let timing_cell = cell.clone();
                     out.spawn_scoped(async move {
                         let started = crate::asyncrt::mono_ms();
+                        // A start that failed on the cell's database tells
+                        // the core first, so the stop discards it.
+                        let mut storage_failed = None;
                         let placed = runtime
                             .start_cell(cell.clone(), epoch, fresh)
                             .await
                             .map_err(|error| {
                                 eprintln!("celld runtime start failed for {cell}: {error:#}");
+                                if crate::storage::is_io_failure(&error) {
+                                    let cell = cell.clone();
+                                    storage_failed = Some(Event::StorageFailed { cell, epoch });
+                                }
                                 Failure::Definite
                             });
                         let isolate = placed.as_ref().ok().map(|(isolate, _)| *isolate);
@@ -3912,6 +3775,7 @@ impl Actor {
                             RouteStage::IsolateStartup,
                             started,
                         )
+                        .after(storage_failed)
                     });
                 } else {
                     self.record_effect_timing(EffectTiming {
@@ -3998,13 +3862,23 @@ impl Actor {
                     // (see `StepOutput::spawn_detached`).
                     out.spawn_detached(async move {
                         let proved = runtime.ensure_durable(&cell, epoch, revocable).await;
+                        // A database that lost what it committed fails every
+                        // later proof too. The refusal puts the cell back in
+                        // service, and the core then resets it, or an idle
+                        // cell would retry its eviction forever.
+                        let mut storage_failed = None;
                         let result = proved.map_err(|error| {
                             eprintln!(
                                 "celld durability proof failed for {cell} epoch {epoch}: {error:#}"
                             );
+                            if crate::storage::is_io_failure(&error) {
+                                let cell = cell.clone();
+                                storage_failed = Some(Event::StorageFailed { cell, epoch });
+                            }
                             Failure::Ambiguous
                         });
                         CompletedEffect::plain(Event::DurabilityChecked { op, result })
+                            .before(storage_failed)
                     });
                 } else {
                     immediate.push_back(Event::DurabilityChecked { op, result: Ok(()) });
@@ -4570,13 +4444,16 @@ fn request_error_phase(error: RequestError) -> &'static str {
     }
 }
 
-#[cfg(not(all(test, celld_internal_tests)))]
-type ActorState = State;
-
-#[cfg(not(all(test, celld_internal_tests)))]
-fn apply_core_event(state: &mut ActorState, event: Event) -> Vec<Effect> {
-    on_event(state, event)
+/// Carries a signed peer handoff request to the peer: the peer HTTP client
+/// on the host's network, or a simulator's network.
+#[async_trait::async_trait]
+pub(crate) trait HandoffTransport: Send + Sync {
+    async fn send(&self, request: reqwest::Request) -> anyhow::Result<reqwest::Response>;
 }
 
-#[cfg(all(test, celld_internal_tests))]
-include!("sim/hooks/actor.rs");
+#[async_trait::async_trait]
+impl HandoffTransport for reqwest::Client {
+    async fn send(&self, request: reqwest::Request) -> anyhow::Result<reqwest::Response> {
+        Ok(self.execute(request).await?)
+    }
+}

@@ -97,7 +97,7 @@ pub struct Slot {
     /// can arrive afterwards. Entering one would be a bug in this module.
     worker: tokio::sync::Mutex<Option<js::Worker>>,
     turn_scheduler: TurnScheduler,
-    queue_producers: Mutex<std::collections::HashMap<String, usize>>,
+    queue_producers: Mutex<std::collections::BTreeMap<String, usize>>,
     turns: AtomicUsize,
     requests: AtomicUsize,
     /// The pool's admission bell, cloned into every slot so an
@@ -124,8 +124,6 @@ pub struct Slot {
     /// The isolate's heap gauge, read by placement without the isolate.
     /// `None` for a slot built outside a pool.
     heap: Option<Arc<js::HeapLimitState>>,
-    #[cfg(celld_internal_tests)]
-    turn_observations: Mutex<Vec<String>>,
 }
 
 thread_local! {
@@ -182,11 +180,6 @@ impl Slot {
             Some(worker) => worker,
             None => panic!("entered isolate {} after it was freed", self.id),
         };
-        #[cfg(celld_internal_tests)]
-        self.turn_observations.lock().unwrap().push(match lane {
-            TurnLane::Stateless => "stateless".to_string(),
-            TurnLane::Cell(scope) => scope,
-        });
         let previous = CURRENT_SLOT.replace(Some(self.me.clone()));
         let result = f(worker);
         worker.record_heap_use();
@@ -251,7 +244,7 @@ impl Slot {
             heap_id: next_heap_id(),
             worker: tokio::sync::Mutex::new(Some(worker)),
             turn_scheduler: TurnScheduler::default(),
-            queue_producers: Mutex::new(std::collections::HashMap::new()),
+            queue_producers: Mutex::new(std::collections::BTreeMap::new()),
             turns: AtomicUsize::new(0),
             requests: AtomicUsize::new(0),
             freed: Arc::new(tokio::sync::Notify::new()),
@@ -262,19 +255,12 @@ impl Slot {
             retiring: AtomicBool::new(false),
             condemned: AtomicBool::new(false),
             heap: None,
-            #[cfg(celld_internal_tests)]
-            turn_observations: Mutex::new(Vec::new()),
         })
     }
 
     /// Whether this slot holds a Worker Loader's Worker.
     pub(crate) fn is_loaded_worker(&self) -> bool {
         self.loaded_worker
-    }
-
-    #[cfg(celld_internal_tests)]
-    pub fn for_test(worker: js::Worker) -> Arc<Self> {
-        Self::outside_pool(worker, false)
     }
 
     #[cfg(all(test, debug_assertions))]
@@ -285,7 +271,7 @@ impl Slot {
             heap_id: HeapId::new(0),
             worker: tokio::sync::Mutex::new(None),
             turn_scheduler: TurnScheduler::default(),
-            queue_producers: Mutex::new(std::collections::HashMap::new()),
+            queue_producers: Mutex::new(std::collections::BTreeMap::new()),
             turns: AtomicUsize::new(0),
             requests: AtomicUsize::new(0),
             freed: Arc::new(tokio::sync::Notify::new()),
@@ -296,33 +282,7 @@ impl Slot {
             retiring: AtomicBool::new(false),
             condemned: AtomicBool::new(false),
             heap: None,
-            #[cfg(celld_internal_tests)]
-            turn_observations: Mutex::new(Vec::new()),
         })
-    }
-
-    #[cfg(celld_internal_tests)]
-    #[doc(hidden)]
-    pub async fn hold_turn_for_test(&self) -> impl Drop + '_ {
-        self.worker.lock().await
-    }
-
-    #[cfg(celld_internal_tests)]
-    #[doc(hidden)]
-    pub fn queued_turns_for_test(&self) -> usize {
-        self.turns.load(Ordering::Relaxed)
-    }
-
-    #[cfg(celld_internal_tests)]
-    #[doc(hidden)]
-    pub fn reset_turn_observations_for_test(&self) {
-        self.turn_observations.lock().unwrap().clear();
-    }
-
-    #[cfg(celld_internal_tests)]
-    #[doc(hidden)]
-    pub fn turn_observations_for_test(&self) -> Vec<String> {
-        self.turn_observations.lock().unwrap().clone()
     }
 
     /// Give this isolate a cell's realm. Held for as long as the cell lives
@@ -561,7 +521,7 @@ impl Pool {
             heap_id,
             worker: tokio::sync::Mutex::new(Some(worker)),
             turn_scheduler: TurnScheduler::default(),
-            queue_producers: Mutex::new(std::collections::HashMap::new()),
+            queue_producers: Mutex::new(std::collections::BTreeMap::new()),
             turns: AtomicUsize::new(0),
             requests: AtomicUsize::new(0),
             freed: self.freed.clone(),
@@ -572,8 +532,6 @@ impl Pool {
             retiring: AtomicBool::new(self.retired.load(Ordering::Relaxed)),
             condemned: AtomicBool::new(false),
             heap,
-            #[cfg(celld_internal_tests)]
-            turn_observations: Mutex::new(Vec::new()),
         });
         if let Some(id) = reusable {
             slots[id] = slot.clone();

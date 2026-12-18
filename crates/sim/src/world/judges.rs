@@ -31,6 +31,9 @@ pub(super) const DEPLOY_SLACK_MS: u64 = 10_000;
 const CONDEMNED_MOVE_MS: u64 = 10_000;
 /// How long past the operation deadline an operation may stay open.
 const RESOLVE_SLACK_MS: u64 = 5_000;
+/// How long a client may wait for an answer once the fleet is quiet
+/// (`judge_answered`).
+const ANSWER_BOUND_MS: u64 = 2 * OPERATION_DEADLINE_MS;
 
 /// What the judges remember of one process.
 #[derive(Default)]
@@ -268,6 +271,24 @@ impl World {
             if t.saturating_sub(at.max(from)) > OPERATION_DEADLINE_MS + RESOLVE_SLACK_MS {
                 self.checker.unresolved(t, &who, what, t - at);
             }
+        }
+    }
+
+    /// Watched: in a quiet fleet, every request a client waits on is
+    /// answered, refused or failed within two operation deadlines. Unlike
+    /// `judge_resolved`, it judges from the client's side, whatever the
+    /// cores hold the request in, so it needs no knowledge of how a
+    /// request can wait. A cold route may chain queue stints, each with a
+    /// deadline of its own: the longest wait over 100k seeds of a fixed
+    /// core was 24.9 s.
+    pub(super) fn judge_answered(&mut self) {
+        let (t, from) = (self.t, self.settled_from());
+        let late: Vec<(u64, String, u64)> = (self.ops.iter())
+            .map(|(op, entry)| (*op, entry.cell.clone(), entry.sent_at))
+            .filter(|(_, _, sent_at)| t.saturating_sub((*sent_at).max(from)) > ANSWER_BOUND_MS)
+            .collect();
+        for (op, cell, sent_at) in late {
+            self.checker.unanswered(t, op, &cell, t - sent_at);
         }
     }
 

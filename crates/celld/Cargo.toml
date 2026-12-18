@@ -48,6 +48,8 @@ httpdate.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 md-5.workspace = true
+moonpool-buggify.workspace = true
+moonpool-core = { workspace = true, features = ["tokio-providers"] }
 notify.workspace = true
 nu-ansi-term.workspace = true
 object_store = { workspace = true, features = ["aws", "azure", "gcp"] }
@@ -96,3 +98,9 @@ nix.workspace = true
 
 [dev-dependencies]
 lz4_flex.workspace = true
+
+# The system simulator's own crates: only a build with
+# `--cfg celld_internal_tests` links them.
+[target.'cfg(celld_internal_tests)'.dependencies]
+moonpool-sim.workspace = true
+corosensei.workspace = true

@@ -38,7 +38,7 @@
 //! header checksum and rolled forward over each frame's 8-byte header prefix and
 //! then its page data, in the byte order chosen by the magic.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{wal_checksum, WAL_FRAME_HEADER_SIZE, WAL_HEADER_SIZE};
 
@@ -526,9 +526,9 @@ impl<'a> WalReader<'a> {
     /// e.g. via `VACUUM`, between transactions).
     ///
     /// Ported from `PageMap` in litestream@v0.5.11 wal_reader.go:189-244.
-    pub fn page_map(&mut self) -> WalResult<(HashMap<u32, i64>, i64, u32)> {
-        let mut m: HashMap<u32, i64> = HashMap::new();
-        let mut tx_map: HashMap<u32, i64> = HashMap::new();
+    pub fn page_map(&mut self) -> WalResult<(BTreeMap<u32, i64>, i64, u32)> {
+        let mut m: BTreeMap<u32, i64> = BTreeMap::new();
+        let mut tx_map: BTreeMap<u32, i64> = BTreeMap::new();
         let mut commit: u32 = 0;
         let mut data = vec![0u8; self.page_size as usize];
 
@@ -547,9 +547,7 @@ impl<'a> WalReader<'a> {
             // On a commit record, transfer the txn offsets into the full map and
             // record the new DB size.
             if fcommit != 0 {
-                for (p, o) in tx_map.drain() {
-                    m.insert(p, o);
-                }
+                m.extend(std::mem::take(&mut tx_map));
                 commit = fcommit;
             }
         }
@@ -582,8 +580,8 @@ impl<'a> WalReader<'a> {
     /// including those from superseded transactions.
     ///
     /// Ported from `FrameSaltsUntil` in litestream@v0.5.11 wal_reader.go:246-270.
-    pub fn frame_salts_until(&self, until: (u32, u32)) -> HashSet<(u32, u32)> {
-        let mut m = HashSet::new();
+    pub fn frame_salts_until(&self, until: (u32, u32)) -> BTreeSet<(u32, u32)> {
+        let mut m = BTreeSet::new();
         let step = WAL_FRAME_HEADER_SIZE as i64 + self.page_size as i64;
         let mut offset = WAL_HEADER_SIZE as i64;
         // The loop ends either when a frame-header read runs short (the Go

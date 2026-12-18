@@ -364,7 +364,7 @@ static UPLOADS: OnceLock<Open<UploadEntry>> = OnceLock::new();
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 fn uploads() -> &'static Open<UploadEntry> {
-    UPLOADS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+    UPLOADS.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeMap::new()))
 }
 
 /// Abort every upload nothing has touched for [`IDLE`]. A dropped handle

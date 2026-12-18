@@ -1,10 +1,7 @@
-// Copyright 2026 Deno Land Inc. Apache-2.0 license.
-
-//! Tests of the simulated store and disk, included into `sim_store_tests.rs`.
+//! Tests of the simulated store.
 
 use super::*;
-use crate::asyncrt::sim::{Simulation, WALL_EPOCH_MS};
-use celld_ltx::FileSystem as _;
+use crate::sim::moonpool::clock::WALL_EPOCH_MS;
 use object_store::{PutMode, UpdateVersion};
 
 fn put_mode(mode: PutMode) -> PutOptions {
@@ -18,14 +15,13 @@ fn put_mode(mode: PutMode) -> PutOptions {
 /// simulation's, and a listing groups by `/`.
 #[test]
 fn the_store_swaps_on_tags_and_stamps_virtual_time() {
-    let sim = Simulation::new(1);
-    let node = sim.domain("n0");
+    let mut world = moonpool_sim::SimWorld::new();
     let store = SimStore::new(StoreFaults {
         latency_ms: 10..11,
         ..Default::default()
     });
-    let client = store.clone();
-    sim.block_on(&node, async move {
+    let client = store.client(WorldLink::new(world.downgrade(), "n0"));
+    world.block_on(1, async move {
         let store = client;
         let key = Path::from("cells/a/own.json");
         let first = store
@@ -85,133 +81,112 @@ fn the_store_swaps_on_tags_and_stamps_virtual_time() {
     });
 }
 
-/// An unavailable request changes nothing; a lost response changes the
-/// store all the same; a partitioned domain reaches nothing.
+/// A partitioned node reaches nothing, and reaches the store again once
+/// healed.
 #[test]
-fn a_failed_request_may_or_may_not_have_applied() {
-    let sim = Simulation::new(1);
-    let node = sim.domain("n0");
+fn a_partitioned_node_reaches_nothing() {
+    let mut world = moonpool_sim::SimWorld::new();
     let store = SimStore::default();
-    let client = store.clone();
-    sim.block_on(&node, async move {
-        let store = client;
-        store.set_faults(StoreFaults {
-            unavailable_per_mille: 1_000,
-            ..Default::default()
-        });
-        assert!(store
-            .put(&Path::from("unavailable"), "x".into())
-            .await
-            .is_err());
-        assert_eq!(store.object("unavailable"), None);
-
-        store.set_faults(StoreFaults {
-            lost_response_per_mille: 1_000,
-            ..Default::default()
-        });
-        assert!(store.put(&Path::from("lost"), "x".into()).await.is_err());
-        assert_eq!(store.object("lost").as_deref(), Some(&b"x"[..]));
-
-        store.set_faults(StoreFaults::default());
-        store.set_partitioned("n0", true);
-        assert!(store
-            .put(&Path::from("partitioned"), "x".into())
-            .await
-            .is_err());
-        store.set_partitioned("n0", false);
-        store.put(&Path::from("healed"), "x".into()).await.unwrap();
-    });
+    let client = store.client(WorldLink::new(world.downgrade(), "n0"));
+    store.set_partitioned("n0", true);
+    let cut = world.block_on(1, client.put(&Path::from("partitioned"), "x".into()));
+    store.set_partitioned("n0", false);
+    let healed = world.block_on(1, client.put(&Path::from("healed"), "x".into()));
+    assert!(cut.is_err() && healed.is_ok());
     let mutations: Vec<(String, bool)> = store
         .mutations()
         .into_iter()
         .map(|mutation| (mutation.path, mutation.answered))
         .collect();
-    assert_eq!(mutations, [("lost".into(), false), ("healed".into(), true)]);
+    assert_eq!(mutations, [("healed".into(), true)]);
 }
 
-fn rows(connection: &rusqlite::Connection) -> Vec<i64> {
-    connection
-        .prepare("SELECT v FROM t ORDER BY v")
-        .unwrap()
-        .query_map([], |row| row.get(0))
-        .unwrap()
-        .collect::<Result<_, _>>()
-        .unwrap()
-}
-
-fn open(disk: &SimDisk, path: &str) -> rusqlite::Connection {
-    let connection = rusqlite::Connection::open_with_flags_and_vfs(
-        path,
-        rusqlite::OpenFlags::default(),
-        disk.vfs_name(),
-    )
-    .unwrap();
-    connection
-        .pragma_update(None, "journal_mode", "WAL")
-        .unwrap();
-    connection
-}
-
-/// SQLite runs a WAL database on the disk, and the filesystem side reads
-/// the very WAL it wrote.
+/// On moonpool, a request takes world time and its faults are named
+/// buggify sites: forced on, an unavailable request changes nothing and a
+/// lost response changes the store all the same.
 #[test]
-fn sqlite_and_the_filesystem_share_the_disk() {
-    let disk = SimDisk::new();
-    disk.create_dir_all(std::path::Path::new("/node/cells"))
-        .unwrap();
-    let connection = open(&disk, "/node/cells/db.sqlite");
-    connection
-        .pragma_update(None, "wal_autocheckpoint", 0)
-        .unwrap();
-    connection
-        .execute_batch("CREATE TABLE t(v INTEGER); INSERT INTO t VALUES (1), (2);")
-        .unwrap();
-    let wal = disk
-        .read(std::path::Path::new("/node/cells/db.sqlite-wal"))
-        .unwrap();
-    assert_eq!(&wal[..4], &[0x37, 0x7f, 0x06, 0x82], "a WAL header");
-    let reader = open(&disk, "/node/cells/db.sqlite");
-    assert_eq!(rows(&reader), [1, 2]);
-    let names: Vec<_> = disk
-        .read_dir(std::path::Path::new("/node/cells"))
-        .unwrap()
+fn a_world_link_request_takes_world_time_and_fails_at_named_sites() {
+    let mut world = moonpool_sim::SimWorld::new();
+    let store = SimStore::new(StoreFaults {
+        latency_ms: 10..11,
+        unavailable_per_mille: 1_000,
+        lost_response_per_mille: 1_000,
+        slow_per_mille: 0,
+        hang_per_mille: 1_000,
+    });
+    let client = store.client(WorldLink::new(world.downgrade(), "n0"));
+    moonpool_sim::buggify_init(1.0);
+    moonpool_sim::set_activation("celld.store.slow", false);
+    moonpool_sim::set_activation("celld.store.unavailable", true);
+    moonpool_sim::set_activation("celld.store.lost-response", false);
+    moonpool_sim::set_activation("celld.store.hang", false);
+    let unavailable = world.block_on(1, client.put(&Path::from("a"), "x".into()));
+    moonpool_sim::set_activation("celld.store.unavailable", false);
+    moonpool_sim::set_activation("celld.store.lost-response", true);
+    let lost = world.block_on(1, client.put(&Path::from("b"), "x".into()));
+    moonpool_sim::set_activation("celld.store.lost-response", false);
+    let answered = world.block_on(1, client.put(&Path::from("c"), "x".into()));
+    // Half of the failed request, then two whole ones.
+    assert_eq!(world.now(), std::time::Duration::from_millis(25));
+    moonpool_sim::set_activation("celld.store.hang", true);
+    let hung = world.block_on(1, client.put(&Path::from("d"), "x".into()));
+    moonpool_sim::buggify_reset();
+    assert!(unavailable.is_err() && lost.is_err() && answered.is_ok() && hung.is_err());
+    // A hang outlasts the core's 15 s operation deadline.
+    let hung_ms = world.now().as_millis() - 30;
+    assert!((15_000..30_000).contains(&hung_ms), "hung {hung_ms} ms");
+    let applied: Vec<(String, bool, i64)> = store
+        .mutations()
         .into_iter()
-        .map(|entry| entry.file_name.into_string().unwrap())
+        .map(|mutation| {
+            (
+                mutation.path,
+                mutation.answered,
+                mutation.at_ms - WALL_EPOCH_MS,
+            )
+        })
         .collect();
-    assert_eq!(names, ["db.sqlite", "db.sqlite-wal"]);
+    assert_eq!(applied, [("b".into(), false, 10), ("c".into(), true, 20)]);
 }
 
-/// A process crash keeps every write; a power loss keeps only what was
-/// synced. With `synchronous=NORMAL` a WAL commit is not synced, so the
-/// rows a power loss takes are exactly the ones after the last sync.
+/// A first claim does not land over a lost owner record. The core claims
+/// from an owner read that found neither a record nor LTX, and it may act
+/// on that read long after it; by then another node may have claimed the
+/// cell, shipped LTX, and lost the record (counterexample 8 of the shell
+/// catalogue). The claim must be refused and leave the record missing.
 #[test]
-fn a_power_loss_takes_what_was_never_synced() {
-    for power_loss in [false, true] {
-        let disk = SimDisk::new();
-        disk.create_dir_all(std::path::Path::new("/node")).unwrap();
-        let connection = open(&disk, "/node/db.sqlite");
-        connection
-            .pragma_update(None, "synchronous", "FULL")
-            .unwrap();
-        connection
-            .execute_batch("CREATE TABLE t(v INTEGER); INSERT INTO t VALUES (1);")
-            .unwrap();
-        connection
-            .pragma_update(None, "synchronous", "NORMAL")
-            .unwrap();
-        connection.execute("INSERT INTO t VALUES (2)", []).unwrap();
-
-        if power_loss {
-            disk.power_loss();
-        } else {
-            disk.crash();
-        }
-        // The dead process cannot write, and closing it cannot checkpoint.
-        assert!(connection.execute("INSERT INTO t VALUES (3)", []).is_err());
-        drop(connection);
-
-        let reopened = open(&disk, "/node/db.sqlite");
-        let expected: &[i64] = if power_loss { &[1] } else { &[1, 2] };
-        assert_eq!(rows(&reopened), expected, "power loss {power_loss}");
-    }
+fn a_first_claim_does_not_land_over_a_lost_record() {
+    let mut world = moonpool_sim::SimWorld::new();
+    let store = SimStore::new(StoreFaults::default());
+    let bucket = bucket(&store.client(WorldLink::new(world.downgrade(), "n0")), "");
+    let ownership = crate::actor::Ownership::Bucket(std::sync::Arc::new(
+        crate::ownership_store::BucketOwnership::new(
+            bucket.clone(),
+            bucket.clone(),
+            "n0".into(),
+            "generation".into(),
+        ),
+    ));
+    let (outcome, record) = world.block_on(1, async move {
+        // What another node's epoch left once its record was lost.
+        bucket
+            .put(
+                "cells/do:c0/ltx/e1/0000/0000000000000001-0000000000000001.ltx",
+                b"ltx".to_vec(),
+            )
+            .await
+            .expect("the LTX lands");
+        let outcome = ownership
+            .cas_owner("do:c0", celld_logic::CasGuard::Absent, 1)
+            .await;
+        (
+            outcome,
+            bucket.get("cells/do:c0/own.json").await.expect("a read"),
+        )
+    });
+    assert!(
+        matches!(outcome, Ok(celld_logic::CasOutcome::Rejected)),
+        "{outcome:?}"
+    );
+    assert!(record.is_none(), "the claim wrote a record over a lost one");
 }

@@ -56,7 +56,7 @@ use crate::{
 use rusqlite::ffi;
 use rusqlite::Connection;
 use rusqlite::OpenFlags;
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::ffi::c_int;
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
@@ -367,6 +367,27 @@ const CONTROL_TABLES_DDL: &str =
 /// so any other name stays reachable by application SQL.
 pub fn is_control_table(name: &str) -> bool {
     name.eq_ignore_ascii_case("_litestream_seq") || name.eq_ignore_ascii_case("_litestream_lock")
+}
+
+/// The WAL index header's view of the WAL: where its valid frames end, and
+/// the salts of its generation, as the WAL header holds them.
+#[derive(Clone, Copy, Debug)]
+struct WalIndex {
+    frames: u32,
+    salts: [u8; 8],
+}
+
+impl WalIndex {
+    /// `mxFrame` is at byte 16 in the host's byte order; the salts at 32
+    /// are copied from the WAL header unchanged.
+    fn parse(header: &[u8; 48]) -> Self {
+        let mut salts = [0; 8];
+        salts.copy_from_slice(&header[32..40]);
+        Self {
+            frames: u32::from_ne_bytes(header[16..20].try_into().expect("four bytes")),
+            salts,
+        }
+    }
 }
 
 impl Db {
@@ -1056,6 +1077,50 @@ impl Db {
         Ok(())
     }
 
+    /// Where SQLite's WAL index says the WAL ends, read from shared memory
+    /// through `conn`'s VFS, or `None` while the index is not mapped or is
+    /// being rewritten. A failed writeback can revert the WAL file's bytes,
+    /// but not the index, which no write ever has to reach the disk for.
+    fn wal_index(&self) -> Option<WalIndex> {
+        // SAFETY: the file pointer and its methods belong to `conn`'s open
+        // main database. Region 0 holds the index header, two 48-byte copies
+        // a writer updates in turn (sqlite.org/walformat.html, "The
+        // WAL-Index Header"), which SQLite itself reads without a lock and
+        // trusts only when both copies agree.
+        unsafe {
+            let mut file: *mut ffi::sqlite3_file = std::ptr::null_mut();
+            let found = ffi::sqlite3_file_control(
+                self.conn.handle(),
+                c"main".as_ptr(),
+                ffi::SQLITE_FCNTL_FILE_POINTER,
+                std::ptr::from_mut(&mut file).cast(),
+            );
+            if found != ffi::SQLITE_OK || file.is_null() || (*file).pMethods.is_null() {
+                return None;
+            }
+            let methods = &*(*file).pMethods;
+            let map = methods.xShmMap.filter(|_| methods.iVersion >= 2)?;
+            let mut region: *mut std::ffi::c_void = std::ptr::null_mut();
+            if map(file, 0, 32 * 1024, 0, &mut region) != ffi::SQLITE_OK || region.is_null() {
+                return None;
+            }
+            let copies = region.cast::<[u8; 48]>();
+            (0..8).find_map(|_| {
+                let first = std::ptr::read_volatile(copies);
+                let second = std::ptr::read_volatile(copies.add(1));
+                (first == second && first[12] != 0).then(|| WalIndex::parse(&first))
+            })
+        }
+    }
+
+    /// Where the frames SQLite committed end in `wal`, by the index `owed`,
+    /// read before it, when both are of the same WAL generation.
+    fn committed_end(&self, owed: Option<WalIndex>, wal: &WalImage) -> Option<i64> {
+        let frame_size = i64::from(self.page_size) + WAL_FRAME_HEADER_SIZE as i64;
+        owed.filter(|owed| wal.bytes.get(16..24) == Some(&owed.salts[..]))
+            .map(|owed| WAL_HEADER_SIZE as i64 + i64::from(owed.frames) * frame_size)
+    }
+
     /// Verifies the last sync against the current WAL, then syncs.
     ///
     /// Ported from `DB.verifyAndSync` (db.go:1058-1090). Returns
@@ -1427,6 +1492,9 @@ impl Db {
     /// written (there were new pages or we were snapshotting). Atomic
     /// tmp→fsync→rename with the pos cache + anti-feedback flags updated after.
     fn sync_inner(&mut self, mut info: SyncInfo) -> Result<bool> {
+        // Read before the WAL is: every frame it counts was written before
+        // the read, and a commit after it is owed to the next capture.
+        let owed = self.wal_index();
         let phase = crate::host::telemetry_us();
         // A capture that starts at the WAL header reads a logical WAL with no
         // backfilled prefix: the first sync, a restart, or a boundary image.
@@ -1489,6 +1557,17 @@ impl Db {
             }
         };
 
+        // SQLite commits a frame only once its sync succeeds: a commit whose
+        // sync fails leaves valid frames past the index's end, which the next
+        // commit overwrites. Read only to that end. A capture that already
+        // took frames past it shipped writes SQLite never committed.
+        if let Some(end) = self.committed_end(owed, &wal) {
+            if info.offset > end {
+                return Err(Error::LostFrames);
+            }
+            wal.end_at(end as usize);
+        }
+
         self.last_sync_timing.wal_read_us = crate::host::telemetry_us().saturating_sub(phase);
         self.last_sync_timing.wal_image_bytes = wal.bytes.len() as u64;
         self.last_sync_timing.snapshot = info.snapshotting;
@@ -1550,6 +1629,24 @@ impl Db {
                 )
                 .into(),
             ));
+        }
+
+        // The file must hold what the index says SQLite committed: the same
+        // WAL generation, valid to its last frame. A failed writeback can
+        // revert frames, so the valid ones end short, or revert a restart,
+        // so the file shows the previous generation, whose frames an earlier
+        // capture took. SQLite adds one to the first salt at each restart,
+        // so a file a generation ahead restarted after the index was read.
+        if let (Some(owed), Some(header)) = (owed, wal.bytes.get(16..24)) {
+            let reached = (max_offset.max(info.offset) - WAL_HEADER_SIZE as i64) / frame_size_bytes;
+            let lost = if header == owed.salts {
+                reached < i64::from(owed.frames)
+            } else {
+                (be_u32(header).wrapping_sub(be_u32(&owed.salts)) as i32) < 0
+            };
+            if owed.frames > 0 && lost {
+                return Err(Error::LostFrames);
+            }
         }
 
         // Exit if there are no new WAL pages and we are not snapshotting
@@ -1673,7 +1770,7 @@ impl Db {
     fn collect_wal_pages(
         &self,
         wal: &WalImage,
-        page_map: &HashMap<u32, i64>,
+        page_map: &BTreeMap<u32, i64>,
         prev_commit: u32,
         commit: u32,
     ) -> Result<Vec<(u32, Vec<u8>)>> {
@@ -1705,7 +1802,7 @@ impl Db {
     fn collect_snapshot_pages(
         &self,
         wal: &WalImage,
-        page_map: &HashMap<u32, i64>,
+        page_map: &BTreeMap<u32, i64>,
         commit: u32,
     ) -> Result<Vec<(u32, Vec<u8>)>> {
         let lock = lock_pgno(self.page_size);
@@ -2108,7 +2205,11 @@ impl Db {
         let db_size = self.db_file_size()?;
         let mut commit = (db_size / self.page_size as i64) as u32;
 
-        let wal = WalImage::whole(self.host.read(&self.wal_path())?);
+        let owed = self.wal_index();
+        let mut wal = WalImage::whole(self.host.read(&self.wal_path())?);
+        if let Some(end) = self.committed_end(owed, &wal) {
+            wal.end_at(end as usize);
+        }
         let mut rd = WalReader::new(&wal.bytes).map_err(Error::from)?;
         let (page_map, max_offset, wal_commit) = rd.page_map().map_err(Error::from)?;
         if wal_commit > 0 {
@@ -2265,6 +2366,16 @@ impl WalImage {
             tail_base: 0,
             file_len,
         }
+    }
+
+    /// Drops the bytes at and past absolute file `offset`.
+    fn end_at(&mut self, offset: usize) {
+        let end = if self.tail_base == 0 {
+            offset
+        } else {
+            WAL_HEADER_SIZE + offset.saturating_sub(self.tail_base)
+        };
+        self.bytes.truncate(end);
     }
 
     /// A reader positioned at `offset`, over whichever shape this image has.

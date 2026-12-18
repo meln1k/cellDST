@@ -3,7 +3,7 @@
 // The raw V8 adapter and its child modules remain outside the Actor execution
 // domain. The Actor-reachable wake and WebSocket state is injected through
 // HostServices.
-#![allow(clippy::disallowed_methods, clippy::disallowed_types)]
+#![allow(clippy::disallowed_methods)]
 
 //! The JS engine: rusty_v8 directly. One isolate per cell.
 //!
@@ -17,7 +17,7 @@ use crate::asyncrt;
 use crate::storage;
 use anyhow::{anyhow, Context as _, Result};
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -44,8 +44,6 @@ pub use crate::engine_api::next_request_id;
 pub use crate::engine_api::parse_request_id;
 pub use crate::engine_api::queue_cell_scope;
 pub use crate::engine_api::request_id_string;
-#[cfg(celld_internal_tests)]
-pub use crate::engine_api::workflow_cell_scope_for_test;
 pub use crate::engine_api::CellOverloaded;
 pub use crate::engine_api::Compat;
 pub use crate::engine_api::FailedInTurn;
@@ -72,8 +70,6 @@ pub use crate::engine_api::WorkflowBinding;
 pub use crate::engine_api::WsTarget;
 pub(crate) use crate::engine_api::BARE_NODE_BUILTINS;
 pub use crate::engine_api::CELL_OVERLOAD_ERROR_MARKER;
-#[cfg(celld_internal_tests)]
-pub use crate::host_channels::install_outbound_ws_connector_for_test;
 pub(crate) use crate::host_channels::outbound_ws_tx;
 pub use crate::host_channels::set_asset_call_tx;
 pub use crate::host_channels::set_facet_tx;
@@ -92,8 +88,6 @@ pub use crate::host_channels::QueueLeaseRef;
 pub use crate::host_channels::RpcCallReq;
 pub use crate::host_channels::SvcCallReq;
 pub use crate::host_channels::SvcRpcReq;
-#[cfg(celld_internal_tests)]
-pub use crate::host_channels::TestOutboundWsConnector;
 pub(crate) use crate::host_channels::ASSET_CALL_TX;
 pub(crate) use crate::host_channels::FACET_TX;
 pub(crate) use crate::host_channels::GATE_TX;
@@ -104,47 +98,21 @@ pub(crate) use crate::host_channels::SVC_RPC_TX;
 pub(crate) use crate::http_streams::claim_http_stream;
 pub(crate) use crate::http_streams::encode_http_response;
 pub(crate) use crate::http_streams::http_stream_read;
-#[cfg(all(test, celld_internal_tests))]
-pub(crate) use crate::http_streams::http_stream_read_source_first_for_test;
 pub(crate) use crate::http_streams::http_stream_service;
-#[cfg(all(test, celld_internal_tests))]
-pub(crate) use crate::http_streams::next_http_stream_chunk;
 pub(crate) use crate::http_streams::prepare_http_stream_tee;
 pub use crate::http_streams::register_body_stream;
 pub(crate) use crate::http_streams::response_stream_close;
 pub(crate) use crate::http_streams::response_stream_write;
 pub(crate) use crate::http_streams::retain_first_http_cleanup_panic;
-#[cfg(all(test, celld_internal_tests))]
-pub(crate) use crate::http_streams::settle_http_stream_read;
 pub use crate::http_streams::take_body_stream;
-#[cfg(all(test, celld_internal_tests))]
-pub(crate) use crate::http_streams::HttpStreamActivityError;
-#[cfg(all(test, celld_internal_tests))]
-pub(crate) use crate::http_streams::HttpStreamActivityKind;
 pub(crate) use crate::http_streams::HttpStreamClaim;
-#[cfg(all(test, celld_internal_tests))]
-pub(crate) use crate::http_streams::HttpStreamEntry;
 pub(crate) use crate::http_streams::HttpStreamService;
 pub(crate) use crate::http_streams::HttpStreamSource;
-#[cfg(all(test, celld_internal_tests))]
-pub(crate) use crate::http_streams::HttpStreamTermination;
-#[cfg(all(test, celld_internal_tests))]
-pub(crate) use crate::http_streams::HttpStreamTerminationReason;
-#[cfg(all(test, celld_internal_tests))]
-pub(crate) use crate::http_streams::HttpSweeperExitGate;
-#[cfg(all(test, celld_internal_tests))]
-pub(crate) use crate::http_streams::HttpTeePump;
 pub(crate) use crate::http_streams::HttpTransferredStream;
 pub use crate::http_streams::RequestBodyGuard;
 pub(crate) use crate::http_streams::ResponseStreamWriter;
 pub(crate) use crate::http_streams::HTTP_STREAM_DONE;
-#[cfg(all(test, celld_internal_tests))]
-pub(crate) use crate::http_streams::HTTP_STREAM_IDLE_TIMEOUT_MS;
 pub(crate) use crate::http_streams::HTTP_STREAM_REGISTRATION_CLOSED;
-#[cfg(all(test, celld_internal_tests))]
-pub(crate) use crate::http_streams::HTTP_TEE_BRANCH_CAPACITY;
-#[cfg(all(test, celld_internal_tests))]
-pub(crate) use crate::http_streams::NEXT_HTTP_STREAM_ID;
 pub use crate::wake_entry::forget_wake_entry;
 pub(crate) use crate::wake_entry::launch_arm_gate;
 pub(crate) use crate::wake_entry::maintain_wake_entry;
@@ -153,11 +121,6 @@ pub use crate::wake_entry::set_arm_gate;
 pub use crate::wake_entry::ArmGate;
 pub(crate) use crate::wake_entry::ArmGateRx;
 pub(crate) use crate::wake_entry::WakeEntryService;
-
-#[cfg(all(test, celld_internal_tests))]
-fn test_host_services() -> Arc<crate::host_services::HostServices> {
-    asyncrt::services()
-}
 
 /// The pending exception text from a TryCatch scope (a macro so it needs no
 /// bound on the crate-private scope traits).
@@ -295,7 +258,7 @@ impl Drop for CallOrder {
 #[doc(hidden)]
 pub struct CallChains {
     next_seq: u64,
-    pub tails: HashMap<String, (u64, tokio::sync::oneshot::Receiver<Place>)>,
+    pub tails: BTreeMap<String, (u64, tokio::sync::oneshot::Receiver<Place>)>,
 }
 
 /// Take this call's place in its caller's chain for `cell`. Synchronous, so
@@ -368,104 +331,6 @@ fn register_arm_gate_with_current_event(gate: ArmGateRx, context: Option<Arc<IoC
     }
 }
 
-#[cfg(celld_internal_tests)]
-fn register_test_pending_arm_gate(cell: &str, gate: ArmGateRx) {
-    let services = asyncrt::services();
-    let mut pending = services.wake_entry().test_pending.lock().unwrap();
-    let gates = pending.entry(cell.to_string()).or_default();
-    gates.retain_mut(|gate| {
-        matches!(
-            gate.try_recv(),
-            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
-        )
-    });
-    gates.push(gate);
-}
-
-#[cfg(all(test, celld_internal_tests))]
-pub(crate) fn spawn_observed_arm_gate_for_test(
-    cell: &str,
-    alarm: celld_logic::wake::AlarmSnapshot,
-) {
-    let Some(gate) = launch_arm_gate(cell, alarm) else {
-        return;
-    };
-    match installed_context() {
-        Some(context) => register_arm_gate_with_current_event(gate, Some(context)),
-        None => register_test_pending_arm_gate(cell, gate),
-    }
-}
-
-#[cfg(celld_internal_tests)]
-#[doc(hidden)]
-pub fn pause_next_arm_gate_for_test() -> tokio::sync::oneshot::Sender<Result<(), String>> {
-    let (resume, paused) = tokio::sync::oneshot::channel();
-    asyncrt::services()
-        .wake_entry()
-        .scripted
-        .lock()
-        .unwrap()
-        .push_back(paused);
-    resume
-}
-
-#[cfg(celld_internal_tests)]
-#[doc(hidden)]
-pub fn pause_next_arm_gate_for_cell_for_test(
-    cell: &str,
-) -> tokio::sync::oneshot::Sender<Result<(), String>> {
-    let (resume, paused) = tokio::sync::oneshot::channel();
-    asyncrt::services()
-        .wake_entry()
-        .scripted_by_cell
-        .lock()
-        .unwrap()
-        .entry(cell.to_string())
-        .or_default()
-        .push_back(paused);
-    resume
-}
-
-#[cfg(celld_internal_tests)]
-#[doc(hidden)]
-pub fn next_arm_gate_is_paused_for_test() -> bool {
-    !asyncrt::services()
-        .wake_entry()
-        .scripted
-        .lock()
-        .unwrap()
-        .is_empty()
-}
-
-#[cfg(celld_internal_tests)]
-#[doc(hidden)]
-pub fn next_arm_gate_for_cell_is_paused_for_test(cell: &str) -> bool {
-    asyncrt::services()
-        .wake_entry()
-        .scripted_by_cell
-        .lock()
-        .unwrap()
-        .get(cell)
-        .is_some_and(|gates| !gates.is_empty())
-}
-
-/// Drain the compatibility wake-entry PUT gates for a simulated S1 cell.
-#[cfg(celld_internal_tests)]
-#[doc(hidden)]
-pub async fn drain_arm_gates(cell: &str) -> Result<(), String> {
-    let services = asyncrt::services();
-    let gates = services
-        .wake_entry()
-        .test_pending
-        .lock()
-        .unwrap()
-        .remove(cell);
-    let Some(gates) = gates else {
-        return Ok(());
-    };
-    await_arm_gates(gates).await
-}
-
 #[derive(Clone, Copy)]
 pub struct FetchRequest<'a> {
     pub url: &'a str,
@@ -476,23 +341,23 @@ pub struct FetchRequest<'a> {
 }
 
 static DO_CALL_CANCELS: OnceLock<
-    std::sync::Mutex<HashMap<RequestId, tokio::sync::oneshot::Sender<()>>>,
+    std::sync::Mutex<BTreeMap<RequestId, tokio::sync::oneshot::Sender<()>>>,
 > = OnceLock::new();
 fn do_call_cancels(
-) -> &'static std::sync::Mutex<HashMap<RequestId, tokio::sync::oneshot::Sender<()>>> {
-    DO_CALL_CANCELS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+) -> &'static std::sync::Mutex<BTreeMap<RequestId, tokio::sync::oneshot::Sender<()>>> {
+    DO_CALL_CANCELS.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()))
 }
 
 enum RpcSignalState {
-    Live(HashMap<RequestId, tokio::sync::oneshot::Sender<Option<Vec<u8>>>>),
+    Live(BTreeMap<RequestId, tokio::sync::oneshot::Sender<Option<Vec<u8>>>>),
     Aborted(Vec<u8>),
 }
 
-static RPC_SIGNALS: OnceLock<std::sync::Mutex<HashMap<RequestId, RpcSignalState>>> =
+static RPC_SIGNALS: OnceLock<std::sync::Mutex<BTreeMap<RequestId, RpcSignalState>>> =
     OnceLock::new();
 
-fn rpc_signals() -> &'static std::sync::Mutex<HashMap<RequestId, RpcSignalState>> {
-    RPC_SIGNALS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+fn rpc_signals() -> &'static std::sync::Mutex<BTreeMap<RequestId, RpcSignalState>> {
+    RPC_SIGNALS.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()))
 }
 
 struct RpcSignalSubscriptionGuard {
@@ -559,10 +424,10 @@ impl Drop for DoCallCancelGuard {
 }
 
 static NEXT_TIMER_ID: AtomicU64 = AtomicU64::new(1);
-static TIMER_CANCELS: OnceLock<std::sync::Mutex<HashMap<u64, tokio::sync::oneshot::Sender<()>>>> =
+static TIMER_CANCELS: OnceLock<std::sync::Mutex<BTreeMap<u64, tokio::sync::oneshot::Sender<()>>>> =
     OnceLock::new();
-fn timer_cancels() -> &'static std::sync::Mutex<HashMap<u64, tokio::sync::oneshot::Sender<()>>> {
-    TIMER_CANCELS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+fn timer_cancels() -> &'static std::sync::Mutex<BTreeMap<u64, tokio::sync::oneshot::Sender<()>>> {
+    TIMER_CANCELS.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()))
 }
 
 /// Dropped when a cell event has answered and its `waitUntil` work has
@@ -574,10 +439,6 @@ pub type EventSettled = tokio::sync::oneshot::Sender<()>;
 pub enum AlarmDispatch {
     /// Claim whatever is due now, and record the outcome.
     Due,
-    #[cfg(celld_internal_tests)]
-    Armed,
-    #[cfg(celld_internal_tests)]
-    Claimed(i64),
 }
 
 /// One event a cell receives.
@@ -661,14 +522,6 @@ pub enum CellJob {
         reply:
             tokio::sync::oneshot::Sender<Result<(celld_logic::wake::AlarmSnapshot, Option<u64>)>>,
     },
-    #[cfg(celld_internal_tests)]
-    SyncErrorForTest {
-        scope: String,
-        gate: ArmGateRx,
-        socket_id: Option<u64>,
-        terminate: bool,
-        reply: tokio::sync::oneshot::Sender<Result<Option<u64>>>,
-    },
 }
 
 impl CellJob {
@@ -681,8 +534,6 @@ impl CellJob {
             | CellJob::WsMessage { scope, .. }
             | CellJob::WsClosed { scope, .. }
             | CellJob::Alarm { scope, .. } => scope,
-            #[cfg(celld_internal_tests)]
-            CellJob::SyncErrorForTest { scope, .. } => scope,
         }
     }
 
@@ -721,8 +572,6 @@ impl CellJob {
             CellJob::WsMessage { reply, .. } => drop(reply.send(Err(error))),
             CellJob::WsClosed { reply, .. } => drop(reply.send(Err(error))),
             CellJob::Alarm { reply, .. } => drop(reply.send(Err(error))),
-            #[cfg(celld_internal_tests)]
-            CellJob::SyncErrorForTest { reply, .. } => drop(reply.send(Err(error))),
         }
     }
 }
@@ -890,18 +739,6 @@ fn current_cell_event(context: &IoContext) -> Option<EgressFrame> {
     context.egress.lock().unwrap().last().cloned()
 }
 
-/// Return and clear the number of output-gate samples for one test cell.
-#[cfg(all(test, celld_internal_tests))]
-pub(crate) fn take_egress_gate_samples_for_test(scope: &str, channel: celld_logic::Channel) -> u64 {
-    test_host_services()
-        .wake_entry()
-        .egress_gate_samples
-        .lock()
-        .unwrap()
-        .remove(&(scope.to_string(), channel))
-        .unwrap_or(0)
-}
-
 /// Sample what the running handler's outbound effects must trail. Answers for
 /// every active cell event, including a read whose core lookup can settle
 /// immediately. Every sample here happens in the calling turn; the ticket
@@ -910,21 +747,6 @@ fn egress_gate_request(context: &IoContext, channel: celld_logic::Channel) -> Eg
     let Some(frame) = current_cell_event(context) else {
         return EgressGate::NoCell;
     };
-    #[cfg(all(test, celld_internal_tests))]
-    {
-        let cell = frame
-            .root
-            .as_ref()
-            .map(|root| root.cell.clone())
-            .unwrap_or_else(|| frame.storage.clone());
-        *test_host_services()
-            .wake_entry()
-            .egress_gate_samples
-            .lock()
-            .unwrap()
-            .entry((cell, channel))
-            .or_default() += 1;
-    }
     let (cell, before) = (frame.storage, frame.before);
     let sample = match storage::write_position(&cell) {
         Ok(sample) => sample,
@@ -1086,7 +908,7 @@ async fn gated_channel_send<T>(
 ///
 /// Keyed by cell scope rather than held on the isolate, because a gate
 /// belongs to a cell and cells share isolates.
-static CELL_GATES: OnceLock<Mutex<HashMap<String, CellGate>>> = OnceLock::new();
+static CELL_GATES: OnceLock<Mutex<BTreeMap<String, CellGate>>> = OnceLock::new();
 static NEXT_GATE_EVENT: AtomicU64 = AtomicU64::new(1);
 
 /// One cell's input gate, with the event that holds it and the events queued
@@ -1108,7 +930,7 @@ struct CellGate {
     /// gate itself.
     origin: Option<CrossEntryGateClaim>,
     /// Counted, because one event can start several blocks at once.
-    queued: HashMap<u64, u32>,
+    queued: BTreeMap<u64, u32>,
 }
 
 /// How many holds and queued takes exist across every gate, so the checks
@@ -1116,8 +938,8 @@ struct CellGate {
 /// nearly always.
 static GATE_ENGAGEMENTS: AtomicUsize = AtomicUsize::new(0);
 
-fn cell_gates() -> &'static Mutex<HashMap<String, CellGate>> {
-    CELL_GATES.get_or_init(|| Mutex::new(HashMap::new()))
+fn cell_gates() -> &'static Mutex<BTreeMap<String, CellGate>> {
+    CELL_GATES.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
 impl CellGate {
@@ -1230,7 +1052,7 @@ fn gate_engagement(cell: Option<&str>, context: &Arc<IoContext>) -> GateEngageme
 /// the reason the holder failed.
 type GateWake = tokio::sync::oneshot::Sender<Result<(), String>>;
 
-static GATE_WAITERS: OnceLock<Mutex<HashMap<String, Vec<GateWake>>>> = OnceLock::new();
+static GATE_WAITERS: OnceLock<Mutex<BTreeMap<String, Vec<GateWake>>>> = OnceLock::new();
 
 /// Events waiting for a cell's input gate to open, in arrival order.
 ///
@@ -1244,8 +1066,8 @@ static GATE_WAITERS: OnceLock<Mutex<HashMap<String, Vec<GateWake>>>> = OnceLock:
 /// In the shell rather than in `celld_logic::gate`, because what waits is a
 /// tokio task and the core is sans-IO. The core still owns the decision —
 /// `is_open` — and this owns only the waking.
-fn gate_waiters() -> &'static Mutex<HashMap<String, Vec<GateWake>>> {
-    GATE_WAITERS.get_or_init(|| Mutex::new(HashMap::new()))
+fn gate_waiters() -> &'static Mutex<BTreeMap<String, Vec<GateWake>>> {
+    GATE_WAITERS.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
 /// Take a ticket to be woken when `cell`'s gate opens, or `None` if it is
@@ -1406,15 +1228,15 @@ fn abandon_context_input_gates(context: &IoContext) -> Vec<(String, celld_logic:
 /// counter (`asyncrt::NEXT_ID`) and an id names exactly one resolver. But that
 /// makes an id-allocation bug into cross-isolate handle confusion, where this
 /// makes it a miss.
-type PromiseMap = HashMap<u64, v8::Global<v8::PromiseResolver>>;
+type PromiseMap = BTreeMap<u64, v8::Global<v8::PromiseResolver>>;
 
 /// Requests cancelled by a reentrant `AbortFetch`. Global for the same reason
 /// as [`promises`]: the turn that observes a cancellation need not be on the
 /// thread that recorded it.
-static CANCELLED_REQUESTS: OnceLock<Mutex<HashSet<RequestId>>> = OnceLock::new();
+static CANCELLED_REQUESTS: OnceLock<Mutex<BTreeSet<RequestId>>> = OnceLock::new();
 
-fn cancelled_requests() -> &'static Mutex<HashSet<RequestId>> {
-    CANCELLED_REQUESTS.get_or_init(|| Mutex::new(HashSet::new()))
+fn cancelled_requests() -> &'static Mutex<BTreeSet<RequestId>> {
+    CANCELLED_REQUESTS.get_or_init(|| Mutex::new(BTreeSet::new()))
 }
 
 fn promise_store(scope: &mut v8::PinScope, id: u64, r: v8::Global<v8::PromiseResolver>) {
@@ -1451,50 +1273,10 @@ fn resolve_res(tc: &mut v8::PinScope, id: u64, res: Result<asyncrt::OpOut, Strin
 
 /// Move `bytes` into a `Uint8Array` without copying.
 fn bytes_value<'s>(scope: &mut v8::PinScope<'s, '_>, bytes: Vec<u8>) -> v8::Local<'s, v8::Value> {
-    #[cfg(celld_internal_tests)]
-    let input = bytes.as_ptr() as usize;
     let len = bytes.len();
     let store = v8::ArrayBuffer::new_backing_store_from_vec(bytes).make_shared();
     let buffer = v8::ArrayBuffer::with_backing_store(scope, &store);
-    #[cfg(celld_internal_tests)]
-    record_bytes_value_allocation_for_test(
-        input,
-        buffer
-            .get_backing_store()
-            .data()
-            .map(|data| data.as_ptr() as usize),
-    );
     v8::Uint8Array::new(scope, buffer, 0, len).unwrap().into()
-}
-
-#[cfg(celld_internal_tests)]
-static BYTES_VALUE_ALLOCATION_PROBE: Mutex<Option<(usize, Option<usize>)>> = Mutex::new(None);
-
-#[cfg(celld_internal_tests)]
-#[doc(hidden)]
-pub fn capture_bytes_value_allocation_for_test(expected: *const u8) {
-    *BYTES_VALUE_ALLOCATION_PROBE.lock().unwrap() = Some((expected as usize, None));
-}
-
-#[cfg(celld_internal_tests)]
-fn record_bytes_value_allocation_for_test(input: usize, output: Option<usize>) {
-    let mut probe = BYTES_VALUE_ALLOCATION_PROBE.lock().unwrap();
-    if probe
-        .as_ref()
-        .is_some_and(|(expected, _)| *expected == input)
-    {
-        *probe = Some((input, output));
-    }
-}
-
-#[cfg(celld_internal_tests)]
-#[doc(hidden)]
-pub fn take_bytes_value_allocation_for_test() -> Option<usize> {
-    BYTES_VALUE_ALLOCATION_PROBE
-        .lock()
-        .unwrap()
-        .take()
-        .and_then(|(_, output)| output)
 }
 
 #[cfg(unix)]
@@ -1523,12 +1305,6 @@ fn platform_thread_cpu_nanos() -> Option<u64> {
 }
 
 fn thread_cpu_nanos() -> Option<u64> {
-    #[cfg(all(test, celld_internal_tests))]
-    if let Some(sample) =
-        THREAD_CPU_NANOS_SAMPLES_FOR_TEST.with(|samples| samples.borrow_mut().pop_front())
-    {
-        return sample;
-    }
     platform_thread_cpu_nanos()
 }
 
@@ -1626,108 +1402,22 @@ impl TargetThreadCpuClock {
 ///
 /// The counter keeps the common path to one relaxed atomic load per loop turn:
 /// with nothing pending, the mutex is never taken.
-static PENDING_ABORTS: OnceLock<std::sync::Mutex<std::collections::HashSet<RequestId>>> =
+static PENDING_ABORTS: OnceLock<std::sync::Mutex<std::collections::BTreeSet<RequestId>>> =
     OnceLock::new();
-static SHUTDOWN_ABORTS: OnceLock<std::sync::Mutex<std::collections::HashSet<RequestId>>> =
+static SHUTDOWN_ABORTS: OnceLock<std::sync::Mutex<std::collections::BTreeSet<RequestId>>> =
     OnceLock::new();
 static PENDING_ABORT_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-fn pending_aborts() -> &'static std::sync::Mutex<std::collections::HashSet<RequestId>> {
+fn pending_aborts() -> &'static std::sync::Mutex<std::collections::BTreeSet<RequestId>> {
     PENDING_ABORTS.get_or_init(Default::default)
 }
 
-fn shutdown_aborts() -> &'static std::sync::Mutex<std::collections::HashSet<RequestId>> {
+fn shutdown_aborts() -> &'static std::sync::Mutex<std::collections::BTreeSet<RequestId>> {
     SHUTDOWN_ABORTS.get_or_init(Default::default)
-}
-
-#[cfg(all(test, celld_internal_tests))]
-type AbortRequestPauseForTest = (
-    RequestId,
-    std::sync::mpsc::Sender<()>,
-    std::sync::mpsc::Receiver<()>,
-);
-
-#[cfg(all(test, celld_internal_tests))]
-static ABORT_REQUEST_PAUSE_FOR_TEST: Mutex<Option<AbortRequestPauseForTest>> = Mutex::new(None);
-
-#[cfg(all(test, celld_internal_tests))]
-pub(crate) struct AbortRequestPauseHandleForTest {
-    entered: std::sync::mpsc::Receiver<()>,
-    release: Option<std::sync::mpsc::Sender<()>>,
-}
-
-#[cfg(all(test, celld_internal_tests))]
-impl AbortRequestPauseHandleForTest {
-    pub(crate) fn wait_until_entered(&self) {
-        self.entered
-            .recv()
-            .expect("the abort publisher dropped before its publication seam");
-    }
-
-    pub(crate) fn release(mut self) {
-        self.release
-            .take()
-            .expect("the abort publication pause was released twice")
-            .send(())
-            .expect("the abort publisher dropped while paused");
-    }
-}
-
-#[cfg(all(test, celld_internal_tests))]
-pub(crate) fn pause_abort_request_for_test(
-    request_id: RequestId,
-) -> AbortRequestPauseHandleForTest {
-    let (entered_tx, entered) = std::sync::mpsc::channel();
-    let (release, release_rx) = std::sync::mpsc::channel();
-    let previous = ABORT_REQUEST_PAUSE_FOR_TEST
-        .lock()
-        .unwrap()
-        .replace((request_id, entered_tx, release_rx));
-    assert!(
-        previous.is_none(),
-        "an abort publication pause is already armed"
-    );
-    AbortRequestPauseHandleForTest {
-        entered,
-        release: Some(release),
-    }
-}
-
-#[cfg(all(test, celld_internal_tests))]
-pub(crate) fn pause_abort_request_if_armed_for_test(request_id: RequestId) {
-    let pause = {
-        let mut pause = ABORT_REQUEST_PAUSE_FOR_TEST.lock().unwrap();
-        if pause
-            .as_ref()
-            .is_some_and(|(expected, _, _)| *expected == request_id)
-        {
-            pause.take()
-        } else {
-            None
-        }
-    };
-    if let Some((_, entered, release)) = pause {
-        entered
-            .send(())
-            .expect("the abort publication test dropped its observer");
-        release
-            .recv()
-            .expect("the abort publication test dropped its release");
-    }
-}
-
-#[cfg(all(test, celld_internal_tests))]
-pub(crate) fn request_cancellation_state_for_test(request_id: RequestId) -> (bool, bool) {
-    (
-        pending_aborts().lock().unwrap().contains(&request_id),
-        cancelled_requests().lock().unwrap().contains(&request_id),
-    )
 }
 
 /// Mark an in-flight request cancelled from any thread.
 pub fn abort_request(request_id: RequestId) {
-    #[cfg(all(test, celld_internal_tests))]
-    pause_abort_request_if_armed_for_test(request_id);
     if pending_aborts().lock().unwrap().insert(request_id) {
         PENDING_ABORT_COUNT.fetch_add(1, Ordering::Relaxed);
     }
@@ -1749,12 +1439,6 @@ pub(crate) fn clear_request_cancellation(request_id: RequestId) {
 
 pub fn take_shutdown_cancellation(request_id: Option<RequestId>) -> bool {
     request_id.is_some_and(|request_id| shutdown_aborts().lock().unwrap().remove(&request_id))
-}
-
-#[cfg(celld_internal_tests)]
-#[doc(hidden)]
-pub fn clear_request_cancellation_for_test(request_id: RequestId) {
-    clear_request_cancellation(request_id);
 }
 
 fn take_pending_abort(request_id: RequestId) -> bool {
@@ -1828,8 +1512,6 @@ impl Engine {
         // which poisoned the global state when both ran.
         static INIT: std::sync::Once = std::sync::Once::new();
         INIT.call_once(|| {
-            #[cfg(celld_internal_tests)]
-            v8::V8::set_flags_from_string("--expose-gc");
             // No `v8::icu::set_common_data_78` call: the rusty_v8 152 prebuilt
             // statically links the complete ICU data (full locale tables and
             // regex property-of-strings, e.g. /\p{RGI_Emoji}/v — verified
@@ -2036,11 +1718,6 @@ fn serialized_json_bytes(value: &impl serde::Serialize) -> usize {
     let mut counter = JsonByteCounter::default();
     serde_json::to_writer(&mut counter, value).expect("TailLog serialization is infallible");
     counter.0
-}
-
-#[cfg(all(test, celld_internal_tests))]
-fn tail_log_limit_bytes_for_test() -> usize {
-    TAIL_LOG_LIMIT_BYTES
 }
 
 impl WorkerConfig {
@@ -2431,10 +2108,6 @@ pub(crate) struct HeapLimitState {
     /// the current one.
     limit: usize,
     last_gc_nudge: Mutex<Option<Instant>>,
-    /// An explicit admission refusal cannot use the condemnation flag because
-    /// recovery clears that flag at the next turn.
-    #[cfg(celld_internal_tests)]
-    forced_admission_refusal: AtomicBool,
 }
 
 impl HeapLimitState {
@@ -2463,18 +2136,8 @@ impl HeapLimitState {
     }
 }
 
-#[cfg(celld_internal_tests)]
-fn admission_refusal_forced(state: &HeapLimitState) -> bool {
-    state.forced_admission_refusal.load(Ordering::Relaxed)
-}
-
-#[cfg(not(celld_internal_tests))]
-fn admission_refusal_forced(_state: &HeapLimitState) -> bool {
-    false
-}
-
 type SerializedPut = (String, Vec<u8>);
-type PendingPuts = HashMap<String, Vec<SerializedPut>>;
+type PendingPuts = BTreeMap<String, Vec<SerializedPut>>;
 
 /// One Fetcher route transferred from a Worker Loader parent into its child.
 /// The generation and the complete target travel together, so a loaded Worker
@@ -2501,7 +2164,7 @@ struct ActorRuntimeState {
     promises: std::sync::Mutex<PromiseMap>,
     termination: std::sync::Mutex<Option<ExecutionTermination>>,
     pending_puts: std::sync::Mutex<PendingPuts>,
-    io_contexts: std::sync::Mutex<HashMap<u64, Weak<IoContext>>>,
+    io_contexts: std::sync::Mutex<BTreeMap<u64, Weak<IoContext>>>,
     /// The Durable Object instances and stateless requests running now, and
     /// their promises.
     instances: Mutex<instances::Instances>,
@@ -2518,15 +2181,6 @@ struct ActorRuntimeState {
     event_hooks: OnceLock<EventHooks>,
     /// See [`internals`].
     internals: OnceLock<v8::Global<v8::Object>>,
-    /// Set once a patch is installed, so an unpatched isolate pays one
-    /// relaxed load per op and not a lock: the patch check runs on every op
-    /// call of every test, and the lock cost 18% on an op-bound loop.
-    #[cfg(celld_internal_tests)]
-    op_patched: AtomicBool,
-    #[cfg(celld_internal_tests)]
-    op_patches: Mutex<HashMap<&'static str, v8::Global<v8::Function>>>,
-    #[cfg(celld_internal_tests)]
-    op_patches_active: Mutex<HashSet<&'static str>>,
 }
 
 /// The harness functions the host calls on the boundary of every cell event.
@@ -2617,55 +2271,7 @@ struct ExecutionTermination {
     context_id: Option<u64>,
 }
 
-#[cfg(all(test, celld_internal_tests))]
-static CPU_FINISH_TERMINATION_FOR_TEST: Mutex<Option<(usize, usize)>> = Mutex::new(None);
-
-#[cfg(all(test, celld_internal_tests))]
-fn terminate_on_cpu_finish_for_test(runtime_state: &Arc<ActorRuntimeState>, finish: usize) {
-    let previous = CPU_FINISH_TERMINATION_FOR_TEST
-        .lock()
-        .unwrap()
-        .replace((Arc::as_ptr(runtime_state) as usize, finish));
-    assert!(
-        previous.is_none(),
-        "a CPU finish termination is already armed"
-    );
-}
-
-#[cfg(all(test, celld_internal_tests))]
-fn inject_cpu_finish_termination_for_test(
-    tc: &mut v8::PinScope,
-    entry: &InFlight,
-) -> Option<String> {
-    let mut armed = CPU_FINISH_TERMINATION_FOR_TEST.lock().unwrap();
-    let (runtime_state, remaining) = armed.as_mut()?;
-    if *runtime_state != Arc::as_ptr(&entry.runtime_state) as usize {
-        return None;
-    }
-    *remaining = remaining.saturating_sub(1);
-    if *remaining != 0 {
-        return None;
-    }
-    armed.take();
-    let error = "Worker exceeded CPU limit of 10 ms".to_string();
-    *entry
-        .runtime_state
-        .termination
-        .lock()
-        .expect("termination lock poisoned") = Some(ExecutionTermination {
-        error: error.clone(),
-        actor_scope: None,
-        context_id: None,
-    });
-    tc.terminate_execution();
-    Some(error)
-}
-
 fn finish_cpu_turn(_tc: &mut v8::PinScope, entry: &InFlight) -> Result<(), String> {
-    #[cfg(all(test, celld_internal_tests))]
-    if let Some(error) = inject_cpu_finish_termination_for_test(_tc, entry) {
-        return Err(error);
-    }
     entry.context.finish_cpu_turn()
 }
 
@@ -2692,7 +2298,7 @@ struct CpuWatch {
 #[derive(Default)]
 struct CpuWatchdogState {
     next_id: u64,
-    watches: HashMap<u64, CpuWatch>,
+    watches: BTreeMap<u64, CpuWatch>,
 }
 
 struct CpuWatchdogService {
@@ -2741,17 +2347,6 @@ impl CpuWatchdog {
         drop(state);
         wake.notify_one();
         Some(Self { id })
-    }
-
-    #[cfg(all(test, celld_internal_tests))]
-    fn is_registered_for_test(&self) -> bool {
-        cpu_watchdog_service()
-            .shared
-            .0
-            .lock()
-            .unwrap()
-            .watches
-            .contains_key(&self.id)
     }
 }
 
@@ -3158,16 +2753,7 @@ fn send_answer_after_arm_gates<T: Send + 'static>(
     }
     let (completed, completion) = tokio::sync::oneshot::channel();
     let (cancel, mut cancelled) = tokio::sync::oneshot::channel();
-    #[cfg(celld_internal_tests)]
-    let drop_task = asyncrt::services()
-        .wake_entry()
-        .drop_next_gated_reply_task
-        .swap(false, Ordering::AcqRel);
     asyncrt::spawn(async move {
-        #[cfg(celld_internal_tests)]
-        if drop_task {
-            return;
-        }
         enum GateWait {
             Completed(Result<(), String>),
             CallerClosed,
@@ -3287,65 +2873,6 @@ impl std::future::Future for GatedReplyRx {
     }
 }
 
-#[cfg(celld_internal_tests)]
-#[doc(hidden)]
-pub async fn await_arm_gates_for_test(
-    gates: Vec<tokio::sync::oneshot::Receiver<Result<(), String>>>,
-) -> Result<(), String> {
-    await_arm_gates(gates).await
-}
-
-#[cfg(celld_internal_tests)]
-#[doc(hidden)]
-pub enum GatedReplyCompletionForTest {
-    Sent { failure: Option<String> },
-    CallerClosed { failure: Option<String> },
-}
-
-#[cfg(celld_internal_tests)]
-#[doc(hidden)]
-pub struct GatedReplyForTest(GatedReplyRx);
-
-#[cfg(celld_internal_tests)]
-impl std::future::Future for GatedReplyForTest {
-    type Output = Result<GatedReplyCompletionForTest, tokio::sync::oneshot::error::RecvError>;
-
-    fn poll(
-        self: Pin<&mut Self>,
-        context: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Self::Output> {
-        Pin::new(&mut self.get_mut().0).poll(context).map(|result| {
-            result.map(|completion| match completion {
-                GatedReplyCompletion::Sent { failure } => {
-                    GatedReplyCompletionForTest::Sent { failure }
-                }
-                GatedReplyCompletion::CallerClosed { failure } => {
-                    GatedReplyCompletionForTest::CallerClosed { failure }
-                }
-            })
-        })
-    }
-}
-
-#[cfg(celld_internal_tests)]
-#[doc(hidden)]
-pub fn send_answer_after_arm_gates_for_test<T: Send + 'static>(
-    reply: tokio::sync::oneshot::Sender<Result<T>>,
-    value: Result<T>,
-    gates: Vec<tokio::sync::oneshot::Receiver<Result<(), String>>>,
-) -> Option<GatedReplyForTest> {
-    send_answer_after_arm_gates(reply, value, gates).map(GatedReplyForTest)
-}
-
-#[cfg(celld_internal_tests)]
-#[doc(hidden)]
-pub fn drop_next_gated_reply_task_for_test() {
-    asyncrt::services()
-        .wake_entry()
-        .drop_next_gated_reply_task
-        .store(true, Ordering::Release);
-}
-
 pub struct InFlight {
     /// The handler's promise. A `Global` because it outlives the turn that
     /// created it: Locals never cross a turn, exactly as workerd's
@@ -3377,13 +2904,13 @@ pub struct InFlight {
     completed_cell_event: bool,
     /// Ops this request is waiting on, so a completion can be attributed to
     /// the request whose context must be current while its continuation runs.
-    ops: std::collections::HashSet<u64>,
+    ops: std::collections::BTreeSet<u64>,
     /// The subset of `ops` whose resource owns this event's `IoContext`.
     /// These operations continue after the handler and `waitUntil` settle.
-    io_context_ops: std::collections::HashSet<u64>,
+    io_context_ops: std::collections::BTreeSet<u64>,
     /// The subset of `ops` that can run while referenced work is live but
     /// cannot keep this event alive by themselves.
-    unrefed_ops: std::collections::HashSet<u64>,
+    unrefed_ops: std::collections::BTreeSet<u64>,
     /// The alarm bookkeeping this entry still owes, if it is one.
     alarm: Option<AlarmClaim>,
     started: Instant,
@@ -3482,21 +3009,10 @@ impl InFlight {
             Answer::CellRpc(reply) => {
                 let outcome = self
                     .gate_positions()
-                    .map(|(write_position, observed_position)| {
-                        #[cfg(celld_internal_tests)]
-                        if self.scope.as_deref().is_some_and(|scope| {
-                            scope
-                                .split_once(':')
-                                .is_some_and(|(class, _)| class == crate::deploy::QUEUE_CLASS)
-                        }) {
-                            QUEUE_PRODUCER_WRITE_POSITIONS
-                                .with(|positions| positions.borrow_mut().push(write_position));
-                        }
-                        RpcOutcome {
-                            data: rpc_data_ret(tc, value),
-                            write_position,
-                            observed_position,
-                        }
+                    .map(|(write_position, observed_position)| RpcOutcome {
+                        data: rpc_data_ret(tc, value),
+                        write_position,
+                        observed_position,
                     });
                 send_and_end(tc, &self.context, reply, outcome)
             }
@@ -3678,23 +3194,6 @@ impl InFlight {
         &mut self,
     ) -> (Option<&mut GatedReplyRx>, &Arc<IoContext>) {
         (self.gated_reply.as_mut(), &self.context)
-    }
-
-    #[cfg(celld_internal_tests)]
-    #[doc(hidden)]
-    pub fn has_gated_reply_for_test(&self) -> bool {
-        self.gated_reply.is_some()
-    }
-
-    #[cfg(celld_internal_tests)]
-    #[doc(hidden)]
-    pub async fn finish_gated_reply_for_test(&mut self) -> bool {
-        let Some(gated_reply) = self.gated_reply.as_mut() else {
-            return false;
-        };
-        let completion = gated_reply.await;
-        self.finish_gated_reply(completion);
-        true
     }
 
     /// Ask the detached gate owner to release every event gate and finish the
@@ -3916,7 +3415,7 @@ impl InFlight {
             return;
         }
         let mut promises = self.runtime_state.promises.lock().unwrap();
-        for id in self.ops.drain() {
+        for id in std::mem::take(&mut self.ops) {
             promises.remove(&id);
         }
         for (id, _, _) in handed {
@@ -4787,9 +4286,9 @@ fn begin<'s>(
                 gated_reply: None,
                 background: None,
                 completed_cell_event: false,
-                ops: std::collections::HashSet::new(),
-                io_context_ops: std::collections::HashSet::new(),
-                unrefed_ops: std::collections::HashSet::new(),
+                ops: std::collections::BTreeSet::new(),
+                io_context_ops: std::collections::BTreeSet::new(),
+                unrefed_ops: std::collections::BTreeSet::new(),
                 alarm: None,
                 started: Instant::now(),
                 trace: None,
@@ -4879,9 +4378,9 @@ fn begin_entrypoint_rpc(
                 gated_reply: None,
                 background: None,
                 completed_cell_event: false,
-                ops: std::collections::HashSet::new(),
-                io_context_ops: std::collections::HashSet::new(),
-                unrefed_ops: std::collections::HashSet::new(),
+                ops: std::collections::BTreeSet::new(),
+                io_context_ops: std::collections::BTreeSet::new(),
+                unrefed_ops: std::collections::BTreeSet::new(),
                 alarm: None,
                 started: event_started,
                 trace: None,
@@ -5120,9 +4619,9 @@ fn begin_queue(
                 gated_reply: None,
                 background: None,
                 completed_cell_event: false,
-                ops: std::collections::HashSet::new(),
-                io_context_ops: std::collections::HashSet::new(),
-                unrefed_ops: std::collections::HashSet::new(),
+                ops: std::collections::BTreeSet::new(),
+                io_context_ops: std::collections::BTreeSet::new(),
+                unrefed_ops: std::collections::BTreeSet::new(),
                 alarm: None,
                 started: Instant::now(),
                 trace: None,
@@ -5163,10 +4662,6 @@ fn rpc_data_ret(scope: &mut v8::PinScope, ret: v8::Local<v8::Value>) -> RpcData 
 }
 
 fn unix_now_ms() -> i64 {
-    #[cfg(all(test, celld_internal_tests))]
-    if let Some(timestamp_ms) = unix_now_ms_for_test() {
-        return timestamp_ms;
-    }
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -5304,9 +4799,9 @@ fn start_cell_event<'s>(
                 gated_reply: None,
                 background: None,
                 completed_cell_event: false,
-                ops: std::collections::HashSet::new(),
-                io_context_ops: std::collections::HashSet::new(),
-                unrefed_ops: std::collections::HashSet::new(),
+                ops: std::collections::BTreeSet::new(),
+                io_context_ops: std::collections::BTreeSet::new(),
+                unrefed_ops: std::collections::BTreeSet::new(),
                 alarm: None,
                 started: event_started,
                 trace: None,
@@ -5360,9 +4855,9 @@ fn start_cell_event<'s>(
                     gated_reply,
                     background,
                     completed_cell_event: false,
-                    ops: std::collections::HashSet::new(),
-                    io_context_ops: std::collections::HashSet::new(),
-                    unrefed_ops: std::collections::HashSet::new(),
+                    ops: std::collections::BTreeSet::new(),
+                    io_context_ops: std::collections::BTreeSet::new(),
+                    unrefed_ops: std::collections::BTreeSet::new(),
                     alarm: None,
                     started: event_started,
                     trace: None,
@@ -5629,32 +5124,6 @@ fn begin_cell(tc: &mut v8::PinScope, job: CellJob, event_time: i64) -> Begun {
             reply,
             event_time,
         ),
-        #[cfg(celld_internal_tests)]
-        CellJob::SyncErrorForTest {
-            scope,
-            gate,
-            socket_id,
-            terminate,
-            reply,
-        } => start_cell_event(tc, &scope, Answer::Ack(reply), None, None, false, |tc| {
-            register_arm_gate_with_current_event(gate, installed_context());
-            if let Some(socket_id) = socket_id {
-                current_context().sockets.lock().unwrap().push(socket_id);
-            }
-            if terminate {
-                let state = actor_runtime_state(tc);
-                *state.termination.lock().expect("termination lock poisoned") =
-                    Some(ExecutionTermination {
-                        error: "synchronous V8 termination sentinel".to_string(),
-                        actor_scope: None,
-                        context_id: None,
-                    });
-                tc.terminate_execution();
-                Err(anyhow!("generic synchronous dispatch failure"))
-            } else {
-                Err(anyhow!("synchronous cell dispatch sentinel"))
-            }
-        }),
     }
 }
 
@@ -5676,20 +5145,8 @@ fn begin_alarm(
         let _ = reply.send(Err(anyhow!("alarm dispatched before its deadline")));
         return Begun::Nothing;
     }
-    #[cfg(celld_internal_tests)]
-    if let AlarmDispatch::Claimed(retry) = claim {
-        let Some(scheduled_at) = storage::active_alarm_scheduled_time(scope) else {
-            let _ = reply.send(Err(anyhow!("alarm dispatched without a claim")));
-            return Begun::Nothing;
-        };
-        return fire_alarm_handler(tc, scope, scheduled_at, retry, None, request_id, reply);
-    }
     let due_by = match claim {
-        #[cfg(celld_internal_tests)]
-        AlarmDispatch::Armed => i64::MAX,
         AlarmDispatch::Due => event_time,
-        #[cfg(celld_internal_tests)]
-        AlarmDispatch::Claimed(_) => unreachable!("claimed alarms return above"),
     };
     let Some((scheduled_at, retry)) = storage::due_alarm_entry(scope, due_by) else {
         // Nothing is due: another dispatch already ran it, or the handler
@@ -5979,8 +5436,6 @@ enum Started<'s> {
 }
 
 fn settle_isolate_heap(isolate: &mut v8::Isolate) {
-    #[cfg(all(test, celld_internal_tests))]
-    let _observation = HeapSettlementObservationForTest::begin();
     isolate.low_memory_notification();
 }
 
@@ -5989,13 +5444,6 @@ impl Worker {
     /// `fetch`. `do_classes` come from the manifest; `bindings` maps a binding
     /// name to a DO class name (from wrangler metadata).
     ///
-    /// The runtime builds a `WorkerConfig` directly. This cfg-gated helper
-    /// constructs the same value from individual options.
-    #[cfg(celld_internal_tests)]
-    pub fn load(options: WorkerConfigOptions) -> Result<Worker> {
-        Self::load_config(Arc::new(WorkerConfig::new(options)))
-    }
-
     pub fn load_config(config: Arc<WorkerConfig>) -> Result<Worker> {
         let src = config.src.as_str();
         let script_name = config.script_name.as_str();
@@ -6012,8 +5460,6 @@ impl Worker {
             used: AtomicUsize::new(0),
             limit: original_heap_limit,
             last_gc_nudge: Mutex::new(None),
-            #[cfg(celld_internal_tests)]
-            forced_admission_refusal: AtomicBool::new(false),
         });
         let runtime_state = Arc::new(ActorRuntimeState {
             promises: std::sync::Mutex::new(PromiseMap::new()),
@@ -6270,10 +5716,6 @@ impl Worker {
         // Module evaluation and harness installation allocate temporary V8
         // objects. No request can reuse them after these scopes close, and a
         // new cell isolate can otherwise retain their pages indefinitely.
-        // Observe only post-setup collection, so bootstrap GC cannot make
-        // a missing settlement notification pass the regression.
-        #[cfg(all(test, celld_internal_tests))]
-        install_heap_collection_observer_for_test(&mut isolate);
         settle_isolate_heap(&mut isolate);
         Ok(Worker {
             inner: Some(WorkerIsolate {
@@ -6392,14 +5834,6 @@ impl Worker {
         storage::facet_opening(cell).context("the facet opened without an embedded backing")
     }
 
-    /// The opening of the facet `scope` in this isolate, for a test that
-    /// addresses a facet's socket event to it.
-    #[cfg(all(test, celld_internal_tests))]
-    pub(crate) fn facet_opening_for_test(&mut self, scope: &str) -> Option<u64> {
-        let (_locker, _cells) = self.lock();
-        storage::facet_opening(scope)
-    }
-
     /// Close the facet `cell` at `facet_path` of `root`, and every facet
     /// below it that this isolate runs, deepest first. Answers each scope it
     /// closed, including those whose close failed.
@@ -6432,23 +5866,24 @@ impl Worker {
         (closed, outcome)
     }
 
-    /// Drain the alarm moves the last turn committed in this isolate.
+    /// Drain the alarm moves the last turn committed in this isolate, and
+    /// the cells whose database failed an I/O call in it.
     ///
     /// An alarm move is a turn output, exactly like the ops a turn starts:
     /// the drive that ran the turn reports it to the host, so a handler
     /// that arms an alarm and then awaits it is schedulable immediately,
     /// not when the request ends. A separate call rather than part of the
     /// turn methods' return because stateless turns cannot move an alarm
-    /// and never pay for it.
+    /// or touch a cell's database, and never pay for it.
     /// Bind the revision under the isolate lock too. A later reporter callback
     /// can run after another turn arms the cell; sampling there would combine
     /// the old value with the new arm's authority to change its wake entry.
-    pub fn take_alarm_moves(&mut self) -> Vec<(String, celld_logic::wake::AlarmSnapshot)> {
+    pub fn take_turn_report(&mut self) -> storage::TurnReport {
         let Some(inner) = self.inner.as_mut() else {
-            return Vec::new();
+            return storage::TurnReport::default();
         };
         let (_locker, _cells) = inner.lock();
-        storage::take_alarm_moves()
+        storage::take_turn_report()
     }
 
     pub fn set_id_name(&mut self, scope: &str, name: &str) -> Result<()> {
@@ -6643,12 +6078,6 @@ macro_rules! ops {
                     args: v8::FunctionCallbackArguments<'s>,
                     rv: v8::ReturnValue<'s, v8::Value>,
                 ) {
-                    #[cfg(celld_internal_tests)]
-                    let mut rv = rv;
-                    #[cfg(celld_internal_tests)]
-                    if call_op_patch(scope, $name, &args, &mut rv) {
-                        return;
-                    }
                     let before = asyncrt::spawn_count();
                     $op(scope, args, rv);
                     if asyncrt::spawn_count() != before {
@@ -6684,11 +6113,7 @@ pub(super) struct InternalArguments<'s> {
 }
 
 fn op_names() -> impl Iterator<Item = &'static str> {
-    #[cfg(celld_internal_tests)]
-    let test = TEST_OP_NAMES.iter().copied();
-    #[cfg(not(celld_internal_tests))]
-    let test = std::iter::empty();
-    OP_NAMES.iter().copied().chain(test)
+    OP_NAMES.iter().copied()
 }
 
 impl<'s> InternalArguments<'s> {
@@ -6719,8 +6144,6 @@ fn install_ops<'s>(scope: &mut v8::PinScope<'s, '_>) -> InternalArguments<'s> {
     let internals = v8::Object::new(scope);
     let mut functions = Vec::new();
     install_op_functions(scope, &mut functions);
-    #[cfg(celld_internal_tests)]
-    install_test_op_functions(scope, &mut functions);
     let mut functions = functions.into_iter();
     // Read-only: a test that assigns `__celld.__op = fn`, the idiom that
     // patching a global once allowed, throws instead of binding a script that
@@ -6739,20 +6162,6 @@ fn install_ops<'s>(scope: &mut v8::PinScope<'s, '_>) -> InternalArguments<'s> {
         .internals
         .set(v8::Global::new(scope, internals))
         .unwrap_or_else(|_| panic!("internals were already installed"));
-    // A test build exposes the internals object, so an engine test can reach
-    // ops and harness state by name and patch an op through
-    // `__test_patch_op`. A shipping isolate has no `__`-prefixed global.
-    #[cfg(celld_internal_tests)]
-    {
-        let global = scope.get_current_context().global(scope);
-        let key = v8_strings::key(scope, &v8_strings::INTERNALS);
-        global.define_own_property(
-            scope,
-            key.into(),
-            internals.into(),
-            v8::PropertyAttribute::DONT_ENUM,
-        );
-    }
     arguments
 }
 
@@ -6831,77 +6240,6 @@ pub(super) fn run_internal_snippet<'s>(
         values: vec![internals(scope).into()],
     };
     bootstrap::run_internal_script(scope, None, code, &arguments).ok()
-}
-
-/// `__test_patch_op(name, fn | null)`: route the named op through `fn` for
-/// the rest of the isolate's life, or restore it. The patch receives the op's
-/// arguments and `this`; an op it calls itself runs the real op, so a patch
-/// can observe or clamp arguments and then forward them.
-///
-/// The forward must happen before the patch returns. The re-entrancy guard
-/// is held for that synchronous extent only, so a forward after an `await`
-/// meets the patch again and recurses.
-#[cfg(celld_internal_tests)]
-fn op_test_patch_op(
-    scope: &mut v8::PinScope,
-    args: v8::FunctionCallbackArguments,
-    _rv: v8::ReturnValue<v8::Value>,
-) {
-    let requested = args.get(0).to_rust_string_lossy(scope);
-    let Some(name) = op_names()
-        .filter(|name| *name != "__test_patch_op")
-        .find(|name| *name == requested)
-    else {
-        return loader_throw(
-            scope,
-            &format!("__test_patch_op: {requested} is not a patchable op"),
-        );
-    };
-    let state = actor_runtime_state(scope);
-    let mut patches = state.op_patches.lock().unwrap();
-    match v8::Local::<v8::Function>::try_from(args.get(1)) {
-        Ok(patch) => {
-            state.op_patched.store(true, Ordering::Relaxed);
-            patches.insert(name, v8::Global::new(scope, patch));
-        }
-        Err(_) => {
-            patches.remove(name);
-        }
-    }
-}
-
-#[cfg(celld_internal_tests)]
-fn call_op_patch(
-    scope: &mut v8::PinScope,
-    name: &'static str,
-    args: &v8::FunctionCallbackArguments,
-    rv: &mut v8::ReturnValue<v8::Value>,
-) -> bool {
-    let state = actor_runtime_state(scope);
-    if !state.op_patched.load(Ordering::Relaxed) {
-        return false;
-    }
-    let patch = state
-        .op_patches
-        .lock()
-        .unwrap()
-        .get(name)
-        .map(|patch| v8::Local::new(scope, patch));
-    let Some(patch) = patch else {
-        return false;
-    };
-    // Re-entered from inside the patch: this call is the forward to the real
-    // op.
-    if !state.op_patches_active.lock().unwrap().insert(name) {
-        return false;
-    }
-    let values: Vec<v8::Local<v8::Value>> = (0..args.length()).map(|i| args.get(i)).collect();
-    let result = patch.call(scope, args.this().into(), &values);
-    state.op_patches_active.lock().unwrap().remove(name);
-    if let Some(result) = result {
-        rv.set(result);
-    }
-    true
 }
 
 // Every op below is reachable from application code, including a Worker
@@ -7114,36 +6452,6 @@ ops! { OP_NAMES, install_op_functions,
         "__zlib_stream_drop" => zlib::op_zlib_stream_drop,
 }
 
-#[cfg(celld_internal_tests)]
-ops! { TEST_OP_NAMES, install_test_op_functions,
-    "__test_patch_op" => op_test_patch_op,
-    "__test_gc" => op_test_gc,
-        "__loader_count" => op_loader_count,
-        "__test_set_heap_limit_excessively_exceeded" =>
-            op_test_set_heap_limit_excessively_exceeded,
-        "__test_force_heap_admission_refusal" =>
-            op_test_force_heap_admission_refusal,
-        "__test_heap_share" => op_test_heap_share,
-        "__test_external_memory" => op_test_external_memory,
-        "__test_workflow_event_consumed" => op_test_workflow_event_consumed,
-        "__test_workflow_meta_created" => op_test_workflow_meta_created,
-        "__test_workflow_terminal_alarm_set" => op_test_workflow_terminal_alarm_set,
-        "__test_queue_dlq_accepted" => op_test_queue_dlq_accepted,
-        "__test_queue_metrics_materialized" => op_test_queue_metrics_materialized,
-        "__test_queue_producer_group" => op_test_queue_producer_group,
-        "__test_queue_rearm_bounded" => op_test_queue_rearm_bounded,
-        "__test_queue_lease_lookup_plan" => op_test_queue_lease_lookup_plan,
-        "__test_kv_list_plan" => op_test_kv_list_plan,
-        "__sql_set_max_page_count_for_test" =>
-            storage_ops::op_sql_set_max_page_count_for_test,
-        "__sql_set_write_fault_for_test" => storage_ops::op_sql_set_write_fault_for_test,
-        "__sql_set_cache_size_for_test" => storage_ops::op_sql_set_cache_size_for_test,
-        "__sql_set_interrupt_fault_for_test" =>
-            storage_ops::op_sql_set_interrupt_fault_for_test,
-    "__sql_register_nomem_function_for_test" =>
-        storage_ops::op_sql_register_nomem_function_for_test,
-}
-
 /// `__kv_blob(requestJson, bytes?)` -> Promise<string | Uint8Array>.
 ///
 /// One op for the whole large-value path, following `__d1_run` rather than
@@ -7253,10 +6561,6 @@ fn op_queue_policy(
                 return loader_throw(scope, &format!("invalid Queue policy input: {error}"))
             }
         };
-    #[cfg(celld_internal_tests)]
-    if request.get("op").and_then(serde_json::Value::as_str) == Some("settlement") {
-        QUEUE_SETTLEMENT_POLICY_OBSERVED.with(|observed| observed.set(true));
-    }
     match crate::queue_policy::run(&request) {
         Ok(value) => {
             let value = v8::String::new(scope, &value.to_string()).unwrap();
@@ -7538,14 +6842,14 @@ pub struct LoaderEntry {
     state: tokio::sync::watch::Receiver<LoaderState>,
 }
 
-type LoaderRegistry = HashMap<u64, LoaderEntry>;
+type LoaderRegistry = BTreeMap<u64, LoaderEntry>;
 static LOADER_REGISTRY: OnceLock<std::sync::Mutex<LoaderRegistry>> = OnceLock::new();
 static LOADER_NEXT_ID: AtomicU64 = AtomicU64::new(1);
 static LOADER_NEXT_OWNER: AtomicU64 = AtomicU64::new(1);
 
 #[doc(hidden)]
 pub fn loader_registry() -> &'static std::sync::Mutex<LoaderRegistry> {
-    LOADER_REGISTRY.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+    LOADER_REGISTRY.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()))
 }
 
 /// Remove the registry references for every child of `owner`. The caller
@@ -8337,9 +7641,9 @@ impl FacetHost {
 /// `finish_cell_adoption` closes it in the root's give-back turn, and its
 /// slot can be freed while a reference is held, so a later turn on it would
 /// panic.
-static ROOT_FACETS: OnceLock<Mutex<HashMap<(String, u64), RootFacets>>> = OnceLock::new();
+static ROOT_FACETS: OnceLock<Mutex<BTreeMap<(String, u64), RootFacets>>> = OnceLock::new();
 
-fn root_facets() -> std::sync::MutexGuard<'static, HashMap<(String, u64), RootFacets>> {
+fn root_facets() -> std::sync::MutexGuard<'static, BTreeMap<(String, u64), RootFacets>> {
     ROOT_FACETS
         .get_or_init(Mutex::default)
         .lock()
@@ -8794,9 +8098,9 @@ type FacetClose = tokio::sync::watch::Receiver<Option<Result<(), String>>>;
 
 /// The facet closes still running, by the database each one releases. The
 /// next run of a facet opens its database only once its close has ended.
-static FACET_CLOSES: OnceLock<Mutex<HashMap<FacetKey, FacetClose>>> = OnceLock::new();
+static FACET_CLOSES: OnceLock<Mutex<BTreeMap<FacetKey, FacetClose>>> = OnceLock::new();
 
-fn facet_closes() -> std::sync::MutexGuard<'static, HashMap<FacetKey, FacetClose>> {
+fn facet_closes() -> std::sync::MutexGuard<'static, BTreeMap<FacetKey, FacetClose>> {
     FACET_CLOSES
         .get_or_init(Mutex::default)
         .lock()
@@ -8935,11 +8239,15 @@ fn op_facet_delete(
     let async_id = asyncrt::enqueue(async move {
         let Some(sender) = FACET_TX.get() else {
             let (path, _) = open_facet_file(&parent, names.last().unwrap()).await?;
-            for suffix in ["", "-wal", "-shm"] {
-                let mut file = path.clone().into_os_string();
-                file.push(suffix);
-                let _ = asyncrt::fs().remove_file(std::path::Path::new(&file));
-            }
+            let filesystem = asyncrt::fs();
+            asyncrt::on_disk(move || {
+                for suffix in ["", "-wal", "-shm"] {
+                    let mut file = path.clone().into_os_string();
+                    file.push(suffix);
+                    let _ = filesystem.remove_file(std::path::Path::new(&file));
+                }
+            })
+            .await;
             return Ok(Vec::new());
         };
         let (reply, receive) = tokio::sync::oneshot::channel();
@@ -9115,7 +8423,7 @@ fn op_rpc_signal_new(
     rpc_signals()
         .lock()
         .unwrap()
-        .insert(signal, RpcSignalState::Live(HashMap::new()));
+        .insert(signal, RpcSignalState::Live(BTreeMap::new()));
     let signal = v8::String::new(scope, &request_id_string(signal)).unwrap();
     rv.set(signal.into());
 }
@@ -10243,7 +9551,10 @@ fn op_do_id(
             return;
         }
         "unique" => {
-            if getrandom::fill(&mut id[..16]).is_err() {
+            // A unique id must be unguessable, as `newUniqueId` promises.
+            #[allow(clippy::disallowed_methods)]
+            let filled = getrandom::fill(&mut id[..16]);
+            if filled.is_err() {
                 throw_durable_object_id_error(scope, "secure random generation failed");
                 return;
             }
@@ -10319,8 +9630,6 @@ mod crypto;
 mod html_rewriter;
 mod instances;
 mod tcp;
-#[cfg(celld_internal_tests)]
-pub use tcp::test_extra_tls_root;
 mod zlib;
 
 fn op_actor_abort(
@@ -10508,320 +9817,11 @@ fn op_heap_over_admission_share(
     let state = scope.get_slot::<Arc<HeapLimitState>>().cloned();
     let over = match state {
         // A condemned isolate admits nothing, whatever the heap now reads.
-        Some(state)
-            if state.excessively_exceeded.load(Ordering::Relaxed)
-                || admission_refusal_forced(&state) =>
-        {
-            true
-        }
+        Some(state) if state.excessively_exceeded.load(Ordering::Relaxed) => true,
         Some(state) => heap_share(scope, state.limit) >= HEAP_ADMISSION_SHARE,
         None => false,
     };
     rv.set(v8::Boolean::new(scope, over).into());
-}
-#[cfg(celld_internal_tests)]
-fn op_test_set_heap_limit_excessively_exceeded(
-    scope: &mut v8::PinScope,
-    args: v8::FunctionCallbackArguments,
-    _rv: v8::ReturnValue<v8::Value>,
-) {
-    if let Some(state) = scope.get_slot::<Arc<HeapLimitState>>() {
-        state
-            .excessively_exceeded
-            .store(args.get(0).boolean_value(scope), Ordering::Relaxed);
-    }
-}
-#[cfg(celld_internal_tests)]
-fn op_test_force_heap_admission_refusal(
-    scope: &mut v8::PinScope,
-    args: v8::FunctionCallbackArguments,
-    _rv: v8::ReturnValue<v8::Value>,
-) {
-    if let Some(state) = scope.get_slot::<Arc<HeapLimitState>>() {
-        state
-            .forced_admission_refusal
-            .store(args.get(0).boolean_value(scope), Ordering::Relaxed);
-    }
-}
-#[cfg(celld_internal_tests)]
-fn op_test_gc(
-    scope: &mut v8::PinScope,
-    _args: v8::FunctionCallbackArguments,
-    _rv: v8::ReturnValue<v8::Value>,
-) {
-    scope.request_garbage_collection_for_testing(v8::GarbageCollectionType::Full);
-}
-
-#[cfg(celld_internal_tests)]
-thread_local! {
-    static FAIL_NEXT_WORKFLOW_EVENT_CONSUMPTION: std::cell::Cell<bool> = const {
-        std::cell::Cell::new(false)
-    };
-    static FAIL_NEXT_WORKFLOW_META_CREATION: std::cell::Cell<bool> = const {
-        std::cell::Cell::new(false)
-    };
-    static FAIL_NEXT_WORKFLOW_TERMINAL_ALARM_SET: std::cell::Cell<bool> = const {
-        std::cell::Cell::new(false)
-    };
-    static FAIL_NEXT_QUEUE_DLQ_ACCEPT: std::cell::Cell<bool> = const {
-        std::cell::Cell::new(false)
-    };
-    static QUEUE_DLQ_ACCEPT_CALLS: std::cell::Cell<usize> = const {
-        std::cell::Cell::new(0)
-    };
-    static QUEUE_METRICS_MATERIALIZED: std::cell::Cell<bool> = const {
-        std::cell::Cell::new(false)
-    };
-    static QUEUE_PRODUCER_GROUPS: std::cell::RefCell<Vec<(usize, usize)>> = const {
-        std::cell::RefCell::new(Vec::new())
-    };
-    static QUEUE_PRODUCER_WRITE_POSITIONS: std::cell::RefCell<Vec<Option<u64>>> = const {
-        std::cell::RefCell::new(Vec::new())
-    };
-    static QUEUE_REARM_OBSERVED: std::cell::Cell<bool> = const {
-        std::cell::Cell::new(false)
-    };
-    static QUEUE_REARM_POSITIVE: std::cell::Cell<bool> = const {
-        std::cell::Cell::new(false)
-    };
-    static QUEUE_REARM_BOUND_VIOLATED: std::cell::Cell<bool> = const {
-        std::cell::Cell::new(false)
-    };
-    static QUEUE_SETTLEMENT_POLICY_OBSERVED: std::cell::Cell<bool> = const {
-        std::cell::Cell::new(false)
-    };
-    static QUEUE_LEASE_LOOKUP_PLANS: std::cell::RefCell<Vec<String>> = const {
-        std::cell::RefCell::new(Vec::new())
-    };
-    static KV_LIST_PLANS: std::cell::RefCell<Vec<String>> = const {
-        std::cell::RefCell::new(Vec::new())
-    };
-}
-
-#[cfg(celld_internal_tests)]
-#[doc(hidden)]
-pub fn fail_next_workflow_event_consumption_for_test() {
-    FAIL_NEXT_WORKFLOW_EVENT_CONSUMPTION.with(|fail| fail.set(true));
-}
-
-#[cfg(celld_internal_tests)]
-#[doc(hidden)]
-pub fn fail_next_workflow_meta_creation_for_test() {
-    FAIL_NEXT_WORKFLOW_META_CREATION.with(|fail| fail.set(true));
-}
-
-#[cfg(celld_internal_tests)]
-#[doc(hidden)]
-pub fn fail_next_workflow_terminal_alarm_set_for_test() {
-    FAIL_NEXT_WORKFLOW_TERMINAL_ALARM_SET.with(|fail| fail.set(true));
-}
-
-#[cfg(celld_internal_tests)]
-#[doc(hidden)]
-pub fn fail_next_queue_dlq_accept_for_test() {
-    FAIL_NEXT_QUEUE_DLQ_ACCEPT.with(|fail| fail.set(true));
-}
-
-#[cfg(celld_internal_tests)]
-pub fn reset_queue_dlq_accept_calls_for_test() {
-    QUEUE_DLQ_ACCEPT_CALLS.with(|calls| calls.set(0));
-}
-
-#[cfg(celld_internal_tests)]
-#[doc(hidden)]
-pub fn queue_dlq_accept_calls_for_test() -> usize {
-    QUEUE_DLQ_ACCEPT_CALLS.with(std::cell::Cell::get)
-}
-
-#[cfg(celld_internal_tests)]
-pub fn reset_queue_hot_path_observations_for_test() {
-    QUEUE_METRICS_MATERIALIZED.with(|observed| observed.set(false));
-    QUEUE_REARM_OBSERVED.with(|observed| observed.set(false));
-    QUEUE_REARM_POSITIVE.with(|observed| observed.set(false));
-    QUEUE_REARM_BOUND_VIOLATED.with(|violated| violated.set(false));
-}
-
-#[cfg(celld_internal_tests)]
-#[doc(hidden)]
-pub fn queue_hot_path_observations_for_test() -> (bool, bool, bool) {
-    let materialized = QUEUE_METRICS_MATERIALIZED.with(std::cell::Cell::get);
-    let bounded = QUEUE_REARM_OBSERVED.with(std::cell::Cell::get)
-        && QUEUE_REARM_POSITIVE.with(std::cell::Cell::get)
-        && !QUEUE_REARM_BOUND_VIOLATED.with(std::cell::Cell::get);
-    let violated = QUEUE_REARM_BOUND_VIOLATED.with(std::cell::Cell::get);
-    (materialized, bounded, violated)
-}
-
-#[cfg(celld_internal_tests)]
-pub fn reset_queue_producer_groups_for_test() {
-    QUEUE_PRODUCER_GROUPS.with(|groups| groups.borrow_mut().clear());
-    QUEUE_PRODUCER_WRITE_POSITIONS.with(|positions| positions.borrow_mut().clear());
-}
-
-#[cfg(celld_internal_tests)]
-#[doc(hidden)]
-pub fn queue_producer_groups_for_test() -> Vec<(usize, usize)> {
-    QUEUE_PRODUCER_GROUPS.with(|groups| groups.borrow().clone())
-}
-
-#[cfg(celld_internal_tests)]
-#[doc(hidden)]
-pub fn queue_producer_write_positions_for_test() -> Vec<Option<u64>> {
-    QUEUE_PRODUCER_WRITE_POSITIONS.with(|positions| positions.borrow().clone())
-}
-
-#[cfg(celld_internal_tests)]
-#[doc(hidden)]
-pub fn reset_queue_lease_lookup_plans_for_test() {
-    QUEUE_LEASE_LOOKUP_PLANS.with(|plans| plans.borrow_mut().clear());
-}
-
-#[cfg(celld_internal_tests)]
-#[doc(hidden)]
-pub fn queue_lease_lookup_plans_for_test() -> Vec<String> {
-    QUEUE_LEASE_LOOKUP_PLANS.with(|plans| plans.borrow().clone())
-}
-
-#[cfg(celld_internal_tests)]
-#[doc(hidden)]
-pub fn reset_kv_list_plans_for_test() {
-    KV_LIST_PLANS.with(|plans| plans.borrow_mut().clear());
-}
-
-#[cfg(celld_internal_tests)]
-#[doc(hidden)]
-pub fn kv_list_plans_for_test() -> Vec<String> {
-    KV_LIST_PLANS.with(|plans| plans.borrow().clone())
-}
-
-#[cfg(celld_internal_tests)]
-#[doc(hidden)]
-pub fn reset_queue_settlement_policy_observation_for_test() {
-    QUEUE_SETTLEMENT_POLICY_OBSERVED.with(|observed| observed.set(false));
-}
-
-#[cfg(celld_internal_tests)]
-#[doc(hidden)]
-pub fn queue_settlement_policy_observed_for_test() -> bool {
-    QUEUE_SETTLEMENT_POLICY_OBSERVED.with(std::cell::Cell::get)
-}
-
-#[cfg(celld_internal_tests)]
-fn op_test_workflow_event_consumed(
-    scope: &mut v8::PinScope,
-    _args: v8::FunctionCallbackArguments,
-    _rv: v8::ReturnValue<v8::Value>,
-) {
-    let fail = FAIL_NEXT_WORKFLOW_EVENT_CONSUMPTION.with(|fail| fail.replace(false));
-    if fail {
-        throw_storage_error(
-            scope,
-            "workflow event consumption",
-            "injected failure after workflow event delete",
-        );
-    }
-}
-
-#[cfg(celld_internal_tests)]
-fn op_test_workflow_meta_created(
-    scope: &mut v8::PinScope,
-    _args: v8::FunctionCallbackArguments,
-    _rv: v8::ReturnValue<v8::Value>,
-) {
-    let fail = FAIL_NEXT_WORKFLOW_META_CREATION.with(|fail| fail.replace(false));
-    if fail {
-        throw_storage_error(
-            scope,
-            "workflow creation",
-            "injected failure after workflow metadata write",
-        );
-    }
-}
-
-#[cfg(celld_internal_tests)]
-fn op_test_workflow_terminal_alarm_set(
-    scope: &mut v8::PinScope,
-    _args: v8::FunctionCallbackArguments,
-    _rv: v8::ReturnValue<v8::Value>,
-) {
-    let fail = FAIL_NEXT_WORKFLOW_TERMINAL_ALARM_SET.with(|fail| fail.replace(false));
-    if fail {
-        throw_storage_error(
-            scope,
-            "workflow terminal alarm installation",
-            "injected failure after workflow terminal alarm installation",
-        );
-    }
-}
-
-#[cfg(celld_internal_tests)]
-fn op_test_queue_dlq_accepted(
-    scope: &mut v8::PinScope,
-    _args: v8::FunctionCallbackArguments,
-    _rv: v8::ReturnValue<v8::Value>,
-) {
-    QUEUE_DLQ_ACCEPT_CALLS.with(|calls| calls.set(calls.get() + 1));
-    let fail = FAIL_NEXT_QUEUE_DLQ_ACCEPT.with(|fail| fail.replace(false));
-    if fail {
-        throw_storage_error(
-            scope,
-            "Queue DLQ transfer",
-            "injected failure after the target accepted the message",
-        );
-    }
-}
-
-#[cfg(celld_internal_tests)]
-fn op_test_queue_metrics_materialized(
-    _scope: &mut v8::PinScope,
-    _args: v8::FunctionCallbackArguments,
-    _rv: v8::ReturnValue<v8::Value>,
-) {
-    QUEUE_METRICS_MATERIALIZED.with(|observed| observed.set(true));
-}
-
-#[cfg(celld_internal_tests)]
-fn op_test_queue_producer_group(
-    scope: &mut v8::PinScope,
-    args: v8::FunctionCallbackArguments,
-    _rv: v8::ReturnValue<v8::Value>,
-) {
-    let calls = args.get(0).integer_value(scope).unwrap_or(0).max(0) as usize;
-    let messages = args.get(1).integer_value(scope).unwrap_or(0).max(0) as usize;
-    QUEUE_PRODUCER_GROUPS.with(|groups| groups.borrow_mut().push((calls, messages)));
-}
-
-#[cfg(celld_internal_tests)]
-fn op_test_queue_lease_lookup_plan(
-    scope: &mut v8::PinScope,
-    args: v8::FunctionCallbackArguments,
-    _rv: v8::ReturnValue<v8::Value>,
-) {
-    let plan = args.get(0).to_rust_string_lossy(scope);
-    QUEUE_LEASE_LOOKUP_PLANS.with(|plans| plans.borrow_mut().push(plan));
-}
-
-#[cfg(celld_internal_tests)]
-fn op_test_kv_list_plan(
-    scope: &mut v8::PinScope,
-    args: v8::FunctionCallbackArguments,
-    _rv: v8::ReturnValue<v8::Value>,
-) {
-    let plan = args.get(0).to_rust_string_lossy(scope);
-    KV_LIST_PLANS.with(|plans| plans.borrow_mut().push(plan));
-}
-
-#[cfg(celld_internal_tests)]
-fn op_test_queue_rearm_bounded(
-    scope: &mut v8::PinScope,
-    args: v8::FunctionCallbackArguments,
-    _rv: v8::ReturnValue<v8::Value>,
-) {
-    QUEUE_REARM_OBSERVED.with(|observed| observed.set(true));
-    QUEUE_REARM_POSITIVE.with(|observed| observed.set(observed.get() || args.get(1).is_true()));
-    if !args.get(0).boolean_value(scope) {
-        QUEUE_REARM_BOUND_VIOLATED.with(|violated| violated.set(true));
-    }
 }
 // `celld r2` writes an object a binding then reads, so the operator command
 // calls the very functions the ops call rather than a second implementation
@@ -11089,7 +10089,7 @@ struct IoEventState {
 /// share it, while a concurrent or later request receives a different tree.
 /// No path can escape into the host filesystem.
 struct RequestVfs {
-    nodes: HashMap<String, VfsNode>,
+    nodes: BTreeMap<String, VfsNode>,
 }
 
 /// Keep the node kind in the tree, even while the first slice can only create
@@ -11106,7 +10106,7 @@ enum VfsNode {
 /// request would repeat the work and re-copy every module body. `BundleFs`
 /// below keeps one `Arc` and hands a clone to each reader.
 struct BundleTree {
-    nodes: HashMap<String, BundleNode>,
+    nodes: BTreeMap<String, BundleNode>,
 }
 
 /// A projected node. A file owns `Bytes` so a read is a refcount bump rather
@@ -11147,7 +10147,7 @@ impl BundleTree {
     /// intervening directory. The entry module is projected under the name it
     /// compiles as, matching workerd's `mainScriptName` entry.
     fn project(config: &WorkerConfig) -> Self {
-        let mut nodes = HashMap::new();
+        let mut nodes = BTreeMap::new();
         nodes.insert("/bundle".to_string(), BundleNode::Directory);
         let entry = std::iter::once((
             ENTRY_MODULE_NAME,
@@ -11212,7 +10212,7 @@ struct InputGateClaims {
     /// watch wakes its pending gate acquisition even when the promise
     /// reaction that requested the gate belongs to another event.
     retired: bool,
-    held: HashMap<celld_logic::gate::EventId, String>,
+    held: BTreeMap<celld_logic::gate::EventId, String>,
     retirement: tokio::sync::watch::Sender<bool>,
 }
 
@@ -11221,7 +10221,7 @@ impl Default for InputGateClaims {
         let (retirement, _) = tokio::sync::watch::channel(false);
         Self {
             retired: false,
-            held: HashMap::new(),
+            held: BTreeMap::new(),
             retirement,
         }
     }
@@ -11367,7 +10367,7 @@ pub struct IoContext {
     /// Host-backed request bodies this handler owns. A subrequest transfers
     /// an id out before its target takes ownership, so only one request can
     /// reclaim an unread tail.
-    body_streams: Mutex<HashMap<u64, HttpStreamClaim>>,
+    body_streams: Mutex<BTreeMap<u64, HttpStreamClaim>>,
     /// Output-gate capture. While a `webSocketMessage` runs, the frames it
     /// sends are collected here instead of reaching the wire, so the shell
     /// can hold them until the message's write is durable. A stack, so a
@@ -11414,7 +10414,7 @@ pub struct IoContext {
     /// IDs of nested `WorkerEntrypoint` calls that have not settled. The
     /// driver consumes these IDs only when the request has no native work, so
     /// it can reject the calls instead of timing out the enclosing event.
-    pending_events: Mutex<HashSet<u64>>,
+    pending_events: Mutex<BTreeSet<u64>>,
     /// The invocation-local subrequest budget. The count lives with the
     /// request context, so two concurrent calls into one loaded isolate never
     /// spend one another's allowance.
@@ -11630,14 +10630,14 @@ impl IoContext {
             tcp_sockets: Mutex::new(Vec::new()),
             input_gates: Mutex::new(InputGateClaims::default()),
             cross_entry_gates: CrossEntryGateClaims::default(),
-            body_streams: Mutex::new(HashMap::new()),
+            body_streams: Mutex::new(BTreeMap::new()),
             ws_capture: Mutex::new(Vec::new()),
             egress: Mutex::new(Vec::new()),
             handed: Mutex::new(Some(Vec::new())),
             handed_len: AtomicUsize::new(0),
             handed_wake: tokio::sync::Notify::new(),
             instance_ended: AtomicBool::new(false),
-            pending_events: Mutex::new(HashSet::new()),
+            pending_events: Mutex::new(BTreeSet::new()),
             subrequest_limit: limits.and_then(|limits| limits.sub_requests),
             subrequests: AtomicUsize::new(0),
             redirect_client: OnceLock::new(),
@@ -11718,9 +10718,8 @@ impl IoContext {
 
     fn take_pending_events(&self) -> Vec<u64> {
         let mut pending = self.pending_events.lock().unwrap();
-        let mut ids = pending.drain().collect::<Vec<_>>();
-        ids.sort_unstable();
-        ids
+        // In ascending id order: the set is ordered.
+        std::mem::take(&mut *pending).into_iter().collect()
     }
 
     /// Resolve once another turn has handed this event an op or started a
@@ -11801,9 +10800,8 @@ impl IoContext {
         let mut claims = self.input_gates.lock().unwrap();
         claims.retired = true;
         claims.retirement.send_replace(true);
-        let mut held = claims
-            .held
-            .drain()
+        let mut held = std::mem::take(&mut claims.held)
+            .into_iter()
             .map(|(event, cell)| (cell, event))
             .collect::<Vec<_>>();
         held.sort_unstable();
@@ -11968,94 +10966,6 @@ impl IoContext {
         drop(original);
         drop(replaced);
     }
-
-    #[cfg(celld_internal_tests)]
-    #[doc(hidden)]
-    pub fn begin_event_for_test(&self) {
-        self.begin_event();
-    }
-
-    #[cfg(celld_internal_tests)]
-    #[doc(hidden)]
-    pub fn end_event_for_test(&self) -> Option<()> {
-        self.end_event().map(drop)
-    }
-
-    #[cfg(celld_internal_tests)]
-    #[doc(hidden)]
-    pub fn register_arm_gate_for_test(
-        &self,
-        gate: tokio::sync::oneshot::Receiver<Result<(), String>>,
-    ) -> Result<(), tokio::sync::oneshot::Receiver<Result<(), String>>> {
-        self.register_arm_gate(gate)
-    }
-
-    #[cfg(celld_internal_tests)]
-    #[doc(hidden)]
-    pub fn take_arm_gates_for_test(
-        &self,
-    ) -> Vec<tokio::sync::oneshot::Receiver<Result<(), String>>> {
-        self.take_arm_gates()
-    }
-}
-
-#[cfg(celld_internal_tests)]
-#[doc(hidden)]
-#[derive(Default)]
-pub struct IoContextRegistryForTest(Arc<ActorRuntimeState>);
-
-#[cfg(celld_internal_tests)]
-impl IoContextRegistryForTest {
-    #[doc(hidden)]
-    pub fn track(&self) -> (u64, Arc<IoContext>) {
-        let context = IoContext::tracked(&self.0, "Test:test");
-        let id = context
-            .continuation
-            .as_ref()
-            .map(|(id, _)| *id)
-            .expect("a tracked IoContext has a continuation id");
-        (id, context)
-    }
-
-    #[doc(hidden)]
-    pub fn resolves_to(&self, id: u64, expected: &Arc<IoContext>) -> bool {
-        self.0
-            .io_context(id)
-            .is_some_and(|context| Arc::ptr_eq(&context, expected))
-    }
-
-    #[doc(hidden)]
-    pub fn contains(&self, id: u64) -> bool {
-        self.0.io_contexts.lock().unwrap().contains_key(&id)
-    }
-
-    #[doc(hidden)]
-    pub fn is_empty(&self) -> bool {
-        self.0.io_contexts.lock().unwrap().is_empty()
-    }
-
-    /// The op ids `context` still holds for a driver that has not taken them.
-    #[doc(hidden)]
-    pub fn handed_op_ids(&self, context: &Arc<IoContext>) -> Vec<u64> {
-        context
-            .handed
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|queue| queue.iter().map(|(id, _, _)| *id).collect())
-            .unwrap_or_default()
-    }
-
-    /// Run the mailbox half of an event's retirement: close it, and report
-    /// the ops whose resolvers `InFlight::abandon` must then drop.
-    #[doc(hidden)]
-    pub fn close_handed_ops(&self, context: &Arc<IoContext>) -> Vec<u64> {
-        context
-            .close_handed_ops()
-            .into_iter()
-            .map(|(id, _, _)| id)
-            .collect()
-    }
 }
 
 /// A Worker socket lives and dies with its request, exactly as it does on
@@ -12072,15 +10982,9 @@ impl Drop for IoContext {
         // can leave a process-wide input gate active after it is gone.
         let _ = abandon_context_input_gates(self);
         self.close_sockets();
-        let mut claims = self
-            .body_streams
-            .get_mut()
-            .unwrap()
-            .drain()
-            .collect::<Vec<_>>();
-        // A claim can drop an arbitrary source. Fix the first-panic order even
-        // when the request map uses a different randomized hash seed.
-        claims.sort_unstable_by_key(|(stream_id, _)| *stream_id);
+        // A claim can drop an arbitrary source. The map is ordered by
+        // stream id, which fixes the first-panic order.
+        let claims = std::mem::take(self.body_streams.get_mut().unwrap());
         let mut first_panic = None;
         for (_, claim) in claims {
             retain_first_http_cleanup_panic(
@@ -12166,11 +11070,6 @@ fn current_context() -> Arc<IoContext> {
         let mut current = current.borrow_mut();
         current.get_or_insert_with(IoContext::new).clone()
     })
-}
-
-#[cfg(celld_internal_tests)]
-fn installed_context() -> Option<Arc<IoContext>> {
-    CURRENT.with(|current| current.borrow().clone())
 }
 
 fn op_event_begin(
@@ -12753,12 +11652,12 @@ fn op_btoa(
 /// Dropping the isolate drops the table, so a decoder abandoned by a cell
 /// that goes away needs no finalizer to run.
 #[derive(Default)]
-struct TextDecoders(HashMap<u64, encoding_rs::Decoder>);
+struct TextDecoders(BTreeMap<u64, encoding_rs::Decoder>);
 
 static TEXT_DECODER_NEXT: AtomicU64 = AtomicU64::new(1);
 
 /// The calling isolate's decoder table, created on first use.
-fn text_decoders<'a>(scope: &'a mut v8::PinScope) -> &'a mut HashMap<u64, encoding_rs::Decoder> {
+fn text_decoders<'a>(scope: &'a mut v8::PinScope) -> &'a mut BTreeMap<u64, encoding_rs::Decoder> {
     if scope.get_slot::<TextDecoders>().is_none() {
         scope.set_slot(TextDecoders::default());
     }
@@ -13113,12 +12012,3 @@ fn read_response(scope: &mut v8::PinScope, ret: v8::Local<v8::Value>) -> Result<
         observed_position: None,
     })
 }
-
-#[cfg(celld_internal_tests)]
-#[doc(hidden)]
-pub fn init_engine_for_tests() {
-    Engine::init();
-}
-
-#[cfg(celld_internal_tests)]
-include!("sim/hooks/js.rs");

@@ -109,19 +109,6 @@ function kvService(host) {
     return null;
   };
 
-  // Which rows a list visits is not visible in its result, so a lost bound reads
-  // as a correct answer and is measurable only as latency. The plan is the
-  // evidence, and a gated test seam reads it from the shipped query rather than
-  // from a copy that can drift.
-  const __kvReportListPlan = (sql, query, params) => {
-    if (typeof __test_kv_list_plan !== "function") return;
-    const plan = sql.exec(`EXPLAIN QUERY PLAN ${query}`, ...params)
-      .toArray()
-      .map((row) => row.detail)
-      .join("; ");
-    __test_kv_list_plan(plan);
-  };
-
   class __KvNamespaceCell extends host.DurableObject {
     constructor(ctx, env) {
       super(ctx, env);
@@ -609,7 +596,6 @@ function kvService(host) {
           ORDER BY name
           LIMIT ?`;
       params.push(now, limit + 1);
-      __kvReportListPlan(sql, query, params);
       const rows = sql.exec(query, ...params).toArray();
       const complete = rows.length <= limit;
       const page = complete ? rows : rows.slice(0, limit);

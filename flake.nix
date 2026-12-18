@@ -95,7 +95,11 @@
                 ./crates
               ];
             };
-            cargoLock.lockFile = ./Cargo.lock;
+            cargoLock = {
+              lockFile = ./Cargo.lock;
+              # The moonpool crates come from one git revision (Cargo.toml).
+              outputHashes."moonpool-core-0.9.0" = "sha256-E0FbYD1nRgmUK1y+yy7/ZG3qhoXucH33LPrN3glL62s=";
+            };
             cargoBuildFlags = [
               "-p"
               "celld"

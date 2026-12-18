@@ -90,7 +90,7 @@ fn fleet_proof_survives_recovery_and_a_delayed_append_cannot_cross_the_seal() {
                 bucket_path.display().to_string(), String::new(), None, "test".into(), None, "next",
             ).unwrap());
             let tasks = ltx.take_task_owner();
-            let manager = NodeLogManager::new_with_log_transport(
+            let manager = NodeLogManager::new(
                 "next/g2", bucket.clone(), own_log("next"), ltx.clone(), transport.clone(),
                 celld_logic::log_evict::EvictionPolicy::default(),
             );
@@ -210,9 +210,12 @@ impl LogTransport for TailOnly {
 
 /// A live session's only follower lost its disk: it answers with no
 /// fragment of the log epoch that may have fleet acks. The fold must fail
-/// while that answer can still change (the member does not answer, or this
-/// leader still ships at that epoch), and declare the loss, once, when it
-/// cannot, rather than fail every activation of the cell forever.
+/// while that answer can still change (the member does not answer, or a
+/// round is still out at that epoch), and declare the loss, once, when it
+/// cannot, rather than fail every activation of the cell forever. An active
+/// shipper with no round out never resends what the member lost, so the
+/// fold degrades it and declares: the cell may be the session's only
+/// writer, and no later frame would degrade it.
 #[test]
 fn a_fold_declares_a_loss_only_when_every_answer_is_final() {
     crate::asyncrt::test_runtime().block_on(async {
@@ -240,18 +243,19 @@ fn a_fold_declares_a_loss_only_when_every_answer_is_final() {
             bucket_path.display().to_string(), String::new(), None, "test".into(), None, "n0",
         ).unwrap());
         let tasks = ltx.take_task_owner();
-        let manager = NodeLogManager::new_with_log_transport(
+        let manager = NodeLogManager::new(
             "n0/g1", bucket.clone(), own_log.clone(), ltx.clone(), transport.clone(),
             celld_logic::log_evict::EvictionPolicy::default(),
         );
         let record = read_record(&bucket, "n0/g1").await.unwrap().unwrap().record;
         let degraded = Arc::new(AtomicBool::new(false));
+        let outstanding = Arc::new(AtomicU64::new(0));
         *manager.inner.lock().unwrap() = Some(Arc::new(FleetShipper {
             node: "n0/g1".into(), transport: transport.clone(),
             live_log: Arc::new(LiveLogTransitions::new(own_log)), record,
             activated: Arc::new(AtomicBool::new(true)), epoch: 1, members: Vec::new(),
             lanes: Vec::new(), pipeline: 1, seq: AtomicU64::new(0), degraded: degraded.clone(),
-            outstanding: Arc::new(AtomicU64::new(0)), policy: manager.policy.clone(), stream: None,
+            outstanding: outstanding.clone(), policy: manager.policy.clone(), stream: None,
         }));
         let loss = "log/n0/g1.e1.loss.json";
 
@@ -262,18 +266,22 @@ fn a_fold_declares_a_loss_only_when_every_answer_is_final() {
         assert!(error.to_string().contains("no complete follower tail"), "{error:#}");
         assert!(bucket.get(loss).await.unwrap().is_none());
 
-        // The member answers with an empty disk, but the shipper still
-        // ships at the record's epoch, so the member may yet receive it.
+        // The member answers with an empty disk, but a round is still out
+        // at the record's epoch, so the member may yet receive it.
         *transport.0.lock().unwrap() =
             Some(Arc::new(FollowerStore::new(&root.path().join("f1"), Some(bucket.clone()), "f1")));
         degraded.store(false, Ordering::SeqCst);
+        outstanding.store(1, Ordering::SeqCst);
         let error = manager.fold_cell("c").await.unwrap_err();
         assert!(error.to_string().contains("no complete follower tail"), "{error:#}");
         assert!(bucket.get(loss).await.unwrap().is_none());
+        assert!(!degraded.load(Ordering::SeqCst));
 
-        // Every member answered and nothing ships at that epoch any more.
-        degraded.store(true, Ordering::SeqCst);
+        // Every member answered and no round is out: the active shipper
+        // will never resend the lost rows, so the fold degrades it.
+        outstanding.store(0, Ordering::SeqCst);
         manager.fold_cell("c").await.unwrap();
+        assert!(degraded.load(Ordering::SeqCst), "the fold left the shipper active");
         let (first, _) = bucket.get(loss).await.unwrap().expect("the fold declared a loss");
         let declared: serde_json::Value = serde_json::from_slice(&first).unwrap();
         assert_eq!(

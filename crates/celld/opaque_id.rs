@@ -78,7 +78,9 @@ fn cipher() -> &'static Aes128 {
     CIPHER.get_or_init(|| {
         #[allow(unused_mut)]
         let mut key = [0u8; 16];
+        // The key must be secret, so it comes from the OS.
         #[cfg(not(celld_internal_tests))]
+        #[allow(clippy::disallowed_methods)]
         getrandom::fill(&mut key).expect("OS random source unavailable");
         Aes128::new(&key.into())
     })
@@ -91,7 +93,7 @@ mod tests {
     #[test]
     fn ids_are_distinct_nonzero_and_exact_in_a_javascript_number() {
         let ids = OpaqueIds::new(IdKind::WebSocket);
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = std::collections::BTreeSet::new();
         for _ in 0..100_000 {
             let id = ids.next();
             assert!((1..=1 << 52).contains(&id), "{id}");
@@ -104,7 +106,7 @@ mod tests {
     fn one_kinds_ids_do_not_reveal_anothers() {
         let sockets = OpaqueIds::new(IdKind::WebSocket);
         let cursors = OpaqueIds::new(IdKind::SqlCursor);
-        let socket_ids: std::collections::HashSet<u64> =
+        let socket_ids: std::collections::BTreeSet<u64> =
             (0..10_000).map(|_| sockets.next()).collect();
         assert!((0..10_000).all(|_| !socket_ids.contains(&cursors.next())));
     }

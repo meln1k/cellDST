@@ -250,8 +250,13 @@ struct Inner {
     file_age: Arc<FileAge>,
     read_file: Arc<ReadFile>,
     run_blocking: Arc<RunBlocking>,
+    /// `None` runs a storage step in place.
+    on_disk: Option<Box<RunOnDisk>>,
     filesystem: Arc<dyn FileSystem>,
 }
+
+/// Runs a short synchronous storage step of an async path.
+type RunOnDisk = dyn Fn(BlockingJob) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync;
 
 /// The clock and executor facilities used by the LTX engine.
 ///
@@ -279,6 +284,7 @@ impl LtxHost {
                 file_age: Arc::new(age),
                 read_file: Arc::new(move |path| Box::pin(read(path))),
                 run_blocking: Arc::new(move |job| Box::pin(blocking(job))),
+                on_disk: None,
                 filesystem: Arc::new(DirectFileSystem),
             }),
         }
@@ -290,6 +296,41 @@ impl LtxHost {
             .expect("a fresh LtxHost has one owner")
             .filesystem = filesystem;
         self
+    }
+
+    /// Selects how an async path runs a short synchronous storage step. The
+    /// default runs it in place, on the task's own thread: a local disk
+    /// answers before a blocking pool could. A host whose storage calls are
+    /// themselves asynchronous, such as a simulator's, carries them out.
+    pub fn with_on_disk<D, DF>(mut self, on_disk: D) -> Self
+    where
+        D: Fn(BlockingJob) -> DF + Send + Sync + 'static,
+        DF: Future<Output = ()> + Send + 'static,
+    {
+        Arc::get_mut(&mut self.inner)
+            .expect("a fresh LtxHost has one owner")
+            .on_disk = Some(Box::new(move |job| Box::pin(on_disk(job))));
+        self
+    }
+
+    /// Runs `operation`, a short synchronous storage step of an async path,
+    /// as the host's `with_on_disk` says, and returns its answer.
+    pub async fn on_disk<T, F>(&self, operation: F) -> T
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
+        let Some(on_disk) = &self.inner.on_disk else {
+            return operation();
+        };
+        let slot = Arc::new(std::sync::Mutex::new(None));
+        let output = slot.clone();
+        on_disk(Box::new(move || {
+            *output.lock().expect("on_disk slot") = Some(operation());
+        }))
+        .await;
+        let answer = slot.lock().expect("on_disk slot").take();
+        answer.expect("an on_disk step leaves its answer")
     }
 
     pub fn filesystem(&self) -> Arc<dyn FileSystem> {

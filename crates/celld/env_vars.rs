@@ -347,10 +347,13 @@ pub fn shutdown_timing() -> anyhow::Result<ShutdownTiming> {
     let grace_ms = optional::<u64>("CELLD_DRAIN_GRACE_S")?
         .unwrap_or(DEFAULT_DRAIN_GRACE_S)
         .saturating_mul(1_000);
-    #[cfg(all(test, celld_internal_tests))]
-    let grace_ms = SIM_DRAIN_GRACE_MS
-        .with(|grace| grace.get())
-        .unwrap_or(grace_ms);
+    shutdown_timing_with_grace_ms(grace_ms)
+}
+
+/// [`shutdown_timing`] with the drain grace given instead of read from
+/// `CELLD_DRAIN_GRACE_S`. Simulated nodes share one process environment, so
+/// each passes its own.
+pub fn shutdown_timing_with_grace_ms(grace_ms: u64) -> anyhow::Result<ShutdownTiming> {
     Ok(match positive::<u64>("CELLD_SHUTDOWN_TOTAL_MS")? {
         Some(total_ms) => ShutdownTiming::from_total_ms(
             total_ms,
@@ -361,25 +364,6 @@ pub fn shutdown_timing() -> anyhow::Result<ShutdownTiming> {
             grace_ms,
         ),
     })
-}
-
-#[cfg(all(test, celld_internal_tests))]
-thread_local! {
-    /// The drain grace of the fleet world running on this thread, in place
-    /// of `CELLD_DRAIN_GRACE_S`: worlds share one process environment.
-    static SIM_DRAIN_GRACE_MS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
-}
-
-/// The drain grace the fleet world on this thread set, if it set one.
-#[cfg(all(test, celld_internal_tests))]
-pub(crate) fn drain_grace_ms_for_sim() -> Option<u64> {
-    SIM_DRAIN_GRACE_MS.with(|grace| grace.get())
-}
-
-/// Give the fleet world on this thread its own drain grace.
-#[cfg(all(test, celld_internal_tests))]
-pub(crate) fn set_drain_grace_ms_for_sim(grace_ms: u64) {
-    SIM_DRAIN_GRACE_MS.with(|grace| grace.set(Some(grace_ms)));
 }
 
 pub fn value(name: &str) -> anyhow::Result<Option<String>> {

@@ -11,8 +11,8 @@
 
 use anyhow::anyhow;
 use anyhow::Context as _;
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -41,7 +41,7 @@ struct FacetRoot {
 
 /// The facet streams of every resident root on this node.
 #[derive(Clone, Default)]
-pub(crate) struct FacetStreams(Arc<Mutex<HashMap<String, FacetRoot>>>);
+pub(crate) struct FacetStreams(Arc<Mutex<BTreeMap<String, FacetRoot>>>);
 
 impl FacetStreams {
     /// A root's activation: its facets activate later with `spec`.
@@ -71,7 +71,7 @@ impl FacetStreams {
     ) -> anyhow::Result<(PathBuf, bool)> {
         let facet = crate::engine_api::facet_cell(root, names);
         let path = db_path(&facet, epoch);
-        let resident = |roots: &HashMap<String, FacetRoot>| {
+        let resident = |roots: &BTreeMap<String, FacetRoot>| {
             roots
                 .get(root)
                 .filter(|entry| entry.epoch == epoch && !entry.stopping)
@@ -118,29 +118,37 @@ impl FacetStreams {
             }
             (Some(_), None) => anyhow::bail!("{root} was activated without a restore"),
             (None, _) => {
-                let parent = path.parent().context("facet database has no parent")?;
-                crate::asyncrt::fs()
-                    .create_dir_all(parent)
+                let parent = path
+                    .parent()
+                    .context("facet database has no parent")?
+                    .to_path_buf();
+                let created = parent.clone();
+                let filesystem = crate::asyncrt::fs();
+                crate::asyncrt::on_disk(move || filesystem.create_dir_all(&created))
+                    .await
                     .with_context(|| format!("create facet directory {}", parent.display()))?;
                 false
             }
         };
-        let mut roots = self.0.lock().expect("facet streams poisoned");
-        match roots
-            .get_mut(root)
-            .filter(|entry| entry.epoch == epoch && !entry.stopping)
-        {
-            Some(entry) => {
-                entry.streams.insert(facet);
-            }
-            // The root stopped while the stream activated.
-            None => {
-                drop(roots);
-                if let Some(replication) = replication {
-                    replication.ltx().discard(&facet, epoch);
+        let resident = {
+            let mut roots = self.0.lock().expect("facet streams poisoned");
+            match roots
+                .get_mut(root)
+                .filter(|entry| entry.epoch == epoch && !entry.stopping)
+            {
+                Some(entry) => {
+                    entry.streams.insert(facet.clone());
+                    true
                 }
-                anyhow::bail!("{root} epoch {epoch} stopped while its facet opened");
+                None => false,
             }
+        };
+        if !resident {
+            // The root stopped while the stream activated.
+            if let Some(replication) = replication {
+                replication.ltx().discard(&facet, epoch).await;
+            }
+            anyhow::bail!("{root} epoch {epoch} stopped while its facet opened");
         }
         Ok((path, restored))
     }
@@ -179,13 +187,14 @@ impl FacetStreams {
         match replication {
             Some(replication) => {
                 for stream in &doomed {
-                    replication.ltx().delete_local(stream, epoch);
+                    replication.ltx().delete_local(stream, epoch).await;
                 }
                 replication.ltx().delete_streams(&facet).await
             }
             None => {
                 let local = local(&facet);
-                match crate::asyncrt::fs().remove_dir_all(&local) {
+                let (removed, filesystem) = (local.clone(), crate::asyncrt::fs());
+                match crate::asyncrt::on_disk(move || filesystem.remove_dir_all(&removed)).await {
                     Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
                         Err(error).with_context(|| format!("remove facet {}", local.display()))
                     }

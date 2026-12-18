@@ -8,23 +8,19 @@
 //! request that fails before the store applies it changed nothing; one whose
 //! response is lost changed the store, and the caller cannot tell the two
 //! apart, as with a real bucket. A partitioned domain reaches nothing.
-//!
-//! `SimDisk`, one node's local disk, is beside it in `disk.rs`.
 
-pub use super::disk::SimDisk;
-
-use crate::asyncrt;
 use async_trait::async_trait;
 use bytes::Bytes;
+use futures_util::future::BoxFuture;
 use futures_util::stream::{BoxStream, StreamExt as _};
 use object_store::path::Path;
 use object_store::{
     Attributes, GetOptions, GetResult, GetResultPayload, ListResult, MultipartUpload, ObjectMeta,
     ObjectStore, PutMode, PutMultipartOptions, PutOptions, PutPayload, PutResult, UploadPart,
 };
-use rand::Rng as _;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 /// How the store's requests behave. Each request draws its latency and its
 /// fate from the calling domain's `sim-store` stream.
@@ -41,6 +37,11 @@ pub struct StoreFaults {
     /// Requests per thousand that take ten times their drawn latency, as a
     /// store's tail does.
     pub slow_per_mille: u32,
+    /// Requests per thousand that hang for 15 to 30 s and then fail without
+    /// the store applying them: a stalled endpoint holds a request until
+    /// production's client gives up, after a 15 s attempt and a retry
+    /// within its 30 s budget (`bucket.rs`).
+    pub hang_per_mille: u32,
 }
 
 impl Default for StoreFaults {
@@ -50,6 +51,7 @@ impl Default for StoreFaults {
             unavailable_per_mille: 0,
             lost_response_per_mille: 0,
             slow_per_mille: 0,
+            hang_per_mille: 0,
         }
     }
 }
@@ -138,12 +140,6 @@ fn unreachable_error(op: &str, why: &str) -> object_store::Error {
     object_store::Error::Generic {
         store: "SimStore",
         source: format!("{op}: {why}").into(),
-    }
-}
-
-impl std::fmt::Display for SimStore {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("SimStore")
     }
 }
 
@@ -251,47 +247,144 @@ impl SimStore {
             .collect()
     }
 
-    /// One request from the current domain: travel, apply, travel back.
+    /// A node's client of this bucket: its requests travel over `link`.
+    pub fn client(&self, link: WorldLink) -> StoreClient {
+        StoreClient {
+            store: self.clone(),
+            link,
+        }
+    }
+}
+
+/// One request's round trip and fate.
+#[derive(Clone, Copy, Debug)]
+struct Trip {
+    latency_ms: u64,
+    /// The request fails before the store sees it.
+    unavailable: bool,
+    /// The store applies the request and the response is lost.
+    lost: bool,
+    /// The request hangs this long and then fails unapplied.
+    hang_ms: Option<u64>,
+}
+
+/// How one node reaches the bucket: who it is, how long each request takes,
+/// and whether it fails. The bucket's state is shared by the run; the link
+/// is the node's. Requests take world time, whatever the node's
+/// own clock reads. Latency comes from the run's one random stream; an
+/// unavailable, lost or slow request is a named buggify site, so it fires
+/// only on seeds that activate it and stays quiet in the recovery tail.
+#[derive(Clone)]
+pub struct WorldLink {
+    domain: String,
+    time: moonpool_sim::SimTimeProvider,
+}
+
+impl WorldLink {
+    pub fn new(world: moonpool_sim::WeakSimWorld, domain: &str) -> Self {
+        Self {
+            domain: domain.to_string(),
+            time: moonpool_sim::SimTimeProvider::new(world),
+        }
+    }
+
+    fn domain(&self) -> String {
+        self.domain.clone()
+    }
+
+    fn world_wall_ms(&self) -> i64 {
+        crate::sim::moonpool::clock::world_wall_ms(&self.time)
+    }
+
+    fn trip(&self, faults: &StoreFaults) -> Trip {
+        let per = |per_mille: u32| f64::from(per_mille) / 1_000.0;
+        let mut latency_ms = moonpool_sim::sim_random_range_or_default(faults.latency_ms.clone());
+        if moonpool_sim::buggify_named!("celld.store.slow", per(faults.slow_per_mille)) {
+            latency_ms *= 10;
+        }
+        let unavailable = moonpool_sim::buggify_named!(
+            "celld.store.unavailable",
+            per(faults.unavailable_per_mille)
+        );
+        let lost = !unavailable
+            && moonpool_sim::buggify_named!(
+                "celld.store.lost-response",
+                per(faults.lost_response_per_mille)
+            );
+        // Drawn last, and with no draw at all while the rate is 0, so a run
+        // without the hang extra keeps its trace.
+        let hang_ms = moonpool_sim::buggify_named!("celld.store.hang", per(faults.hang_per_mille))
+            .then(|| moonpool_sim::sim_random_range_or_default(15_000..30_000));
+        Trip {
+            latency_ms,
+            unavailable,
+            lost,
+            hang_ms,
+        }
+    }
+
+    fn sleep(&self, duration: Duration) -> BoxFuture<'static, ()> {
+        use moonpool_sim::TimeProvider as _;
+        let time = self.time.clone();
+        // A sleep fails only once the simulation is gone.
+        Box::pin(async move {
+            let _ = time.sleep(duration).await;
+        })
+    }
+}
+
+/// A node's client of the shared bucket: the `ObjectStore` it holds.
+#[derive(Clone)]
+pub struct StoreClient {
+    store: SimStore,
+    link: WorldLink,
+}
+
+impl std::fmt::Debug for StoreClient {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("StoreClient")
+    }
+}
+
+impl std::fmt::Display for StoreClient {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("SimStore")
+    }
+}
+
+impl StoreClient {
+    /// One request over the node's link: travel, apply, travel back.
     async fn request<T: Send + 'static>(
         &self,
         op: &'static str,
         apply: Apply<T>,
     ) -> object_store::Result<T> {
-        let domain = asyncrt::sim::current_domain().expect("a store request runs in a domain");
-        let (latency, unavailable, lost) = {
-            let faults = self.inner.lock().unwrap().faults.clone();
-            let mut rng = asyncrt::rng("sim-store");
-            let mut latency = if faults.latency_ms.is_empty() {
-                faults.latency_ms.start
-            } else {
-                rng.gen_range(faults.latency_ms.clone())
-            };
-            let fate = rng.gen_range(0..1_000);
-            if rng.gen_range(0..1_000) < faults.slow_per_mille {
-                latency *= 10;
-            }
-            let unavailable = fate < faults.unavailable_per_mille;
-            let lost = !unavailable
-                && fate < faults.unavailable_per_mille + faults.lost_response_per_mille;
-            (latency, unavailable, lost)
-        };
-        asyncrt::sleep(std::time::Duration::from_millis(latency / 2)).await;
+        let (link, store) = (&self.link, &self.store);
+        let domain = link.domain();
+        let faults = store.inner.lock().unwrap().faults.clone();
+        let trip = link.trip(&faults);
+        link.sleep(Duration::from_millis(trip.latency_ms / 2)).await;
+        if let Some(hang_ms) = trip.hang_ms {
+            link.sleep(Duration::from_millis(hang_ms)).await;
+            return Err(unreachable_error(op, "the request timed out"));
+        }
         let (applied, first_mutation) = {
-            let mut state = self.inner.lock().unwrap();
-            if unavailable || state.partitioned.contains(&domain) {
+            let mut state = store.inner.lock().unwrap();
+            if trip.unavailable || state.partitioned.contains(&domain) {
                 return Err(unreachable_error(op, "the store was unreachable"));
             }
             let first_mutation = state.mutations.len();
             let stamp = Stamp {
-                at_ms: asyncrt::sim::world_wall_ms(),
+                at_ms: link.world_wall_ms(),
                 domain: domain.clone(),
                 op,
             };
             (apply(&mut state, &stamp), first_mutation)
         };
-        asyncrt::sleep(std::time::Duration::from_millis(latency - latency / 2)).await;
-        let mut state = self.inner.lock().unwrap();
-        if lost || state.partitioned.contains(&domain) {
+        link.sleep(Duration::from_millis(trip.latency_ms - trip.latency_ms / 2))
+            .await;
+        let mut state = store.inner.lock().unwrap();
+        if trip.lost || state.partitioned.contains(&domain) {
             return Err(unreachable_error(op, "the response was lost"));
         }
         for mutation in &mut state.mutations[first_mutation..] {
@@ -413,7 +506,7 @@ impl StoreState {
 }
 
 #[async_trait]
-impl ObjectStore for SimStore {
+impl ObjectStore for StoreClient {
     async fn put_opts(
         &self,
         location: &Path,
@@ -444,7 +537,7 @@ impl ObjectStore for SimStore {
         opts: PutMultipartOptions,
     ) -> object_store::Result<Box<dyn MultipartUpload>> {
         Ok(Box::new(SimUpload {
-            store: self.clone(),
+            client: self.clone(),
             location: location.clone(),
             attributes: opts.attributes,
             parts: Vec::new(),
@@ -510,10 +603,10 @@ impl ObjectStore for SimStore {
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        let store = self.clone();
+        let client = self.clone();
         let prefix = prefix.cloned();
         futures_util::stream::once(async move {
-            store
+            client
                 .request(
                     "list",
                     Box::new(move |state, _| {
@@ -583,7 +676,7 @@ impl ObjectStore for SimStore {
 /// them as one object in one request.
 #[derive(Debug)]
 struct SimUpload {
-    store: SimStore,
+    client: StoreClient,
     location: Path,
     attributes: Attributes,
     parts: Vec<PutPayload>,
@@ -605,7 +698,7 @@ impl MultipartUpload for SimUpload {
         }
         let location = self.location.clone();
         let attributes = std::mem::take(&mut self.attributes);
-        self.store
+        self.client
             .request(
                 "put",
                 Box::new(move |state, stamp| {
@@ -624,10 +717,10 @@ impl MultipartUpload for SimUpload {
     }
 }
 
-/// A bucket over `store` with every key under `prefix`, the way a node
+/// A bucket over `client` with every key under `prefix`, the way a node
 /// configures one from `CELLD_BUCKET`.
-pub fn bucket(store: &SimStore, prefix: &str) -> crate::bucket::Bucket {
-    let store: Arc<dyn ObjectStore> = Arc::new(store.clone());
+pub fn bucket(client: &StoreClient, prefix: &str) -> crate::bucket::Bucket {
+    let store: Arc<dyn ObjectStore> = Arc::new(client.clone());
     crate::bucket::Bucket::with_stores(
         store.clone(),
         store,

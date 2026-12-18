@@ -14,7 +14,7 @@
 //! ([`ENFORCED`]). The others are watched: a hit prints and fails nothing,
 //! until a sweep has shown what the hits are.
 
-use super::node::{Adoption, Runtimes};
+use super::core_view::{Adoption, CoreView};
 use crate::sim::io::store::{Mutation, OUTSIDE};
 use bytes::Bytes;
 use std::collections::{BTreeMap, BTreeSet};
@@ -82,7 +82,7 @@ pub(super) struct Judged {
 /// that every acknowledgement took a bucket proof (`CELLD_DURABILITY=bucket`).
 pub(super) fn check(
     changes: &[(Mutation, Option<Bytes>)],
-    processes: &[(String, Runtimes)],
+    cores: &[CoreView],
     answers: &[Answer],
     bucket_proofs: bool,
 ) -> Judged {
@@ -283,7 +283,9 @@ pub(super) fn check(
             // Another node writes a lease only to recover its folded log,
             // or, as dead-node GC, to fence an expired one before it
             // deletes it: a tombstone, `expires_ms: 0` and nothing else
-            // changed. Everything else stays as its owner left it.
+            // changed. Everything else stays as its owner left it. Any
+            // node's GC fences, the restarted node's own included: its
+            // predecessor's lease is a dead record like any other.
             let kept = leases.get(node).is_some_and(|(_, _, last)| *last == wire);
             let without_expiry = |record: &serde_json::Value| {
                 let mut record = record.clone();
@@ -292,8 +294,7 @@ pub(super) fn check(
                 }
                 record
             };
-            let tombstone = change.domain != node
-                && expires_ms == 0
+            let tombstone = expires_ms == 0
                 && leases
                     .get(node)
                     .is_some_and(|(_, _, last)| without_expiry(last) == without_expiry(&wire));
@@ -335,10 +336,10 @@ pub(super) fn check(
         }
     }
 
-    for (process, runtimes) in processes {
-        let node = process.split('#').next().unwrap_or(process);
+    for core in cores {
+        let (process, node) = (&core.process, core.node.as_str());
         let mut started = BTreeSet::new();
-        for runtime in runtimes.lock().unwrap().iter() {
+        for runtime in core.started.lock().unwrap().iter() {
             let (cell, epoch) = (&runtime.cell, &runtime.epoch);
             // Every activation advances the epoch, so one process starts
             // one epoch of a cell once. An eviction taken back is not an

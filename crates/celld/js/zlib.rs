@@ -164,11 +164,11 @@ impl ZlibStream {
 /// and a per-thread counter is worse than that: two workers hand out the same
 /// id, so one request's stream answers another's push. The ids are what JS
 /// holds, so they have to be unique across the process.
-static ZLIB_STREAMS: OnceLock<Mutex<HashMap<u64, ZlibStream>>> = OnceLock::new();
+static ZLIB_STREAMS: OnceLock<Mutex<BTreeMap<u64, ZlibStream>>> = OnceLock::new();
 static ZLIB_STREAM_NEXT: AtomicU64 = AtomicU64::new(1);
 
-fn zlib_streams() -> &'static Mutex<HashMap<u64, ZlibStream>> {
-    ZLIB_STREAMS.get_or_init(|| Mutex::new(HashMap::new()))
+fn zlib_streams() -> &'static Mutex<BTreeMap<u64, ZlibStream>> {
+    ZLIB_STREAMS.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
 fn zlib_stream_return(

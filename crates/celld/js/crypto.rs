@@ -1484,7 +1484,10 @@ pub(super) fn op_webcrypto_random(
     let bytes = unsafe {
         std::slice::from_raw_parts_mut(store[offset..offset + len].as_ptr() as *mut u8, len)
     };
-    if getrandom::fill(bytes).is_err() {
+    // `crypto.getRandomValues` promises cryptographic randomness.
+    #[allow(clippy::disallowed_methods)]
+    let filled = getrandom::fill(bytes);
+    if filled.is_err() {
         let message = v8::String::new(scope, "secure random generation failed").unwrap();
         let exception = v8::Exception::error(scope, message);
         scope.throw_exception(exception);

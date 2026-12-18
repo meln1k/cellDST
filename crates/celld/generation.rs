@@ -15,8 +15,8 @@
 //! therefore has one place it can be computed, and a reload cannot miss what
 //! a boot did, because there is no second path for it to miss.
 
-use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use anyhow::{anyhow, Context};
@@ -286,15 +286,15 @@ pub struct Generation {
     pub(crate) prefix: String,
     pub(crate) script_name: String,
     pub(crate) stateless: crate::runtime::StatelessRuntime,
-    pub(crate) services: HashMap<String, crate::runtime::StatelessRuntime>,
-    pub(crate) cell_configs: HashMap<String, Arc<WorkerConfig>>,
+    pub(crate) services: BTreeMap<String, crate::runtime::StatelessRuntime>,
+    pub(crate) cell_configs: BTreeMap<String, Arc<WorkerConfig>>,
     /// The isolates a Worker script's cells live in — the same `Pool` the
     /// stateless path admits into, because an isolate is an isolate. Cells
     /// of one script share them, so cells of one class share module scope
     /// exactly when they are colocated, which is what Durable Objects do.
-    pub(crate) cell_isolates: HashMap<String, Arc<crate::pool::Pool>>,
+    pub(crate) cell_isolates: BTreeMap<String, Arc<crate::pool::Pool>>,
     pub(crate) default_do_class: Option<Arc<str>>,
-    pub(crate) assets: HashMap<String, AssetResolver>,
+    pub(crate) assets: BTreeMap<String, AssetResolver>,
     /// Every container class of every script in the graph.
     pub(crate) containers: Vec<crate::container::ContainerSpec>,
     /// See `Manifest::fence_image`; the first script's, they are all the
@@ -552,9 +552,9 @@ impl Generation {
         // A workflow class is script-scoped (`deploy::workflow_class`), so two
         // scripts produce two distinct names and never reach this branch. If
         // one ever did, it would be a real collision and must still be refused.
-        let mut cell_configs: HashMap<String, Arc<WorkerConfig>> = HashMap::new();
-        let mut service_pools = HashMap::new();
-        let mut assets = HashMap::new();
+        let mut cell_configs: BTreeMap<String, Arc<WorkerConfig>> = BTreeMap::new();
+        let mut service_pools = BTreeMap::new();
+        let mut assets = BTreeMap::new();
         // Primary first: shared reserved classes retain the first script's
         // config. Only this script owns ingress and the node's cron schedule;
         // bindings and runtime construction follow the same path for all scripts.
@@ -614,7 +614,7 @@ impl Generation {
             }
         }
         let stateless = service_pools[&primary_script].clone();
-        let cell_isolates: HashMap<String, Arc<crate::pool::Pool>> = cell_configs
+        let cell_isolates: BTreeMap<String, Arc<crate::pool::Pool>> = cell_configs
             .values()
             .map(|config| {
                 (
@@ -647,7 +647,7 @@ impl Generation {
 /// `deploy::is_shared_reserved_class`. The caller supplies the error so the
 /// message can say whether the collision was inside one script or across two.
 fn register_cell_class(
-    configs: &mut HashMap<String, Arc<WorkerConfig>>,
+    configs: &mut BTreeMap<String, Arc<WorkerConfig>>,
     class: String,
     config: Arc<WorkerConfig>,
     duplicate: &dyn Fn(&str) -> anyhow::Error,

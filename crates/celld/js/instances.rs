@@ -45,7 +45,7 @@
 //! patched archive (`nix/rusty-v8/promise-context-bindings.patch`).
 
 use super::{actor_runtime_state, ActorRuntimeState, IoContext};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -78,7 +78,7 @@ fn serial_of(id: u64) -> u64 {
 
 /// What an instance runs for: a Durable Object's scope, or one stateless
 /// request, named by its serial.
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(super) enum Owner {
     Cell(String),
     Request(u64),
@@ -89,9 +89,9 @@ pub(super) enum Owner {
 /// instance (`end`): `follow` relies on that.
 #[derive(Default)]
 pub(super) struct Instances {
-    by_owner: HashMap<Owner, Instance>,
+    by_owner: BTreeMap<Owner, Instance>,
     /// The owner of every serial of every running instance.
-    owner_of: HashMap<u64, Owner>,
+    owner_of: BTreeMap<u64, Owner>,
     /// The serial whose instance's tag the isolate carries, and V8's scope
     /// for it.
     entered: Option<(u64, Raw)>,
@@ -428,7 +428,7 @@ pub(super) fn end(scope: &mut v8::PinScope, owner: Owner, serial: Option<u64>) {
     if ended.is_empty() {
         return;
     }
-    let serials: HashSet<u64> = ended
+    let serials: BTreeSet<u64> = ended
         .iter()
         .flat_map(|instance| instance.serials.iter().copied())
         .collect();

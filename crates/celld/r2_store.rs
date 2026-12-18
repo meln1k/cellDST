@@ -19,7 +19,6 @@ use object_store::MultipartUpload;
 use serde::Deserialize;
 use serde::Serialize;
 use std::collections::BTreeMap;
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::time::Instant;
@@ -741,10 +740,10 @@ impl PutStream {
 /// may have several calls against one write in flight, and they have to
 /// queue behind each other rather than find the entry missing. The outer
 /// lock only ever guards the map.
-pub(crate) type Open<T> = std::sync::Mutex<HashMap<u64, Arc<tokio::sync::Mutex<T>>>>;
+pub(crate) type Open<T> = std::sync::Mutex<BTreeMap<u64, Arc<tokio::sync::Mutex<T>>>>;
 
 static PUTS: OnceLock<Open<PutStream>> = OnceLock::new();
 
 pub(crate) fn puts() -> &'static Open<PutStream> {
-    PUTS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+    PUTS.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()))
 }

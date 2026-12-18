@@ -4,87 +4,128 @@
 // prohibits elsewhere.
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
-//! The production execution facade for celld.
+//! The execution facade for celld.
 //!
-//! This module delegates tasks and timers to Tokio and obtains nondeterministic
-//! process values from the host. A cfg-gated build can replace this module
-//! with another execution backend.
+//! Every task, timer, clock, random draw and filesystem handle the shell uses
+//! comes from here. The free functions answer from the [`Exec`] of the code
+//! running now: the one a backend installed around the task being polled, or
+//! the process's own, which `main` installs with [`set_host_handle`]. One
+//! implementation of everything above `Exec` serves every backend.
 
 use crate::host_services::HostServices;
 use rand::{CryptoRng, RngCore};
-use std::cell::RefCell;
-use std::collections::HashMap;
 use std::fmt;
-use std::future::{poll_fn, Future};
+use std::future::Future;
+use std::panic::{AssertUnwindSafe, Location};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
-use std::task::{Context, Poll};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::task::{Context, Poll, Waker};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-static PROCESS_DOMAIN: OnceLock<ProductionDomain> = OnceLock::new();
-static FALLBACK_SERVICES: OnceLock<Arc<HostServices>> = OnceLock::new();
-static RUNTIME_SERVICES: OnceLock<Mutex<HashMap<tokio::runtime::Id, Weak<HostServices>>>> =
-    OnceLock::new();
-static SELECT_STATE: OnceLock<AtomicU64> = OnceLock::new();
+use futures_util::FutureExt as _;
 
-thread_local! {
-    static SPAWNS: RefCell<Vec<Spawn>> = const { RefCell::new(Vec::new()) };
+/// One task as a backend runs it: the future that settles its handle.
+pub(crate) type BoxTask = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+/// What one execution domain provides: the per-node part of the runtime.
+///
+/// Production has one, over Tokio and the host. A simulation has one per
+/// node, and installs it with [`enter`] around every poll of that node's
+/// tasks, so code that asks the facade reaches its own node.
+pub(crate) trait Exec: Send + Sync + 'static {
+    /// Run `task` as a task of this domain.
+    fn spawn(&self, root: Option<&str>, caller: &'static Location<'static>, task: BoxTask);
+    /// Run `operation` where it may block without stalling other tasks.
+    fn blocking(&self, caller: &'static Location<'static>, operation: Box<dyn FnOnce() + Send>);
+    fn mono_ms(&self) -> u64;
+    fn mono_us(&self) -> u64;
+    fn wall_ms(&self) -> i64;
+    /// A sleep until the domain's monotonic clock reads `deadline_ms`.
+    fn sleep_until(&self, deadline_ms: u64) -> Sleep;
+    fn rng(&self) -> Box<dyn RngCore + Send>;
+    fn select_start(&self, branches: u32) -> u32;
+    fn fs(&self) -> Arc<dyn celld_ltx::FileSystem>;
+    /// A future that runs `job`, which reads or writes this domain's disk
+    /// synchronously: in place in production, through `disk_bridge::run` on
+    /// a simulated node.
+    fn on_disk(&self, job: Box<dyn FnOnce() + Send>) -> BoxTask;
+    /// What its process's signals do to this domain's tasks.
+    #[cfg(celld_internal_tests)]
+    fn gate(&self) -> &ProcessGate;
+    fn services(&self) -> Arc<HostServices>;
+    fn process_tag(&self) -> u64;
+    /// The Tokio runtime under this domain, where there is one: the V8 arm
+    /// and `block_on` need it.
+    fn tokio_handle(&self) -> Option<tokio::runtime::Handle>;
 }
 
-struct ProductionDomain {
-    owner: Arc<ProductionDomainOwner>,
-    services: Arc<HostServices>,
-    filesystem: Arc<dyn celld_ltx::FileSystem>,
-    next_core_request: AtomicU64,
-    next_async_op: AtomicU64,
-    process_tag: u64,
+static PROCESS_EXEC: OnceLock<Arc<HostExec>> = OnceLock::new();
+/// The host's services: the process domain's, and what production answers
+/// with before `main` installs that domain.
+static HOST_SERVICES: OnceLock<Arc<HostServices>> = OnceLock::new();
+// Exempt from the hash-map ban: tokio's runtime `Id` has no order, and the
+// map is only looked up and pruned, never iterated into an effect.
+static RUNTIME_SERVICES: OnceLock<
+    Mutex<std::collections::HashMap<tokio::runtime::Id, Weak<HostServices>>>,
+> = OnceLock::new();
+
+fn host_services() -> &'static Arc<HostServices> {
+    HOST_SERVICES.get_or_init(|| Arc::new(HostServices::production()))
 }
 
-impl ProductionDomain {
-    fn new(handle: tokio::runtime::Handle) -> Self {
-        let owner = Arc::new(ProductionDomainOwner::new(handle));
-        let token = DomainToken::new(&owner);
-        let services = Arc::new(HostServices::production());
-        services.bind_domain(token.clone());
-        Self {
-            owner,
-            services,
-            filesystem: Arc::new(celld_ltx::DirectFileSystem),
-            next_core_request: AtomicU64::new(1),
-            next_async_op: AtomicU64::new(1),
-            process_tag: u64::from(std::process::id()),
-        }
+/// Run `f` on the domain of the code running now, if there is one.
+///
+/// Production has one domain, the process's, read without touching a
+/// refcount. A simulated build has only the domain its executor installed
+/// around the task being polled; it never falls back to the host, whose
+/// time and entropy would break replay.
+fn with_domain<R>(f: impl FnOnce(Option<&dyn Exec>) -> R) -> R {
+    #[cfg(celld_internal_tests)]
+    {
+        // Cloned, not borrowed: `f` may enter another domain.
+        let exec = current_domain();
+        f(exec.as_deref())
+    }
+    #[cfg(not(celld_internal_tests))]
+    {
+        f(PROCESS_EXEC.get().map(|exec| &**exec as &dyn Exec))
     }
 }
 
-// No lazy initialization: a first call from a thread whose current runtime is
-// not the shared one, such as the core's, would bind every later spawn to that
-// runtime and silently put effect work back on the lease timer thread.
-fn current_domain() -> &'static ProductionDomain {
-    PROCESS_DOMAIN
-        .get()
-        .expect("asyncrt::set_host_handle must run before the first spawn or domain access")
+/// Run `f` on the domain of the code running now. No lazy initialization: a
+/// first call from a thread whose current runtime is not the shared one,
+/// such as the core's, would bind every later spawn to that runtime and
+/// silently put effect work back on the lease timer thread.
+#[track_caller]
+fn with_current<R>(what: &str, f: impl FnOnce(&dyn Exec) -> R) -> R {
+    with_domain(|exec| match exec {
+        Some(exec) => f(exec),
+        None => panic!(
+            "asyncrt::{what} ran outside an execution domain: asyncrt::set_host_handle must run \
+             first, or the call must run on a domain's task"
+        ),
+    })
 }
 
-struct ProductionDomainOwner {
-    handle: tokio::runtime::Handle,
-    started_at: Instant,
-}
-
-impl ProductionDomainOwner {
-    fn new(handle: tokio::runtime::Handle) -> Self {
-        Self {
-            handle,
-            started_at: Instant::now(),
-        }
+/// Run `f` on the current domain, or, in production before `main` installs
+/// the process domain, answer with `host`. A simulated build panics instead.
+#[track_caller]
+fn with_current_or_host<R>(
+    what: &str,
+    f: impl FnOnce(&dyn Exec) -> R,
+    host: impl FnOnce() -> R,
+) -> R {
+    if cfg!(celld_internal_tests) {
+        with_current(what, f)
+    } else {
+        with_domain(|exec| exec.map_or_else(host, f))
     }
 }
 
 /// A cloneable capability for scheduling work on one execution domain.
 #[derive(Clone)]
 pub(crate) struct DomainToken {
-    inner: Weak<ProductionDomainOwner>,
+    inner: Weak<dyn Exec>,
 }
 
 /// The execution domain no longer accepts work.
@@ -100,13 +141,13 @@ impl fmt::Display for DomainClosed {
 impl std::error::Error for DomainClosed {}
 
 impl DomainToken {
-    fn new(owner: &Arc<ProductionDomainOwner>) -> Self {
+    pub(crate) fn new(exec: &Arc<dyn Exec>) -> Self {
         Self {
-            inner: Arc::downgrade(owner),
+            inner: Arc::downgrade(exec),
         }
     }
 
-    fn owner(&self) -> Result<Arc<ProductionDomainOwner>, DomainClosed> {
+    fn owner(&self) -> Result<Arc<dyn Exec>, DomainClosed> {
         self.inner.upgrade().ok_or(DomainClosed)
     }
 
@@ -115,34 +156,30 @@ impl DomainToken {
     }
 
     pub(crate) fn mono_ms(&self) -> Result<u64, DomainClosed> {
-        Ok(self.owner()?.started_at.elapsed().as_millis() as u64)
+        Ok(self.owner()?.mono_ms())
     }
 
     pub(crate) fn sleep_until(&self, deadline_ms: u64) -> Result<Sleep, DomainClosed> {
-        let owner = self.owner()?;
-        let now_ms = owner.started_at.elapsed().as_millis() as u64;
-        let wait = Duration::from_millis(deadline_ms.saturating_sub(now_ms));
-        // Tokio binds a sleep to the current timer driver when it constructs
-        // the future. Enter this token's runtime so an ambient runtime cannot
-        // capture a timer that belongs to another execution domain.
-        let _entered = owner.handle.enter();
-        Ok(Box::pin(tokio::time::sleep(wait)))
+        Ok(self.owner()?.sleep_until(deadline_ms))
     }
 
     #[track_caller]
     pub(crate) fn spawn_detached<T, F>(
         &self,
-        _root: impl Into<String>,
+        root: &str,
         future: F,
     ) -> Result<TaskHandle<T>, DomainClosed>
     where
         T: Send + 'static,
         F: Future<Output = T> + Send + 'static,
     {
-        let owner = self.owner()?;
-        Ok(TaskHandle {
-            inner: owner.handle.spawn(future),
-        })
+        let exec = self.owner()?;
+        let (handle, task) = joinable(future);
+        // A domain spawns only while it is current (`ProviderExec::spawn`).
+        #[cfg(celld_internal_tests)]
+        let _entered = enter(exec.clone());
+        exec.spawn(Some(root), Location::caller(), task);
+        Ok(handle)
     }
 }
 
@@ -160,9 +197,15 @@ impl fmt::Display for TaskPanic {
 
 impl std::error::Error for TaskPanic {}
 
-/// A typed join handle for one production task.
+struct JoinSlot<T> {
+    output: Option<Result<T, TaskPanic>>,
+    waker: Option<Waker>,
+}
+
+/// A typed join handle for one task. Dropping it detaches the task; a task
+/// dropped unfinished, as when its domain ends, settles it as cancelled.
 pub struct TaskHandle<T> {
-    inner: tokio::task::JoinHandle<T>,
+    slot: Arc<Mutex<JoinSlot<T>>>,
 }
 
 impl<T> Unpin for TaskHandle<T> {}
@@ -176,21 +219,152 @@ impl<T> Future for TaskHandle<T> {
     type Output = Result<T, TaskPanic>;
 
     fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
-        Pin::new(&mut self.get_mut().inner)
-            .poll(context)
-            .map(|result| {
-                result.map_err(|error| TaskPanic {
-                    message: error.to_string(),
-                })
-            })
+        let mut slot = self.slot.lock().unwrap();
+        match slot.output.take() {
+            Some(output) => Poll::Ready(output),
+            None => {
+                slot.waker = Some(context.waker().clone());
+                Poll::Pending
+            }
+        }
     }
 }
 
+fn new_slot<T>() -> Arc<Mutex<JoinSlot<T>>> {
+    Arc::new(Mutex::new(JoinSlot {
+        output: None,
+        waker: None,
+    }))
+}
+
+/// The handle and the task that settles it.
+pub(crate) fn joinable<T, F>(future: F) -> (TaskHandle<T>, BoxTask)
+where
+    T: Send + 'static,
+    F: Future<Output = T> + Send + 'static,
+{
+    let slot = new_slot();
+    let mut guard = Cancelled(Some(slot.clone()));
+    let task = Box::pin(async move {
+        let output = AssertUnwindSafe(future).catch_unwind().await;
+        let output = output.map_err(|panic| TaskPanic {
+            message: panic_message(&panic),
+        });
+        if let Some(slot) = guard.0.take() {
+            finish(&slot, output);
+        }
+    });
+    (TaskHandle { slot }, task)
+}
+
+/// Settles the handle as cancelled when the task is dropped unfinished.
+struct Cancelled<T>(Option<Arc<Mutex<JoinSlot<T>>>>);
+
+impl<T> Drop for Cancelled<T> {
+    fn drop(&mut self) {
+        if let Some(slot) = self.0.take() {
+            finish(
+                &slot,
+                Err(TaskPanic {
+                    message: "task was cancelled".into(),
+                }),
+            );
+        }
+    }
+}
+
+fn finish<T>(slot: &Mutex<JoinSlot<T>>, output: Result<T, TaskPanic>) {
+    let waker = {
+        let mut slot = slot.lock().unwrap();
+        slot.output = Some(output);
+        slot.waker.take()
+    };
+    if let Some(waker) = waker {
+        waker.wake();
+    }
+}
+
+fn panic_message(panic: &Box<dyn std::any::Any + Send>) -> String {
+    panic
+        .downcast_ref::<&str>()
+        .map(|message| (*message).to_string())
+        .or_else(|| panic.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "task panicked".into())
+}
+
+// ── the production domain ───────────────────────────────────────────────────
+
+mod job_mutex;
+mod ops;
+#[cfg(celld_internal_tests)]
+mod process;
+mod provider_exec;
+mod timer;
+pub(crate) use job_mutex::JobMutex;
+pub use ops::{
+    attribute_spawns, drain_spawns, enqueue, enqueue_on_own_task, spawn_count, OpFuture,
+    OpLifetime, OpOut,
+};
+pub(crate) use ops::{enqueue_io_context, enqueue_unrefed};
+#[cfg(celld_internal_tests)]
+pub(crate) use process::{current_domain, enter, try_wall_ms, InDomain, ProcessGate};
+pub(crate) use provider_exec::ProviderExec;
+pub use timer::{
+    delay_queue, interval, interval_at, sleep, sleep_until, timeout, timeout_at, DelayQueue,
+    Elapsed, Interval, MissedTickBehavior, Sleep,
+};
+
+type HostExec = ProviderExec<moonpool_core::TokioProviders>;
+
+/// A node's wall clock: the host's in production. A simulation reads world
+/// time plus the node's offset, which a fault steps, as an NTP step or an
+/// operator's `date -s` does.
+pub(crate) trait WallClock: Send + Sync + 'static {
+    fn wall_ms(&self) -> i64;
+}
+
+/// The host's wall clock.
+pub(crate) struct HostWallClock;
+
+impl WallClock for HostWallClock {
+    fn wall_ms(&self) -> i64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as i64
+    }
+}
+
+/// A production domain over `handle`, with `services`.
+fn tokio_domain(handle: tokio::runtime::Handle, services: Arc<HostServices>) -> Arc<HostExec> {
+    let providers = {
+        let _entered = handle.enter();
+        moonpool_core::TokioProviders::new()
+    };
+    let exec = ProviderExec::new(
+        providers,
+        handle,
+        Arc::new(HostWallClock),
+        Arc::new(celld_ltx::DirectFileSystem),
+        services,
+        u64::from(std::process::id()),
+    );
+    let dyn_exec: Arc<dyn Exec> = exec.clone();
+    exec.services_ref().bind_domain(DomainToken::new(&dyn_exec));
+    exec
+}
+
 /// Install the process runtime handle, exactly once. A second call would
-/// otherwise be ignored and leave the first runtime in place.
+/// otherwise be ignored and leave the first runtime in place. A simulated
+/// build has no process domain: each node's domain comes from its executor.
 pub fn set_host_handle(handle: tokio::runtime::Handle) {
+    #[cfg(celld_internal_tests)]
+    panic!("asyncrt::set_host_handle: a simulated build runs no host domain, not {handle:?}");
+    #[cfg(not(celld_internal_tests))]
     assert!(
-        PROCESS_DOMAIN.set(ProductionDomain::new(handle)).is_ok(),
+        PROCESS_EXEC
+            .set(tokio_domain(handle, host_services().clone()))
+            .is_ok(),
         "asyncrt::set_host_handle must run exactly once"
     );
 }
@@ -210,41 +384,90 @@ pub(crate) fn test_runtime() -> &'static tokio::runtime::Runtime {
 }
 
 /// Return the Tokio handle for the V8 arm.
+#[track_caller]
 pub fn op_handle() -> tokio::runtime::Handle {
-    current_domain().owner.handle.clone()
+    with_current("op_handle", |exec| exec.tokio_handle())
+        .expect("asyncrt::op_handle: this domain runs no engine")
 }
 
+#[track_caller]
 pub fn spawn<T, F>(future: F) -> TaskHandle<T>
 where
     T: Send + 'static,
     F: Future<Output = T> + Send + 'static,
 {
-    TaskHandle {
-        inner: current_domain().owner.handle.spawn(future),
-    }
+    let caller = Location::caller();
+    let (handle, task) = joinable(future);
+    with_current("spawn", |exec| exec.spawn(None, caller, task));
+    handle
 }
 
+#[track_caller]
 pub fn blocking<T, F>(operation: F) -> TaskHandle<T>
 where
     T: Send + 'static,
     F: FnOnce() -> T + Send + 'static,
 {
-    TaskHandle {
-        inner: current_domain().owner.handle.spawn_blocking(operation),
-    }
+    let caller = Location::caller();
+    let slot = new_slot();
+    let mut guard = Cancelled(Some(slot.clone()));
+    let operation: Box<dyn FnOnce() + Send> = Box::new(move || {
+        let output =
+            std::panic::catch_unwind(AssertUnwindSafe(operation)).map_err(|panic| TaskPanic {
+                message: panic_message(&panic),
+            });
+        if let Some(slot) = guard.0.take() {
+            finish(&slot, output);
+        }
+    });
+    with_current("blocking", |exec| exec.blocking(caller, operation));
+    TaskHandle { slot }
 }
 
+#[track_caller]
 pub fn block_on<F>(future: F) -> F::Output
 where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
 {
-    current_domain().owner.handle.block_on(future)
+    with_current("block_on", |exec| exec.tokio_handle())
+        .expect("asyncrt::block_on: drive a simulation through its own driver instead")
+        .block_on(future)
 }
 
-/// Return the local filesystem for the process.
+/// Run `job`, which reads or writes the node's storage synchronously, from
+/// async code, and return its answer. A synchronous storage step of an async
+/// task goes through here, so a simulated node can carry its file calls out
+/// as simulated operations (`disk_bridge`). Production runs the job in place,
+/// on the task's own thread. A panic in `job` resumes here.
+pub async fn on_disk<T, F>(job: F) -> T
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    let slot = Arc::new(Mutex::new(None));
+    let output = slot.clone();
+    let job: Box<dyn FnOnce() + Send> = Box::new(move || {
+        *output.lock().expect("on_disk slot") = Some(job());
+    });
+    let run = with_domain(move |exec| match exec {
+        Some(exec) => exec.on_disk(job),
+        // Production before `main` installs the process domain, as in a
+        // CLI command: the job runs in place, as it would on the domain.
+        None if cfg!(not(celld_internal_tests)) => {
+            job();
+            Box::pin(std::future::ready(()))
+        }
+        None => panic!("asyncrt::on_disk ran outside an execution domain"),
+    });
+    run.await;
+    let output = slot.lock().expect("on_disk slot").take();
+    output.expect("an on_disk job leaves its answer")
+}
+
+/// Return the local filesystem for the current domain.
 pub fn fs() -> Arc<dyn celld_ltx::FileSystem> {
-    current_domain().filesystem.clone()
+    with_current("fs", |exec| exec.fs())
 }
 
 /// Return the maximum component length for the filesystem at `path`.
@@ -253,77 +476,72 @@ pub fn filesystem_name_max(path: &std::path::Path) -> std::io::Result<Option<i64
     nix::unistd::fpathconf(&directory, nix::unistd::PathconfVar::NAME_MAX).map_err(Into::into)
 }
 
+/// The current domain's wall clock.
 pub fn wall_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as i64
+    with_current_or_host("wall_ms", |exec| exec.wall_ms(), || HostWallClock.wall_ms())
 }
 
 pub fn mono_ms() -> u64 {
-    current_domain().owner.started_at.elapsed().as_millis() as u64
+    with_current("mono_ms", |exec| exec.mono_ms())
 }
 
-/// Return monotonic process time in microseconds for timing instrumentation.
+/// Return monotonic domain time in microseconds for timing instrumentation.
 pub fn mono_us() -> u64 {
-    current_domain().owner.started_at.elapsed().as_micros() as u64
+    with_current("mono_us", |exec| exec.mono_us())
 }
 
-pub fn rng(consumer: &'static str) -> rng::Stream {
-    let _ = consumer;
-    rng::Stream::production()
-}
-
-fn mix_select(mut value: u64) -> u64 {
-    value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    value ^ (value >> 31)
+/// The domain's random stream: the host's entropy in production, the
+/// simulation's one seeded stream in a simulation.
+pub fn rng() -> rng::Stream {
+    rng::Stream(with_current_or_host(
+        "rng",
+        |exec| exec.rng(),
+        || Box::new(rand::rngs::OsRng),
+    ))
 }
 
 /// Return the first branch index for one unbiased select poll.
 pub fn select_start(branches: u32) -> u32 {
     debug_assert!(branches > 0);
-    // A select can run before the process installs its Tokio handle. Keep its
-    // process-wide state separate, so branch ordering cannot capture a
-    // short-lived runtime that another operation later tries to use.
-    let state = SELECT_STATE
-        .get_or_init(|| AtomicU64::new(rand::rngs::OsRng.next_u64()))
-        .fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed)
-        .wrapping_add(0x9e37_79b9_7f4a_7c15);
-    (mix_select(state) % u64::from(branches)) as u32
+    with_current_or_host(
+        "select_start",
+        |exec| exec.select_start(branches),
+        // A select can run before the process installs its runtime.
+        || {
+            moonpool_core::RandomProvider::random_range(
+                &moonpool_core::TokioRandomProvider::new(),
+                0..branches,
+            )
+        },
+    )
 }
 
 pub fn process_tag() -> u64 {
-    current_domain().process_tag
+    with_current("process_tag", |exec| exec.process_tag())
 }
 
 pub fn next_core_request() -> u64 {
-    current_domain()
-        .next_core_request
-        .fetch_add(1, Ordering::Relaxed)
+    services().next_core_request()
 }
 
 pub fn services() -> Arc<HostServices> {
-    PROCESS_DOMAIN
-        .get()
-        .map(|domain| domain.services.clone())
-        .unwrap_or_else(|| {
-            FALLBACK_SERVICES
-                .get_or_init(|| Arc::new(HostServices::production()))
-                .clone()
-        })
+    with_current_or_host(
+        "services",
+        |exec| exec.services(),
+        || host_services().clone(),
+    )
 }
 
 /// Return services bound to the current runtime without installing a process domain.
 pub(crate) fn runtime_services() -> Arc<HostServices> {
-    if let Some(domain) = PROCESS_DOMAIN.get() {
-        return domain.services.clone();
-    }
     let Ok(handle) = tokio::runtime::Handle::try_current() else {
         return services();
     };
+    if cfg!(celld_internal_tests) || PROCESS_EXEC.get().is_some() {
+        return services();
+    }
     let mut runtimes = RUNTIME_SERVICES
-        .get_or_init(|| Mutex::new(HashMap::new()))
+        .get_or_init(|| Mutex::new(std::collections::HashMap::new()))
         .lock()
         .unwrap();
     // The map owns each runtime ID even after its weak service expires. A
@@ -340,273 +558,15 @@ pub(crate) fn runtime_services() -> Arc<HostServices> {
     if let Some(services) = runtimes.get(&handle.id()).and_then(Weak::upgrade) {
         return services;
     }
-    let owner = Arc::new(ProductionDomainOwner::new(handle.clone()));
-    let token = DomainToken::new(&owner);
-    let services = Arc::new(HostServices::production());
-    services.bind_domain(token);
+    let exec = tokio_domain(handle.clone(), Arc::new(HostServices::production()));
+    let services = exec.services_ref().clone();
     let anchor_services = services.clone();
-    let anchor_owner = owner;
     handle.spawn(async move {
         std::future::pending::<()>().await;
-        drop((anchor_services, anchor_owner));
+        drop((anchor_services, exec));
     });
     runtimes.insert(handle.id(), Arc::downgrade(&services));
     services
-}
-
-/// The timer queue of the Actor's run loop (`actor/production.rs`). It runs on
-/// the host runtime's timer here; a cfg-gated build replaces it with a queue
-/// on that backend's clock, so the same loop runs there.
-pub use tokio_util::time::{delay_queue, DelayQueue};
-
-pub type Sleep = Pin<Box<dyn Future<Output = ()> + Send>>;
-
-pub fn sleep_until(deadline_ms: u64) -> Sleep {
-    let wait = Duration::from_millis(deadline_ms.saturating_sub(mono_ms()));
-    Box::pin(tokio::time::sleep(wait))
-}
-
-pub fn sleep(duration: Duration) -> Sleep {
-    sleep_until(mono_ms().saturating_add(duration.as_millis() as u64))
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Elapsed;
-
-impl fmt::Display for Elapsed {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("deadline elapsed")
-    }
-}
-
-impl std::error::Error for Elapsed {}
-
-pub async fn timeout_at<F>(deadline_ms: u64, future: F) -> Result<F::Output, Elapsed>
-where
-    F: Future,
-{
-    let mut future = Box::pin(future);
-    let mut deadline = sleep_until(deadline_ms);
-    poll_fn(move |context| {
-        if let Poll::Ready(output) = future.as_mut().poll(context) {
-            return Poll::Ready(Ok(output));
-        }
-        if mono_ms() >= deadline_ms {
-            return Poll::Ready(Err(Elapsed));
-        }
-        if deadline.as_mut().poll(context).is_ready() {
-            return Poll::Ready(Err(Elapsed));
-        }
-        Poll::Pending
-    })
-    .await
-}
-
-pub async fn timeout<F>(duration: Duration, future: F) -> Result<F::Output, Elapsed>
-where
-    F: Future,
-{
-    timeout_at(
-        mono_ms().saturating_add(duration.as_millis() as u64),
-        future,
-    )
-    .await
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MissedTickBehavior {
-    Burst,
-    Delay,
-    Skip,
-}
-
-pub struct Interval {
-    next_ms: u64,
-    period_ms: u64,
-    behavior: MissedTickBehavior,
-}
-
-impl Interval {
-    pub fn set_missed_tick_behavior(&mut self, behavior: MissedTickBehavior) {
-        self.behavior = behavior;
-    }
-
-    pub async fn tick(&mut self) {
-        sleep_until(self.next_ms).await;
-        let now = mono_ms();
-        self.next_ms = match self.behavior {
-            MissedTickBehavior::Burst => self.next_ms.saturating_add(self.period_ms),
-            MissedTickBehavior::Delay => now.saturating_add(self.period_ms),
-            MissedTickBehavior::Skip => {
-                let missed = now.saturating_sub(self.next_ms) / self.period_ms.max(1);
-                self.next_ms
-                    .saturating_add(missed.saturating_add(1).saturating_mul(self.period_ms))
-            }
-        };
-    }
-}
-
-pub fn interval(period: Duration) -> Interval {
-    Interval {
-        next_ms: mono_ms(),
-        period_ms: period.as_millis().max(1) as u64,
-        behavior: MissedTickBehavior::Burst,
-    }
-}
-
-pub fn interval_at(start_ms: u64, period: Duration) -> Interval {
-    Interval {
-        next_ms: start_ms,
-        period_ms: period.as_millis().max(1) as u64,
-        behavior: MissedTickBehavior::Burst,
-    }
-}
-
-/// The output of one asynchronous JavaScript operation.
-pub enum OpOut {
-    Str(String),
-    Bytes(Vec<u8>),
-}
-
-impl From<String> for OpOut {
-    fn from(value: String) -> Self {
-        Self::Str(value)
-    }
-}
-
-impl From<Vec<u8>> for OpOut {
-    fn from(value: Vec<u8>) -> Self {
-        Self::Bytes(value)
-    }
-}
-
-pub type OpFuture = Pin<Box<dyn Future<Output = Result<OpOut, String>> + Send>>;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum OpLifetime {
-    Handler,
-    IoContext,
-    Unrefed,
-}
-
-/// One enqueued operation, waiting for a driver to take it.
-struct Spawn {
-    id: u64,
-    future: OpFuture,
-    lifetime: OpLifetime,
-    /// The `IoContext` of the continuation that enqueued it, when the op layer
-    /// could read one. `None` for work with no event behind it, which the
-    /// running turn owns as it always has.
-    owner: Option<u64>,
-}
-
-fn enqueue_with_lifetime<T: Into<OpOut>>(
-    future: impl Future<Output = Result<T, String>> + Send + 'static,
-    lifetime: OpLifetime,
-) -> u64 {
-    let id = current_domain()
-        .next_async_op
-        .fetch_add(1, Ordering::Relaxed);
-    let future: OpFuture = Box::pin(async move { future.await.map(Into::into) });
-    SPAWNS.with(|spawns| {
-        spawns.borrow_mut().push(Spawn {
-            id,
-            future,
-            lifetime,
-            owner: None,
-        })
-    });
-    id
-}
-
-/// How many operations wait for the driver to take them.
-///
-/// The op layer reads this before and after one JavaScript op call, so it can
-/// name the event that enqueued an operation without paying for that lookup on
-/// every call that enqueues nothing.
-pub fn spawn_count() -> usize {
-    SPAWNS.with(|spawns| spawns.borrow().len())
-}
-
-/// Name the event that enqueued every operation added since `from`.
-///
-/// An operation belongs to its continuation's driver (its origin unless a
-/// critical section installs another driver), not necessarily the running
-/// turn: V8 runs a foreign continuation during another event's microtask
-/// checkpoint. Without this the running turn adopts the operation and cancels
-/// it when it retires, and the event that is really waiting never settles.
-pub fn attribute_spawns(from: usize, owner: u64) {
-    SPAWNS.with(|spawns| {
-        for spawn in spawns.borrow_mut().iter_mut().skip(from) {
-            // A native callback can invoke JS that enqueues under a nested
-            // continuation context. Its inner wrapper already named the
-            // driver; the outer wrapper must not overwrite that attribution.
-            spawn.owner.get_or_insert(owner);
-        }
-    });
-}
-
-/// Register an asynchronous operation. The request driver polls the operation.
-pub fn enqueue<T: Into<OpOut>>(
-    future: impl Future<Output = Result<T, String>> + Send + 'static,
-) -> u64 {
-    enqueue_with_lifetime(future, OpLifetime::Handler)
-}
-
-/// Register an operation whose body runs on a task of its own, aborted when
-/// the operation is dropped.
-///
-/// An operation is polled only by its event's driver, and only between that
-/// driver's turns. A body that waits for a turn on an isolate needs this: on
-/// the driver, the scheduler could grant it the turn while the driver waits
-/// for a turn of its own, and nothing would poll it again
-/// (`pool::TurnlessOp`). A panic in the body still panics the driver.
-pub fn enqueue_on_own_task<T: Into<OpOut> + Send + 'static>(
-    body: impl Future<Output = Result<T, String>> + Send + 'static,
-) -> u64 {
-    struct AbortOnDrop(tokio::task::AbortHandle);
-    impl Drop for AbortOnDrop {
-        fn drop(&mut self) {
-            self.0.abort();
-        }
-    }
-    enqueue(async move {
-        let task = current_domain().owner.handle.spawn(body);
-        let _abort = AbortOnDrop(task.abort_handle());
-        match task.await {
-            Ok(result) => result,
-            Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
-            Err(error) => Err(format!("the operation's task ended: {error}")),
-        }
-    })
-}
-
-/// Register an operation that keeps its `IoContext` alive after the handler ends.
-pub(crate) fn enqueue_io_context<T: Into<OpOut>>(
-    future: impl Future<Output = Result<T, String>> + Send + 'static,
-) -> u64 {
-    enqueue_with_lifetime(future, OpLifetime::IoContext)
-}
-
-/// Register an operation that runs with its event but cannot keep it alive.
-///
-/// A listener needs turns while the handler or `waitUntil` work is live, but
-/// an idle listener is not pending application work. The request driver drops
-/// this operation when no referenced work remains.
-pub(crate) fn enqueue_unrefed<T: Into<OpOut>>(
-    future: impl Future<Output = Result<T, String>> + Send + 'static,
-) -> u64 {
-    enqueue_with_lifetime(future, OpLifetime::Unrefed)
-}
-
-pub fn drain_spawns() -> Vec<(u64, OpFuture, OpLifetime, Option<u64>)> {
-    SPAWNS.with(|spawns| {
-        spawns
-            .borrow_mut()
-            .drain(..)
-            .map(|spawn| (spawn.id, spawn.future, spawn.lifetime, spawn.owner))
-            .collect()
-    })
 }
 
 pub use crate::__celld_domain_select as select;
@@ -615,35 +575,32 @@ pub use crate::__celld_domain_select_biased as select_biased;
 pub mod rng {
     use super::*;
 
-    /// A random stream for one production consumer.
-    pub struct Stream {
-        _private: (),
-    }
-
-    impl Stream {
-        pub(super) fn production() -> Self {
-            Self { _private: () }
-        }
-    }
+    /// The domain's random stream (`asyncrt::rng`).
+    pub struct Stream(pub(super) Box<dyn RngCore + Send>);
 
     impl RngCore for Stream {
         fn next_u32(&mut self) -> u32 {
-            rand::rngs::OsRng.next_u32()
+            self.0.next_u32()
         }
 
         fn next_u64(&mut self) -> u64 {
-            rand::rngs::OsRng.next_u64()
+            self.0.next_u64()
         }
 
         fn fill_bytes(&mut self, destination: &mut [u8]) {
-            rand::rngs::OsRng.fill_bytes(destination);
+            self.0.fill_bytes(destination);
         }
 
         fn try_fill_bytes(&mut self, destination: &mut [u8]) -> Result<(), rand::Error> {
-            self.fill_bytes(destination);
-            Ok(())
+            self.0.try_fill_bytes(destination)
         }
     }
 
+    // Production draws from the host's entropy; a simulation needs
+    // reproducible streams, not secret ones.
     impl CryptoRng for Stream {}
 }
+
+#[cfg(all(test, not(celld_internal_tests)))]
+#[path = "asyncrt/tests.rs"]
+mod tests;

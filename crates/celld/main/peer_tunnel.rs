@@ -19,7 +19,7 @@
 //! whole ephemeral-port range into TIME_WAIT within seconds (~1k calls/s is
 //! the hard OS ceiling), which the pooled transport this replaces never hit.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::convert::Infallible;
 
 use bytes::Bytes;
@@ -324,7 +324,7 @@ pub(crate) struct Peer<'a> {
 /// Idle tunnels per (peer, kind). A sender goes back only after its response
 /// body reaches a clean end, so active replies do not consume the idle bound.
 /// A dropped or poisoned connection reports `is_closed` and is purged on scan.
-static TUNNELS: std::sync::OnceLock<std::sync::Mutex<HashMap<String, Vec<TunnelSender>>>> =
+static TUNNELS: std::sync::OnceLock<std::sync::Mutex<BTreeMap<String, Vec<TunnelSender>>>> =
     std::sync::OnceLock::new();
 /// Completed idle tunnels count against this bound. Active calls own their
 /// senders outside the pool, so concurrency cannot evict a reusable tunnel.
@@ -635,7 +635,7 @@ pub(crate) async fn rpc(
 /// The owner half of a tunneled WebSocket 101, parked until the caller's own
 /// client socket finishes upgrading.
 static TUNNEL_UPGRADES: std::sync::OnceLock<
-    std::sync::Mutex<HashMap<u64, hyper::upgrade::OnUpgrade>>,
+    std::sync::Mutex<BTreeMap<u64, hyper::upgrade::OnUpgrade>>,
 > = std::sync::OnceLock::new();
 static NEXT_TUNNEL_UPGRADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 

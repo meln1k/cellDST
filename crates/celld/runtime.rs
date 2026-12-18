@@ -25,7 +25,7 @@ pub use crate::engine_api::ServiceFetch;
 pub use crate::ltx_replication::Replication;
 use anyhow::{anyhow, Context};
 use futures_util::StreamExt as _;
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -91,10 +91,6 @@ impl RequestCancellationLifetime {
     /// Publish an abort from an embedder that owns this lifetime.
     #[doc(hidden)]
     pub fn publish_abort(&self) {
-        #[cfg(all(test, celld_internal_tests))]
-        // Pause before taking `finished`: the test must let retirement win
-        // this ordering without deadlocking on the very lock under test.
-        js::pause_abort_request_if_armed_for_test(self.request_id);
         let finished = self
             .finished
             .lock()
@@ -270,7 +266,7 @@ pub enum RemoteRequestState {
 #[derive(Default)]
 #[doc(hidden)]
 pub struct RemoteRequestRegistry {
-    pub states: HashMap<js::RequestId, RemoteRequestState>,
+    pub states: BTreeMap<js::RequestId, RemoteRequestState>,
     pending: VecDeque<(Instant, js::RequestId)>,
     completed: VecDeque<(Instant, js::RequestId)>,
 }
@@ -524,6 +520,9 @@ struct CellHandle {
     /// authorize that old value to delete a later arm's entry.
     alarm: celld_logic::wake::AlarmSnapshot,
     requests: Arc<CellRequestAdmission>,
+    /// The cell's database failed an I/O call at `epoch`. Reported to the
+    /// core with every activity that ends on it, until the cell stops.
+    storage_failed: bool,
 }
 
 struct CellRequestAdmission {
@@ -567,11 +566,13 @@ struct AdmittedCellRequest {
     permit: CellRequestPermit,
 }
 
-/// How a turn's alarm move reaches the host. `drive_cell` calls it with
-/// what `take_alarm_moves` drained; it caches the value on the cell's
-/// handle and forwards a real change to the observer.
+/// How a turn's report reaches the host. `drive_cell` calls it with what
+/// `take_turn_report` drained. It caches each alarm move on the cell's
+/// handle and forwards a real change to the observer, and marks a cell
+/// whose database failed an I/O call, which the activity's end reports to
+/// the core (`storage_failed`).
 #[doc(hidden)]
-pub type AlarmReporter = Arc<dyn Fn(String, celld_logic::wake::AlarmSnapshot) + Send + Sync>;
+pub type TurnReporter = Arc<dyn Fn(crate::storage::TurnReport) + Send + Sync>;
 
 /// Each committed installation reaches the host, including same-time re-arms.
 /// Duplicate observations of that installation are deduplicated. A
@@ -585,34 +586,46 @@ pub type AlarmReporter = Arc<dyn Fn(String, celld_logic::wake::AlarmSnapshot) + 
 /// core overwrites on observation and deletes the wake entry on `None`,
 /// so that ordering loses the alarm outright. The observer only sends on
 /// an unbounded channel, so holding the lock across it cannot block.
-fn alarm_reporter(cells: &Arc<Mutex<CellRegistry>>, observe: &AlarmObserver) -> AlarmReporter {
+fn turn_reporter(cells: &Arc<Mutex<CellRegistry>>, observe: &AlarmObserver) -> TurnReporter {
     let cells_ = cells.clone();
     let observe_ = observe.clone();
-    Arc::new(
-        move |scope: String, alarm: celld_logic::wake::AlarmSnapshot| {
-            let mut registry = cells_.lock().expect("cell registry poisoned");
-            let handle = if let Some(handle) = registry.published.get_mut(&scope) {
-                Some(handle)
-            } else {
-                registry.starting.get_mut(&scope)
+    Arc::new(move |report: crate::storage::TurnReport| {
+        let mut registry = cells_.lock().expect("cell registry poisoned");
+        for (scope, alarm) in report.alarm_moves {
+            let Some(handle) = registry.handle_mut(&scope) else {
+                continue;
             };
-            if let Some(handle) = handle {
-                let changed = handle.alarm.at_ms() != alarm.at_ms();
-                // Refresh the revision even when a same-time rearm needs no timer
-                // change. An ActivityFinished must use that source's snapshot.
-                handle.alarm = alarm;
-                if changed {
-                    observe_(scope, alarm);
-                }
+            let changed = handle.alarm.at_ms() != alarm.at_ms();
+            // Refresh the revision even when a same-time rearm needs no timer
+            // change. An ActivityFinished must use that source's snapshot.
+            handle.alarm = alarm;
+            if changed {
+                observe_(scope, alarm);
             }
-        },
-    )
+        }
+        // A failure at an epoch the cell no longer runs at belongs to a
+        // runtime already gone.
+        for (scope, epoch) in report.storage_failures {
+            if let Some(handle) = registry.handle_mut(&scope) {
+                handle.storage_failed |= handle.epoch == epoch;
+            }
+        }
+    })
 }
 
 #[derive(Default)]
 struct CellRegistry {
-    starting: HashMap<String, CellHandle>,
-    published: HashMap<String, CellHandle>,
+    starting: BTreeMap<String, CellHandle>,
+    published: BTreeMap<String, CellHandle>,
+}
+
+impl CellRegistry {
+    fn handle_mut(&mut self, cell: &str) -> Option<&mut CellHandle> {
+        match self.published.get_mut(cell) {
+            Some(handle) => Some(handle),
+            None => self.starting.get_mut(cell),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -620,7 +633,7 @@ pub struct RuntimeManager {
     /// What the node's cell runtime holds whichever engine runs the cells.
     core: crate::cell_runtime::CellRuntime,
     cells: Arc<Mutex<CellRegistry>>,
-    alarm_reporter: AlarmReporter,
+    turn_reporter: TurnReporter,
     /// A peer abort can arrive before the forwarded fetch. The tombstone and
     /// cell enqueue share this lock so neither ordering can lose cancellation.
     remote_requests: Arc<Mutex<RemoteRequestRegistry>>,
@@ -699,63 +712,6 @@ pub(crate) async fn receive_service_fetch_response(
     }
 }
 
-#[cfg(celld_internal_tests)]
-#[doc(hidden)]
-pub async fn receive_cell_fetch_reply_for_test(
-    receive: tokio::sync::oneshot::Receiver<anyhow::Result<HttpResponse>>,
-    request_id: Option<js::RequestId>,
-    cancel: Option<tokio::sync::oneshot::Receiver<()>>,
-) -> anyhow::Result<HttpResponse> {
-    let cancellation = request_id.map(RequestCancellationLifetime::from_request_id);
-    receive_cell_fetch_reply(receive, cancellation, cancel).await
-}
-
-#[cfg(celld_internal_tests)]
-#[derive(Clone)]
-#[doc(hidden)]
-pub struct RequestCancellationLifetimeForTest(Arc<RequestCancellationLifetime>);
-
-#[cfg(celld_internal_tests)]
-#[doc(hidden)]
-pub fn request_cancellation_lifetime_for_test(
-    request_id: js::RequestId,
-) -> RequestCancellationLifetimeForTest {
-    RequestCancellationLifetimeForTest(RequestCancellationLifetime::from_request_id(request_id))
-}
-
-#[cfg(celld_internal_tests)]
-#[doc(hidden)]
-pub fn finish_request_cancellation_for_test(lifetime: &RequestCancellationLifetimeForTest) {
-    lifetime.0.finish();
-}
-
-#[cfg(celld_internal_tests)]
-#[doc(hidden)]
-pub fn finish_active_request_cancellation_for_test(lifetime: &Arc<RequestCancellationLifetime>) {
-    lifetime.finish();
-}
-
-#[cfg(celld_internal_tests)]
-#[doc(hidden)]
-pub async fn receive_cell_fetch_reply_with_lifetime_for_test(
-    receive: tokio::sync::oneshot::Receiver<anyhow::Result<HttpResponse>>,
-    lifetime: RequestCancellationLifetimeForTest,
-    cancel: tokio::sync::oneshot::Receiver<()>,
-    entered: tokio::sync::oneshot::Sender<()>,
-) -> anyhow::Result<HttpResponse> {
-    let _ = entered.send(());
-    receive_cell_fetch_reply(receive, Some(lifetime.0), Some(cancel)).await
-}
-
-#[cfg(all(test, celld_internal_tests))]
-pub(crate) async fn receive_service_fetch_response_for_test(
-    response: impl std::future::Future<Output = anyhow::Result<HttpResponse>>,
-    lifetime: Arc<RequestCancellationLifetime>,
-    cancel: tokio::sync::oneshot::Receiver<()>,
-) -> anyhow::Result<HttpResponse> {
-    receive_service_fetch_response(response, lifetime, Some(cancel)).await
-}
-
 impl RuntimeManager {
     /// A deployment with no Durable Object classes can never land a Worker fetch
     /// on a cell, so the core's round-robin routing always returns `None`. Lets
@@ -801,11 +757,11 @@ impl RuntimeManager {
             region,
         )?;
         let cells = Arc::new(Mutex::new(CellRegistry::default()));
-        let alarm_reporter = alarm_reporter(&cells, &core.alarm_observer);
+        let turn_reporter = turn_reporter(&cells, &core.alarm_observer);
         let manager = Self {
             core,
             cells,
-            alarm_reporter,
+            turn_reporter,
             remote_requests: Arc::new(Mutex::new(RemoteRequestRegistry::default())),
             alarm_requests: Arc::new(Mutex::new(AlarmRequestRegistry::default())),
             max_cell_requests,
@@ -1355,6 +1311,7 @@ impl RuntimeManager {
                         saturated: AtomicBool::new(false),
                         limit: self.max_cell_requests,
                     }),
+                    storage_failed: false,
                 },
             );
             Ok((placed_in, generation.id))
@@ -1497,7 +1454,7 @@ impl RuntimeManager {
                 StopMode::Rebase => replication.release(cell, epoch).await,
                 StopMode::CloseInPlace => replication.close_in_place(cell, epoch).await,
                 StopMode::Discard => {
-                    replication.ltx().discard(cell, epoch);
+                    replication.ltx().discard(cell, epoch).await;
                     Ok(())
                 }
             }
@@ -1523,7 +1480,7 @@ impl RuntimeManager {
                     StopMode::Rebase => replication.release(&facet, epoch).await,
                     StopMode::CloseInPlace => replication.close_in_place(&facet, epoch).await,
                     StopMode::Discard => {
-                        replication.ltx().discard(&facet, epoch);
+                        replication.ltx().discard(&facet, epoch).await;
                         Ok(())
                     }
                 }
@@ -1610,14 +1567,14 @@ impl RuntimeManager {
         } else {
             None
         };
-        let alarm_reporter = self.alarm_reporter.clone();
+        let turn_reporter = self.turn_reporter.clone();
         let drive_cancellation = cancellation.clone();
         tokio::spawn(async move {
             let _permit = permit;
             drive_cell_with_request_cancellation(
                 affiliation,
                 job,
-                Some(alarm_reporter),
+                Some(turn_reporter),
                 parent,
                 drive_cancellation,
             )
@@ -1664,10 +1621,18 @@ impl RuntimeManager {
         self.with_alarm(cell, |at_ms| at_ms)
     }
 
+    /// The epoch at which `cell`'s database failed an I/O call, if the
+    /// runtime running it now saw one.
+    pub(crate) fn storage_failed(&self, cell: &str) -> Option<u64> {
+        let mut cells = self.cells.lock().expect("cell registry poisoned");
+        let handle = cells.handle_mut(cell)?;
+        handle.storage_failed.then_some(handle.epoch)
+    }
+
     /// Read the cell's alarm cache and call `f` before the registry lock is
     /// released. The reporter sends under the same lock, so whatever `f`
     /// sends is ordered with the reporter's sends: a read taken here cannot
-    /// reach the core after a fresher report (see `alarm_reporter`).
+    /// reach the core after a fresher report (see `turn_reporter`).
     pub fn with_alarm<T>(&self, cell: &str, f: impl FnOnce(Option<i64>) -> T) -> T {
         self.with_alarm_snapshot(cell, |alarm| f(alarm.at_ms()))
     }
@@ -1714,10 +1679,10 @@ impl RuntimeManager {
             request: request_id,
         };
         let isolate = self.cell_isolate(&cell)?;
-        let alarm_reporter = self.alarm_reporter.clone();
+        let turn_reporter = self.turn_reporter.clone();
         let drive = crate::asyncrt::spawn(async move {
             let _guard = guard;
-            drive_alarm(isolate, job, Some(alarm_reporter)).await
+            drive_alarm(isolate, job, Some(turn_reporter)).await
         });
         if cancel {
             js::abort_request_for_shutdown(request_id);
@@ -2004,8 +1969,10 @@ impl RuntimeManager {
             Some(slot) => slot.affiliate(),
             None => self.cell_isolate(&facet.root)?,
         };
-        // No alarm reporter: a facet cannot set an alarm.
-        run_cell_event(isolate, job, None, receive, dropped).await
+        // A facet cannot set an alarm, but its database can fail an I/O
+        // call, which resets its root cell.
+        let report = Some(self.turn_reporter.clone());
+        run_cell_event(isolate, job, report, receive, dropped).await
     }
 
     /// The isolate a published cell's events run in.
@@ -2074,7 +2041,7 @@ impl RuntimeManager {
         run_cell_event(
             isolate,
             job,
-            Some(self.alarm_reporter.clone()),
+            Some(self.turn_reporter.clone()),
             receive,
             dropped,
         )
@@ -2087,7 +2054,7 @@ impl RuntimeManager {
 async fn run_cell_event<T>(
     isolate: crate::pool::Affiliation,
     job: CellJob,
-    report: Option<AlarmReporter>,
+    report: Option<TurnReporter>,
     receive: tokio::sync::oneshot::Receiver<anyhow::Result<T>>,
     dropped: &'static str,
 ) -> anyhow::Result<T> {
@@ -2113,16 +2080,6 @@ fn restored_alarm_from_persisted(
         at_ms,
         covered: covered(at_ms),
     })
-}
-
-#[cfg(all(test, celld_internal_tests))]
-pub(crate) fn restored_alarm_for_test(
-    cell: &str,
-    path: &std::path::Path,
-    covered: bool,
-) -> Option<celld_logic::RestoredAlarm> {
-    let persisted = crate::storage::persisted_alarm(&path.to_string_lossy(), cell, None);
-    restored_alarm_from_persisted(cell, persisted, |_| covered)
 }
 
 /// The caller's trace context, when the ingress request carried one.
@@ -2213,22 +2170,6 @@ fn drive_affiliated_with_budget(
     let StatelessWorkerJob { job, cancellation } = job;
     let driving = drive_affiliated_inner(affiliation, job, telemetry, budget);
     drive_with_request_cancellation(driving, cancellation)
-}
-
-#[cfg(celld_internal_tests)]
-#[doc(hidden)]
-pub fn drive_affiliated_with_budget_for_test(
-    affiliation: crate::pool::Affiliation,
-    job: crate::WorkerJob,
-    telemetry: Option<(Arc<str>, Arc<str>)>,
-    budget: Duration,
-) -> impl std::future::Future<Output = ()> + Send + 'static {
-    drive_affiliated_with_budget(
-        affiliation,
-        StatelessWorkerJob::driver_owned(job),
-        telemetry,
-        budget,
-    )
 }
 
 async fn drive_affiliated_inner(
@@ -3089,7 +3030,8 @@ async fn drive_worker_on_cell(affiliation: crate::pool::Affiliation, job: crate:
     .await;
 }
 
-/// Report a turn's alarm moves to the host.
+/// Report a turn's alarm moves, and the databases that failed an I/O call
+/// in it, to the host.
 ///
 /// The host otherwise hears about a cell's alarm only when the request
 /// finishes, because `ActivityGuard` reports it on drop. That is too late
@@ -3098,13 +3040,10 @@ async fn drive_worker_on_cell(affiliation: crate::pool::Affiliation, job: crate:
 /// until the alarm fires. The blocking run loop hid this by polling
 /// `get_alarm` between turns and firing a due alarm inline; with events as
 /// entries, the host has to be told as soon as the arming turn returns.
-fn report_alarm_moves(
-    report: &Option<AlarmReporter>,
-    moves: Vec<(String, celld_logic::wake::AlarmSnapshot)>,
-) {
+fn report_turn(report: &Option<TurnReporter>, turn: crate::storage::TurnReport) {
     if let Some(report) = report {
-        for (scope, at_ms) in moves {
-            report(scope, at_ms);
+        if !turn.alarm_moves.is_empty() || !turn.storage_failures.is_empty() {
+            report(turn);
         }
     }
 }
@@ -3120,24 +3059,12 @@ fn report_alarm_moves(
 pub async fn drive_cell(
     affiliation: crate::pool::Affiliation,
     job: CellJob,
-    report: Option<AlarmReporter>,
+    report: Option<TurnReporter>,
     parent: Option<crate::telemetry::TraceContext>,
 ) {
     let cancellation = job
         .request_id()
         .map(RequestCancellationLifetime::from_request_id);
-    #[cfg(celld_internal_tests)]
-    let _ = drive_cell_inner(
-        affiliation,
-        job,
-        report,
-        parent,
-        js::handler_budget(),
-        cancellation,
-        DriveCellTestObservers::default(),
-    )
-    .await;
-    #[cfg(not(celld_internal_tests))]
     let _ = drive_cell_inner(
         affiliation,
         job,
@@ -3189,7 +3116,7 @@ fn watch_detached_alarm_drive(
 pub(crate) async fn drive_alarm(
     affiliation: crate::pool::Affiliation,
     job: CellJob,
-    report: Option<AlarmReporter>,
+    report: Option<TurnReporter>,
 ) -> anyhow::Result<Option<u64>> {
     let cancellation = job
         .request_id()
@@ -3201,40 +3128,14 @@ pub(crate) async fn drive_alarm(
         None,
         js::handler_budget(),
         cancellation,
-        #[cfg(celld_internal_tests)]
-        DriveCellTestObservers::default(),
     )
     .await
-}
-
-#[cfg(celld_internal_tests)]
-#[doc(hidden)]
-pub async fn drive_cell_with_budget_for_test(
-    affiliation: crate::pool::Affiliation,
-    job: CellJob,
-    report: Option<AlarmReporter>,
-    parent: Option<crate::telemetry::TraceContext>,
-    budget: Duration,
-) {
-    let cancellation = job
-        .request_id()
-        .map(RequestCancellationLifetime::from_request_id);
-    let _ = drive_cell_inner(
-        affiliation,
-        job,
-        report,
-        parent,
-        budget,
-        cancellation,
-        DriveCellTestObservers::default(),
-    )
-    .await;
 }
 
 async fn drive_cell_with_request_cancellation(
     affiliation: crate::pool::Affiliation,
     job: CellJob,
-    report: Option<AlarmReporter>,
+    report: Option<TurnReporter>,
     parent: Option<crate::telemetry::TraceContext>,
     cancellation: Option<Arc<RequestCancellationLifetime>>,
 ) {
@@ -3243,18 +3144,6 @@ async fn drive_cell_with_request_cancellation(
         cancellation.as_ref().map(|lifetime| lifetime.request_id),
         "a cell fetch and its cancellation lifetime must have the same request id"
     );
-    #[cfg(celld_internal_tests)]
-    let _ = drive_cell_inner(
-        affiliation,
-        job,
-        report,
-        parent,
-        js::handler_budget(),
-        cancellation,
-        DriveCellTestObservers::default(),
-    )
-    .await;
-    #[cfg(not(celld_internal_tests))]
     let _ = drive_cell_inner(
         affiliation,
         job,
@@ -3264,114 +3153,15 @@ async fn drive_cell_with_request_cancellation(
         cancellation,
     )
     .await;
-}
-
-#[cfg(celld_internal_tests)]
-#[doc(hidden)]
-pub async fn drive_cell_observing_gated_failure_for_test(
-    affiliation: crate::pool::Affiliation,
-    job: CellJob,
-    gated_failure: tokio::sync::oneshot::Sender<bool>,
-) {
-    let cancellation = job
-        .request_id()
-        .map(RequestCancellationLifetime::from_request_id);
-    let _ = drive_cell_inner(
-        affiliation,
-        job,
-        None,
-        None,
-        js::handler_budget(),
-        cancellation,
-        DriveCellTestObservers {
-            gated_failure: Some(gated_failure),
-            ..DriveCellTestObservers::default()
-        },
-    )
-    .await;
-}
-
-#[cfg(celld_internal_tests)]
-#[doc(hidden)]
-pub async fn drive_cell_observing_gated_op_drop_for_test(
-    affiliation: crate::pool::Affiliation,
-    job: CellJob,
-    gated_failure: tokio::sync::oneshot::Sender<bool>,
-    native_op_dropped: tokio::sync::oneshot::Sender<()>,
-) {
-    let cancellation = job
-        .request_id()
-        .map(RequestCancellationLifetime::from_request_id);
-    let _ = drive_cell_inner(
-        affiliation,
-        job,
-        None,
-        None,
-        js::handler_budget(),
-        cancellation,
-        DriveCellTestObservers {
-            gated_failure: Some(gated_failure),
-            native_op_dropped: Some(native_op_dropped),
-        },
-    )
-    .await;
-}
-
-#[cfg(celld_internal_tests)]
-#[derive(Default)]
-struct DriveCellTestObservers {
-    gated_failure: Option<tokio::sync::oneshot::Sender<bool>>,
-    native_op_dropped: Option<tokio::sync::oneshot::Sender<()>>,
-}
-
-#[cfg(celld_internal_tests)]
-struct NativeOpDropProbe(Option<tokio::sync::oneshot::Sender<()>>);
-
-#[cfg(celld_internal_tests)]
-impl Drop for NativeOpDropProbe {
-    fn drop(&mut self) {
-        if let Some(dropped) = self.0.take() {
-            let _ = dropped.send(());
-        }
-    }
-}
-
-#[cfg(celld_internal_tests)]
-fn adopt_cell_ops_for_test(
-    ops: &mut Ops,
-    started: Vec<js::Op>,
-    observer: &mut Option<tokio::sync::oneshot::Sender<()>>,
-) {
-    for (id, future) in started {
-        let probe = observer
-            .take()
-            .map(|observer| NativeOpDropProbe(Some(observer)));
-        push_op(ops, async move {
-            let _probe = probe;
-            (id, future.await)
-        });
-    }
-}
-
-#[cfg(celld_internal_tests)]
-fn notify_gated_failure_for_test(
-    entry: &mut js::InFlight,
-    observer: &mut Option<tokio::sync::oneshot::Sender<bool>>,
-) {
-    let gated = entry.gated_reply_and_io_context().0.is_some();
-    if let Some(observer) = observer.take() {
-        let _ = observer.send(gated);
-    }
 }
 
 async fn drive_cell_inner(
     affiliation: crate::pool::Affiliation,
     mut job: CellJob,
-    report: Option<AlarmReporter>,
+    report: Option<TurnReporter>,
     parent: Option<crate::telemetry::TraceContext>,
     budget: Duration,
     request_cancellation: Option<Arc<RequestCancellationLifetime>>,
-    #[cfg(celld_internal_tests)] mut test_observers: DriveCellTestObservers,
 ) -> anyhow::Result<Option<u64>> {
     let _request_cancellation = request_cancellation.map(RequestCancellationGuard::shared);
     // Held to the end of this function: the event's claim on the isolate
@@ -3417,8 +3207,6 @@ async fn drive_cell_inner(
             CellJob::WsOpen { .. } => "celld.ws_open",
             CellJob::WsMessage { .. } => "celld.ws_message",
             CellJob::WsClosed { .. } => "celld.ws_close",
-            #[cfg(celld_internal_tests)]
-            CellJob::SyncErrorForTest { .. } => "celld.sync_error_test",
         };
         (
             name,
@@ -3458,7 +3246,7 @@ async fn drive_cell_inner(
                     return None;
                 }
                 let (begun, started) = worker.turn_begin_cell(job, trace);
-                Some((begun, started, worker.take_alarm_moves()))
+                Some((begun, started, worker.take_turn_report()))
             })
             .await;
         match taken {
@@ -3495,27 +3283,17 @@ async fn drive_cell_inner(
         order.delivered();
     }
     drop(order);
-    report_alarm_moves(&report, moves);
+    report_turn(&report, moves);
     // Nothing is in flight; the reply already carries the error.
     let Some(mut entry) = begun else {
         drop(started);
         return Ok(None);
     };
     if entry.keeps_native_ops() {
-        #[cfg(celld_internal_tests)]
-        adopt_cell_ops_for_test(&mut ops, started, &mut test_observers.native_op_dropped);
-        #[cfg(not(celld_internal_tests))]
         adopt(&mut ops, started);
     } else {
-        #[cfg(celld_internal_tests)]
-        adopt_cell_ops_for_test(&mut ops, started, &mut test_observers.native_op_dropped);
-        #[cfg(not(celld_internal_tests))]
         drop(started);
         abort_ops(&mut ops, &mut entry);
-    }
-    #[cfg(celld_internal_tests)]
-    if entry.gated_reply_and_io_context().0.is_some() {
-        notify_gated_failure_for_test(&mut entry, &mut test_observers.gated_failure);
     }
 
     use js::input_gate_lifecycle::CellProgress;
@@ -3533,21 +3311,21 @@ async fn drive_cell_inner(
             Wake::Op(op, result) => {
                 slot.turn(|worker| {
                     let started = worker.turn_deliver(&mut entry, op, result);
-                    (started, worker.take_alarm_moves())
+                    (started, worker.take_turn_report())
                 })
                 .await
             }
             Wake::GatedReply(completion) => {
                 entry.finish_gated_reply(completion);
-                (Vec::new(), Vec::new())
+                (Vec::new(), crate::storage::TurnReport::default())
             }
             Wake::CancelGatedReply => {
                 entry.cancel_gated_reply();
-                (Vec::new(), Vec::new())
+                (Vec::new(), crate::storage::TurnReport::default())
             }
             Wake::CrossEntryGateChanged => {
                 entry.finish_cross_entry_gates();
-                (Vec::new(), Vec::new())
+                (Vec::new(), crate::storage::TurnReport::default())
             }
             Wake::Cancelled { shutdown } => {
                 let cancelled = slot
@@ -3557,37 +3335,31 @@ async fn drive_cell_inner(
                         } else {
                             worker.turn_cancel(&mut entry)
                         };
-                        (started, worker.take_alarm_moves())
+                        (started, worker.take_turn_report())
                     })
                     .await;
                 entry.cancel_gated_reply();
-                #[cfg(celld_internal_tests)]
-                notify_gated_failure_for_test(&mut entry, &mut test_observers.gated_failure);
                 cancelled
             }
             Wake::Expired => {
                 entry.time_out(budget);
                 slot.turn(|worker| worker.turn_retire_input_gates(&entry))
                     .await;
-                #[cfg(celld_internal_tests)]
-                notify_gated_failure_for_test(&mut entry, &mut test_observers.gated_failure);
-                (Vec::new(), Vec::new())
+                (Vec::new(), crate::storage::TurnReport::default())
             }
             Wake::InstanceEnded => {
                 entry.end_with_instance();
                 abort_ops(&mut ops, &mut entry);
                 slot.turn(|worker| worker.turn_retire_input_gates(&entry))
                     .await;
-                #[cfg(celld_internal_tests)]
-                notify_gated_failure_for_test(&mut entry, &mut test_observers.gated_failure);
-                (Vec::new(), Vec::new())
+                (Vec::new(), crate::storage::TurnReport::default())
             }
             Wake::Idle => {
                 #[cfg(debug_assertions)]
                 idle_barrier_for_test("idle").await;
                 // Decided inside the turn: a turn between the decision and
                 // the retirement could queue a block the retirement refuses.
-                #[cfg_attr(not(celld_internal_tests), allow(unused_variables))]
+                #[allow(unused_variables)]
                 let (ended, handed) = slot
                     .turn(|worker| {
                         let (ended, handed) = entry.end_idle();
@@ -3599,35 +3371,24 @@ async fn drive_cell_inner(
                     .await;
                 #[cfg(debug_assertions)]
                 idle_barrier_for_test("acted").await;
-                #[cfg(celld_internal_tests)]
-                if ended {
-                    notify_gated_failure_for_test(&mut entry, &mut test_observers.gated_failure);
-                }
-                (handed, Vec::new())
+                (handed, crate::storage::TurnReport::default())
             }
             Wake::PendingEventIdle => {
                 slot.turn(|worker| {
                     let started = worker.turn_cancel_pending_events(&mut entry);
-                    (started, worker.take_alarm_moves())
+                    (started, worker.take_turn_report())
                 })
                 .await
             }
             Wake::Poll => {
                 slot.turn(|worker| {
                     let started = worker.turn_poll(&mut entry);
-                    (started, worker.take_alarm_moves())
+                    (started, worker.take_turn_report())
                 })
                 .await
             }
         };
-        #[cfg(celld_internal_tests)]
-        if entry.gated_reply_and_io_context().0.is_some() {
-            notify_gated_failure_for_test(&mut entry, &mut test_observers.gated_failure);
-        }
         if entry.keeps_native_ops() {
-            #[cfg(celld_internal_tests)]
-            adopt_cell_ops_for_test(&mut ops, started, &mut test_observers.native_op_dropped);
-            #[cfg(not(celld_internal_tests))]
             adopt(&mut ops, started);
         } else {
             drop(started);
@@ -3636,7 +3397,7 @@ async fn drive_cell_inner(
         // A turn that ran JS may have armed an alarm this very request is
         // waiting on, so the host hears about it now rather than when the
         // request ends.
-        report_alarm_moves(&report, moves);
+        report_turn(&report, moves);
     }
 
     // An alarm that ended without running JS again still owes its outcome —
@@ -3648,10 +3409,10 @@ async fn drive_cell_inner(
         let (moves, write) = slot
             .turn(|worker| {
                 let write = worker.turn_finish_alarm(&mut entry);
-                (worker.take_alarm_moves(), write)
+                (worker.take_turn_report(), write)
             })
             .await;
-        report_alarm_moves(&report, moves);
+        report_turn(&report, moves);
         alarm_write = write;
     }
     if let (Some(ids), Some((name, cell, started, start_unix))) = (recording, span_seed) {

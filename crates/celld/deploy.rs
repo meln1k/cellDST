@@ -2604,7 +2604,7 @@ fn validate_worker_first(value: &RunWorkerFirst) -> anyhow::Result<()> {
         bail!("asset worker-first routes must contain between 1 and 100 rules");
     }
     let mut positive = false;
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = std::collections::BTreeSet::new();
     for route in routes {
         if route.is_empty()
             || route.len() > 100

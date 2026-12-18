@@ -53,6 +53,7 @@ pub struct Reveal {
 /// Where a judge reports its hits on watched properties at one instant.
 struct Hits<'a> {
     at_ms: u64,
+    violations: &'a mut Vec<Violation>,
     watched: &'a mut Vec<Violation>,
     keys: &'a mut BTreeSet<(&'static str, String)>,
 }
@@ -64,6 +65,18 @@ impl Hits<'_> {
     fn hit(&mut self, kind: &'static str, subject: String, detail: impl FnOnce() -> String) {
         if self.keys.insert((kind, subject)) {
             self.watched.push(Violation {
+                at_ms: self.at_ms,
+                kind,
+                detail: detail(),
+            });
+        }
+    }
+
+    /// Record a broken enforced property, once per kind and `subject`, as
+    /// [`hit`](Self::hit) records a watched one.
+    fn broke(&mut self, kind: &'static str, subject: String, detail: impl FnOnce() -> String) {
+        if self.keys.insert((kind, subject)) {
+            self.violations.push(Violation {
                 at_ms: self.at_ms,
                 kind,
                 detail: detail(),
@@ -209,6 +222,7 @@ impl Checker {
     fn hits(&mut self, at_ms: u64) -> Hits<'_> {
         Hits {
             at_ms,
+            violations: &mut self.violations,
             watched: &mut self.watched,
             keys: &mut self.watched_keys,
         }
@@ -618,6 +632,18 @@ impl Checker {
             "unresolved",
             format!("{who} {what}"),
             format!("{who}'s {what} is still unanswered after {open_ms} ms"),
+        );
+    }
+
+    /// Watched: **a client hears back.** In a quiet fleet, a request a
+    /// client waits on is answered, refused or failed within two
+    /// operation deadlines, whatever holds it up.
+    pub fn unanswered(&mut self, t: u64, op: u64, cell: &str, waited_ms: u64) {
+        self.watch(
+            t,
+            "unanswered",
+            format!("op {op}"),
+            format!("a client has waited {waited_ms} ms for op {op} to {cell}"),
         );
     }
 

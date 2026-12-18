@@ -26,7 +26,7 @@ use std::sync::Mutex;
 use std::sync::Weak;
 use std::time::Duration;
 
-use anyhow::anyhow;
+use anyhow::{anyhow, Context as _};
 use celld_ltx::client::epochs::EpochChain;
 use celld_ltx::object_store::ObjectStore;
 use celld_ltx::replica;
@@ -61,14 +61,8 @@ use celld_logic::durability::{proof_deadline, ProofProgress, ProofWait};
 /// and in-flight object-store requests under high write fan-out.
 const SYNC_CONCURRENCY: usize = 64;
 
-/// The upload slots this node starts with. The simulation narrows them to
-/// put a second cell's upload in the queue on purpose, which is the state
-/// the durability wait's queued regime exists for.
+/// The upload slots this node starts with.
 fn sync_concurrency() -> usize {
-    #[cfg(celld_internal_tests)]
-    if let Some(slots) = sync_concurrency_for_world() {
-        return slots;
-    }
     SYNC_CONCURRENCY
 }
 
@@ -446,10 +440,6 @@ struct OwnedTask {
 struct TaskGroupInner {
     next_id: AtomicU64,
     tasks: Mutex<Vec<OwnedTask>>,
-    #[cfg(celld_internal_tests)]
-    started_roles: Mutex<std::collections::BTreeSet<&'static str>>,
-    #[cfg(celld_internal_tests)]
-    joined_failures: AtomicU64,
 }
 
 struct TaskCompletion {
@@ -502,10 +492,6 @@ impl TaskGroup {
             inner: Arc::new(TaskGroupInner {
                 next_id: AtomicU64::new(0),
                 tasks: Mutex::new(Vec::new()),
-                #[cfg(celld_internal_tests)]
-                started_roles: Mutex::new(std::collections::BTreeSet::new()),
-                #[cfg(celld_internal_tests)]
-                joined_failures: AtomicU64::new(0),
             }),
         }
     }
@@ -523,8 +509,6 @@ impl TaskGroup {
             return false;
         }
         let id = self.inner.next_id.fetch_add(1, Ordering::SeqCst);
-        #[cfg(celld_internal_tests)]
-        self.inner.started_roles.lock().unwrap().insert(role);
         let completion = TaskCompletion {
             group: Arc::downgrade(&self.inner),
             id,
@@ -564,33 +548,9 @@ impl TaskGroup {
             let result = (&mut joining.task.as_mut().unwrap().handle).await;
             let _completed = joining.task.take().unwrap();
             if let Err(error) = result {
-                #[cfg(celld_internal_tests)]
-                self.inner.joined_failures.fetch_add(1, Ordering::SeqCst);
                 warn!(role, %error, "durability task stopped with an error");
             }
         }
-    }
-
-    #[cfg(celld_internal_tests)]
-    pub(crate) fn roles_for_world(&self) -> Vec<&'static str> {
-        self.inner
-            .started_roles
-            .lock()
-            .unwrap()
-            .iter()
-            .copied()
-            .collect()
-    }
-
-    #[cfg(celld_internal_tests)]
-    pub(crate) fn live_roles_for_world(&self) -> Vec<&'static str> {
-        self.inner
-            .tasks
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|task| task.role)
-            .collect()
     }
 }
 
@@ -747,8 +707,6 @@ struct CellCompaction {
     /// that handoff attempt ends. See `HandoffCompactionPause`.
     handoff_paused: AtomicBool,
     cancel: Notify,
-    #[cfg(all(test, celld_internal_tests))]
-    finish_pause: Mutex<Option<Arc<CompactionFinishPauseForWorld>>>,
     /// Serializes threshold compaction with the final handoff snapshot. The
     /// handoff path pauses background work, then waits here before it reads
     /// the quiesced database image.
@@ -880,9 +838,9 @@ struct HandoffSnapshot {
 /// started (which the sync's `db.sync` captures), never one it did not upload.
 struct Cell {
     /// A handoff snapshot of this cell did not publish inside the durability
-    /// deadline, or its size showed that it cannot. Every later eviction of
-    /// this epoch proves durability through the L0 chain instead of building
-    /// and timing out on the same snapshot again.
+    /// deadline, its size showed that it cannot, or it could not read the
+    /// database. Every later eviction of this epoch proves durability through
+    /// the L0 chain instead of building and failing the same snapshot again.
     snapshot_declined: AtomicBool,
     /// The paged VFS registered for this activation (paged restore only). The
     /// local db is then a sparse cache of the cut: every reader of the file
@@ -890,7 +848,8 @@ struct Cell {
     /// and a handoff snapshot built from it would publish hole-zeros as data.
     paged_vfs: Option<String>,
     hydration: Option<Arc<CellHydration>>,
-    replica: Mutex<Option<Replica<SharedObjectStoreClient>>>,
+    /// Held by a capture across its sync's file work.
+    replica: crate::asyncrt::JobMutex<Option<Replica<SharedObjectStoreClient>>>,
     /// The same epoch-prefix client the replica holds, for uploads that run
     /// off the replica mutex.
     client: SharedObjectStoreClient,
@@ -945,21 +904,11 @@ struct Cell {
     node_proof_ms: Arc<AtomicU64>,
     /// Notified when `synced_seq` advances (or a sync fails), waking waiters.
     ready: Notify,
+    /// A capture found frames a commit wrote gone. The database no longer
+    /// holds what it committed, and no capture can reach a later commit, so
+    /// every durability wait fails from now on; the core resets the cell.
+    frames_lost: AtomicBool,
     compaction: Option<CellCompaction>,
-    #[cfg(all(test, celld_internal_tests))]
-    sync_credit_pause: Mutex<Option<Arc<SyncCreditPauseForWorld>>>,
-    #[cfg(all(test, celld_internal_tests))]
-    observer_cell: String,
-    #[cfg(all(test, celld_internal_tests))]
-    observer_epoch: u64,
-    #[cfg(all(test, celld_internal_tests))]
-    durability_ticket_receipts: Mutex<Vec<LtxDurabilityTicketReceiptForWorldV1>>,
-    #[cfg(all(test, celld_internal_tests))]
-    upload_round_receipts: Mutex<Vec<LtxUploadRoundReceiptForWorldV1>>,
-    #[cfg(all(test, celld_internal_tests))]
-    fleet_credit_receipts: Mutex<Vec<LtxFleetCreditReceiptForWorldV1>>,
-    #[cfg(all(test, celld_internal_tests))]
-    fleet_capture_receipts: Mutex<Vec<LtxFleetCaptureReceiptForWorld>>,
 }
 type CellHandle = Arc<Cell>;
 
@@ -1002,6 +951,18 @@ fn ship_batch_covered(cells: &[(CellHandle, u64)]) -> bool {
     cells
         .iter()
         .all(|(handle, txid)| handle.durable_txid.load(Ordering::SeqCst) >= *txid)
+}
+
+/// Capture `handle`'s WAL into `db`'s next L0 file. A capture that found
+/// frames lost fails every durability wait on the cell from now on
+/// ([`Cell::frames_lost`]).
+fn capture(handle: &Cell, db: &mut Db) -> celld_ltx::Result<()> {
+    let captured = db.sync();
+    if matches!(captured, Err(celld_ltx::Error::LostFrames)) {
+        handle.frames_lost.store(true, Ordering::SeqCst);
+        handle.ready.notify_waiters();
+    }
+    captured
 }
 
 /// A capture covering tickets up to `captured` has begun for this cell. Only
@@ -1329,12 +1290,6 @@ pub struct LtxRepl {
     /// write guard waits out the ones in flight, and none starts after.
     reload_gate: tokio::sync::RwLock<bool>,
     task_owner: Mutex<Option<LtxTaskOwner>>,
-    #[cfg(celld_internal_tests)]
-    activation_install_pause: Mutex<Option<Arc<LtxActivationInstallPause>>>,
-    #[cfg(celld_internal_tests)]
-    close_local_replicas_pause: Mutex<Option<Arc<LtxReplicaClosePause>>>,
-    #[cfg(celld_internal_tests)]
-    panic_next_release_close: AtomicBool,
     /// The budget for one durability proof, in milliseconds. Fixed at
     /// construction, so the hot write path pays no environment lookup.
     durability_timeout_ms: u64,
@@ -1379,35 +1334,9 @@ pub struct LtxRepl {
 }
 
 impl LtxRepl {
-    /// Cfg-gated constructor over an injected store.
-    #[cfg(celld_internal_tests)]
-    pub fn start_with_store_for_test(watch: &Path, store: Arc<dyn ObjectStore>) -> Self {
-        Self::start_with_store(watch, store, None, 0)
-    }
-
-    /// Build the production loop topology over an injected object store,
-    /// with the settings that production reads from the environment.
-    #[cfg(celld_internal_tests)]
-    pub fn start_with_store(
-        watch: &Path,
-        store: Arc<dyn ObjectStore>,
-        compaction: Option<CompactionConfig>,
-        flush_ms: u64,
-    ) -> Self {
-        Self::start_with_store_and_optional_vfs(
-            watch,
-            store,
-            compaction,
-            flush_ms,
-            None,
-            LtxConfig::from_env(),
-            None,
-        )
-    }
-
     /// Build the same loop topology with `config`, and route managed SQLite
     /// through `vfs`. A simulated fleet passes each node its own config.
-    #[cfg(celld_internal_tests)]
+    #[cfg(all(test, celld_internal_tests))]
     pub(crate) fn start_with_store_on_vfs(
         watch: &Path,
         store: Arc<dyn ObjectStore>,
@@ -1428,7 +1357,7 @@ impl LtxRepl {
         )
     }
 
-    #[cfg(celld_internal_tests)]
+    #[cfg(all(test, celld_internal_tests))]
     fn start_with_store_and_optional_vfs(
         watch: &Path,
         store: Arc<dyn ObjectStore>,
@@ -1454,37 +1383,6 @@ impl LtxRepl {
             DEFAULT_DURABILITY_TIMEOUT_SECS * 1_000,
             config,
             node,
-        )
-    }
-
-    /// Cfg-gated constructor with additive L1 compaction enabled.
-    #[cfg(celld_internal_tests)]
-    pub fn start_with_compaction_for_test(
-        watch: &Path,
-        store: Arc<dyn ObjectStore>,
-        min_txids: u64,
-        concurrency: usize,
-    ) -> Self {
-        Self::assemble(
-            watch,
-            store,
-            TimestampMetadataKey::default(),
-            "test".into(),
-            String::new(),
-            None,
-            "auto".into(),
-            None,
-            Some(CompactionConfig {
-                min_txids,
-                min_bytes: COMPACTION_MAX_INPUT_BYTES / 2,
-                concurrency,
-            }),
-            0,
-            deterministic_ltx_host(),
-            None,
-            DEFAULT_DURABILITY_TIMEOUT_SECS * 1_000,
-            LtxConfig::from_env(),
-            None,
         )
     }
 
@@ -1655,12 +1553,6 @@ impl LtxRepl {
                 tasks,
                 replica_close_tasks,
             })),
-            #[cfg(celld_internal_tests)]
-            activation_install_pause: Mutex::new(None),
-            #[cfg(celld_internal_tests)]
-            close_local_replicas_pause: Mutex::new(None),
-            #[cfg(celld_internal_tests)]
-            panic_next_release_close: AtomicBool::new(false),
             durability_timeout_ms,
             node_proof_ms: Arc::new(AtomicU64::new(0)),
             snapshot_budget_bytes: AtomicU64::new(
@@ -1707,11 +1599,7 @@ impl LtxRepl {
         if cells.is_empty() {
             return None;
         }
-        #[cfg(celld_internal_tests)]
-        let pause = self.take_replica_close_pause_for_world();
         Some(asyncrt::blocking(move || {
-            #[cfg(celld_internal_tests)]
-            pause_replica_close_for_world(pause);
             for ((cell, epoch), handle) in cells {
                 close_replica_or_warn(&handle, &cell, epoch);
             }
@@ -1731,15 +1619,6 @@ impl LtxRepl {
             shipper: manager.clone(),
             manager,
         })
-    }
-
-    #[cfg(all(test, celld_internal_tests))]
-    pub(crate) fn register_durability_for_world(
-        &self,
-        manager: Arc<crate::node_log::NodeLogManager>,
-        shipper: Arc<dyn Shipper>,
-    ) -> Option<DurabilityRegistration> {
-        self.register_targets(RegisteredTargets { shipper, manager })
     }
 
     fn register_targets(&self, targets: RegisteredTargets) -> Option<DurabilityRegistration> {
@@ -2332,7 +2211,7 @@ impl LtxRepl {
     }
 
     pub async fn activate(
-        &self,
+        self: &Arc<Self>,
         options: ActivationOptions<'_>,
     ) -> anyhow::Result<ActivationResult> {
         self.activate_with(options, true).await
@@ -2341,7 +2220,7 @@ impl LtxRepl {
     /// `activate`, where `allow_paged` false always clones: a facet's
     /// database is opened by a plain connection that has no fault-in VFS.
     pub(crate) async fn activate_with(
-        &self,
+        self: &Arc<Self>,
         options: ActivationOptions<'_>,
         allow_paged: bool,
     ) -> anyhow::Result<ActivationResult> {
@@ -2376,8 +2255,6 @@ impl LtxRepl {
             );
         }
         let dst = self.db_path(cell, epoch);
-        self.ltx_host.create_dir_all(dst.parent().unwrap())?;
-
         // The takeover interlock moved OUT of this path (lease-fold): the
         // decision core gates foreign takeovers on the folded lease state
         // it already reads (Effect::RecoverNodeLog), and the boot order
@@ -2400,48 +2277,22 @@ impl LtxRepl {
         // before 2026-08-05 wrote. Accept both, so an upgrade reuses the
         // snapshots already on disk instead of restoring every cell from the
         // bucket. Writes always use the new name, so the old one dies out.
-        let legacy = |path: &PathBuf| path.with_extension("hibernated");
-        let previous = celld_logic::restore::previous_epoch_reusable(epoch, took_over)
-            .then(|| self.db_path(cell, epoch - 1).with_extension("evicted"));
-        let is_file = |path: &PathBuf| {
-            self.ltx_host
-                .metadata(path)
-                .is_ok_and(|metadata| metadata.is_file)
+        // Every step up to the rename is one synchronous storage step: the
+        // directory, the probes, a clean reload's close and the rename.
+        let (reused, dst_existed) = {
+            let this = self.clone();
+            let cell = cell.to_owned();
+            asyncrt::on_disk(move || {
+                this.reuse_local_snapshot(&cell, epoch, fresh, took_over, resume_local)
+            })
+            .await?
         };
-        let first_present = |path: PathBuf| {
-            if is_file(&path) {
-                Some(path)
-            } else {
-                Some(legacy(&path)).filter(is_file)
-            }
-        };
-        if resume_local && previous.is_some() && is_file(&self.db_path(cell, epoch - 1)) {
-            self.finish_remove_local(cell, epoch - 1, true, Ok(()));
-            info!(
-                cell,
-                epoch, "resuming clean local replica as the previous epoch's snapshot"
-            );
-        }
-        let local_snapshot = (!fresh).then(|| previous.and_then(first_present)).flatten();
-
-        // Sample before a restore can replace the path. A non-certified live
-        // database can contain rows which a crash or self-fence staged but did
-        // not upload, so its local position needs a remote bound.
-        let dst_existed = is_file(&dst);
-        let mut restored = false;
+        let mut restored = reused;
         let mut remote_restore = None;
         let mut paged_vfs_name: Option<String> = None;
         let mut registration = PagedRegistration(None);
         let mut continuation: Option<Continuation> = None;
-        if let Some(snapshot) = local_snapshot {
-            self.ltx_host.rename(&snapshot, &dst)?;
-            self.preserved
-                .lock()
-                .expect("preserved cache poisoned")
-                .forget(&snapshot);
-            info!(cell, epoch, "reused local eviction snapshot");
-            restored = true;
-        } else if !fresh {
+        if !reused && !fresh {
             // Restore the newest durable epoch's full contiguous chain. The
             // epoch seal that once capped this read is deleted: the
             // cut it fixed defended only never-acked resurrection — not a
@@ -2480,7 +2331,8 @@ impl LtxRepl {
             if let Some(chain) = chain {
                 let spans = chain.spans();
                 let from = spans.last().map_or(0, |(e, _)| *e);
-                let _ = self.ltx_host.remove_file(&dst);
+                let (host, removed) = (self.ltx_host.clone(), dst.clone());
+                let _ = asyncrt::on_disk(move || host.remove_file(&removed)).await;
                 // Page the cell in on demand instead of downloading its
                 // chain when the chain is large enough to be worth it: build
                 // the page map from the plan, then open the db through a
@@ -2731,7 +2583,7 @@ impl LtxRepl {
             snapshot_declined: AtomicBool::new(false),
             paged_vfs: paged_vfs_name.clone(),
             hydration: hydration.clone(),
-            replica: Mutex::new(Some(replica)),
+            replica: crate::asyncrt::JobMutex::new(Some(replica)),
             client: client.clone(),
             req_seq: AtomicU64::new(0),
             synced_seq: AtomicU64::new(0),
@@ -2751,20 +2603,7 @@ impl LtxRepl {
             percell_txid: AtomicU64::new(seed.map_or(0, |pos| pos.txid.0)),
             syncing: AtomicBool::new(false),
             ready: Notify::new(),
-            #[cfg(all(test, celld_internal_tests))]
-            sync_credit_pause: Mutex::new(None),
-            #[cfg(all(test, celld_internal_tests))]
-            observer_cell: cell.to_string(),
-            #[cfg(all(test, celld_internal_tests))]
-            observer_epoch: epoch,
-            #[cfg(all(test, celld_internal_tests))]
-            durability_ticket_receipts: Mutex::new(Vec::new()),
-            #[cfg(all(test, celld_internal_tests))]
-            upload_round_receipts: Mutex::new(Vec::new()),
-            #[cfg(all(test, celld_internal_tests))]
-            fleet_credit_receipts: Mutex::new(Vec::new()),
-            #[cfg(all(test, celld_internal_tests))]
-            fleet_capture_receipts: Mutex::new(Vec::new()),
+            frames_lost: AtomicBool::new(false),
             compaction: self.compaction_queue.as_ref().map(|queue| {
                 let fetcher = Arc::new(SinkFetcher {
                     registration: self.registration.clone(),
@@ -2797,14 +2636,13 @@ impl LtxRepl {
                     cancelled: AtomicBool::new(false),
                     handoff_paused: AtomicBool::new(false),
                     cancel: Notify::new(),
-                    #[cfg(all(test, celld_internal_tests))]
-                    finish_pause: Mutex::new(None),
                     run: tokio::sync::Mutex::new(()),
                 }
             }),
         });
-        #[cfg(celld_internal_tests)]
-        self.pause_activation_install_for_world().await;
+        // The database is restored on disk and no handle names it yet: a
+        // crash now leaves a restored file the next activation must judge.
+        moonpool_buggify::hint!("ltx activation: restored, not installed").await;
         // Shutdown publishes stop before it takes the close gate and this map.
         // An activation that linearizes first is in shutdown's snapshot; one
         // that linearizes later closes its just-opened database and cannot
@@ -2830,9 +2668,12 @@ impl LtxRepl {
             }
         };
         if !admitted {
-            close_replica(&handle).map_err(|error| {
-                anyhow!("close stopped activation for {cell} epoch {epoch}: {error}")
-            })?;
+            let closing = handle.clone();
+            asyncrt::on_disk(move || close_replica(&closing))
+                .await
+                .map_err(|error| {
+                    anyhow!("close stopped activation for {cell} epoch {epoch}: {error}")
+                })?;
             if close_incomplete {
                 anyhow::bail!("managed replica close is incomplete for {cell} epoch {epoch}");
             }
@@ -2930,34 +2771,6 @@ impl LtxRepl {
         });
     }
 
-    /// How much of the cut a paged activation's file holds, for a world
-    /// that waits on the background fill.
-    #[cfg(all(test, celld_internal_tests))]
-    pub fn hydration_for_test(
-        &self,
-        cell: &str,
-        epoch: u64,
-    ) -> Option<celld_ltx::paged_vfs::Hydration> {
-        celld_ltx::paged_vfs::hydration(&self.paged_vfs_name(cell, epoch)?)
-    }
-
-    /// The test chain-size threshold for paging, so a world can
-    /// page a small cut or clone one.
-    #[cfg(all(test, celld_internal_tests))]
-    pub fn set_paged_min_bytes_for_test(&self, bytes: u64) {
-        self.paged_min_bytes.store(bytes, Ordering::Relaxed);
-    }
-
-    /// The test switch for paged restore, so a world runs its
-    /// schedules over the fault path without the process environment. It
-    /// pages every cut; `set_paged_min_bytes_for_test` restores a threshold.
-    #[cfg(all(test, celld_internal_tests))]
-    pub fn set_paged_restore_for_test(&self, on: bool) {
-        self.paged_restore.store(on, Ordering::Relaxed);
-        self.paged_fleet.store(on, Ordering::Relaxed);
-        self.paged_min_bytes.store(0, Ordering::Relaxed);
-    }
-
     /// The fleet's answer to "can every live node read a paged epoch". The
     /// fleet sampler sets it from the leases; returns the prior value so the
     /// caller logs a transition once.
@@ -2991,50 +2804,6 @@ impl LtxRepl {
             .and_then(|handle| handle.paged_vfs.clone())
     }
 
-    /// Run the managed database's real checkpoint at a controlled test cut.
-    /// A second SQLite connection keeps the managed reader's lock held and
-    /// cannot exercise its truncate path. The test driver selects timing;
-    /// the shipping Db still owns capture, lock release, and checkpoint order.
-    /// Observe the result on the native lane before waking its async caller.
-    /// A later writer can repair a failed WAL header before that caller runs,
-    /// so delayed classification against the current image loses the cause.
-    #[cfg(all(test, celld_internal_tests))]
-    pub(crate) async fn checkpoint_for_world<T, F>(
-        &self,
-        cell: &str,
-        epoch: u64,
-        mode: celld_ltx::CheckpointMode,
-        observe: F,
-    ) -> anyhow::Result<T>
-    where
-        T: Send + 'static,
-        F: FnOnce(anyhow::Result<()>) -> anyhow::Result<T> + Send + 'static,
-    {
-        let handle = self
-            .cells
-            .lock()
-            .unwrap()
-            .get(&(cell.to_owned(), epoch))
-            .cloned()
-            .ok_or_else(|| anyhow!("checkpoint requires a resident {cell} epoch {epoch}"))?;
-        asyncrt::blocking(move || {
-            let mut replica = handle.replica.lock().unwrap();
-            let result = managed_db_mut(&mut replica)
-                .ok_or_else(|| anyhow!("checkpoint lost its managed database"))
-                .and_then(|db| db.checkpoint(mode).map_err(anyhow::Error::new));
-            observe(result)
-        })
-        .await
-        .map_err(|error| anyhow!("checkpoint task failed: {error}"))?
-    }
-
-    // Reopening a frozen image must use the same execution-domain host as
-    // activation. A direct test host would bypass clock and filesystem adapters.
-    #[cfg(all(test, celld_internal_tests))]
-    pub(crate) fn host_for_world(&self) -> LtxHost {
-        self.ltx_host.clone()
-    }
-
     /// The output gate's primitive: take a durability ticket and return once a
     /// background sync that captured this write has completed, coalescing
     /// concurrent writes to one cell into a single upload. The write committed
@@ -3059,8 +2828,6 @@ impl LtxRepl {
             anyhow::bail!("ltx cell not resident: {cell} epoch {epoch}");
         };
         let ticket = handle.req_seq.fetch_add(1, Ordering::SeqCst) + 1;
-        #[cfg(all(test, celld_internal_tests))]
-        handle.record_durability_ticket_for_world(position, ticket);
         self.dirty.notify_one();
         self.dirty_ship.notify_one();
         let source = self
@@ -3192,6 +2959,10 @@ impl LtxRepl {
                 );
                 return Ok(source);
             }
+            if handle.frames_lost.load(Ordering::SeqCst) {
+                return Err(anyhow::Error::new(celld_ltx::Error::LostFrames)
+                    .context(format!("ltx capture of {cell} epoch {epoch}")));
+            }
             // The deadline moves: a proof landing anywhere on the node while
             // this write is queued, or this cell's capture beginning, each
             // push it out (`celld_logic::durability`). So a timer firing is
@@ -3232,20 +3003,6 @@ impl LtxRepl {
         }
     }
 
-    /// Return the configured durability deadline to a deterministic
-    /// world, so a bounded-liveness assertion uses the production value.
-    #[cfg(all(test, celld_internal_tests))]
-    pub(crate) fn durability_timeout_ms_for_world(&self) -> u64 {
-        self.durability_timeout_ms
-    }
-
-    /// Lower the handoff snapshot budget, so a test world can hand off a
-    /// small database the way production hands off a whale.
-    #[cfg(all(test, celld_internal_tests))]
-    pub(crate) fn set_handoff_snapshot_budget_for_world(&self, bytes: u64) {
-        self.snapshot_budget_bytes.store(bytes, Ordering::Relaxed);
-    }
-
     /// Close this cell after a final durability pass and install its database
     /// as the previous-epoch cache entry which the next activation consumes.
     ///
@@ -3254,14 +3011,14 @@ impl LtxRepl {
     /// `.evicted` file is a certified reactivation base. The activation then
     /// downloads the same older snapshot again (#479). Use [`Self::close_in_place`]
     /// only when the caller cannot authorize a final durability pass.
-    pub async fn release(&self, cell: &str, epoch: u64) -> anyhow::Result<()> {
+    pub async fn release(self: &Arc<Self>, cell: &str, epoch: u64) -> anyhow::Result<()> {
         self.final_durability_barrier(cell, epoch).await?;
 
         // Cleanup does not transfer ownership, so it does not need the L9
         // handoff snapshot that eviction publishes. The durable L0 chain and
         // this certified local base cover both a later node and this node's
         // successor activation.
-        self.remove_local(cell, epoch, true);
+        self.remove_local_on_disk(cell, epoch, true).await;
         Ok(())
     }
 
@@ -3316,10 +3073,6 @@ impl LtxRepl {
                     "managed replica close was deferred to local shutdown for {cell} epoch {epoch}"
                 ));
             }
-            #[cfg(celld_internal_tests)]
-            let pause = self.take_replica_close_pause_for_world();
-            #[cfg(celld_internal_tests)]
-            let panic_close = self.take_release_close_panic_for_world();
             let stopped_cells = self.stopped_cells.clone();
             let failed_release_closes = self.failed_release_closes.clone();
             let close_key = key.clone();
@@ -3331,10 +3084,6 @@ impl LtxRepl {
                 async move {
                     let task_handle = close_handle.clone();
                     let close_result = asyncrt::blocking(move || {
-                        #[cfg(celld_internal_tests)]
-                        assert!(!panic_close, "injected managed release-close panic");
-                        #[cfg(celld_internal_tests)]
-                        pause_replica_close_for_world(pause);
                         close_replica(&task_handle)
                     })
                     .await;
@@ -3421,7 +3170,7 @@ impl LtxRepl {
     /// postures. A request that arrives during those two round trips still
     /// waits for the cell to start again at a new epoch.
     pub async fn evict(
-        &self,
+        self: &Arc<Self>,
         cell: &str,
         epoch: u64,
         preserve_local: bool,
@@ -3523,7 +3272,7 @@ impl LtxRepl {
         if let Some(pause) = compaction_pause {
             pause.handed_off();
         }
-        self.remove_local(cell, epoch, preserve_local);
+        self.remove_local_on_disk(cell, epoch, preserve_local).await;
         Ok(artifact)
     }
 
@@ -3572,9 +3321,12 @@ impl LtxRepl {
             result?;
         }
         let local = self.watch.join(cell);
-        if self.ltx_host.filesystem().metadata(&local).is_ok() {
-            self.ltx_host.remove_dir_all(&local)?;
-        }
+        let filesystem = self.ltx_host.filesystem();
+        asyncrt::on_disk(move || match filesystem.metadata(&local) {
+            Ok(_) => filesystem.remove_dir_all(&local),
+            Err(_) => Ok(()),
+        })
+        .await?;
         Ok(())
     }
 
@@ -3616,8 +3368,8 @@ impl LtxRepl {
     /// contract, so this path removes the handle and every live local file.
     /// Its fleet-acked rows are still acknowledged writes, so it keeps them
     /// uncredited behind an undrained tail until a successor fold uploads them.
-    pub(crate) fn discard(&self, cell: &str, epoch: u64) {
-        self.remove_local(cell, epoch, false);
+    pub(crate) async fn discard(self: &Arc<Self>, cell: &str, epoch: u64) {
+        self.remove_local_on_disk(cell, epoch, false).await;
     }
 
     /// Remove the handle of a stream that `ctx.facets.delete()` destroys.
@@ -3631,7 +3383,13 @@ impl LtxRepl {
     /// tail is recorded, because a fold would restore the deleted rows into a
     /// recreated facet. [`Self::discard`] must not credit the same way: a reset
     /// cell's acknowledged rows still need that fold.
-    pub(crate) fn delete_local(&self, cell: &str, epoch: u64) {
+    pub(crate) async fn delete_local(self: &Arc<Self>, cell: &str, epoch: u64) {
+        let this = self.clone();
+        let cell = cell.to_owned();
+        asyncrt::on_disk(move || this.delete_local_now(&cell, epoch)).await;
+    }
+
+    fn delete_local_now(&self, cell: &str, epoch: u64) {
         let removed = self
             .cells
             .lock()
@@ -3651,6 +3409,14 @@ impl LtxRepl {
                 epoch, "deleted stream has no staged position; its shipped batches stay retained"
             ),
         }
+    }
+
+    /// [`Self::remove_local`] from async code: it closes SQLite and renames
+    /// and unlinks files, so it runs as one synchronous storage step.
+    async fn remove_local_on_disk(self: &Arc<Self>, cell: &str, epoch: u64, preserve_local: bool) {
+        let this = self.clone();
+        let cell = cell.to_owned();
+        asyncrt::on_disk(move || this.remove_local(&cell, epoch, preserve_local)).await;
     }
 
     fn remove_local(&self, cell: &str, epoch: u64, preserve_local: bool) {
@@ -3736,6 +3502,62 @@ impl LtxRepl {
                 },
             );
         }
+    }
+
+    /// The local half of an activation, before any bucket read: create the
+    /// cell's directory, and reuse the previous epoch's eviction snapshot
+    /// (or a clean reload's closed database) as this epoch's database when
+    /// the core allows it. Returns whether it reused one, and whether the
+    /// live database existed before.
+    fn reuse_local_snapshot(
+        &self,
+        cell: &str,
+        epoch: u64,
+        fresh: bool,
+        took_over: bool,
+        resume_local: bool,
+    ) -> anyhow::Result<(bool, bool)> {
+        let dst = self.db_path(cell, epoch);
+        self.ltx_host.create_dir_all(dst.parent().unwrap())?;
+        // Reuse a preserved local eviction snapshot only as the previous
+        // epoch's baseline: see `activate_with` for why.
+        let legacy = |path: &PathBuf| path.with_extension("hibernated");
+        let previous = celld_logic::restore::previous_epoch_reusable(epoch, took_over)
+            .then(|| self.db_path(cell, epoch - 1).with_extension("evicted"));
+        let is_file = |path: &PathBuf| {
+            self.ltx_host
+                .metadata(path)
+                .is_ok_and(|metadata| metadata.is_file)
+        };
+        let first_present = |path: PathBuf| {
+            if is_file(&path) {
+                Some(path)
+            } else {
+                Some(legacy(&path)).filter(is_file)
+            }
+        };
+        if resume_local && previous.is_some() && is_file(&self.db_path(cell, epoch - 1)) {
+            self.finish_remove_local(cell, epoch - 1, true, Ok(()));
+            info!(
+                cell,
+                epoch, "resuming clean local replica as the previous epoch's snapshot"
+            );
+        }
+        let local_snapshot = (!fresh).then(|| previous.and_then(first_present)).flatten();
+        // Sample before a restore can replace the path. A non-certified live
+        // database can contain rows which a crash or self-fence staged but did
+        // not upload, so its local position needs a remote bound.
+        let dst_existed = is_file(&dst);
+        let Some(snapshot) = local_snapshot else {
+            return Ok((false, dst_existed));
+        };
+        self.ltx_host.rename(&snapshot, &dst)?;
+        self.preserved
+            .lock()
+            .expect("preserved cache poisoned")
+            .forget(&snapshot);
+        info!(cell, epoch, "reused local eviction snapshot");
+        Ok((true, dst_existed))
     }
 
     fn finish_remove_local(
@@ -3840,8 +3662,7 @@ impl LtxRepl {
             let db = replica
                 .db_mut()
                 .ok_or_else(|| anyhow!("handoff snapshot database is unavailable"))?;
-            db.sync()
-                .map_err(|error| anyhow!("capture handoff database: {error}"))?;
+            capture(&snapshot_handle, db).context("capture handoff database")?;
             let durable_txid = db.pos()?.txid;
             if durable_txid == TXID(0) {
                 return Ok(None);
@@ -3858,7 +3679,22 @@ impl LtxRepl {
                         .store(true, Ordering::Relaxed);
                     return Ok(None);
                 }
-                Err(error) => return Err(anyhow!("create handoff snapshot: {error}")),
+                // A page the snapshot cannot read, such as one on a latent
+                // bad sector, fails every later attempt the same way, and a
+                // retried eviction held the node's capacity until its
+                // deadline only to restart the cell on that database. The
+                // L0 chain proves the handoff without reading the database.
+                Err(error) => {
+                    warn!(
+                        event = "eviction_snapshot_unreadable",
+                        %error,
+                        "the handoff snapshot could not read the database, so the handoff requires its L0 chain"
+                    );
+                    snapshot_handle
+                        .snapshot_declined
+                        .store(true, Ordering::Relaxed);
+                    return Ok(None);
+                }
             };
             anyhow::ensure!(
                 position.txid == durable_txid,
@@ -3983,8 +3819,12 @@ impl LtxRepl {
             }
             let epoch = chain.spans().last().map_or(0, |(e, _)| *e);
             let directory = self.watch.join(format!(".restore-{cell}"));
-            let _ = self.ltx_host.remove_dir_all(&directory);
-            self.ltx_host.create_dir_all(&directory)?;
+            let (host, fresh_directory) = (self.ltx_host.clone(), directory.clone());
+            asyncrt::on_disk(move || {
+                let _ = host.remove_dir_all(&fresh_directory);
+                host.create_dir_all(&fresh_directory)
+            })
+            .await?;
             let path = directory.join("db.sqlite");
             match replica::restore_with_host_and_download_slots(
                 &chain,
@@ -4022,7 +3862,7 @@ impl LtxRepl {
 
     /// Prove the stopped database position durable, then close the replicator
     /// while retaining the live database and WAL at their encoded path.
-    pub async fn close_for_reload(&self, cell: &str, epoch: u64) -> anyhow::Result<()> {
+    pub async fn close_for_reload(self: &Arc<Self>, cell: &str, epoch: u64) -> anyhow::Result<()> {
         // Admission is already stopped, so this capture covers the exact
         // position that a clean reload preserves. Closing first can let the
         // next activation trust a local position that the bucket cannot
@@ -4034,7 +3874,7 @@ impl LtxRepl {
         // Discard it after the proof, so the successor pages the complete
         // position in again from the bucket.
         if self.paged_vfs_name(cell, epoch).is_some() {
-            self.remove_local(cell, epoch, false);
+            self.remove_local_on_disk(cell, epoch, false).await;
             return Ok(());
         }
         let removed = self
@@ -4043,7 +3883,8 @@ impl LtxRepl {
             .unwrap()
             .remove(&(cell.to_string(), epoch));
         if let Some(handle) = removed {
-            close_replica_for_reload(&handle, cell, epoch)?;
+            let cell = cell.to_owned();
+            asyncrt::on_disk(move || close_replica_for_reload(&handle, &cell, epoch)).await?;
         }
         let path = self.db_path(cell, epoch);
         anyhow::ensure!(
@@ -4182,7 +4023,7 @@ async fn sync_cell(handle: CellHandle) -> Option<bool> {
         let mut replica = handle_.replica.lock().unwrap();
         let from = replica.as_mut()?.pos().txid.0 + 1;
         let db = replica.as_mut()?.db_mut()?;
-        if let Err(error) = db.sync() {
+        if let Err(error) = capture(&handle_, db) {
             warn!(%error, "ltx wal capture failed");
             return Some(Err(()));
         }
@@ -4238,18 +4079,11 @@ async fn sync_cell(handle: CellHandle) -> Option<bool> {
                 .pending_bytes
                 .fetch_add(bytes.len() as u64, Ordering::SeqCst);
         }
-        #[cfg(all(test, celld_internal_tests))]
-        let round_ordinal = handle.begin_upload_round_for_world(captured, *min_txid, *max_txid);
         if let Err(error) = handle
             .client
             .write_ltx_file(0, TXID(*min_txid), TXID(*max_txid), bytes)
             .await
         {
-            #[cfg(all(test, celld_internal_tests))]
-            handle.finish_upload_round_for_world(
-                round_ordinal,
-                LtxUploadRoundStatusForWorldV1::Failed,
-            );
             warn!(%error, min_txid, max_txid, "ltx upload failed");
             handle
                 .last_sync_ms
@@ -4257,23 +4091,25 @@ async fn sync_cell(handle: CellHandle) -> Option<bool> {
             handle.ready.notify_waiters();
             return Some(false);
         }
-        #[cfg(all(test, celld_internal_tests))]
-        handle.finish_upload_round_for_world(
-            round_ordinal,
-            LtxUploadRoundStatusForWorldV1::Completed,
-        );
     }
     if let Some(last) = last {
+        // The bucket holds the upload and nothing here says so yet: a crash
+        // now leaves the acks unsent and the next owner restores past them.
+        moonpool_buggify::hint!("ltx sync: uploaded, not credited").await;
         // Advance the replica's uploaded watermark; `syncing` serializes
         // passes, so nothing else moved it meanwhile.
         // A close can win after staging, so credit only a still-open replica.
         // The durable watermark remains valid when the replica is closed.
-        if let Some(replica) = handle.replica.lock().unwrap().as_mut() {
-            replica.seed_pos(Pos::new(TXID(last), 0));
-        }
+        // A capture holds the replica's lock across its file work, so the
+        // credit takes it as a storage step does.
+        let credited = handle.clone();
+        asyncrt::on_disk(move || {
+            if let Some(replica) = credited.replica.lock().unwrap().as_mut() {
+                replica.seed_pos(Pos::new(TXID(last), 0));
+            }
+        })
+        .await;
         credit_percell_upload(&handle, last);
-        #[cfg(all(test, celld_internal_tests))]
-        handle.pause_after_sync_credit_for_world().await;
     }
     handle.synced_seq.fetch_max(captured, Ordering::SeqCst);
     maybe_queue_compaction(&handle, handle.durable_txid.load(Ordering::SeqCst));
@@ -4442,14 +4278,6 @@ async fn compact_cell(
     };
 
     *compaction.fetcher.rows.lock().await = None;
-    #[cfg(all(test, celld_internal_tests))]
-    {
-        let pause = compaction.finish_pause.lock().unwrap().take();
-        if let Some(pause) = pause {
-            pause.reached.store(true, Ordering::SeqCst);
-            pause.release.notified().await;
-        }
-    }
     let outcome = match result {
         Some(Ok(CompactionResult {
             output: Some(output),
@@ -4812,7 +4640,7 @@ async fn bundle_loop(
                     let Some(db) = managed_db_mut(&mut replica) else {
                         continue;
                     };
-                    if db.sync().is_err() {
+                    if capture(&handle, db).is_err() {
                         continue;
                     }
                     let Ok(pos) = db.pos() else { continue };
@@ -5134,7 +4962,7 @@ async fn ship_loop(
                     let Some(db) = managed_db_mut(&mut replica) else {
                         continue;
                     };
-                    let synced = db.sync();
+                    let synced = capture(&handle, db);
                     sync_us += asyncrt::mono_us().saturating_sub(sync_started);
                     let cell_timing = db.last_sync_timing();
                     timing.prepare_us += cell_timing.prepare_us;
@@ -5281,19 +5109,6 @@ async fn ship_loop(
         // frame, not only that the bucket already covers them. Queue the
         // empty credit through the same ordered pipeline, so an earlier
         // failure discards it instead of releasing an unproved fleet ticket.
-        #[cfg(all(test, celld_internal_tests))]
-        let observer_rounds = credits
-            .iter()
-            .map(|(handle, tickets, position)| {
-                let count = entries
-                    .iter()
-                    .filter(|entry| {
-                        entry.cell == handle.observer_cell && entry.epoch == handle.observer_epoch
-                    })
-                    .count();
-                handle.begin_fleet_capture_for_world(*tickets, *position, count, capture_epoch)
-            })
-            .collect::<Vec<_>>();
         let append = if entries.is_empty() {
             None
         } else {
@@ -5310,8 +5125,6 @@ async fn ship_loop(
         let submitted = asyncrt::mono_ms();
         inflight.push_back(Box::pin(async move {
             ShipRound {
-                #[cfg(all(test, celld_internal_tests))]
-                observer_rounds,
                 completion: match append {
                     Some(append) => ShipRoundCompletion::Append(append.await),
                     None => ShipRoundCompletion::OrderedEmpty,
@@ -5349,8 +5162,6 @@ enum ShipRoundCompletion {
 
 /// One pipelined round's completion, applied strictly in submission order.
 struct ShipRound {
-    #[cfg(all(test, celld_internal_tests))]
-    observer_rounds: Vec<LtxFleetCaptureForWorld>,
     completion: ShipRoundCompletion,
     credits: Vec<(CellHandle, u64, u64)>,
     covered_seq: u64,
@@ -5388,10 +5199,6 @@ fn apply_round(
     let proof_last_seq = match &round.completion {
         ShipRoundCompletion::Append(completion) => {
             let Some(last_seq) = completion.last_seq() else {
-                #[cfg(all(test, celld_internal_tests))]
-                for observer in &round.observer_rounds {
-                    observer.finish(LtxFleetCaptureStatusForWorld::Failed);
-                }
                 return false;
             };
             if last_seq > round.covered_seq {
@@ -5459,13 +5266,7 @@ fn apply_round(
         proof_last_seq = ?proof_last_seq,
         "shipped a log batch"
     );
-    #[cfg(all(test, celld_internal_tests))]
-    for observer in &round.observer_rounds {
-        observer.finish(LtxFleetCaptureStatusForWorld::Applied);
-    }
     for (handle, tickets, position) in round.credits {
-        #[cfg(all(test, celld_internal_tests))]
-        handle.record_fleet_credit_for_world(tickets, position, proof_last_seq);
         handle.shipped_txid.fetch_max(position, Ordering::SeqCst);
         handle.shipped_seq.fetch_max(tickets, Ordering::SeqCst);
         note_proof(&handle);
@@ -5545,7 +5346,7 @@ fn production_ltx_host() -> LtxHost {
     execution_domain_ltx_host()
 }
 
-#[cfg(celld_internal_tests)]
+#[cfg(all(test, celld_internal_tests))]
 fn deterministic_ltx_host() -> LtxHost {
     execution_domain_ltx_host()
 }
@@ -5554,7 +5355,7 @@ fn execution_domain_ltx_host() -> LtxHost {
     let filesystem = asyncrt::fs();
     let age_filesystem = filesystem.clone();
     let read_filesystem = filesystem.clone();
-    LtxHost::new(
+    let host = LtxHost::new(
         asyncrt::wall_ms,
         move |path| file_age(age_filesystem.as_ref(), path),
         move |path| {
@@ -5571,7 +5372,14 @@ fn execution_domain_ltx_host() -> LtxHost {
                 .map_err(|error| HostTaskError::new(error.to_string()))
         },
     )
-    .with_filesystem(filesystem)
+    .with_filesystem(filesystem);
+    // Production's disk answers in place, ltx's default. Only a simulator's
+    // disk carries its calls out as simulated operations.
+    if cfg!(celld_internal_tests) {
+        host.with_on_disk(asyncrt::on_disk)
+    } else {
+        host
+    }
 }
 
 fn file_age(filesystem: &dyn celld_ltx::FileSystem, path: &Path) -> std::io::Result<Duration> {
@@ -5626,6 +5434,3 @@ impl Drop for LtxRepl {
         self.shutdown_local_fallback();
     }
 }
-
-#[cfg(celld_internal_tests)]
-include!("sim/hooks/ltx_repl.rs");

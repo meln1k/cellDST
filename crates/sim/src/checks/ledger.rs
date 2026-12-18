@@ -140,7 +140,8 @@ fn waiting(who: &str, ledger: &Ledger<'_>, cell: &LedgerCell<'_>, hits: &mut Hit
     // has not routed sits on a cell in a phase that ends: an operation, a
     // queue, or a handoff.
     if let Some(kind) = stranded(ledger, cell) {
-        hits.hit(kind, format!("{who} {}", cell.id), || {
+        let subject = format!("{who} {}", cell.id);
+        let detail = || {
             format!(
                 "{who} holds {} request(s) on {} at rest in {:?}{}",
                 cell.requests,
@@ -148,7 +149,15 @@ fn waiting(who: &str, ledger: &Ledger<'_>, cell: &LedgerCell<'_>, hits: &mut Hit
                 cell.phase,
                 if ledger.draining { ", draining" } else { "" }
             )
-        });
+        };
+        // Enforced: no 100k sweep in either mode hits it, and the core
+        // without the re-arm in `request_authorized` does in about 3% of
+        // swarm seeds. Only the core can leave a queue with no deadline,
+        // so no shell mutation plants it (docs/testing.md).
+        match kind {
+            "stranded-in-queue" => hits.broke(kind, subject, detail),
+            _ => hits.hit(kind, subject, detail),
+        }
     }
     // **Only a drain or a swap quiesces a cell.**
     if cell.quiescing && !ledger.draining && !cell.swapping {
@@ -181,6 +190,9 @@ fn waiting(who: &str, ledger: &Ledger<'_>, cell: &LedgerCell<'_>, hits: &mut Hit
 /// - **stranded-request**: the cell has no operation, queue or handoff at
 ///   all. An ownership-only handoff waits on a dormant cell for its
 ///   cancellation alone.
+/// - **stranded-in-queue**, enforced: the cell waits behind the admission
+///   gate with no `QueuedActivation` deadline armed, so nothing refuses its
+///   requests if the gate never opens (`watch_queued`).
 fn stranded(ledger: &Ledger<'_>, cell: &LedgerCell<'_>) -> Option<&'static str> {
     if cell.requests == 0 {
         return None;
@@ -197,14 +209,15 @@ fn stranded(ledger: &Ledger<'_>, cell: &LedgerCell<'_>) -> Option<&'static str> 
             Some("stranded-request")
         }
         Phase::Starting { .. } => cell.timed_out_start.then_some("stranded-request"),
-        // An operation, a queue or a handoff is under way.
-        Phase::WaitingActivation
-        | Phase::ReadingOwner { .. }
+        Phase::WaitingActivation | Phase::WaitingCapacity => {
+            (!cell.queue_deadline).then_some("stranded-in-queue")
+        }
+        // An operation or a handoff is under way.
+        Phase::ReadingOwner { .. }
         | Phase::ReadingNodeLease { .. }
         | Phase::RecoveringOwnerLog { .. }
         | Phase::WaitingOwnerLogRecovery { .. }
         | Phase::ReadingCapacity { .. }
-        | Phase::WaitingCapacity
         | Phase::Acquiring { .. }
         | Phase::ReconcilingAcquire { .. }
         | Phase::Restoring { .. }
@@ -243,6 +256,8 @@ pub(super) mod tests {
         pub quiescing: bool,
         pub waiting_for: bool,
         pub keeps_record: bool,
+        /// c0 waits behind the gate with no queue deadline armed.
+        pub unbounded_queue: bool,
     }
 
     impl Books {
@@ -276,22 +291,45 @@ pub(super) mod tests {
                     waiting_for: self.waiting_for,
                     timed_out_start: false,
                     keeps_record: self.keeps_record,
+                    queue_deadline: !self.unbounded_queue,
                 }],
             }
         }
 
-        /// The kinds watched in these books while the shell has yet to
-        /// cancel `offers`.
+        /// The kinds broken in these books while the shell has yet to
+        /// cancel `offers`: the enforced ones, then the watched ones.
         fn judged(&self, offers: &[RequestId]) -> Vec<&'static str> {
             let mut checker = Checker::default();
             let offers = offers.iter().copied().collect();
             judge("n0#1", &self.ledger(), &offers, &mut checker.hits(0));
-            checker.watched_kinds()
+            (checker.violations.iter().chain(&checker.watched))
+                .map(|hit| hit.kind)
+                .collect()
         }
     }
 
     #[test]
-    fn each_broken_ledger_is_watched() {
+    fn a_queue_with_no_deadline_fails_the_run() {
+        let books = Books {
+            requests: 1,
+            phase: Some(Phase::WaitingCapacity),
+            unbounded_queue: true,
+            ..Books::default()
+        };
+        let mut checker = Checker::default();
+        judge(
+            "n0#1",
+            &books.ledger(),
+            &BTreeSet::new(),
+            &mut checker.hits(0),
+        );
+        let broken: Vec<_> = checker.violations.iter().map(|v| v.kind).collect();
+        assert_eq!(broken, ["stranded-in-queue"]);
+        assert!(checker.watched.is_empty());
+    }
+
+    #[test]
+    fn each_broken_ledger_is_judged() {
         let cell = || "c0".to_string();
         let ensuring = Some(Phase::EnsuringDurability { op: 1, epoch: 1 });
         let dormant = Some(Phase::Dormant { epoch: 1 });
@@ -429,6 +467,25 @@ pub(super) mod tests {
                     draining: true,
                     phase: dormant,
                     keeps_record: true,
+                    ..Books::default()
+                },
+            ),
+            // A queued cell's requests wait for its deadline; with none
+            // armed, nothing refuses them if the gate never opens.
+            (
+                &[],
+                Books {
+                    requests: 1,
+                    phase: Some(Phase::WaitingCapacity),
+                    ..Books::default()
+                },
+            ),
+            (
+                &["stranded-in-queue"],
+                Books {
+                    requests: 1,
+                    phase: Some(Phase::WaitingCapacity),
+                    unbounded_queue: true,
                     ..Books::default()
                 },
             ),

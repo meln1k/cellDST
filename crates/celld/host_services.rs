@@ -7,6 +7,7 @@
 //! host measurements.
 
 use crate::ownership_store::LiveLoad;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// One resource observation shared by pressure decisions and node leases.
@@ -31,12 +32,13 @@ enum MetricsBackend {
 pub struct HostServices {
     domain: OnceLock<crate::asyncrt::DomainToken>,
     node_load: OnceLock<Arc<LiveLoad>>,
+    kv_blob_store: OnceLock<crate::bucket::Bucket>,
     wake_entry: crate::js::WakeEntryService,
     websockets: crate::js::WebSocketService,
     http_streams: Arc<crate::js::HttpStreamService>,
     metrics: MetricsBackend,
-    #[cfg(all(test, celld_internal_tests))]
-    handoff_transport: Mutex<Option<Arc<dyn crate::actor::HandoffTransportForTest>>>,
+    next_core_request: AtomicU64,
+    next_async_op: AtomicU64,
 }
 
 impl HostServices {
@@ -44,12 +46,13 @@ impl HostServices {
         Self {
             domain: OnceLock::new(),
             node_load: OnceLock::new(),
+            kv_blob_store: OnceLock::new(),
             wake_entry: crate::js::WakeEntryService::default(),
             websockets: crate::js::WebSocketService::default(),
             http_streams: Arc::new(crate::js::HttpStreamService::default()),
             metrics: MetricsBackend::Production(Mutex::new(ProcessLoadSampler::default())),
-            #[cfg(all(test, celld_internal_tests))]
-            handoff_transport: Mutex::new(None),
+            next_core_request: AtomicU64::new(1),
+            next_async_op: AtomicU64::new(1),
         }
     }
 
@@ -58,34 +61,18 @@ impl HostServices {
         Self {
             domain: OnceLock::new(),
             node_load: OnceLock::new(),
+            kv_blob_store: OnceLock::new(),
             wake_entry: crate::js::WakeEntryService::default(),
             websockets: crate::js::WebSocketService::default(),
             http_streams: Arc::new(crate::js::HttpStreamService::default()),
             metrics: MetricsBackend::Scripted(Mutex::new(HostMetricsSample::default())),
-            #[cfg(all(test, celld_internal_tests))]
-            handoff_transport: Mutex::new(None),
+            next_core_request: AtomicU64::new(1),
+            next_async_op: AtomicU64::new(1),
         }
     }
 
     pub fn set_node_load(&self, load: Arc<LiveLoad>) {
         let _ = self.node_load.set(load);
-    }
-
-    #[cfg(all(test, celld_internal_tests))]
-    pub(crate) fn set_handoff_transport_for_test(
-        &self,
-        transport: Arc<dyn crate::actor::HandoffTransportForTest>,
-    ) {
-        let mut slot = self.handoff_transport.lock().unwrap();
-        assert!(slot.is_none(), "the handoff transport is already installed");
-        *slot = Some(transport);
-    }
-
-    #[cfg(all(test, celld_internal_tests))]
-    pub(crate) fn handoff_transport_for_test(
-        &self,
-    ) -> Option<Arc<dyn crate::actor::HandoffTransportForTest>> {
-        self.handoff_transport.lock().unwrap().clone()
     }
 
     pub(crate) fn bind_domain(&self, domain: crate::asyncrt::DomainToken) {
@@ -109,6 +96,24 @@ impl HostServices {
         self.domain.get().cloned()
     }
 
+    pub(crate) fn set_kv_blob_store(&self, store: crate::bucket::Bucket) {
+        let _ = self.kv_blob_store.set(store);
+    }
+
+    pub(crate) fn kv_blob_store(&self) -> Option<crate::bucket::Bucket> {
+        self.kv_blob_store.get().cloned()
+    }
+
+    /// The next id of a request this domain's core answers.
+    pub(crate) fn next_core_request(&self) -> u64 {
+        self.next_core_request.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// The next id of an asynchronous JavaScript operation in this domain.
+    pub(crate) fn next_async_op(&self) -> u64 {
+        self.next_async_op.fetch_add(1, Ordering::Relaxed)
+    }
+
     pub fn node_load(&self) -> Option<Arc<LiveLoad>> {
         self.node_load.get().cloned()
     }
@@ -126,16 +131,6 @@ impl HostServices {
             self.http_streams.bind_domain(domain);
         }
         self.http_streams.clone()
-    }
-
-    #[cfg(all(test, celld_internal_tests))]
-    pub(crate) fn quarantine_http_streams(&self) {
-        self.http_streams.quarantine();
-    }
-
-    #[cfg(all(test, celld_internal_tests))]
-    pub(crate) fn close_http_streams(&self) {
-        self.http_streams.close();
     }
 
     /// Collect off the core so filesystem reads cannot delay a lease.
@@ -180,14 +175,6 @@ impl HostServices {
             #[cfg(celld_internal_tests)]
             MetricsBackend::Scripted(sample) => *sample.lock().unwrap(),
         }
-    }
-
-    #[cfg(celld_internal_tests)]
-    pub fn set_scripted_metrics(&self, sample: HostMetricsSample) {
-        let MetricsBackend::Scripted(current) = &self.metrics else {
-            panic!("scripted metrics require a simulation HostServices instance");
-        };
-        *current.lock().unwrap() = sample;
     }
 }
 

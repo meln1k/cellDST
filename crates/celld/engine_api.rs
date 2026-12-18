@@ -7,7 +7,7 @@ use crate::ws_registry::WorkerWebSocket;
 use anyhow::Result;
 use celld_logic::isolate::Refusal;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::pin::Pin;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
@@ -73,6 +73,8 @@ static DO_REQUEST_PROCESS_PREFIX: OnceLock<u64> = OnceLock::new();
 pub fn next_do_request_id() -> RequestId {
     let prefix = *DO_REQUEST_PROCESS_PREFIX.get_or_init(|| {
         let mut bytes = [0; 8];
+        // Tells this process's ids from another's in logs; no decision reads it.
+        #[allow(clippy::disallowed_methods)]
         getrandom::fill(&mut bytes).expect("OS random source unavailable");
         u64::from_ne_bytes(bytes)
     });
@@ -319,7 +321,7 @@ pub struct WorkerConfigOptions {
     pub compat: Compat,
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(celld_internal_tests)))]
 impl WorkerConfigOptions {
     /// A Worker with nothing bound: only its source and name.
     pub(crate) fn for_test(src: &str, script_name: &str) -> Self {
@@ -455,7 +457,7 @@ impl From<Vec<u8>> for RequestBody {
 }
 
 thread_local! {
-    static DO_ID_KEYS: RefCell<HashMap<String, [u8; 32]>> = RefCell::new(HashMap::new());
+    static DO_ID_KEYS: RefCell<BTreeMap<String, [u8; 32]>> = const { RefCell::new(BTreeMap::new()) };
 }
 
 pub(crate) fn durable_object_id_key(namespace_key: &str) -> [u8; 32] {
@@ -496,8 +498,8 @@ pub(crate) fn durable_object_id_for_name(namespace_key: &str, name: &str) -> [u8
     use hmac::Mac;
 
     thread_local! {
-        static IDS: RefCell<HashMap<(String, String), [u8; 32]>> =
-            RefCell::new(HashMap::new());
+        static IDS: RefCell<BTreeMap<(String, String), [u8; 32]>> =
+            const { RefCell::new(BTreeMap::new()) };
     }
     let cached = IDS.with(|ids| {
         ids.borrow()
@@ -610,20 +612,6 @@ pub fn queue_cell_scope(queue: &str) -> String {
         crate::deploy::QUEUE_CLASS,
         durable_object_id_hex(&id)
     )
-}
-
-#[cfg(celld_internal_tests)]
-#[doc(hidden)]
-pub fn workflow_cell_scope_for_test(
-    script_name: &str,
-    workflow_name: &str,
-    instance_id: &str,
-) -> String {
-    let class = crate::deploy::workflow_class(script_name);
-    let namespace = namespace_key(script_name, &class);
-    let name = format!("{workflow_name}/{instance_id}");
-    let id = durable_object_id_for_name(&namespace, &name);
-    format!("{class}:{}", durable_object_id_hex(&id))
 }
 
 pub(crate) fn durable_object_id_hex(bytes: &[u8; 32]) -> String {

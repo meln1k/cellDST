@@ -558,24 +558,6 @@ impl PaginatedListStore for UnpaginatedStore {
 }
 
 impl Bucket {
-    /// Builds a bucket from separate ordinary and paginated stores.
-    #[cfg(celld_internal_tests)]
-    #[doc(hidden)]
-    pub fn with_paginated_store_for_test(
-        store: Arc<dyn ObjectStore>,
-        paginated: Arc<dyn PaginatedListStore>,
-        prefix: String,
-    ) -> Self {
-        Self {
-            cas_store: store.clone(),
-            store,
-            paginated,
-            backend: StorageBackend::S3,
-            name: "telemetry-test".to_string(),
-            prefix,
-        }
-    }
-
     /// Builds a bucket over injected ordinary and conditional-write stores.
     #[cfg(celld_internal_tests)]
     #[doc(hidden)]
@@ -1658,7 +1640,7 @@ impl Bucket {
         format!(
             "probe/{kind}-{nanos}-{}-{:016x}",
             crate::asyncrt::process_tag(),
-            rand::RngCore::next_u64(&mut crate::asyncrt::rng("cas_probe"))
+            rand::RngCore::next_u64(&mut crate::asyncrt::rng())
         )
     }
 

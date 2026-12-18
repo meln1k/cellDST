@@ -82,6 +82,9 @@ pub struct LedgerCell<'a> {
     pub timed_out_start: bool,
     /// A drain or the balancer keeps this cell's record (`keeps_record`).
     pub keeps_record: bool,
+    /// A `QueuedActivation` deadline is armed for the cell, or the node
+    /// arms none (no `operation_deadline_ms`).
+    pub queue_deadline: bool,
 }
 
 impl State {
@@ -122,6 +125,8 @@ impl State {
                 timed_out_start: matches!(cell.phase, Phase::Starting { op, .. }
                     if self.timed_out_runtime_starts.contains(&op)),
                 keeps_record: cell.keeps_record(),
+                queue_deadline: cell.queued_generation.is_some()
+                    || self.config.operation_deadline_ms.is_none(),
             })
             .collect();
         Ledger {

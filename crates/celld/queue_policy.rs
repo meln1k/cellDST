@@ -327,93 +327,6 @@ pub(crate) fn run(request: &serde_json::Value) -> Result<serde_json::Value> {
     }
 }
 
-#[cfg(celld_internal_tests)]
-thread_local! {
-    static QUEUE_LEASE_DURATION_FOR_TEST: std::cell::Cell<Option<i64>> = const {
-        std::cell::Cell::new(None)
-    };
-    static QUEUE_BATCH_TIMEOUT_FOR_TEST: std::cell::Cell<Option<i64>> = const {
-        std::cell::Cell::new(None)
-    };
-    static QUEUE_RETENTION_FOR_TEST: std::cell::Cell<Option<i64>> = const {
-        std::cell::Cell::new(None)
-    };
-    static QUEUE_SWEEP_BATCH_FOR_TEST: std::cell::Cell<Option<usize>> = const {
-        std::cell::Cell::new(None)
-    };
-}
-
-/// Measure lease expiry without waiting through the production handler budget.
-/// The override is thread-local because runtime tests build
-/// unrelated Workers in parallel, and a process environment variable would
-/// silently shorten their leases too.
-#[cfg(celld_internal_tests)]
-#[doc(hidden)]
-pub fn set_queue_lease_duration_for_test(duration: Option<i64>) {
-    QUEUE_LEASE_DURATION_FOR_TEST.set(duration);
-}
-
-#[cfg(celld_internal_tests)]
-#[doc(hidden)]
-pub fn set_queue_batch_timeout_for_test(duration: Option<i64>) {
-    QUEUE_BATCH_TIMEOUT_FOR_TEST.set(duration);
-}
-
-#[cfg(celld_internal_tests)]
-#[doc(hidden)]
-pub fn set_queue_retention_for_test(duration: Option<i64>) {
-    QUEUE_RETENTION_FOR_TEST.set(duration);
-}
-
-#[cfg(celld_internal_tests)]
-pub fn set_queue_sweep_batch_for_test(rows: Option<usize>) {
-    QUEUE_SWEEP_BATCH_FOR_TEST.set(rows);
-}
-
-#[cfg(celld_internal_tests)]
-fn effective_queue_lease_duration(duration: i64) -> i64 {
-    QUEUE_LEASE_DURATION_FOR_TEST.get().unwrap_or(duration)
-}
-
-#[cfg(not(celld_internal_tests))]
-fn effective_queue_lease_duration(duration: i64) -> i64 {
-    duration
-}
-
-#[cfg(celld_internal_tests)]
-fn effective_queue_batch_timeout(duration: i64) -> i64 {
-    if duration == 0 {
-        0
-    } else {
-        QUEUE_BATCH_TIMEOUT_FOR_TEST.get().unwrap_or(duration)
-    }
-}
-
-#[cfg(celld_internal_tests)]
-fn effective_queue_retention(duration: i64) -> i64 {
-    QUEUE_RETENTION_FOR_TEST.get().unwrap_or(duration)
-}
-
-#[cfg(not(celld_internal_tests))]
-fn effective_queue_retention(duration: i64) -> i64 {
-    duration
-}
-
-#[cfg(celld_internal_tests)]
-fn effective_queue_sweep_batch(rows: usize) -> usize {
-    QUEUE_SWEEP_BATCH_FOR_TEST.get().unwrap_or(rows)
-}
-
-#[cfg(not(celld_internal_tests))]
-fn effective_queue_sweep_batch(rows: usize) -> usize {
-    rows
-}
-
-#[cfg(not(celld_internal_tests))]
-fn effective_queue_batch_timeout(duration: i64) -> i64 {
-    duration
-}
-
 /// The Queue cell's deployment-wide settings, as the cell reads them: the
 /// consumer catalog by queue, the lease duration, and the limits.
 pub(crate) fn consumer_config(config: &crate::js::WorkerConfig) -> Result<serde_json::Value> {
@@ -426,7 +339,7 @@ pub(crate) fn consumer_config(config: &crate::js::WorkerConfig) -> Result<serde_
                 "script": registration.script,
                 "maxBatchSize": consumer.max_batch_size,
                 "maxBatchTimeoutMs":
-                    effective_queue_batch_timeout(i64::from(consumer.max_batch_timeout) * 1000),
+                    i64::from(consumer.max_batch_timeout) * 1000,
                 "maxRetries": consumer.max_retries,
             });
             if let Some(queue) = &consumer.dead_letter_queue {
@@ -445,9 +358,7 @@ pub(crate) fn consumer_config(config: &crate::js::WorkerConfig) -> Result<serde_
     let admission = ms(crate::engine_api::admission_wait());
     let handler = ms(crate::engine_api::handler_budget());
     let settlement = i64::try_from(crate::actor::operation_deadline_ms()?).unwrap_or(i64::MAX);
-    let lease = effective_queue_lease_duration(celld_logic::queue::lease_duration_ms(
-        admission, handler, settlement,
-    ));
+    let lease = celld_logic::queue::lease_duration_ms(admission, handler, settlement);
     Ok(serde_json::json!({
         "consumers": consumers,
         "leaseDurationMs": lease,
@@ -458,8 +369,8 @@ pub(crate) fn consumer_config(config: &crate::js::WorkerConfig) -> Result<serde_
             "producerGroupMs": crate::queue_batching::timing().producer_ms,
             "maxConcurrency": celld_logic::queue::MAX_CONCURRENCY,
             "maxDelaySeconds": celld_logic::queue::MAX_DELAY_SECONDS,
-            "retentionMs": effective_queue_retention(celld_logic::queue::RETENTION_MS),
-            "sweepBatchRows": effective_queue_sweep_batch(celld_logic::sweep::BATCH_ROWS),
+            "retentionMs": celld_logic::queue::RETENTION_MS,
+            "sweepBatchRows": celld_logic::sweep::BATCH_ROWS,
         },
     }))
 }

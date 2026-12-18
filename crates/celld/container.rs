@@ -28,7 +28,7 @@ use crate::docker::{frame_header, Docker, Stream};
 use anyhow::{anyhow, Context};
 use bytes::Bytes;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
@@ -215,7 +215,7 @@ enum Address {
     #[default]
     None,
     Ip(String),
-    Published(HashMap<u16, u16>),
+    Published(BTreeMap<u16, u16>),
 }
 
 pub struct CellContainer {
@@ -298,8 +298,8 @@ pub struct ContainerEngine {
     bucket: Option<crate::bucket::Bucket>,
     /// Per-image load lock, so two cells of one class starting together
     /// load the tar once.
-    images: Mutex<HashMap<String, Arc<tokio::sync::Mutex<bool>>>>,
-    cells: Mutex<HashMap<String, Arc<CellContainer>>>,
+    images: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<bool>>>>,
+    cells: Mutex<BTreeMap<String, Arc<CellContainer>>>,
     networks: tokio::sync::Mutex<Option<(String, String)>>,
     /// Whether this process has installed the fence on the node's bridges.
     fenced: tokio::sync::Mutex<bool>,
@@ -505,8 +505,8 @@ impl ContainerEngine {
             runtime,
             dns,
             resolv_conf,
-            images: Mutex::new(HashMap::new()),
-            cells: Mutex::new(HashMap::new()),
+            images: Mutex::new(BTreeMap::new()),
+            cells: Mutex::new(BTreeMap::new()),
             networks: tokio::sync::Mutex::new(None),
             fenced: tokio::sync::Mutex::new(false),
         };
@@ -1387,8 +1387,8 @@ pub struct ExecProcess {
     exit_code: tokio::sync::Mutex<Option<i64>>,
 }
 
-fn processes() -> &'static Mutex<HashMap<u64, Arc<ExecProcess>>> {
-    static PROCESSES: OnceLock<Mutex<HashMap<u64, Arc<ExecProcess>>>> = OnceLock::new();
+fn processes() -> &'static Mutex<BTreeMap<u64, Arc<ExecProcess>>> {
+    static PROCESSES: OnceLock<Mutex<BTreeMap<u64, Arc<ExecProcess>>>> = OnceLock::new();
     PROCESSES.get_or_init(Default::default)
 }
 
@@ -1551,7 +1551,7 @@ fn address_of(info: &Value) -> Address {
             .filter(|ip| !ip.is_empty());
         return ip.map_or(Address::None, |ip| Address::Ip(ip.to_string()));
     }
-    let mut ports = HashMap::new();
+    let mut ports = BTreeMap::new();
     if let Some(map) = info
         .pointer("/NetworkSettings/Ports")
         .and_then(Value::as_object)

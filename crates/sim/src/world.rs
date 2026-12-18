@@ -186,10 +186,12 @@ enum Work {
     },
     /// The process samples its load and tells its core.
     LoadSample,
-    /// An activity on the cell ends: report its alarm, then finish it.
+    /// An activity on the cell ends: report its alarm, and the epoch whose
+    /// database failed an I/O call under it if one did, then finish it.
     ActivityDone {
         request: RequestId,
         cell: String,
+        storage_failed: Option<Epoch>,
     },
     /// A top-level Worker request reaches the node.
     WorkerRequest,
@@ -518,6 +520,9 @@ pub struct World {
     call_rng: Rng,
     /// Which starts, publishes and reuses fail or are slow.
     chances: faults::Chances,
+    /// A handler's read of its cell's database hits a bad sector
+    /// (`Faults::storage_failures`).
+    storage_failure: faults::Chance,
     background_rng: Rng,
     /// When owner records are lost, and which.
     lost_rng: Rng,
@@ -564,6 +569,8 @@ impl World {
         let background_rng = master.fork();
         let lost_rng = master.fork();
         let condemn_rng = master.fork();
+        // Forked after every other stream, so it shifts none of them.
+        let storage_failure = faults::Chance::new(config.faults.storage_failures, &mut master);
         let skew = config.faults.max_skew_ms;
         let machines = (0..config.nodes)
             .map(|index| Machine::new(index, fault_rng.range(0, 2 * skew) as i64 - skew as i64))
@@ -600,6 +607,7 @@ impl World {
             recovery_rng,
             call_rng,
             chances,
+            storage_failure,
             background_rng,
             lost_rng,
             condemn_rng,
@@ -784,7 +792,11 @@ impl World {
             Work::Deliver(event) => self.drive(node, event),
             Work::Timer { slot, ordinal } => self.timer(node, slot, ordinal),
             Work::LoadSample => self.sample_load(node),
-            Work::ActivityDone { request, cell } => self.activity_done(node, request, &cell),
+            Work::ActivityDone {
+                request,
+                cell,
+                storage_failed,
+            } => self.activity_done(node, request, &cell, storage_failed),
             Work::WorkerRequest => self.worker_request(node),
             Work::Nothing => {}
             Work::Replica(work) => self.replica_work(node, work),

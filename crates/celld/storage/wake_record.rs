@@ -35,8 +35,7 @@ pub(crate) fn initialize(c: &Connection, scope: &str, epoch: u64) -> anyhow::Res
     // handler generation, or retry state. Offline migration seeds discovery
     // before any such database opens, including alarms with lost old hints.
     // Existing histories are never rebuilt: that would reuse retired keys.
-    c.execute_batch("SAVEPOINT celld_wake_open;")?;
-    let result = (|| -> anyhow::Result<()> {
+    super::atomically(c, |c| {
         c.execute(
             "INSERT INTO _cf_WAKE(scope,epoch,sequence,at_ms)
              VALUES(?1,?2,0,(SELECT at_ms FROM _cf_ALARM WHERE scope=?1))
@@ -65,12 +64,7 @@ pub(crate) fn initialize(c: &Connection, scope: &str, epoch: u64) -> anyhow::Res
         )?;
         anyhow::ensure!(consistent, "alarm and wake installation disagree");
         Ok(())
-    })();
-    if result.is_err() {
-        c.execute_batch("ROLLBACK TO celld_wake_open;")?;
-    }
-    c.execute_batch("RELEASE celld_wake_open;")?;
-    result
+    })
 }
 
 /// Call while holding the connection's source lock. An open transaction has

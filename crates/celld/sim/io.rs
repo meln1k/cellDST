@@ -2,7 +2,6 @@
 
 //! What a simulated node touches outside its process.
 
-pub mod disk;
 pub mod sqlite_fault;
 pub mod store;
 

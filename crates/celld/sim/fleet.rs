@@ -1,296 +1,66 @@
-// Copyright 2026 Deno Land Inc. Apache-2.0 license.
-
-//! The composed simulation: real celld actors on simulated domains.
+//! A fleet of real celld nodes on moonpool, under faults, and the checks on
+//! what its clients saw and what the bucket went through.
 //!
-//! Each node is an `Actor` running production's own loop, `Actor::run`: its
-//! effects are spawned on the node's domain and its two timer queues run on
-//! the domain's monotonic clock (`asyncrt::DelayQueue`). The node's core
-//! events go to an observer, so a run's history is the events every node
-//! applied, in order.
+//! Each node is a moonpool [`Process`](moonpool_sim::Process)
+//! ([`node::CelldNode`]) that boots as `main` does, on a runtime
+//! (`ProviderExec`) over its process's providers: shipped code spawns,
+//! sleeps, reads and writes through moonpool. Its disk is moonpool's, its
+//! peers and clients reach it over moonpool's TCP through the shipped
+//! `peer_routes`, and moonpool's attrition kills, wipes and reboots it. A
+//! node that exits is restarted, as its supervisor would.
+//!
+//! The clients are one [`Workload`](moonpool_sim::Workload)
+//! ([`clients::Clients`]): eight of them append to and read six cells
+//! through whichever node they pick, and follow a redirect to the owner.
+//! The faults moonpool has no surface for are one
+//! [`FaultInjector`](moonpool_sim::FaultInjector) ([`faults::Faults`]): a
+//! pause long or short against the lease, a partition from the bucket and a
+//! wall-clock step, plus the operator's extras. Then every fault heals, and
+//! every node must serve every cell.
+//!
+//! The cores' audit events (`core_audit`) come back from moonpool's
+//! timeline ([`audit`]) into what the checks judge ([`judge`], [`props`])
+//! and the coverage tally ([`coverage`]). Each `Mutation` plants a bug that
+//! one check must catch. `sweep.rs` runs a seed and sweeps many.
 
-mod node;
-
-mod world;
-
-mod props;
-
-mod peers;
-
+mod audit;
+mod clients;
+mod core_view;
 mod coverage;
+mod faults;
+mod judge;
+mod node;
+mod operator;
+mod options;
+mod props;
+mod run;
+mod scenarios;
+mod shutdown;
+mod sweep;
+#[cfg(test)]
+mod tests;
 
-use crate::actor::{Actor, ActorIdentity, AdmissionLimits, Message};
-use crate::asyncrt::{self, sim::Domain, sim::Simulation};
 use std::sync::{Arc, Mutex};
-use tokio::sync::mpsc;
 
 /// Every core event a node applied, as `node: event`, in order.
 type History = Arc<Mutex<Vec<String>>>;
 
-/// Start node `name` on `sim`, recording each core event it applies and the
-/// effects the core answered with. Returns its domain and the sender that
-/// keeps it running.
-fn start_node(
-    sim: &Simulation,
-    name: &str,
-    history: &History,
-) -> (Domain, mpsc::UnboundedSender<Message>) {
-    let domain = sim.domain(name);
-    let (messages, inbox) = mpsc::unbounded_channel();
-    let (fence, _fenced) = mpsc::unbounded_channel();
-    let node = name.to_string();
-    let history = history.clone();
-    let actor = sim.block_on(&domain, async move {
-        let mut actor = Actor::from_environment(
-            AdmissionLimits {
-                resident: 4,
-                activations: 2,
-                evictions: 2,
-                releases: 2,
-                placement_weight: 1,
-            },
-            false,
-            fence,
-            None,
-            None,
-            ActorIdentity {
-                node: node.clone(),
-                advertise: format!("{node}:4000"),
-                region: "sim".into(),
-            },
-            None,
-        )
-        .await
-        .expect("the actor builds");
-        actor.observe_core_for_test(Arc::new(move |_, event, effects| {
-            history
-                .lock()
-                .unwrap()
-                .push(format!("{node}: {event:?} => {effects:?}"));
-        }));
-        actor
-    });
-    domain.spawn(actor.run(inbox)).detach();
-    (domain, messages)
-}
+pub(super) const NODES: [&str; 3] = ["n0", "n1", "n2"];
+pub(super) const CELLS: [&str; 6] = ["do:c0", "do:c1", "do:c2", "do:c3", "do:c4", "do:c5"];
+pub(super) const CLIENTS: usize = 8;
+/// Virtual time with clients and faults, then with neither.
+pub(super) const RUN_MS: u64 = 40_000;
+/// Twice the shell's longest wait: a boot whose third recovery attempt
+/// failed backs off three lease TTLs (30 s here), and a stale recovery
+/// claim and the log's maintenance tick are 30 s too.
+const HEAL_MS: u64 = 60_000;
 
-/// A client on `domain` that sends requests for six cells at seeded
-/// intervals and records every answer.
-fn start_client(domain: &Domain, messages: mpsc::UnboundedSender<Message>, history: &History) {
-    let history = history.clone();
-    let node = domain.name().to_string();
-    domain
-        .spawn(async move {
-            use rand::Rng as _;
-            let mut rng = asyncrt::rng("client");
-            for request in 1.. {
-                asyncrt::sleep(std::time::Duration::from_millis(rng.gen_range(20..400))).await;
-                let cell = format!("c{}", rng.gen_range(0..6));
-                let (reply, answer) = tokio::sync::oneshot::channel();
-                let sent = messages.send(Message::Request {
-                    request,
-                    cell: cell.clone(),
-                    capacity_handoff: false,
-                    handoff_accept: None,
-                    resident_work: None,
-                    reply,
-                });
-                if sent.is_err() {
-                    return;
-                }
-                let history = history.clone();
-                let node = node.clone();
-                asyncrt::spawn(async move {
-                    let answer = answer.await.map(|routed| routed.map(|routed| routed.route));
-                    history.lock().unwrap().push(format!(
-                        "{node}: request {request} for {cell} answered {answer:?} @{}",
-                        asyncrt::mono_ms()
-                    ));
-                })
-                .detach();
-            }
-        })
-        .detach();
-}
-
-/// The proof workload: three nodes with clients, n1 crashing at 20 s and
-/// coming back at 25 s, for a minute of virtual time. Returns the core
-/// history, every scheduling decision, and the run's totals.
-fn fleet_run(seed: u64) -> Vec<String> {
-    let sim = Simulation::new(seed);
-    sim.record_trace();
-    let history = History::default();
-    let mut nodes = Vec::new();
-    for name in ["n0", "n1", "n2"] {
-        let (domain, messages) = start_node(&sim, name, &history);
-        start_client(&domain, messages.clone(), &history);
-        nodes.push((domain, messages));
-    }
-    sim.run_for(20_000);
-    let dropped = nodes[1].0.crash();
-    history.lock().unwrap().push(format!(
-        "crash n1: {dropped} tasks dropped @{}",
-        sim.now_ms()
-    ));
-    sim.run_for(5_000);
-    let (domain, messages) = start_node(&sim, "n1", &history);
-    start_client(&domain, messages.clone(), &history);
-    nodes[1] = (domain, messages);
-    sim.run_for(35_000);
-
-    let mut lines = vec!["== history".to_string()];
-    lines.extend(history.lock().unwrap().iter().cloned());
-    lines.push("== schedule".into());
-    lines.extend(sim.take_trace());
-    lines.push(format!(
-        "== totals: seed {seed} polls {} now {} tasks {} fingerprint {:016x}",
-        sim.polls(),
-        sim.now_ms(),
-        sim.task_count(),
-        sim.fingerprint()
-    ));
-    lines
-}
-
-/// One node with in-memory ownership, for `ms` of virtual time.
-fn run_one_node(seed: u64, ms: u64) -> Vec<String> {
-    let sim = Simulation::new(seed);
-    let history = History::default();
-    let (_node, _messages) = start_node(&sim, "n0", &history);
-    sim.run_for(ms);
-    let history = history.lock().unwrap().clone();
-    history
-}
-
-#[test]
-fn a_node_keeps_its_lease_in_virtual_time() {
-    let history = run_one_node(1, 60_000);
-    let renewals = history
-        .iter()
-        .filter(|event| event.starts_with("n0: NodeLeaseCasCompleted") && event.contains("Applied"))
-        .count();
-    // The default TTL is 10 s, so a minute holds several renewals, and the
-    // node must never have lost authority on the way.
-    assert!(
-        renewals >= 6,
-        "{renewals} renewals in a minute:\n{}",
-        history.join("\n")
-    );
-    assert!(
-        !history
-            .iter()
-            .any(|event| event.starts_with("n0: TimerFired { timer: NodeLeaseFence")),
-        "the node fenced:\n{}",
-        history.join("\n")
-    );
-}
-
-#[test]
-fn a_seed_replays_the_same_run_in_process() {
-    let first = fleet_run(5);
-    assert!(
-        first.len() > 1_000,
-        "the workload ran {} lines",
-        first.len()
-    );
-    assert_eq!(first, fleet_run(5));
-    assert_ne!(first, fleet_run(6));
-
-    let first = node::power_loss_run(5, "n1").history;
-    assert!(
-        first.len() > 1_000,
-        "the power-loss run ran {} lines",
-        first.len()
-    );
-    assert_eq!(first, node::power_loss_run(5, "n1").history);
-    assert_ne!(first, node::power_loss_run(6, "n1").history);
-
-    let first = world::run(5, None).trace;
-    assert!(
-        first.len() > 1_000,
-        "the faulted fleet ran {} lines",
-        first.len()
-    );
-    assert_eq!(first, world::run(5, None).trace);
-    assert_ne!(first, world::run(6, None).trace);
-
-    // The fleet posture adds the node log: leader lanes, follower stores
-    // and recovery, with epoch GC deleting behind them.
-    let options = node::NodeOptions {
-        posture: node::Posture::Fleet,
-        epoch_gc: true,
-        ..node::Posture::Fleet.into()
-    };
-    let first = world::run_in(5, None, options).trace;
-    assert_eq!(first, world::run_in(5, None, options).trace);
-    assert_ne!(first, world::run_in(6, None, options).trace);
-}
-
-/// The child half of `a_seed_replays_across_processes`: write the run of
-/// `CELLD_SIM_SEED` to `CELLD_SIM_TRACE_OUT`.
-#[test]
-#[ignore = "run by a_seed_replays_across_processes in a fresh process"]
-// The trace file is the test's output on the host, outside the simulation.
-#[allow(clippy::disallowed_methods)]
-fn replay_child() {
-    let seed = std::env::var("CELLD_SIM_SEED")
-        .expect("CELLD_SIM_SEED")
-        .parse()
-        .unwrap();
-    let out = std::env::var("CELLD_SIM_TRACE_OUT").expect("CELLD_SIM_TRACE_OUT");
-    let mut lines = fleet_run(seed);
-    lines.push("== power loss".into());
-    let run = node::power_loss_run(seed, "n1");
-    lines.extend(run.history);
-    lines.push("== bucket".into());
-    lines.extend(run.objects);
-    lines.push("== faulted fleet".into());
-    lines.extend(world::run(seed, None).trace);
-    let mut text = lines.join("\n");
-    text.push('\n');
-    std::fs::write(&out, text).unwrap();
-    // What this process had that a seed must not depend on, beside the run.
-    let host = {
-        use std::hash::BuildHasher as _;
-        let keys = std::collections::hash_map::RandomState::new().hash_one("probe");
-        let heap = Box::new(0u8);
-        let clock = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        format!(
-            "pid {} hashmap-keys {keys:016x} heap {:p} host-clock-ns {clock} thread {:?}\n",
-            std::process::id(),
-            heap,
-            std::thread::current().id()
-        )
-    };
-    std::fs::write(format!("{out}.host"), host).unwrap();
-}
-
-/// A fresh process differs in everything a seed must not depend on: its
-/// pid, its address layout, the keys of every `HashMap`, the host clock.
-/// Two of them must still write the same run, byte for byte.
-#[test]
-// The children's traces are files on the host, outside the simulation.
-#[allow(clippy::disallowed_methods)]
-fn a_seed_replays_across_processes() {
-    let directory = tempfile::tempdir().unwrap();
-    let run = |seed: u64, name: &str| {
-        let out = directory.path().join(name);
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--ignored", "--exact", "sim::fleet::replay_child"])
-            .env("CELLD_SIM_SEED", seed.to_string())
-            .env("CELLD_SIM_TRACE_OUT", &out)
-            .status()
-            .unwrap();
-        assert!(status.success(), "the child run of seed {seed} failed");
-        std::fs::read(out).unwrap()
-    };
-    let first = run(11, "first");
-    assert_eq!(
-        first,
-        run(11, "second"),
-        "seed 11 ran differently in two processes"
-    );
-    assert_ne!(first, run(12, "other"), "seeds 11 and 12 ran the same");
+/// How long the fleet runs healed before the liveness check.
+/// `CELLD_SIM_HEAL_MS` changes it, to tell a node that is slow to come back
+/// from one that never does.
+pub(super) fn heal_ms() -> u64 {
+    std::env::var("CELLD_SIM_HEAL_MS")
+        .ok()
+        .and_then(|ms| ms.parse().ok())
+        .unwrap_or(HEAL_MS)
 }

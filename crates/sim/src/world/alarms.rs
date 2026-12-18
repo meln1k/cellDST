@@ -260,11 +260,23 @@ impl World {
                 .is_some_and(|at_ms| !self.store.wake_covers(cell, at_ms))
     }
 
-    /// An activity on the cell is over: report its alarm, then finish it.
-    pub(super) fn activity_done(&mut self, node: usize, request: RequestId, cell: &str) {
+    /// An activity on the cell is over: report its alarm, and the epoch
+    /// whose database failed an I/O call under it if one did, then finish
+    /// it, as production's `ActivityFinished` message does.
+    pub(super) fn activity_done(
+        &mut self,
+        node: usize,
+        request: RequestId,
+        cell: &str,
+        storage_failed: Option<Epoch>,
+    ) {
         self.touch(node, cell);
         if let Some((alarm, covered)) = self.observation(node, cell) {
             self.drive(node, observed(cell, alarm, covered));
+        }
+        if let Some(epoch) = storage_failed {
+            let cell = cell.to_string();
+            self.drive(node, Event::StorageFailed { cell, epoch });
         }
         self.drive(node, Event::ActivityFinished { request });
         // The handler may leave a background task that writes the alarm

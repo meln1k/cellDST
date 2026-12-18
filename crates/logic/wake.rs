@@ -7,7 +7,7 @@
 //! old DELETE cannot name a later installation. LIST, rather than successful
 //! callbacks, supplies the cleanup inventory after a lost response or restart.
 use super::Ms;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 /// A SQLite writer epoch and its persistent, non-repeating alarm sequence.
 /// A publication always belongs to a positive ownership epoch. A listed
@@ -108,7 +108,7 @@ impl Retirement {
 /// overflow, cancellation, lost responses, or restart; no arm waits for DELETE.
 #[derive(Default)]
 pub struct WakeCore {
-    confirmed: HashMap<String, BTreeMap<PublicationId, AlarmSnapshot>>,
+    confirmed: BTreeMap<String, BTreeMap<PublicationId, AlarmSnapshot>>,
 }
 
 impl WakeCore {

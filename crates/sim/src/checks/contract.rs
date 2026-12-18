@@ -49,6 +49,7 @@ impl Checker {
         };
         let mut hits = Hits {
             at_ms: t,
+            violations: &mut self.violations,
             watched: &mut self.watched,
             keys: &mut self.watched_keys,
         };
@@ -153,6 +154,7 @@ impl Core {
             | Event::LoadSampled { .. }
             | Event::HeapsCondemned { .. }
             | Event::InvalidateRemote { .. }
+            | Event::StorageFailed { .. }
             | Event::NodeFenced
             | Event::ReleaseAll { .. }
             | Event::Rebalance { .. } => {}

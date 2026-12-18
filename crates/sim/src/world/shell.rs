@@ -229,8 +229,14 @@ impl World {
                     true => self.chances.start.fires(chaos),
                     false => self.chances.cold_start.fires(chaos),
                 };
-                let result = match self.machines[node].proc().replicas.contains_key(&key) {
-                    true if !start_fails => Ok(()),
+                // A start reads the cell's database, and may hit a bad
+                // sector there (`Faults::storage_failures`): it fails, and
+                // the shell reports the database first.
+                let opened = self.machines[node].proc().replicas.contains_key(&key);
+                let unreadable =
+                    opened && !start_fails && self.reads_bad_sector(node, &cell, epoch);
+                let result = match opened {
+                    true if !start_fails && !unreadable => Ok(()),
                     _ => Err(Failure::Definite),
                 };
                 // The generation and the heap the runtime was placed on.
@@ -245,6 +251,13 @@ impl World {
                     let max = self.config.faults.max_slow_start_ms;
                     delay += self.chances.slow_start.rng.range(1, max);
                     self.disturbed_until(self.t + delay);
+                }
+                if unreadable && self.config.mutation != Some(Mutation::StartFailureUnreported) {
+                    let failed = Event::StorageFailed {
+                        cell: cell.clone(),
+                        epoch,
+                    };
+                    self.deliver(node, delay, failed);
                 }
                 let event = Event::RuntimeStarted {
                     op,
@@ -493,6 +506,7 @@ pub(super) fn stamp(event: &mut Event, wall: u64, mono: u64) {
         | Event::RuntimeStopCancelled { .. }
         | Event::Evict { .. }
         | Event::InvalidateRemote { .. }
+        | Event::StorageFailed { .. }
         | Event::NodeFenced
         | Event::Rebalance { .. } => {}
     }

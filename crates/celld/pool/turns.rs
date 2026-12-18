@@ -21,7 +21,7 @@ use std::sync::Mutex;
 use std::task::Context;
 use std::task::Poll;
 
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq, Ord, PartialOrd)]
 pub(super) enum TurnLane {
     Stateless,
     Cell(String),
@@ -31,7 +31,7 @@ pub(super) enum TurnLane {
 struct TurnSchedule {
     current: Option<TurnLane>,
     ready: std::collections::VecDeque<TurnLane>,
-    waiting: std::collections::HashMap<
+    waiting: std::collections::BTreeMap<
         TurnLane,
         std::collections::VecDeque<tokio::sync::oneshot::Sender<()>>,
     >,

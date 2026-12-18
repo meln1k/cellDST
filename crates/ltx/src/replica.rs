@@ -48,7 +48,7 @@ use crate::{Pos, TXID};
 use futures_util::stream;
 use futures_util::StreamExt;
 use futures_util::TryStreamExt;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -519,7 +519,7 @@ pub async fn restore_timed_with_host_and_download_slots<C: ReplicaClient>(
     download_slots: Arc<Semaphore>,
 ) -> Result<RestoreTimingStats> {
     let output_path = output_path.as_ref();
-    ensure_restore_output_absent(&host, output_path)?;
+    ensure_restore_output_absent(&host, output_path).await?;
     let plan_started = Instant::now();
     let infos = calc_restore_plan_with_slots(client, txid, download_slots.clone()).await?;
     let plan_us = plan_started.elapsed().as_micros() as u64;
@@ -538,13 +538,14 @@ pub async fn restore_from_plan_with_download_slots<C: ReplicaClient>(
 ) -> Result<RestoreTimingStats> {
     let output_path = output_path.as_ref();
     let host = crate::LtxHost::default();
-    ensure_restore_output_absent(&host, output_path)?;
+    ensure_restore_output_absent(&host, output_path).await?;
     restore_from_plan_inner(client, output_path, plan, host, download_slots, 0).await
 }
 
-fn ensure_restore_output_absent(host: &crate::LtxHost, output_path: &Path) -> Result<()> {
+async fn ensure_restore_output_absent(host: &crate::LtxHost, output_path: &Path) -> Result<()> {
     // Ensure output path does not already exist (replica.go:591-595).
-    match host.metadata(output_path) {
+    let (probe, path) = (host.clone(), output_path.to_path_buf());
+    match host.on_disk(move || probe.metadata(&path)).await {
         Ok(_) => {
             return Err(Error::Other(
                 format!(
@@ -637,16 +638,19 @@ async fn restore_from_plan_inner<C: ReplicaClient>(
     let apply_started = Instant::now();
     let image = build_database_image(&files)?;
 
-    // Create the parent directory if needed (replica.go:649-655).
-    if let Some(parent) = output_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            host.create_dir_all(parent)?;
+    // Create the parent directory if needed (replica.go:649-655), then
+    // output to a temp file & atomically rename (replica.go:657-694).
+    let (writer, output_path) = (host.clone(), output_path.to_path_buf());
+    host.on_disk(move || -> Result<()> {
+        if let Some(parent) = output_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                writer.create_dir_all(parent)?;
+            }
         }
-    }
-
-    // Output to a temp file & atomically rename (replica.go:657-694).
-    let tmp_output_path = append_ext(output_path, "tmp");
-    write_file_atomic(&host, &tmp_output_path, output_path, &image)?;
+        let tmp_output_path = append_ext(&output_path, "tmp");
+        write_file_atomic(&writer, &tmp_output_path, &output_path, &image)
+    })
+    .await?;
     let apply_us = apply_started.elapsed().as_micros() as u64;
 
     Ok(RestoreTimingStats {
@@ -934,7 +938,7 @@ fn slice_max_txid(infos: &[FileInfo]) -> TXID {
 fn build_database_image(files: &[Vec<u8>]) -> Result<Vec<u8>> {
     let mut page_size = None;
     let mut commit = None;
-    let mut merged: HashMap<u32, Vec<u8>> = HashMap::new();
+    let mut merged: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
 
     for data in files {
         let (decoded, pages) = ltx::decode_file_with_pages(data)?;
@@ -954,7 +958,7 @@ fn build_database_image(files: &[Vec<u8>]) -> Result<Vec<u8>> {
         }
         let previous_commit = commit.unwrap_or(0);
         if header.commit > previous_commit {
-            let present: HashSet<u32> = pages.iter().map(|(pgno, _)| *pgno).collect();
+            let present: BTreeSet<u32> = pages.iter().map(|(pgno, _)| *pgno).collect();
             let lock = ltx::lock_pgno(header.page_size);
             for pgno in (previous_commit + 1)..=header.commit {
                 if pgno != lock && !present.contains(&pgno) && !merged.contains_key(&pgno) {

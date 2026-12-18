@@ -7,7 +7,7 @@
 use crate::asyncrt;
 use crate::engine_api::WsTarget;
 use anyhow::Result;
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -85,7 +85,7 @@ struct CapturedWsBatch {
     flush: Option<WsFlushGuard>,
     /// The newest segment `flush` holds on each socket, by token. A map, so a
     /// broadcast to many sockets does not scan every earlier segment per frame.
-    tails: HashMap<u64, u64>,
+    tails: BTreeMap<u64, u64>,
     frames: usize,
 }
 
@@ -114,7 +114,7 @@ impl WsBatch {
                 registry: ws_registry(),
                 state: ws_flush_state(),
                 flush: None,
-                tails: HashMap::new(),
+                tails: BTreeMap::new(),
                 frames: 0,
             });
         }
@@ -238,19 +238,7 @@ impl WsPull {
 }
 
 struct WsPullCharge {
-    #[cfg(all(test, celld_internal_tests))]
-    bytes: usize,
-    #[cfg(all(test, celld_internal_tests))]
-    queued_bytes: Arc<std::sync::atomic::AtomicUsize>,
     _permit: Option<tokio::sync::OwnedSemaphorePermit>,
-}
-
-#[cfg(all(test, celld_internal_tests))]
-impl Drop for WsPullCharge {
-    fn drop(&mut self) {
-        self.queued_bytes
-            .fetch_sub(self.bytes, std::sync::atomic::Ordering::Relaxed);
-    }
 }
 
 struct QueuedWsPull {
@@ -270,21 +258,15 @@ struct WsPullSendState {
 #[derive(Clone)]
 pub struct WsPullSender {
     state: Arc<std::sync::Mutex<WsPullSendState>>,
-    #[cfg(all(test, celld_internal_tests))]
-    queued_bytes: Arc<std::sync::atomic::AtomicUsize>,
     capacity: Arc<tokio::sync::Semaphore>,
 }
 
 pub struct WsPullReceiver {
     rx: tokio::sync::mpsc::UnboundedReceiver<QueuedWsPull>,
-    #[cfg(all(test, celld_internal_tests))]
-    queued_bytes: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 pub fn ws_pull_channel() -> (WsPullSender, WsPullReceiver) {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-    #[cfg(all(test, celld_internal_tests))]
-    let queued_bytes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let capacity = Arc::new(tokio::sync::Semaphore::new(WS_PULL_QUEUE_MAX_BYTES));
     (
         WsPullSender {
@@ -292,15 +274,9 @@ pub fn ws_pull_channel() -> (WsPullSender, WsPullReceiver) {
                 tx,
                 terminal_sent: false,
             })),
-            #[cfg(all(test, celld_internal_tests))]
-            queued_bytes: queued_bytes.clone(),
             capacity,
         },
-        WsPullReceiver {
-            rx,
-            #[cfg(all(test, celld_internal_tests))]
-            queued_bytes,
-        },
+        WsPullReceiver { rx },
     )
 }
 
@@ -347,18 +323,11 @@ impl WsPullSender {
         if state.terminal_sent {
             return Err(frame);
         }
-        #[cfg(all(test, celld_internal_tests))]
-        self.queued_bytes
-            .fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
         state
             .tx
             .send(QueuedWsPull {
                 frame,
                 _charge: WsPullCharge {
-                    #[cfg(all(test, celld_internal_tests))]
-                    bytes,
-                    #[cfg(all(test, celld_internal_tests))]
-                    queued_bytes: self.queued_bytes.clone(),
                     _permit: Some(permit),
                 },
             })
@@ -372,28 +341,17 @@ impl WsPullSender {
     /// for capacity, so a stopped isolate cannot keep a host socket task alive.
     pub fn send_close(&self, code: u16, reason: String, was_clean: bool) -> Result<(), WsPull> {
         let frame = WsPull::Close(code, reason, was_clean);
-        #[cfg(all(test, celld_internal_tests))]
-        let bytes = frame.queue_bytes();
         let mut state = self.state.lock().unwrap();
         if state.terminal_sent {
             return Err(frame);
         }
         state.terminal_sent = true;
         self.capacity.close();
-        #[cfg(all(test, celld_internal_tests))]
-        self.queued_bytes
-            .fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
         state
             .tx
             .send(QueuedWsPull {
                 frame,
-                _charge: WsPullCharge {
-                    #[cfg(all(test, celld_internal_tests))]
-                    bytes,
-                    #[cfg(all(test, celld_internal_tests))]
-                    queued_bytes: self.queued_bytes.clone(),
-                    _permit: None,
-                },
+                _charge: WsPullCharge { _permit: None },
             })
             .map_err(|error| error.0.frame)
     }
@@ -412,17 +370,12 @@ impl WsPullReceiver {
         drop(_charge);
         Some(frame)
     }
-
-    #[cfg(all(test, celld_internal_tests))]
-    fn queued_bytes(&self) -> usize {
-        self.queued_bytes.load(std::sync::atomic::Ordering::Relaxed)
-    }
 }
 
 /// One socket's inbound queue. Shared so an op can await it without holding
 /// the registry lock; one isolate polls a given socket serially.
 type WsPullQueue = Arc<tokio::sync::Mutex<WsPullReceiver>>;
-type WsPullRegistry = std::sync::Mutex<HashMap<u64, WsPullQueue>>;
+type WsPullRegistry = std::sync::Mutex<BTreeMap<u64, WsPullQueue>>;
 
 /// Inbound queues for isolate-polled sockets, keyed by wsId.
 pub(crate) fn ws_pull() -> Arc<WsPullRegistry> {
@@ -465,18 +418,6 @@ impl Drop for WorkerWebSocket {
         ws_pull_unregister(self.id);
         ws_unregister(self.id);
     }
-}
-
-/// Whether the host still holds an inbound queue for `id`.
-///
-/// A leak here is invisible from outside the process: the queue holds the
-/// receiver whose survival keeps a connector task — and its TCP connection —
-/// alive, and a request that dies before its socket is ever registered for
-/// output leaves nothing else to observe.
-#[cfg(celld_internal_tests)]
-#[doc(hidden)]
-pub fn ws_pull_registered(id: u64) -> bool {
-    ws_pull().lock().unwrap().contains_key(&id)
 }
 
 pub enum WsIn {
@@ -564,9 +505,9 @@ pub struct FacetSocket {
 #[derive(Default)]
 #[doc(hidden)]
 pub struct WsRegistry {
-    pub(crate) outputs: HashMap<u64, tokio::sync::mpsc::UnboundedSender<WsOut>>,
-    pub metadata: HashMap<u64, WsMeta>,
-    pub(crate) worker_handoffs: HashMap<u64, WsPullSender>,
+    pub(crate) outputs: BTreeMap<u64, tokio::sync::mpsc::UnboundedSender<WsOut>>,
+    pub metadata: BTreeMap<u64, WsMeta>,
+    pub(crate) worker_handoffs: BTreeMap<u64, WsPullSender>,
 }
 impl WsRegistry {
     #[doc(hidden)]
@@ -615,9 +556,9 @@ impl WsRegistry {
 /// collision.
 pub(crate) struct WebSocketService {
     registry: Arc<std::sync::Mutex<WsRegistry>>,
-    regular_counts: Arc<std::sync::Mutex<HashMap<String, usize>>>,
+    regular_counts: Arc<std::sync::Mutex<BTreeMap<String, usize>>>,
     next_id: crate::opaque_id::OpaqueIds,
-    auto_responses: Arc<std::sync::Mutex<HashMap<String, (String, String)>>>,
+    auto_responses: Arc<std::sync::Mutex<BTreeMap<String, (String, String)>>>,
     pull: Arc<WsPullRegistry>,
     flush: Arc<WsFlushState>,
 }
@@ -626,10 +567,10 @@ impl Default for WebSocketService {
     fn default() -> Self {
         Self {
             registry: Arc::new(std::sync::Mutex::new(WsRegistry::default())),
-            regular_counts: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            regular_counts: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
             next_id: crate::opaque_id::OpaqueIds::new(crate::opaque_id::IdKind::WebSocket),
-            auto_responses: Arc::new(std::sync::Mutex::new(HashMap::new())),
-            pull: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            auto_responses: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
+            pull: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
             flush: Arc::new(WsFlushState::default()),
         }
     }
@@ -639,7 +580,7 @@ pub(crate) fn ws_registry() -> Arc<std::sync::Mutex<WsRegistry>> {
     asyncrt::services().websockets().registry.clone()
 }
 
-fn regular_ws_counts() -> Arc<std::sync::Mutex<HashMap<String, usize>>> {
+fn regular_ws_counts() -> Arc<std::sync::Mutex<BTreeMap<String, usize>>> {
     asyncrt::services().websockets().regular_counts.clone()
 }
 pub(crate) fn increment_regular_ws(scope: &str) {
@@ -671,7 +612,7 @@ pub fn has_regular_websocket(scope: &str) -> bool {
 /// `state.setWebSocketAutoResponse`. Shell state, like the socket registry:
 /// the whole point of the feature is answering a matched message while the
 /// cell is not resident, so the isolate cannot hold it.
-pub(crate) fn ws_auto_responses() -> Arc<std::sync::Mutex<HashMap<String, (String, String)>>> {
+pub(crate) fn ws_auto_responses() -> Arc<std::sync::Mutex<BTreeMap<String, (String, String)>>> {
     asyncrt::services().websockets().auto_responses.clone()
 }
 
@@ -762,20 +703,6 @@ pub(crate) fn ws_release_unanswered(id: u64, scope: &str) {
     }
 }
 
-/// Register a socket that a facet accepted, through a cfg-gated execution
-/// backend that has no facet call to record it.
-#[cfg(celld_internal_tests)]
-#[doc(hidden)]
-pub fn ws_register_facet_for_test(
-    id: u64,
-    scope: &str,
-    facet: FacetSocket,
-    tx: tokio::sync::mpsc::UnboundedSender<WsOut>,
-) {
-    ws_register_hibernatable_for_test(id, scope, tx);
-    ws_attach_facet(id, scope, facet);
-}
-
 pub fn ws_next_id() -> u64 {
     asyncrt::services().websockets().next_id.next()
 }
@@ -783,30 +710,6 @@ pub fn ws_register(id: u64, tx: tokio::sync::mpsc::UnboundedSender<WsOut>) {
     ws_registry().lock().unwrap().register(id, tx);
 }
 
-/// Install one hibernatable socket through a cfg-gated execution backend.
-#[cfg(celld_internal_tests)]
-pub(crate) fn ws_register_hibernatable_for_test(
-    id: u64,
-    scope: &str,
-    tx: tokio::sync::mpsc::UnboundedSender<WsOut>,
-) {
-    let registry = ws_registry();
-    let mut registry = registry.lock().unwrap();
-    registry.register(id, tx);
-    registry.metadata.insert(
-        id,
-        WsMeta {
-            scope: scope.to_string(),
-            hibernatable: true,
-            tags: Vec::new(),
-            attachment: None,
-            pending: Vec::new(),
-            auto_response_at: None,
-            facet: None,
-            holders: Vec::new(),
-        },
-    );
-}
 /// Register an outbound socket of `scope`. A socket that a facet opened
 /// takes its facet record in the same insertion, so no event, close, or
 /// `ws_close_facet` can find the entry without it.
@@ -814,7 +717,7 @@ pub fn ws_register_outbound(id: u64, scope: &str, facet: Option<FacetSocket>) {
     let inserted = {
         let registry = ws_registry();
         let mut registry = registry.lock().unwrap();
-        if let std::collections::hash_map::Entry::Vacant(entry) = registry.metadata.entry(id) {
+        if let std::collections::btree_map::Entry::Vacant(entry) = registry.metadata.entry(id) {
             entry.insert(WsMeta {
                 scope: scope.to_string(),
                 hibernatable: false,
@@ -909,11 +812,11 @@ pub(crate) struct WsFlushState {
     /// a thread-local queue was filled on one thread and taken, empty, on
     /// another. The frames never left the process, and because the queue
     /// stayed non-empty every later frame joined them.
-    deferred: std::sync::Mutex<HashMap<u64, std::collections::VecDeque<WsSegment>>>,
+    deferred: std::sync::Mutex<BTreeMap<u64, std::collections::VecDeque<WsSegment>>>,
     /// How many flushes still hold frames for a socket. A count, not a flag:
     /// one flush can finish and drain its segment while a later frame starts
     /// another.
-    flushes: std::sync::Mutex<HashMap<u64, usize>>,
+    flushes: std::sync::Mutex<BTreeMap<u64, usize>>,
     /// Names the next segment. Monotonic within one instance's services, so
     /// a token identifies a segment for as long as any flush can name it.
     next_token: AtomicU64,
@@ -950,7 +853,7 @@ impl WsFlushState {
         // an earlier one.
         let mut deferred = self.deferred.lock().unwrap();
         let mut direct = Vec::new();
-        let mut mine = std::collections::HashSet::new();
+        let mut mine = std::collections::BTreeSet::new();
         let mut segments = Vec::new();
         for (id, out) in frames {
             if mine.contains(&id) {
@@ -964,7 +867,7 @@ impl WsFlushState {
             }
             let token = self.next_token.fetch_add(1, Ordering::Relaxed);
             match deferred.entry(id) {
-                std::collections::hash_map::Entry::Vacant(_) if !gated => direct.push((id, out)),
+                std::collections::btree_map::Entry::Vacant(_) if !gated => direct.push((id, out)),
                 entry => {
                     entry.or_default().push_back(WsSegment {
                         token,
@@ -1009,7 +912,7 @@ impl WsFlushState {
     fn capture(
         self: &Arc<Self>,
         flush: &mut Option<WsFlushGuard>,
-        tails: &mut HashMap<u64, u64>,
+        tails: &mut BTreeMap<u64, u64>,
         id: u64,
         out: WsOut,
     ) {
@@ -1085,59 +988,6 @@ impl WsFlushState {
 /// process-wide sharing this state exists to end.
 pub(crate) fn ws_flush_state() -> Arc<WsFlushState> {
     asyncrt::services().websockets().flush.clone()
-}
-
-/// One held segment and the flush that owns it, for a test that stands in for
-/// the durability ticket. Holding the guard is what keeps the socket's
-/// teardown wait honest while the queue exists.
-#[cfg(celld_internal_tests)]
-#[doc(hidden)]
-pub struct WsHeldFlush(WsFlushGuard);
-
-/// Hold `out` behind `id`'s gate exactly as a gated frame does, and return
-/// the flush that holds it.
-#[cfg(celld_internal_tests)]
-#[doc(hidden)]
-pub fn ws_defer_frame(id: u64, out: WsOut) -> WsHeldFlush {
-    let flush = ws_flush_state();
-    let registry = ws_registry();
-    WsHeldFlush(
-        flush
-            .emit_or_defer(&registry, std::iter::once((id, out)), true)
-            .expect("a gated frame always opens a segment of its own"),
-    )
-}
-
-/// How many frames this instance holds for `id`.
-#[cfg(celld_internal_tests)]
-#[doc(hidden)]
-pub fn ws_deferred_count(id: u64) -> usize {
-    ws_flush_state()
-        .deferred
-        .lock()
-        .unwrap()
-        .get(&id)
-        .map_or(0, |queue| {
-            queue.iter().map(|segment| segment.frames.len()).sum()
-        })
-}
-
-/// Release a held flush as a settled durability ticket does, then count it
-/// out. Consuming the guard is what makes the two happen together.
-#[cfg(celld_internal_tests)]
-#[doc(hidden)]
-pub fn ws_release_flush(held: WsHeldFlush) {
-    let registry = ws_registry();
-    held.0.release(&registry, Ok(()));
-}
-
-/// Answer a held flush as a refused durability ticket does.
-#[cfg(celld_internal_tests)]
-#[doc(hidden)]
-pub fn ws_refuse_flush(held: WsHeldFlush) {
-    let registry = ws_registry();
-    held.0
-        .release(&registry, Err("refused for a test".to_string()));
 }
 
 /// The segments one flush holds, and the counts that name it to a teardown.
@@ -1219,7 +1069,7 @@ impl WsFlushGuard {
 /// behind it trails the same unproven write, so it is dropped with the
 /// segment rather than sent as though the gap were not there.
 fn drain_settled(
-    deferred: &mut HashMap<u64, std::collections::VecDeque<WsSegment>>,
+    deferred: &mut BTreeMap<u64, std::collections::VecDeque<WsSegment>>,
     id: u64,
     sending: &mut Vec<(u64, WsOut)>,
 ) {

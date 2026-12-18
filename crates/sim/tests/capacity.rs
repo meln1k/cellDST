@@ -486,6 +486,19 @@ fn remaining_alarm_demand_stays_queued_after_client_timeout_or_cancellation() {
             )),
             "alarm placement was retired: {effects:?}"
         );
+        // A timeout spent the queue's deadline, so request 4 arms its own:
+        // without one, nothing refuses it if the gate never opens. After a
+        // cancellation the first deadline still stands.
+        let rearmed = effects.iter().any(|e| {
+            matches!(
+                e,
+                Effect::ScheduleTimer {
+                    timer: Timer::QueuedActivation { .. },
+                    ..
+                }
+            )
+        });
+        assert_eq!(rearmed, !cancel, "cancel {cancel}: {effects:?}");
     }
 }
 

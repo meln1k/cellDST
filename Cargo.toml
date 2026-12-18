@@ -79,6 +79,13 @@ httpdate = "1"
 lol_html = "3.0"
 hyper-util = { version = "0.1", features = ["tokio"] }
 libc = "0.2"
+# The deterministic simulator's provider traits, fault sites and probes
+# (docs/testing.md, the system simulator). Pinned to one revision: the
+# simulator itself is a dev-dependency of celld only.
+moonpool-buggify = { git = "https://github.com/meln1k/moonpool", rev = "40f02667b280b5f80638ca2fc2b13eed4f4ae617" }
+moonpool-core = { git = "https://github.com/meln1k/moonpool", rev = "40f02667b280b5f80638ca2fc2b13eed4f4ae617", default-features = false }
+moonpool-sim = { git = "https://github.com/meln1k/moonpool", rev = "40f02667b280b5f80638ca2fc2b13eed4f4ae617", default-features = false }
+corosensei = "0.3"
 lz4_flex = { version = "0.11", features = ["frame"] }
 md-5 = "0.10"
 nix = { version = "0.31", features = ["feature", "fs"] }

@@ -14,6 +14,8 @@
 //! - **phase**: each cell phase, by the core's operator name; its count is
 //!   the events after which some cell of the process was in it.
 //! - **peer-request**: each node-log request a live peer's router took.
+//! - **hint**: each `hint!` in shipped code where moonpool's attrition
+//!   rebooted the process.
 //! - **bucket**: each kind of change the bucket applied, by operation and
 //!   the shape of its key. This class is open: it has no list of the kinds
 //!   there could be, so it has no never-reached line.
@@ -21,53 +23,14 @@
 //! Counting draws nothing and records nothing in the trace, so it changes
 //! no run.
 
-use celld_logic::{Effect, Event, Probe, State, Timer};
-use std::collections::BTreeMap;
+use crate::core_audit::{Applied, EFFECTS, EVENTS, TIMERS};
+use celld_logic::Probe;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
-
-/// The names of an enum's variants, and the name of a value's variant.
-/// The match is exhaustive, so a new variant stops the build until it is
-/// listed, and a listed one is reported when no run reaches it.
-macro_rules! variant_names {
-    ($all:ident, $name:ident, $ty:ident: $($variant:ident)*) => {
-        const $all: &[&str] = &[$(stringify!($variant),)*];
-
-        fn $name(value: &$ty) -> &'static str {
-            match value {
-                $($ty::$variant { .. } => stringify!($variant),)*
-            }
-        }
-    };
-}
-
-variant_names!(EFFECTS, effect_name, Effect:
-    EvictionAdmission EvictionFinished ScheduleTimer ReadSelfNodeLease CasNodeLease
-    ReadLocalCells ReadOwner RepairOwner ReadNodeLease RecoverNodeLog ReadCapacityPeers
-    CasOwner ReconcileWakeEntry ReleaseOwner AdoptReleased CancelCellActivity Restore StartRuntime
-    Publish EnsureDurable AwaitDurable VerifyOwnership StopRuntime AbandonEvictionStop
-    FireAlarm Complete Release CompleteWorker CloseWebSocket Halt
-);
-
-variant_names!(EVENTS, event_name, Event:
-    StartNodeLease SelfNodeLeaseRead NodeLeaseCasCompleted LocalCellsRead TimerFired Request
-    RequestAt CapacityRequestAt HandoffRequestAt WebSocketRequestAt GateRequestAt
-    WorkerRequest BeginPreserve Cancel ActivityFinished Output OutputAt DurableReached
-    OwnershipVerified WebSocketOpened WebSocketClosed AlarmObserved AlarmFinished WakeHint
-    WakeHintAt OwnerRead OwnerLost OwnerRepaired NodeLogRecovered NudgeNodeLease NodeLeaseRead
-    CapacityPeersRead OwnerCasCompleted OwnerReleased SuccessorAdopted RestoreCompleted RuntimeStarted
-    GenerationChanged Published DurabilityChecked RuntimeStopped RuntimeStopFailed
-    RuntimeStopCancelled Evict EvictRequested LoadSampled HeapsCondemned InvalidateRemote NodeFenced
-    ReleaseAll Rebalance
-);
-
-variant_names!(TIMERS, timer_name, Timer:
-    NodeLeaseRenew NodeLeaseFence CellAlarm OperationDeadline QueuedActivation
-    OwnerLogRecoveryRetry DrainGrace
-);
 
 /// Every name `State::phase_census` can give. The core does not export the
 /// list, so [`Tally::observe`] panics on a name that is not here.
-const PHASES: &[&str] = &[
+pub(super) const PHASES: &[&str] = &[
     "inactive",
     "waiting_activation",
     "reading_owner",
@@ -91,7 +54,7 @@ const PHASES: &[&str] = &[
     "fenced",
 ];
 
-/// The endpoints a peer's router serves (`peers.rs`).
+/// The endpoints a peer serves through `peer_routes`.
 const PEER_REQUESTS: &[&str] = &[
     "/peer/log/append",
     "/peer/log/seal",
@@ -99,8 +62,16 @@ const PEER_REQUESTS: &[&str] = &[
     "/peer/handoff",
 ];
 
+/// The `hint!` labels in shipped code, where moonpool's attrition strikes.
+pub(super) const HINTS: &[&str] = &[
+    "ltx sync: uploaded, not credited",
+    "ltx activation: restored, not installed",
+    "follower append: batch synced, not answered",
+    "node log: epoch published, not installed",
+];
+
 /// Every class with a closed list of names, in report order.
-fn closed_classes() -> [(&'static str, Vec<&'static str>); 7] {
+fn closed_classes() -> [(&'static str, Vec<&'static str>); 8] {
     [
         ("effect", EFFECTS.to_vec()),
         ("event", EVENTS.to_vec()),
@@ -112,6 +83,7 @@ fn closed_classes() -> [(&'static str, Vec<&'static str>); 7] {
         ),
         ("phase", PHASES.to_vec()),
         ("peer-request", PEER_REQUESTS.to_vec()),
+        ("hint", HINTS.to_vec()),
     ]
 }
 
@@ -132,25 +104,41 @@ impl Tally {
         *self.counts.entry((class, name)).or_default() += 1;
     }
 
+    /// Count a strike at the `hint!` labelled `label`.
+    pub(super) fn hint(&mut self, label: &str) {
+        let known = HINTS.iter().find(|known| **known == label);
+        self.count(
+            "hint",
+            known.copied().expect("a hint label listed in HINTS"),
+        );
+    }
+
     /// Count one event the core applied, the effects it returned, and the
     /// state it left.
-    pub(super) fn observe(&mut self, state: &State, event: &Event, effects: &[Effect]) {
-        self.count("event", event_name(event));
-        if let Event::TimerFired { timer, .. } = event {
-            self.count("timer-fired", timer_name(timer));
+    pub(super) fn observe(&mut self, applied: &Applied) {
+        self.count("event", applied.event);
+        if let Some(timer) = applied.timer {
+            self.count("timer-fired", timer);
         }
-        for effect in effects {
-            self.count("effect", effect_name(effect));
-            if let Effect::ScheduleTimer { timer, .. } = effect {
-                self.count("timer-scheduled", timer_name(timer));
-            }
+        for effect in &applied.effects {
+            self.count("effect", effect);
         }
-        for (phase, _) in state.phase_census() {
+        for timer in &applied.timers {
+            self.count("timer-scheduled", timer);
+        }
+        let phases: BTreeSet<&'static str> =
+            applied.cells.iter().map(|(_, phase)| *phase).collect();
+        for phase in phases {
             assert!(PHASES.contains(&phase), "phase {phase} is not in PHASES");
             self.count("phase", phase);
         }
-        self.probes.clear();
-        self.probes.extend(state.probes().map(|(_, times)| times));
+        self.probes = (Probe::ALL.iter())
+            .map(|probe| {
+                (applied.probes.iter())
+                    .find(|(name, _)| *name == probe.name())
+                    .map_or(0, |(_, count)| *count)
+            })
+            .collect();
     }
 
     /// How many times the process's core has taken the branch `probe`.

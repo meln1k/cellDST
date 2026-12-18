@@ -109,6 +109,9 @@ pub(super) struct Replica {
     /// chain it restored, so epoch GC leaves the cell alone
     /// (`pinned_reads`).
     filling: bool,
+    /// A handler read a bad sector of it (`Faults::storage_failures`):
+    /// every later handler on it fails.
+    pub(super) unreadable: bool,
 }
 
 /// A durability proof someone is waiting on. Production waits for an
@@ -495,6 +498,7 @@ impl World {
             deadlines: BTreeMap::new(),
             stop: None,
             filling: false,
+            unreadable: false,
         };
         self.machines[node]
             .proc_mut()

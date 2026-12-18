@@ -18,8 +18,7 @@ use crate::ltx::{FileInfo, Header, HEADER_SIZE, TRAILER_SIZE};
 use crate::ltx_file_path;
 use crate::TXID;
 use futures_util::StreamExt;
-use std::collections::BTreeSet;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::io::Seek;
 use std::sync::Mutex;
@@ -128,7 +127,7 @@ pub struct PageLocator {
 pub struct PageMap {
     pub page_size: u32,
     pub commit: u32,
-    pub pages: HashMap<u32, PageLocator>,
+    pub pages: BTreeMap<u32, PageLocator>,
 }
 
 /// Builds a page map over a restore `plan` (as [`crate::replica::calc_restore_plan`]
@@ -138,7 +137,7 @@ pub struct PageMap {
 /// each page. The page size and commit come from the newest object's header.
 pub async fn build_page_map<C: ReplicaClient>(client: &C, plan: &[FileInfo]) -> Result<PageMap> {
     let newest = plan.last().ok_or(Error::TxNotAvailable)?;
-    let mut pages: HashMap<u32, PageLocator> = HashMap::new();
+    let mut pages: BTreeMap<u32, PageLocator> = BTreeMap::new();
     // The indexes are independent reads, so fetch them concurrently; a whale's
     // plan of two dozen objects otherwise costs two round-trips each, in
     // series, on the activation path. `buffered` keeps plan order for the
@@ -490,7 +489,7 @@ impl PageSource {
             });
             // A child a failed fetch did not deliver goes back on the list;
             // dropped, its own fault would come as a run of its rows.
-            let delivered: std::collections::HashSet<u32> =
+            let delivered: std::collections::BTreeSet<u32> =
                 fetched.iter().map(|(p, _)| *p).collect();
             let mut scan = self.scan.lock().unwrap();
             scan.children

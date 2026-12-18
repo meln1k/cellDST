@@ -461,7 +461,7 @@ pub fn decode_database_image(bytes: &[u8]) -> Result<Vec<u8>> {
     let lock = lock_pgno(header.page_size);
 
     // Materialize the pages, keyed by page number.
-    let mut by_pgno: std::collections::HashMap<u32, Vec<u8>> = std::collections::HashMap::new();
+    let mut by_pgno: std::collections::BTreeMap<u32, Vec<u8>> = std::collections::BTreeMap::new();
     for (pgno, data) in pages {
         by_pgno.insert(pgno, data);
     }

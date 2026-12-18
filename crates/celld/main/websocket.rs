@@ -1280,16 +1280,6 @@ async fn run_websocket_upgrade(
     }
 }
 
-#[cfg(all(test, celld_internal_tests))]
-pub(super) async fn run_websocket_upgrade_for_test(
-    task_app: AppHandle,
-    upgrade: fastwebsockets::upgrade::UpgradeFut,
-    websocket: HttpResponseWebSocket,
-) {
-    let websocket = PendingWebSocket::new(websocket).unwrap();
-    run_websocket_upgrade(task_app, upgrade, websocket).await;
-}
-
 struct WebSocketConnectionOutcome<'a> {
     outcome: &'a str,
     route: &'a str,

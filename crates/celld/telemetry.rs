@@ -536,24 +536,6 @@ fn decide_with_sampler(
     (trace_id, sampled)
 }
 
-/// The sampler is private, so tests reach the decision
-/// through the ratio the configuration carries.
-#[cfg(celld_internal_tests)]
-#[doc(hidden)]
-pub fn decide(
-    parent_based: bool,
-    sample_ratio: f64,
-    parent: Option<&ParentContext>,
-    fresh: [u8; 16],
-) -> ([u8; 16], bool) {
-    decide_with_sampler(
-        parent_based,
-        Sampler::from_ratio(sample_ratio),
-        parent,
-        fresh,
-    )
-}
-
 /// Join an in-process parent: same trace and decision, with a fresh span id.
 pub fn child_of(parent: &TraceContext) -> Option<TraceContext> {
     TELEMETRY.get()?;

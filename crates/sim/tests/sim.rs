@@ -142,6 +142,7 @@ enum Added {
     LostRecords,
     Condemns,
     DrainGrace,
+    StorageFailures,
 }
 
 /// A swarm seed's configuration as it was before `added`: without it and
@@ -173,6 +174,9 @@ fn swarm_before(seed: u64, added: Added) -> SimConfig {
     }
     if added <= Added::DrainGrace {
         config.drain_grace_ms = 0;
+    }
+    if added <= Added::StorageFailures {
+        config.faults.storage_failures = 0.0;
     }
     config
 }
@@ -714,6 +718,7 @@ fn every_planted_bug_is_caught_by_its_check() {
             Mutation::RepairWithoutHold => &["answer-after-repair"],
             Mutation::CondemnedHeapsUnreported => &["condemned-heap-kept"],
             Mutation::CutWorkEarly => &["work-cut-early"],
+            Mutation::StartFailureUnreported => &["liveness"],
         };
         let base = match mutation {
             // Only a drain closes a socket and then evicts its cell.
@@ -890,6 +895,14 @@ fn every_planted_bug_is_caught_by_its_check() {
                     drains: 6.0,
                     deploys: 6.0,
                     ..crashing_and_pausing().operator
+                },
+                ..crashing_and_pausing()
+            },
+            // Only a database with a bad sector fails a start on it.
+            Mutation::StartFailureUnreported => SimConfig {
+                faults: Faults {
+                    storage_failures: 0.05,
+                    ..crashing_and_pausing().faults
                 },
                 ..crashing_and_pausing()
             },

@@ -977,6 +977,16 @@ pub enum Event {
         node: NodeId,
         epoch: Epoch,
     },
+    /// The cell's local database at `epoch` failed an I/O call: a read hit
+    /// a bad sector, a write or a sync failed. What it holds can no longer
+    /// be trusted or read, and a latent sector error fails every later read
+    /// of its page. The core resets the cell, as a failed proof does: the
+    /// runtime stops without keeping the database, and the next activation
+    /// restores from the bucket.
+    StorageFailed {
+        cell: CellId,
+        epoch: Epoch,
+    },
     NodeFenced,
     /// The node is shutting down: release every resident cell and wait for a
     /// successor to publish it. Unlike an on-demand evict this always

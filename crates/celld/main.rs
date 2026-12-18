@@ -12,6 +12,7 @@
 //! monotonic lease timers.
 
 use anyhow::Context as _;
+use celld::accept_backoff::AcceptBackoff;
 use celld::actor::*;
 use celld::bucket::Bucket;
 use celld::cell_dispatch::{
@@ -27,8 +28,9 @@ use celld::js::{
     ArmGate, AssetCallReq, Compat, DoCallReq, HttpResponse, HttpResponseWebSocket, QueueBinding,
     QueueDispatchReq, RpcCallReq, SvcCallReq, SvcRpcReq, WorkerConfigOptions, WorkflowBinding,
 };
-use celld::ownership_store::{now_ms, BucketOwnership};
+use celld::ownership_store::BucketOwnership;
 use celld::peer_auth::{self, PeerAuth};
+use celld::peer_routes::{self, MAX_PEER_CONTROL_BODY_BYTES, MAX_PEER_FORWARD_BODY_BYTES};
 use celld::protocol::DeployPointer;
 use celld::runtime::{Replication, RuntimeFetch, RuntimeManager, RuntimeOptions, ServiceFetch};
 use celld_logic::{RequestError, Route};
@@ -60,37 +62,11 @@ static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 /// the complete shutdown grace.
 const CONNECTION_DRAIN_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// Retry a failed shutdown accept quickly enough to keep peer and health
-/// traffic available, then reduce repeated error work while the listener is
-/// unavailable. The complete shutdown deadline still bounds every retry.
-const SHUTDOWN_ACCEPT_RETRY_INITIAL: std::time::Duration = std::time::Duration::from_millis(10);
-const SHUTDOWN_ACCEPT_RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(1);
-
 /// The lossy stdout writer's flush handle. Every exit path uses
 /// `std::process::exit`, which skips destructors — but the last lines before
 /// an exit are the fence forensics, exactly the lines that must survive.
 static LOG_GUARD: std::sync::Mutex<Option<tracing_appender::non_blocking::WorkerGuard>> =
     std::sync::Mutex::new(None);
-
-#[cfg(all(test, celld_internal_tests))]
-// Keep the client open until the child exits, so the accepted connection
-// reaches the real drain-time HTTP path instead of closing immediately.
-static SHUTDOWN_ACCEPT_FAILURE_CLIENT: std::sync::Mutex<Option<std::net::TcpStream>> =
-    std::sync::Mutex::new(None);
-
-#[cfg(all(test, celld_internal_tests))]
-fn shutdown_accept_failure_test_checkpoint(active: bool, step: &'static str) {
-    if active {
-        // The tracing writer is deliberately lossy and asynchronous. This
-        // process regression needs every cleanup checkpoint to remain
-        // visible and ordered when the child exits through process::exit.
-        celld::cli_output::Output::new(celld::cli_output::Format::Text)
-            .line(format_args!(
-                "shutdown accept failure test checkpoint: {step}"
-            ))
-            .expect("write the shutdown accept failure test checkpoint");
-    }
-}
 
 static CONNECTION_ERRORS_TOTAL: AtomicU64 = AtomicU64::new(0);
 static CONNECTION_ERRORS_REPORTED: AtomicU64 = AtomicU64::new(0);
@@ -154,11 +130,6 @@ fn exit_flushed(code: i32) -> ! {
 /// Await shutdown work only while the orchestrator-compatible process budget
 /// remains. A zero budget does not poll the future, so best-effort store and
 /// diagnostic work cannot begin after the absolute deadline.
-/// What is left of the drain grace, which counts from the stop signal.
-fn drain_grace_remaining_ms(drain_grace_ms: u64, shutdown_started: tokio::time::Instant) -> u64 {
-    drain_grace_ms.saturating_sub(shutdown_started.elapsed().as_millis() as u64)
-}
-
 async fn before_process_deadline<F>(deadline: tokio::time::Instant, future: F) -> Option<F::Output>
 where
     F: std::future::Future,
@@ -1570,17 +1541,10 @@ fn worker_headers(headers: &hyper::HeaderMap) -> Vec<(String, String)> {
 /// operations that read it in parts. The host also streams a body that
 /// declares no length, because the host cannot know the size of that body.
 const INGRESS_STREAM_THRESHOLD: u64 = 1 << 20;
-/// Peer fetches and RPC calls can carry the same application data as public
-/// ingress. The frame needs room for its bounded metadata in addition to the
-/// application body.
-const MAX_PEER_FORWARD_BODY_BYTES: usize = DEFAULT_MAX_REQUEST_BODY_BYTES + (1 << 20);
 /// Operator requests carry JSON commands, migration SQL, or workflow event
 /// arguments. The 64 MiB ceiling leaves headroom above the 32 MiB D1 result
 /// contract without giving an operator route the 1 GiB forwarding allowance.
 const MAX_PEER_PROTOCOL_BODY_BYTES: usize = 64 << 20;
-/// Control messages contain identifiers and counters, not application data.
-const MAX_PEER_CONTROL_BODY_BYTES: usize = 64 << 10;
-const INTERNAL_LOG_APPEND_PATH: &str = "/peer/log/append";
 /// A streamed body crosses the isolate boundary through a string-only error
 /// channel. Keep one private marker in that string so the HTTP entry point can
 /// restore status 413; a generic stream error would turn the refusal into 500.
@@ -2584,223 +2548,78 @@ async fn internal_probe(request: Request<Incoming>, app: AppHandle) -> HttpReply
     }
 }
 
-/// Adopt one released cell for a terminating peer. A successful response
-/// proves that this node acquired the next ownership epoch. The restored
-/// runtime remains dormant until real traffic needs it. If another peer won
-/// the race, the response identifies that current owner.
-async fn internal_handoff(request: Request<Incoming>, app: AppHandle) -> HttpReply {
-    if app.is_draining() {
-        return peer_response(response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "{\"ok\":false,\"draining\":true}",
-        ));
-    }
-    let (parts, body) = request.into_parts();
-    let body = match collect_limited_body(body, MAX_PEER_CONTROL_BODY_BYTES).await {
-        Ok(body) => body,
-        Err(error) => return peer_response(body_read_error("handoff", error)),
+/// The peer routes of `celld::peer_routes`: adopting a released cell for a
+/// terminating peer, and the log tier's follower endpoints. Fleet-HMAC
+/// verified like every internal peer surface. A successful handoff proves
+/// that this node acquired the next ownership epoch.
+async fn internal_peer(request: Request<Incoming>, app: AppHandle, path: String) -> HttpReply {
+    let entered_us = celld::asyncrt::mono_us();
+    let limit = match peer_routes::before_body(&app, &path) {
+        Ok(limit) => limit,
+        Err((status, body)) => return peer_response(response(status, body)),
     };
-    let path_and_query = parts
-        .uri
-        .path_and_query()
-        .map_or_else(|| parts.uri.path().to_string(), ToString::to_string);
-    if let Err(error) = app.peer_auth.verify(
-        &parts.method,
-        &path_and_query,
-        &parts.headers,
-        &body,
-        app.peer_auth.source(),
-    ) {
-        return peer_response(response(error.status(), error.message()));
-    }
-    if parts.method != hyper::Method::POST {
-        return peer_response(response(
-            StatusCode::METHOD_NOT_ALLOWED,
-            "method not allowed",
-        ));
-    }
-    let request: HandoffRequest = match serde_json::from_slice::<HandoffRequest>(&body) {
-        Ok(request) if !request.cell.is_empty() && request.released_epoch > 0 => request,
-        Ok(_) => {
-            return peer_response(response(
-                StatusCode::BAD_REQUEST,
-                "invalid handoff cell or epoch",
-            ));
-        }
-        Err(error) => {
-            return peer_response(response(
-                StatusCode::BAD_REQUEST,
-                format!("invalid handoff JSON: {error}"),
-            ));
-        }
-    };
-    let mut attempt = app
-        .accept_handoff(request.cell.clone(), request.released_epoch)
-        .await;
-    // Concurrent traffic commonly leaves this successor with a cached route
-    // to the donor. The signed release says that exact generation is stale.
-    // Retire it and resolve the owner record again; otherwise the successor
-    // redirects the donor back to itself forever and no cell is adopted.
-    if let Ok(HandoffAttempt::CurrentOwner(owner)) = &attempt {
-        if owner.epoch <= request.released_epoch {
-            app.invalidate_remote(request.cell.clone(), owner.node.clone(), owner.epoch)
-                .await;
-            attempt = app
-                .accept_handoff(request.cell.clone(), request.released_epoch)
-                .await;
-        }
-    }
-    let (status, result) = match attempt {
-        Ok(HandoffAttempt::Accepted(owner)) if owner.epoch > request.released_epoch => (
-            StatusCode::OK,
-            HandoffResponse {
-                node: owner.node,
-                addr: owner.addr,
-                epoch: owner.epoch,
-                peer_protocol: owner.peer_protocol,
-                published: true,
-            },
-        ),
-        Ok(HandoffAttempt::CurrentOwner(owner)) => (
-            StatusCode::CONFLICT,
-            HandoffResponse {
-                node: owner.node,
-                addr: owner.addr,
-                epoch: owner.epoch,
-                peer_protocol: owner.peer_protocol,
-                published: false,
-            },
-        ),
-        Ok(HandoffAttempt::Accepted(_)) | Ok(HandoffAttempt::Refused) | Err(_) => {
-            return peer_response(response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "handoff capacity unavailable",
-            ));
-        }
-    };
-    match serde_json::to_vec(&result) {
-        Ok(body) => peer_response(response(status, body)),
-        Err(_) => peer_response(response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "encode handoff response",
-        )),
-    }
-}
-
-/// The log tier's follower endpoints (crate::node_log): append fsyncs
-/// entries and answers the ack-all vote, seal persists the fence mark
-/// before replying, tail hands recovery the held fragment. Fleet-HMAC
-/// verified like every internal peer surface.
-async fn internal_log(request: Request<Incoming>, app: AppHandle, path: String) -> HttpReply {
-    let Some(follower) = app.follower.clone() else {
-        return peer_response(response(StatusCode::NOT_FOUND, "no follower store"));
-    };
-    let entered = celld::asyncrt::mono_us();
     let (mut parts, body) = request.into_parts();
-    let body_limit = if path == INTERNAL_LOG_APPEND_PATH {
-        // An append includes the LTX bytes from an application transaction,
-        // so it needs the same allowance as other application-data routes.
-        MAX_PEER_FORWARD_BODY_BYTES
-    } else {
-        MAX_PEER_CONTROL_BODY_BYTES
-    };
-    let body = match collect_limited_body(body, body_limit).await {
+    let body = match collect_limited_body(body, limit).await {
         Ok(body) => body,
-        Err(error) => return peer_response(body_read_error("log", error)),
+        Err(error) => {
+            let context = if path == "/peer/handoff" {
+                "handoff"
+            } else {
+                "log"
+            };
+            return peer_response(body_read_error(context, error));
+        }
     };
     let path_and_query = parts
         .uri
         .path_and_query()
         .map_or_else(|| parts.uri.path().to_string(), ToString::to_string);
-    if let Err(error) = app.peer_auth.verify(
-        &parts.method,
-        &path_and_query,
-        &parts.headers,
-        &body,
-        app.peer_auth.source(),
-    ) {
-        return peer_response(response(error.status(), error.message()));
-    }
-    if parts.method != hyper::Method::POST {
-        return peer_response(response(
-            StatusCode::METHOD_NOT_ALLOWED,
-            "method not allowed",
-        ));
-    }
-    if path == "/peer/log/stream" {
-        // The ordered append stream (the ordered-transport design):
-        // the handshake is fleet-HMAC verified above like every log route,
-        // the 101 carries the response auth the leader validates before it
-        // upgrades, and the upgraded duplex is served by one reader so
-        // apply order equals arrival order.
-        let Some(upgrade) = parts.extensions.remove::<hyper::upgrade::OnUpgrade>() else {
-            return peer_response(response(
-                StatusCode::BAD_REQUEST,
-                "stream requires an upgradable connection",
-            ));
-        };
-        let store = follower.clone();
-        celld::asyncrt::spawn(async move {
-            match upgrade.await {
-                Ok(upgraded) => {
-                    let io = TokioIo::new(upgraded);
-                    if let Err(error) = celld::node_log::serve_log_stream(io, store).await {
-                        tracing::debug!(%error, "log stream ended");
-                    }
-                }
-                Err(error) => tracing::debug!(%error, "log stream upgrade failed"),
-            }
-        })
-        .detach();
-        let mut reply = response(StatusCode::SWITCHING_PROTOCOLS, "");
-        reply.headers_mut().insert(
-            hyper::header::UPGRADE,
-            hyper::header::HeaderValue::from_static("celld-log-stream"),
-        );
-        reply.headers_mut().insert(
-            hyper::header::CONNECTION,
-            hyper::header::HeaderValue::from_static("upgrade"),
-        );
-        return peer_response(reply);
-    }
-    let result: anyhow::Result<Vec<u8>> = match path.as_str() {
-        // The append body and the tail response are binary — the entries
-        // dominate both — while every control message stays JSON.
-        INTERNAL_LOG_APPEND_PATH => match celld::node_log::decode_append(&body) {
-            Ok(req) => {
-                let collected = celld::asyncrt::mono_us();
-                let resp = follower.append(req).await;
-                tracing::info!(
-                    event = "log_append_router",
-                    collect_ms = collected.saturating_sub(entered) / 1000,
-                    append_ms = (celld::asyncrt::mono_us() - collected) / 1000,
-                    body_len = body.len(),
-                    "append routed"
-                );
-                serde_json::to_vec(&resp).map_err(Into::into)
-            }
-            Err(error) => Err(error),
-        },
-        "/peer/log/seal" => match serde_json::from_slice::<celld::node_log::SealReq>(&body) {
-            Ok(req) => match follower.seal(&req).await {
-                Ok(resp) => serde_json::to_vec(&resp).map_err(Into::into),
-                Err(error) => Err(error),
-            },
-            Err(error) => Err(error.into()),
-        },
-        "/peer/log/tail" => match serde_json::from_slice::<celld::node_log::TailWireReq>(&body) {
-            Ok(req) => match follower.tail(&req.request).await {
-                Ok(response) => req.encode_response(&response),
-                Err(error) => Err(error),
-            },
-            Err(error) => Err(error.into()),
-        },
-        _ => Err(anyhow::anyhow!("unknown log endpoint")),
+    let peer_request = peer_routes::PeerRequest {
+        method: &parts.method,
+        path_and_query: &path_and_query,
+        headers: &parts.headers,
+        body: &body,
+        entered_us,
     };
-    match result {
-        Ok(body) => peer_response(response(StatusCode::OK, body)),
-        Err(error) => peer_response(response(StatusCode::BAD_REQUEST, format!("{error:#}"))),
-    }
+    let store = match peer_routes::serve(&app, &path, &peer_request).await {
+        peer_routes::Served::Answer((status, body)) => {
+            return peer_response(response(status, body))
+        }
+        peer_routes::Served::Stream(store) => store,
+    };
+    // The ordered append stream (the ordered-transport design): the
+    // handshake is fleet-HMAC verified like every log route, the 101
+    // carries the response auth the leader validates before it upgrades,
+    // and the upgraded duplex is served by one reader so apply order
+    // equals arrival order.
+    let Some(upgrade) = parts.extensions.remove::<hyper::upgrade::OnUpgrade>() else {
+        return peer_response(response(
+            StatusCode::BAD_REQUEST,
+            "stream requires an upgradable connection",
+        ));
+    };
+    celld::asyncrt::spawn(async move {
+        match upgrade.await {
+            Ok(upgraded) => {
+                let io = TokioIo::new(upgraded);
+                if let Err(error) = celld::node_log::serve_log_stream(io, store).await {
+                    tracing::debug!(%error, "log stream ended");
+                }
+            }
+            Err(error) => tracing::debug!(%error, "log stream upgrade failed"),
+        }
+    })
+    .detach();
+    let mut reply = response(StatusCode::SWITCHING_PROTOCOLS, "");
+    reply.headers_mut().insert(
+        hyper::header::UPGRADE,
+        hyper::header::HeaderValue::from_static("celld-log-stream"),
+    );
+    reply.headers_mut().insert(
+        hyper::header::CONNECTION,
+        hyper::header::HeaderValue::from_static("upgrade"),
+    );
+    peer_response(reply)
 }
 
 async fn handle_public(
@@ -2867,8 +2686,8 @@ async fn handle_internal(
     let evict_scope = path.strip_prefix("/evict/");
     let result = match path.as_str() {
         "/peer/probe" => internal_probe(request, app).await,
-        "/peer/handoff" => internal_handoff(request, app).await,
-        _ if path.starts_with("/peer/log/") => internal_log(request, app, path.clone()).await,
+        "/peer/handoff" => internal_peer(request, app, path.clone()).await,
+        _ if path.starts_with("/peer/log/") => internal_peer(request, app, path.clone()).await,
         "/state" => response(StatusCode::OK, app.snapshot().await),
         "/reload" if request.method() != hyper::Method::POST => {
             response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed")
@@ -3141,50 +2960,22 @@ struct ShutdownConnection {
     stream: tokio::net::TcpStream,
     surface: HttpSurface,
     received: oneshot::Sender<()>,
-    #[cfg(all(test, celld_internal_tests))]
-    recovered_after_error: bool,
 }
 
 fn spawn_shutdown_acceptor(
     listener: tokio::net::TcpListener,
     surface: HttpSurface,
     connections: mpsc::Sender<ShutdownConnection>,
-    #[cfg(all(test, celld_internal_tests))] mut fail_next_for_test: bool,
 ) {
     // Shutdown selects finish whenever a timer, request, or actor message
     // wins. Keep each listener's accept and retry waits in one task so those
     // unrelated events cannot cancel a wait or reset its retry delay.
     tokio::spawn(async move {
-        let mut retry_delay = SHUTDOWN_ACCEPT_RETRY_INITIAL;
+        // During shutdown, the complete shutdown deadline still bounds every
+        // retry.
+        let mut backoff = AcceptBackoff::new(surface.name(), "shutdown_accept_failed");
         let mut recovering = false;
-        #[cfg(all(test, celld_internal_tests))]
-        let mut connect_after_failure_for_test = false;
         loop {
-            #[cfg(all(test, celld_internal_tests))]
-            let inject_failure = std::mem::take(&mut fail_next_for_test);
-            #[cfg(all(test, celld_internal_tests))]
-            let accepted = if inject_failure {
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::ConnectionAborted,
-                    "injected listener accept failure during shutdown",
-                ))
-            } else if std::mem::take(&mut connect_after_failure_for_test) {
-                let retry_address = listener
-                    .local_addr()
-                    .expect("read the shutdown accept failure test listener address");
-                // Connect before polling accept, so the injected transition
-                // does not depend on an operating-system readiness-
-                // notification race after the error.
-                let connection = std::net::TcpStream::connect(retry_address)
-                    .expect("connect after the injected shutdown accept failure");
-                *SHUTDOWN_ACCEPT_FAILURE_CLIENT
-                    .lock()
-                    .expect("lock the shutdown accept failure test connection") = Some(connection);
-                listener.accept().await
-            } else {
-                listener.accept().await
-            };
-            #[cfg(not(all(test, celld_internal_tests)))]
             let accepted = listener.accept().await;
             match accepted {
                 Ok((stream, _)) => {
@@ -3201,33 +2992,18 @@ fn spawn_shutdown_acceptor(
                         stream,
                         surface,
                         received,
-                        #[cfg(all(test, celld_internal_tests))]
-                        recovered_after_error: recovering,
                     };
                     if connections.send(connection).await.is_err() {
                         return;
                     }
                     let _ = wait_until_received.await;
-                    retry_delay = SHUTDOWN_ACCEPT_RETRY_INITIAL;
+                    backoff.accepted();
                     recovering = false;
                 }
                 Err(error) => {
-                    tracing::warn!(
-                        event = "shutdown_accept_failed",
-                        surface = surface.name(),
-                        retry_ms = retry_delay.as_millis(),
-                        %error,
-                        "could not accept {} connection during shutdown; retrying",
-                        surface.name()
-                    );
-                    #[cfg(all(test, celld_internal_tests))]
-                    if inject_failure {
-                        shutdown_accept_failure_test_checkpoint(true, "listener failure observed");
-                        connect_after_failure_for_test = true;
-                    }
+                    backoff.failed(error);
                     recovering = true;
-                    tokio::time::sleep(retry_delay).await;
-                    retry_delay = retry_delay.saturating_mul(2).min(SHUTDOWN_ACCEPT_RETRY_MAX);
+                    backoff.pause().await;
                 }
             }
         }
@@ -3267,7 +3043,7 @@ fn serve_http_connection(
                             let path = request.uri().path().to_string();
                             Ok(match path.as_str() {
                                 "/peer/log/seal" | "/peer/log/tail" => {
-                                    internal_log(request, app, path).await
+                                    internal_peer(request, app, path).await
                                 }
                                 _ => response(
                                     StatusCode::SERVICE_UNAVAILABLE,
@@ -3311,17 +3087,26 @@ fn serve_http_connection(
     })
 }
 
+/// Why the core's thread ended, from what it reported.
+fn core_exit_error(exit: Option<Result<celld::node_boot::CoreExit, String>>) -> String {
+    match exit {
+        Some(Err(error)) => error,
+        Some(Ok(exit)) => format!("the core {exit}"),
+        None => "the core actor thread ended without a report".to_string(),
+    }
+}
+
 /// Serve the surviving follower disks before recovering this node's own
 /// predecessor. After a correlated restart, every predecessor can need a
 /// fragment on another restarting node. Waiting to accept until recovery
 /// finishes makes those intact disks look lost and seals out acked writes.
 /// Only authenticated seal and tail requests run here: the actor has no
 /// lease yet, so neither application work nor new log appends can run.
-async fn recover_with_follower_listener(
+async fn recover_with_follower_listener<T>(
     listener: &tokio::net::TcpListener,
     app: AppHandle,
-    recovery: impl std::future::Future<Output = anyhow::Result<()>>,
-) -> anyhow::Result<()> {
+    recovery: impl std::future::Future<Output = anyhow::Result<T>>,
+) -> anyhow::Result<T> {
     let (drain_tx, drain_rx) = watch::channel(false);
     let (shutdown_tx, _shutdown_rx) = mpsc::unbounded_channel();
     let mut connections: FuturesUnordered<ConnectionFuture> = FuturesUnordered::new();
@@ -3354,26 +3139,6 @@ async fn recover_with_follower_listener(
 #[path = "main/cli.rs"]
 mod cli;
 use cli::{action_from_process, print_help, Action};
-
-#[cfg(all(test, celld_internal_tests))]
-fn shutdown_accept_failure_test_action() -> Action {
-    let listen = std::env::var("CELLD_DRAIN_ACCEPT_FAILURE_LISTEN")
-        .map(celld::startup::Listen::Explicit)
-        .unwrap_or(celld::startup::Listen::LoopbackEphemeral);
-    Action::Run(cli::Settings {
-        control_plane: false,
-        bucket: None,
-        load_deployment: false,
-        endpoint: None,
-        region: "test".to_string(),
-        listen,
-        internal_listen: celld::startup::Listen::LoopbackEphemeral,
-        advertise: None,
-        unsafe_public_advertise: false,
-        trust_forwarded_headers: false,
-        dev_store: None,
-    })
-}
 
 fn node_bucket(
     settings: &cli::Settings,
@@ -3448,16 +3213,6 @@ fn main() -> anyhow::Result<()> {
 }
 
 async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyhow::Result<()> {
-    #[cfg(all(test, celld_internal_tests))]
-    let shutdown_accept_failure_test_active =
-        std::env::var_os("CELLD_DRAIN_ACCEPT_FAILURE_CHILD").is_some();
-    #[cfg(all(test, celld_internal_tests))]
-    let action = if shutdown_accept_failure_test_active {
-        shutdown_accept_failure_test_action()
-    } else {
-        action_from_process()?
-    };
-    #[cfg(not(all(test, celld_internal_tests)))]
     let action = action_from_process()?;
     let host_runtime = tokio::runtime::Handle::current();
     celld::asyncrt::set_host_handle(host_runtime.clone());
@@ -3477,6 +3232,14 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
         tracing_subscriber::EnvFilter::new("error")
     } else {
         tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into())
+    };
+    // The core's audit (`celld::core_audit`) logs every event the core
+    // applies: on only when `RUST_LOG` names it.
+    let log_filter = if std::env::var("RUST_LOG").is_ok_and(|filter| filter.contains("core_audit"))
+    {
+        log_filter
+    } else {
+        log_filter.add_directive("celld::core_audit=off".parse().expect("a static directive"))
     };
     let (log_sink, log_is_terminal): (Box<dyn std::io::Write + Send>, bool) =
         if action.stdout_is_data() {
@@ -4143,18 +3906,21 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
         AdmissionLimits {
             resident: max_resident,
             activations: max_activations,
+            evictions: MAX_EVICTIONS,
             releases: max_releases,
             placement_weight,
         },
         fail_publish_once,
         fence_tx,
-        ActorServices {
-            runtime: runtime.clone(),
-            drain_pins: drain_pins.clone(),
-            ownership,
-            peer_http: peer_http.clone(),
-            peer_auth: peer_auth.clone(),
-        },
+        ActorHostServices::engine(
+            runtime.clone(),
+            peer_http.clone(),
+            ActorServices {
+                drain_pins: drain_pins.clone(),
+                ownership,
+                peer_auth: peer_auth.clone(),
+            },
+        ),
         ActorIdentity {
             node: node.clone(),
             advertise: advertise.clone(),
@@ -4172,9 +3938,6 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
         Ownership::Bucket(ownership) => Some(ownership.clone()),
         Ownership::Memory(_) => None,
     };
-    let fleet_bucket = ready_ownership
-        .as_ref()
-        .map(|ownership| ownership.bucket_client());
     let explorer_replication = runtime.as_ref().and_then(|runtime| runtime.replication());
     let local_cache_replication = explorer_replication.clone();
     let (websocket_tx, mut websocket_rx) = mpsc::unbounded_channel();
@@ -4191,14 +3954,10 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
         }
         _ => None,
     };
-    #[cfg(all(test, celld_internal_tests))]
-    let follower = follower.or_else(|| {
-        shutdown_accept_failure_test_active
-            .then(|| Arc::new(celld::node_log::FollowerStore::new(&data_dir, None, &node)))
-    });
     let app = AppHandle {
         tx,
         runtime,
+        hosted_cells: Default::default(),
         reload: reload_tx.clone(),
         peer_http,
         peer_auth,
@@ -4240,77 +3999,31 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
             settings.bucket.clone(),
         ) {
             let _ = spec;
-            let log_bucket = Arc::new(bucket_ownership.bucket_client());
             let ltx = replication.ltx();
             // Bundle the paced tiering: one PUT per node-flush instead of
             // one per cell-transaction — the Class A collapse, measured at
             // 208x against per-transaction PUTs. The shipper and the bundle
             // sink are installed as one durability registration.
-            let nudge_tx = app.tx.clone();
-            let own_log = Arc::new(celld::node_log::OwnLog {
-                ownership: bucket_ownership.clone(),
-                nudge: Box::new(move || {
-                    let _ = nudge_tx.send(Message::NudgeNodeLease);
-                }),
-                write_lock: tokio::sync::Mutex::new(()),
-            });
-            let manager = Arc::new(celld::node_log::NodeLogManager::new(
-                &format!("{node}/{process_generation}"),
-                log_bucket,
-                own_log,
+            let manager = celld::node_boot::install_node_log(
+                &actor,
+                &node,
+                bucket_ownership.clone(),
                 ltx.clone(),
-                app.peer_auth.clone(),
-                celld::node_log::eviction_policy_from_env()?,
-            ));
-            *actor.node_log.lock().unwrap() = Some(manager.clone());
-            // Recovery-before-install is fatal for every posture: the
-            // predecessor's folded state lives in the lease record this
-            // session is about to replace, and the install writes a fresh
-            // log — so an unrecovered predecessor must stop the boot, or
-            // the install erases the only evidence recovery was needed.
-            // The ladder waits out the predecessor's own lease because the
-            // fence recheck refuses a live lease, retries with backoff,
-            // and exits on exhaustion. Serve the retained follower disks
-            // throughout the ladder, including retry backoffs, so a fleet
-            // restart can recover without waiting for another node's lease.
-            recover_with_follower_listener(&internal_listener, app.clone(), async {
-                let ttl_backoff =
-                    std::time::Duration::from_millis(actor.lease_spec.ttl_ms.max(1_000));
-                let mut recovered = Ok(());
-                // A boot waits behind a peer's live recovery claim and takes
-                // it over only once its heartbeat is stale, so one attempt
-                // can legitimately last as long as the peer's gather. The
-                // bound is a backstop against a wedge, not a pace.
-                for attempt in 1..=4u32 {
-                    recovered = match tokio::time::timeout(
-                        std::time::Duration::from_secs(15 * 60),
-                        manager.recover_self(),
-                    )
-                    .await
-                    {
-                        Ok(result) => result,
-                        Err(_) => Err(anyhow::anyhow!("predecessor recovery timed out")),
-                    };
-                    if recovered.is_ok() || attempt == 4 {
-                        break;
-                    }
-                    if let Err(error) = recovered.as_ref() {
-                        eprintln!("celld predecessor recovery attempt {attempt} failed: {error:#}");
-                    }
-                    // At least one full TTL between attempts, so a
-                    // refused-because-live predecessor lease has expired
-                    // by the retry.
-                    tokio::time::sleep(ttl_backoff.saturating_mul(attempt)).await;
-                }
-                recovered.map_err(|error| {
-                    anyhow::anyhow!(
-                        "refusing to install a lease over an unrecovered \
-                         predecessor log: {error:#}"
-                    )
-                })
-            })
+                Arc::new(celld::node_log::SignedPeerTransport::new(
+                    app.peer_auth.clone(),
+                )),
+                app.tx.clone(),
+            )?;
+            // Serve the retained follower disks throughout the recovery
+            // ladder, including retry backoffs, so a fleet restart can
+            // recover without waiting for another node's lease.
+            let recovered = recover_with_follower_listener(
+                &internal_listener,
+                app.clone(),
+                celld::node_boot::recover_predecessor(manager, actor.lease_spec.ttl_ms),
+            )
             .await?;
-            let mut owner = celld::node_log::DurabilityOwner::new(manager, durability == "fleet");
+            let mut owner = celld::node_log::DurabilityOwner::new(recovered, durability == "fleet");
             owner.start_background(follower.clone());
             durability_owner.install_runtime(owner);
         }
@@ -4368,7 +4081,7 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                 .enable_all()
                 .build()
                 .map_err(|error| error.to_string())
-                .map(|runtime| runtime.block_on(actor.run(rx)));
+                .map(|runtime| runtime.block_on(celld::node_boot::run_core(actor, rx)));
             let _ = actor_exit_tx.send(result);
         })?;
 
@@ -4611,21 +4324,7 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-        // The boot scan acts for the fleet: it is what finds the alarms this
-        // node's previous incarnation left behind, and any orphan that came
-        // due while nothing was watching. It probes like the elected waker
-        // does, so a rolling restart does not send every node the whole
-        // fleet's due set once each.
-        let boot_ms = now_ms();
-        let live = celld::dead_node_gc::live_nodes(&client, boot_ms).await;
-        let due = celld::wake::due_scan(&client, boot_ms as i64).await;
-        for (cell, entry_ms) in celld::wake::elected_due(&ownership, &node, &live, due).await {
-            let _ = app.tx.send(Message::WakeHint {
-                cell,
-                entry_ms,
-                scope: celld_logic::WakeHintScope::Fleet,
-            });
-        }
+        celld::node_boot::boot_wake_scan(&client, &ownership, &node, &app.tx).await;
 
         // And again, on a timer, for the rest of the process's life.
         //
@@ -4703,10 +4402,6 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
         app.advertise
     ))?;
     let (shutdown_tx, mut shutdown_rx) = mpsc::unbounded_channel();
-    #[cfg(all(test, celld_internal_tests))]
-    if shutdown_accept_failure_test_active {
-        let _ = shutdown_tx.send(ShutdownMode::Handoff);
-    }
     // A SIGTERM (systemd stop, `docker stop`, a Kubernetes pod delete) or a
     // SIGINT begins the same graceful shutdown as `POST /shutdown`, so the
     // orchestrator's ordinary stop drains and hands off instead of killing.
@@ -4716,7 +4411,6 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
     let shutdown_timing = celld::env_vars::shutdown_timing()?;
     let drain_ms = shutdown_timing.drain_no_progress_ms;
     let shutdown_total_ms = shutdown_timing.total_ms;
-    let drain_token_wait_ms = shutdown_timing.drain_token_wait_ms;
     let drain_grace_ms = shutdown_timing.drain_grace_ms;
     let asked_grace_s = celld::env_vars::optional::<u64>("CELLD_DRAIN_GRACE_S")?
         .unwrap_or(celld::env_vars::DEFAULT_DRAIN_GRACE_S);
@@ -4748,29 +4442,45 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
         LOCAL_CACHE_PRUNE_PERIOD,
     );
     local_cache_prune.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut public_accept = AcceptBackoff::new(HttpSurface::Public.name(), "accept_failed");
+    let mut internal_accept = AcceptBackoff::new(HttpSurface::Internal.name(), "accept_failed");
     let shutdown_mode = loop {
         celld::asyncrt::select! {
-            connection = listener.accept() => {
-                let (stream, _) = connection?;
-                connections.push(serve_http_connection(
-                    stream,
-                    HttpSurface::Public,
-                    app.clone(),
-                    shutdown_tx.clone(),
-                    connection_drain.clone(),
-                    connection_grace,
-                ));
+            connection = listener.accept(), if public_accept.accepting() => {
+                match connection {
+                    Ok((stream, _)) => {
+                        public_accept.accepted();
+                        connections.push(serve_http_connection(
+                            stream,
+                            HttpSurface::Public,
+                            app.clone(),
+                            shutdown_tx.clone(),
+                            connection_drain.clone(),
+                            connection_grace,
+                        ));
+                    }
+                    Err(error) => public_accept.failed(error),
+                }
             }
-            connection = internal_listener.accept() => {
-                let (stream, _) = connection?;
-                connections.push(serve_http_connection(
-                    stream,
-                    HttpSurface::Internal,
-                    app.clone(),
-                    shutdown_tx.clone(),
-                    connection_drain.clone(),
-                    connection_grace,
-                ));
+            () = public_accept.resumed(), if !public_accept.accepting() => public_accept.resume(),
+            connection = internal_listener.accept(), if internal_accept.accepting() => {
+                match connection {
+                    Ok((stream, _)) => {
+                        internal_accept.accepted();
+                        connections.push(serve_http_connection(
+                            stream,
+                            HttpSurface::Internal,
+                            app.clone(),
+                            shutdown_tx.clone(),
+                            connection_drain.clone(),
+                            connection_grace,
+                        ));
+                    }
+                    Err(error) => internal_accept.failed(error),
+                }
+            }
+            () = internal_accept.resumed(), if !internal_accept.accepting() => {
+                internal_accept.resume();
             }
             Some(()) = connections.next(), if !connections.is_empty() => {}
             call = do_call_rx.recv() => {
@@ -4877,11 +4587,7 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                 exit_flushed(code.unwrap_or(3));
             }
             actor_exit = actor_exit_rx.recv() => {
-                let error = match actor_exit {
-                    Some(Err(error)) => error,
-                    Some(Ok(())) => "the core actor stopped unexpectedly".to_string(),
-                    None => "the core actor thread panicked".to_string(),
-                };
+                let error = core_exit_error(actor_exit);
                 tracing::error!(
                     event = "core_actor_exit",
                     %error,
@@ -4913,21 +4619,20 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
     // instead of replacing a progressing donor with SIGKILL.
     let shutdown_started = tokio::time::Instant::now();
     let process_deadline = shutdown_started + std::time::Duration::from_millis(shutdown_total_ms);
-    // A donor normally spends its complete budget making safe handoff
-    // progress. Reserve at most one second, and never more than ten percent of
-    // a short configured budget, for the token CAS. Otherwise a deadline-cut
-    // donor leaves the replacement behind the 120-second token TTL and turns
-    // serialization into artificial rollout recovery.
-    let token_release_reserve_ms = if shutdown_mode == ShutdownMode::Handoff
-        && fleet_bucket.is_some()
-        && drain_token_wait_ms > 0
-    {
-        (shutdown_total_ms / 10).min(1_000)
-    } else {
-        0
-    };
-    let handoff_deadline =
-        process_deadline - std::time::Duration::from_millis(token_release_reserve_ms);
+    // The deadlines, the drain token and the handoff's pacing are the
+    // shipped `ShutdownDrain`'s, which the system simulator drives too.
+    let mut drain = celld::shutdown_drain::ShutdownDrain::new(
+        &shutdown_timing,
+        ready_ownership
+            .clone()
+            .filter(|_| shutdown_mode == ShutdownMode::Handoff)
+            .map(|ownership| celld::shutdown_drain::TokenClaim {
+                ownership,
+                node: clean_reload_node.clone(),
+            }),
+    );
+    let handoff_deadline = shutdown_started
+        + std::time::Duration::from_millis(drain.handoff_deadline_ms() - drain.started_ms());
     // Stop public admission immediately. Before a handoff changes any cell
     // lifecycle, finish the public requests which crossed the old admission
     // gate. A DO call reaches its output gate only after it writes, so
@@ -4945,130 +4650,27 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
     // Each acceptor waits until this loop receives its previous connection.
     // One surface therefore cannot occupy both slots and block the other.
     let (shutdown_connection_tx, mut shutdown_connection_rx) = mpsc::channel(2);
-    #[cfg(all(test, celld_internal_tests))]
-    let mut shutdown_accept_failure_recovered_for_test = !shutdown_accept_failure_test_active;
-    #[cfg(all(test, celld_internal_tests))]
-    shutdown_accept_failure_test_checkpoint(
-        shutdown_accept_failure_test_active,
-        "listener failure armed",
+    spawn_shutdown_acceptor(
+        listener,
+        HttpSurface::Public,
+        shutdown_connection_tx.clone(),
     );
-    #[cfg(all(test, celld_internal_tests))]
-    {
-        spawn_shutdown_acceptor(
-            listener,
-            HttpSurface::Public,
-            shutdown_connection_tx.clone(),
-            shutdown_accept_failure_test_active,
-        );
-        spawn_shutdown_acceptor(
-            internal_listener,
-            HttpSurface::Internal,
-            shutdown_connection_tx,
-            false,
-        );
-    }
-    #[cfg(not(all(test, celld_internal_tests)))]
-    {
-        spawn_shutdown_acceptor(
-            listener,
-            HttpSurface::Public,
-            shutdown_connection_tx.clone(),
-        );
-        spawn_shutdown_acceptor(
-            internal_listener,
-            HttpSurface::Internal,
-            shutdown_connection_tx,
-        );
-    }
-    let mut drain_token_hold: Option<celld::drain_token::Hold> = None;
+    spawn_shutdown_acceptor(
+        internal_listener,
+        HttpSurface::Internal,
+        shutdown_connection_tx,
+    );
     let handoff_started = if shutdown_mode == ShutdownMode::Handoff {
-        // Serialize donors: claim the fleet drain token beside the
-        // admitted-request drain, so simultaneous stop signals hand off one
-        // node at a time. A waiting donor keeps serving peers and refuses
-        // new handoffs because it is already draining. The wait has its own
-        // bound inside the task; the pre-drain deadline never covers it.
-        let drain_token: Arc<std::sync::Mutex<Option<celld::drain_token::Outcome>>> =
-            Arc::new(std::sync::Mutex::new(None));
-        match &fleet_bucket {
-            Some(bucket) if drain_token_wait_ms > 0 => {
-                let bucket = bucket.clone();
-                let slot = drain_token.clone();
-                let token_node = clean_reload_node.clone();
-                let baseline_ownership = ready_ownership.clone();
-                let wait = std::time::Duration::from_millis(drain_token_wait_ms)
-                    .min(handoff_deadline.saturating_duration_since(tokio::time::Instant::now()));
-                tokio::spawn(async move {
-                    let now_ms = celld::ownership_store::now_ms();
-                    let restoration_baseline = match baseline_ownership {
-                        Some(ownership) => match ownership.read_capacity_peers().await {
-                            Ok(peers) => {
-                                let mut baseline = peers
-                                    .into_iter()
-                                    .filter(|peer| peer.expires_ms > now_ms)
-                                    .map(|peer| celld_logic::drain::RestorationBaseline {
-                                        node: peer.node,
-                                        restoring: peer.restoring,
-                                    })
-                                    .collect::<Vec<_>>();
-                                baseline.sort_by(|left, right| left.node.cmp(&right.node));
-                                baseline
-                            }
-                            Err(error) => {
-                                tracing::warn!(
-                                    event = "drain_restoration_baseline_unavailable",
-                                    %error,
-                                    "the donor could not snapshot the pre-drain restore baseline"
-                                );
-                                Vec::new()
-                            }
-                        },
-                        None => Vec::new(),
-                    };
-                    tracing::info!(
-                        event = "drain_restoration_baseline",
-                        nodes = restoration_baseline.len(),
-                        maximum = restoration_baseline
-                            .iter()
-                            .map(|baseline| baseline.restoring)
-                            .max()
-                            .unwrap_or(0),
-                        "captured the pre-drain restore baseline"
-                    );
-                    let outcome = celld::drain_token::acquire(
-                        &bucket,
-                        &token_node,
-                        wait,
-                        restoration_baseline,
-                    )
-                    .await;
-                    *slot.lock().expect("drain token slot") = Some(outcome);
-                });
-            }
-            _ => {
-                *drain_token.lock().expect("drain token slot") =
-                    Some(celld::drain_token::Outcome::Disabled);
-            }
-        }
-        let pre_drain_deadline = (tokio::time::Instant::now() + stall_window).min(handoff_deadline);
+        // Serialize donors on the fleet drain token, beside the
+        // admitted-request drain (`ShutdownDrain::claim_token`).
+        drain.claim_token();
         let mut pre_drain_tick = tokio::time::interval(std::time::Duration::from_millis(5));
-        let mut admitted = None;
         let admitted_drained = loop {
-            if admitted.is_none() && app.public_in_flight() == 0 {
-                admitted = Some(true);
-            }
-            if let Some(admitted_drained) = admitted {
-                let token_ready = drain_token.lock().expect("drain token slot").is_some();
-                #[cfg(all(test, celld_internal_tests))]
-                let token_ready = token_ready && shutdown_accept_failure_recovered_for_test;
-                if token_ready {
-                    break admitted_drained;
-                }
+            if let Some(admitted_drained) = drain.pre_drained(app.public_in_flight()) {
+                break admitted_drained;
             }
             celld::asyncrt::select! {
-                _ = tokio::time::sleep_until(pre_drain_deadline), if admitted.is_none() => {
-                    admitted = Some(false);
-                }
-                _ = tokio::time::sleep_until(handoff_deadline) => break false,
+                _ = celld::asyncrt::sleep_until(drain.pre_drain_wake_ms()) => {}
                 _ = pre_drain_tick.tick() => {}
                 connection = shutdown_connection_rx.recv() => {
                     let Some(connection) = connection else {
@@ -5082,10 +4684,6 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                         drain_connection.clone(),
                         connection_grace,
                     ));
-                    #[cfg(all(test, celld_internal_tests))]
-                    if connection.recovered_after_error {
-                        shutdown_accept_failure_recovered_for_test = true;
-                    }
                     let _ = connection.received.send(());
                 }
                 Some(_) = drain_connections.next(), if !drain_connections.is_empty() => {}
@@ -5139,30 +4737,17 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                 Some(_) = asset_calls.next(), if !asset_calls.is_empty() => {}
                 code = fence_rx.recv() => exit_flushed(code.unwrap_or(3)),
                 actor_exit = actor_exit_rx.recv() => {
-                    let error = match actor_exit {
-                        Some(Err(error)) => error,
-                        Some(Ok(())) => "the core actor stopped unexpectedly".to_string(),
-                        None => "the core actor thread panicked".to_string(),
-                    };
+                    let error = core_exit_error(actor_exit);
                     tracing::error!(event = "core_actor_exit", %error, "SELF-FENCE during shutdown pre-drain");
                     exit_flushed(3);
                 }
             }
         };
-        drain_token_hold = match drain_token.lock().expect("drain token slot").take() {
-            Some(celld::drain_token::Outcome::Acquired(hold)) => Some(hold),
-            _ => None,
-        };
-        // A public request still open after the window waits, most often,
-        // on a Durable Object call that has pinned its cell. With a grace
-        // the handoff lets such a call finish, so it starts anyway; without
-        // one it would cut the call, and the node exits without a handoff.
-        let release = admitted_drained
-            || (drain_grace_ms > 0 && tokio::time::Instant::now() < handoff_deadline);
+        let release = drain.hand_off(admitted_drained);
         if !admitted_drained {
             tracing::warn!(
                 event = "shutdown_pre_drain_forced",
-                handoff = release,
+                handoff = release.is_some(),
                 public_in_flight = app.public_in_flight(),
                 do_calls = do_calls.len(),
                 gate_calls = gate_calls.len(),
@@ -5173,36 +4758,20 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                 "shutdown reached its admitted-request deadline before cell handoff"
             );
         }
-        if release {
-            // The grace counts from the stop signal, so a pre-drain that
-            // ran long has already spent part of it.
-            let _ = app.tx.send(Message::ReleaseAll {
-                grace_ms: drain_grace_remaining_ms(drain_grace_ms, shutdown_started),
-            });
+        if let Some(grace_ms) = release {
+            let _ = app.tx.send(Message::ReleaseAll { grace_ms });
         }
-        release
+        release.is_some()
     } else {
         let _ = connection_drain_tx.send(true);
         let _ = app.tx.send(Message::BeginPreserve);
+        drain.preserve();
         true
     };
     // Progress extends the stall deadline, but never the complete process
     // deadline. A deadline-cut cell keeps its durable owner record and follows
-    // the same lease-expiry recovery path as an abrupt process loss.
-    //
-    // A handoff waits out the drain grace for cells still running work
-    // (`Event::ReleaseAll::grace_ms`) without handing any off, so the stall
-    // window starts only once the grace is over. The grace counts from the
-    // stop signal.
-    let grace_end = match shutdown_mode {
-        ShutdownMode::Handoff => {
-            shutdown_started + std::time::Duration::from_millis(drain_grace_ms)
-        }
-        ShutdownMode::Preserve => tokio::time::Instant::now(),
-    }
-    .max(tokio::time::Instant::now());
-    let mut stall_deadline = (grace_end + stall_window).min(handoff_deadline);
-    let mut handed_off = 0;
+    // the same lease-expiry recovery path as an abrupt process loss. A
+    // handoff's stall window starts once the drain grace is over.
     let mut process_deadline_fired = false;
     let mut handoff = tokio::time::interval(std::time::Duration::from_millis(50));
     let mut containers_reaped = false;
@@ -5219,51 +4788,16 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
             let shell_drained = requests_drained && websockets.is_empty();
             // The actor can be busy driving an immediate-effect failure loop, so
             // a status request is not itself allowed to bypass the drain deadline.
-            let status = before_process_deadline(
-                handoff_deadline,
-                tokio::time::timeout(std::time::Duration::from_millis(50), app.drain_status()),
-            )
-            .await
-            .and_then(Result::ok);
-            if shutdown_mode == ShutdownMode::Handoff
-                && status.is_some_and(|status| status.handed_off > handed_off)
-            {
-                handed_off = status.expect("checked drain status").handed_off;
-                stall_deadline = (tokio::time::Instant::now().max(grace_end) + stall_window)
-                    .min(handoff_deadline);
+            let status = drain.status(&app).await;
+            if shutdown_mode == ShutdownMode::Handoff {
+                drain.progressed(status);
             }
-            // A drain that makes progress can outlive the token TTL, so the
-            // holder renews and only a dead holder lets the token lapse.
-            let renew_due = drain_token_hold.as_ref().is_some_and(|hold| {
-                celld::drain_token::renew_due(hold, celld::ownership_store::now_ms())
-            });
-            if renew_due {
-                let mut lost = false;
-                if let (Some(bucket), Some(hold)) = (&fleet_bucket, drain_token_hold.as_mut()) {
-                    let Some(renewed) = before_process_deadline(
-                        handoff_deadline,
-                        celld::drain_token::renew(bucket, &clean_reload_node, hold),
-                    )
-                    .await
-                    else {
-                        process_deadline_fired = true;
-                        break false;
-                    };
-                    lost = !renewed;
-                }
-                if lost {
-                    drain_token_hold = None;
-                }
+            if !drain.renew_token().await {
+                process_deadline_fired = true;
+                break false;
             }
             let core_drained = status.is_some_and(|status| match shutdown_mode {
-                ShutdownMode::Handoff => {
-                    status.occupied == 0
-                        && status.activating == 0
-                        && status.quiescing == 0
-                        && status.evicting == 0
-                        && status.releasing == 0
-                        && status.adopting == 0
-                }
+                ShutdownMode::Handoff => status.handed_off_all(),
                 ShutdownMode::Preserve => status.activating == 0 && status.evicting == 0,
             });
             let completely_drained = match shutdown_mode {
@@ -5289,8 +4823,9 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                 continue;
             }
             celld::asyncrt::select! {
-                _ = tokio::time::sleep_until(stall_deadline) => {
-                    process_deadline_fired = tokio::time::Instant::now() >= handoff_deadline;
+                _ = celld::asyncrt::sleep_until(drain.stall_deadline_ms()) => {
+                    process_deadline_fired =
+                        celld::asyncrt::mono_ms() >= drain.handoff_deadline_ms();
                     break false;
                 },
                 _ = handoff.tick() => {}
@@ -5377,11 +4912,7 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                 Some(_) = websockets.next(), if !websockets.is_empty() => {}
                 code = fence_rx.recv() => exit_flushed(code.unwrap_or(3)),
                 actor_exit = actor_exit_rx.recv() => {
-                    let error = match actor_exit {
-                        Some(Err(error)) => error,
-                        Some(Ok(())) => "the core actor stopped unexpectedly".to_string(),
-                        None => "the core actor thread panicked".to_string(),
-                    };
+                    let error = core_exit_error(actor_exit);
                     tracing::error!(event = "core_actor_exit", %error, "SELF-FENCE during shutdown");
                     exit_flushed(3);
                 }
@@ -5394,25 +4925,12 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
     // about to exit either way, and the next donor must not wait out the TTL.
     // The connection flush below needs nothing from the token, so releasing
     // first keeps the next donor off the TTL during the flush grace.
-    if let (Some(bucket), Some(hold)) = (&fleet_bucket, drain_token_hold.take()) {
-        if before_process_deadline(
-            process_deadline,
-            celld::drain_token::release(bucket, &clean_reload_node, hold),
-        )
-        .await
-        .is_none()
-        {
-            tracing::warn!(
-                event = "drain_token_release_deadline",
-                "the process deadline skipped or cancelled the drain token release; the TTL bounds the residue"
-            );
-        }
+    if !drain.release_token().await {
+        tracing::warn!(
+            event = "drain_token_release_deadline",
+            "the process deadline skipped or cancelled the drain token release; the TTL bounds the residue"
+        );
     }
-    #[cfg(all(test, celld_internal_tests))]
-    shutdown_accept_failure_test_checkpoint(
-        shutdown_accept_failure_test_active,
-        "drain token release finished",
-    );
     if !handoff_started {
         tracing::error!(
             event = "shutdown_handoff_not_started",
@@ -5520,11 +5038,6 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
     } else {
         true
     };
-    #[cfg(all(test, celld_internal_tests))]
-    shutdown_accept_failure_test_checkpoint(
-        shutdown_accept_failure_test_active,
-        "durability quiesce finished",
-    );
     // Preparation captures and uploads each stopped cell's exact database
     // position. A failed proof abandons the marker and leaves normal startup
     // to reconcile the preserved files against bucket coverage.
@@ -5595,11 +5108,6 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
             eprintln!("celld local durability shutdown exceeded the process deadline");
         }
     }
-    #[cfg(all(test, celld_internal_tests))]
-    shutdown_accept_failure_test_checkpoint(
-        shutdown_accept_failure_test_active,
-        "local durability shutdown finished",
-    );
     // Exit without unwinding. Returning from here drops the tokio runtime
     // and the V8 platform underneath tasks and isolates that are still
     // alive -- on a deadline-cut drain that teardown segfaults (status 139
@@ -5607,11 +5115,6 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
     // every release the drain completed proved durability first, and a
     // cell the deadline cut off keeps its owner record exactly as a kill
     // would have left it.
-    #[cfg(all(test, celld_internal_tests))]
-    shutdown_accept_failure_test_checkpoint(
-        shutdown_accept_failure_test_active,
-        "final log flush reached",
-    );
     exit_flushed(0);
 }
 

@@ -170,6 +170,14 @@ impl World {
         }
         let delay = self.net_rng.range(0, 2);
         let cell = gate.reveal.cell;
-        self.work(node, delay, Work::ActivityDone { request, cell });
+        self.work(
+            node,
+            delay,
+            Work::ActivityDone {
+                request,
+                cell,
+                storage_failed: None,
+            },
+        );
     }
 }

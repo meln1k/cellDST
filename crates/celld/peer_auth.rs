@@ -1,7 +1,7 @@
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 
 // Authentication entropy and signature timestamps belong to the real peer wire.
-#![allow(clippy::disallowed_methods, clippy::disallowed_types)]
+#![allow(clippy::disallowed_methods)]
 
 use crate::bucket::Bucket;
 use anyhow::{anyhow, Context};
@@ -9,9 +9,8 @@ use hmac::{Hmac, Mac};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const PROTOCOL_VERSION: u16 = 5;
 pub const PROTOCOL_VERSION_TEXT: &str = "5";
@@ -43,7 +42,7 @@ struct StoredSecret {
 }
 
 struct ReplayCache {
-    entries: HashMap<[u8; 16], u64>,
+    entries: BTreeMap<[u8; 16], u64>,
     checks: u64,
 }
 
@@ -103,7 +102,7 @@ impl PeerAuth {
             key,
             source,
             replay: Mutex::new(ReplayCache {
-                entries: HashMap::new(),
+                entries: BTreeMap::new(),
                 checks: 0,
             }),
         })
@@ -144,7 +143,9 @@ impl PeerAuth {
         crate::machine::validate_node_name(target).context("invalid peer authentication target")?;
         let timestamp = now_ms()?;
         let mut nonce = [0_u8; 16];
-        rand::rngs::OsRng.fill_bytes(&mut nonce);
+        // The node's generator: the OS's in production, the seed's in a
+        // simulation, so a simulated run replays.
+        crate::asyncrt::rng().fill_bytes(&mut nonce);
         let nonce = encode_hex(&nonce);
         let body_hash = sha256_hex_parts(body);
         let canonical = CanonicalRequest {
@@ -338,11 +339,10 @@ fn header<'a>(headers: &'a axum::http::HeaderMap, name: &str) -> Option<&'a str>
     headers.get(name)?.to_str().ok()
 }
 
+/// The node's wall clock: the host's in production, the simulated node's
+/// (with its steps) in a simulation.
 fn now_ms() -> anyhow::Result<u64> {
-    Ok(SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .context("system clock is before the Unix epoch")?
-        .as_millis() as u64)
+    u64::try_from(crate::asyncrt::wall_ms()).context("system clock is before the Unix epoch")
 }
 
 fn sha256_hex(body: &[u8]) -> String {

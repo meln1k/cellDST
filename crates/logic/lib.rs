@@ -249,26 +249,6 @@ pub enum Phase {
     Fenced,
 }
 
-/// One authority observation from one state-machine boundary.
-#[cfg(celld_internal_tests)]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AuthorityObserverSnapshot {
-    pub node_authoritative: bool,
-    pub fenced: bool,
-    pub now_mono_ms: u64,
-    pub phase: Option<Phase>,
-}
-
-/// The independent inputs for one StepSafety census.
-#[cfg(celld_internal_tests)]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct StepSafetyObserverSnapshot {
-    pub occupied_counter: usize,
-    pub capacity_holder_ids: BTreeSet<CellId>,
-    pub activation_permit_ids: BTreeSet<CellId>,
-    pub activation_holder_ids: BTreeSet<CellId>,
-}
-
 /// The reported name of a phase. Stable across internal renames, because
 /// `/state` and `celld diagnose` publish it.
 fn phase_name(phase: &Phase) -> &'static str {
@@ -402,6 +382,11 @@ pub struct DrainPin {
 #[derive(Clone, Debug)]
 struct Cell {
     phase: Phase,
+    /// The epoch whose database failed an I/O call while its runtime was
+    /// starting or publishing. The stop that follows a failed start or
+    /// publish then discards it, as a reset does, instead of proving and
+    /// keeping a database the node cannot read.
+    storage_failed: Option<Epoch>,
     /// The highest committed-write position a verified proof has covered in
     /// this residency, and the epoch it belongs to. A read-only output that
     /// observed no more than this reveals nothing a crash can still lose, so
@@ -634,6 +619,7 @@ impl Default for Cell {
     fn default() -> Self {
         Self {
             phase: Phase::Inactive,
+            storage_failed: None,
             proven_position: None,
             ownership_proof: None,
             owner_log_recovery_attempts: 0,
@@ -702,8 +688,6 @@ pub struct State {
     /// Number of cell-table entries inspected by the shutdown release pump.
     /// Instrumentation uses this to enforce a structural work bound instead
     /// of timing a host whose speed is unrelated to the decision.
-    #[cfg(celld_internal_tests)]
-    drain_table_visits: u64,
     /// Cells reserved at the shutdown or generation-swap quiesce boundary.
     /// The set is bounded by `max_releases`, so an actor event can promote an
     /// idle reservation without walking the complete resident table.
@@ -915,8 +899,6 @@ impl State {
             fenced: false,
             draining: false,
             drain_grace_over: false,
-            #[cfg(celld_internal_tests)]
-            drain_table_visits: 0,
             quiescing_cells: BTreeSet::new(),
             releasing_cells: BTreeSet::new(),
             adopting_cells: BTreeSet::new(),
@@ -1075,50 +1057,6 @@ impl State {
         self.cells.get(cell).map(|cell| &cell.phase)
     }
 
-    /// Return every cell phase for an opt-in transition observer.
-    ///
-    /// An observer joins these snapshots by cell before it discards each cell
-    /// identifier. A node-wide census cannot preserve that association.
-    #[cfg(celld_internal_tests)]
-    pub fn phase_snapshot_for_test(&self) -> BTreeMap<CellId, Phase> {
-        self.cells
-            .iter()
-            .map(|(id, cell)| (id.clone(), cell.phase.clone()))
-            .collect()
-    }
-
-    /// Return the authority inputs from one observation boundary.
-    #[cfg(celld_internal_tests)]
-    pub fn authority_observer_snapshot(&self, cell: &str) -> AuthorityObserverSnapshot {
-        AuthorityObserverSnapshot {
-            node_authoritative: self.node_authoritative(),
-            fenced: self.fenced,
-            now_mono_ms: self.now_mono_ms,
-            phase: self.phase(cell).cloned(),
-        }
-    }
-
-    /// Return both sides of each structural count from the decision core.
-    #[cfg(celld_internal_tests)]
-    pub fn step_safety_observer_snapshot(&self) -> StepSafetyObserverSnapshot {
-        StepSafetyObserverSnapshot {
-            occupied_counter: self.occupied,
-            capacity_holder_ids: self
-                .cells
-                .iter()
-                .filter(|(_, cell)| phase_occupies_capacity(&cell.phase))
-                .map(|(id, _)| id.clone())
-                .collect(),
-            activation_permit_ids: self.activation_permits.clone(),
-            activation_holder_ids: self
-                .cells
-                .iter()
-                .filter(|(_, cell)| phase_holds_activation(&cell.phase))
-                .map(|(id, _)| id.clone())
-                .collect(),
-        }
-    }
-
     /// Which resource is currently holding the shedding latch, if any.
     ///
     /// A node that is refusing work should be able to say why; without this
@@ -1196,19 +1134,6 @@ impl State {
     /// shutdown drain can reach a final durability boundary.
     pub fn quiescing(&self) -> usize {
         self.quiescing_cells.len()
-    }
-
-    /// Return the release pump's exact cell-table work for a bounded
-    /// work assertion. This is not elapsed time, so the result is stable on
-    /// every host and under every scheduler.
-    #[cfg(celld_internal_tests)]
-    pub fn drain_table_visits_for_test(&self) -> u64 {
-        self.drain_table_visits
-    }
-
-    #[cfg(celld_internal_tests)]
-    fn record_drain_table_visits(&mut self, visits: usize) {
-        self.drain_table_visits = self.drain_table_visits.saturating_add(visits as u64);
     }
 
     /// Return every pin on every resident reserved for a shutdown handoff.
@@ -1335,6 +1260,12 @@ impl State {
             *counts.entry(phase_name(&cell.phase)).or_default() += 1;
         }
         counts.into_iter().collect()
+    }
+
+    /// Each cell the core holds, in order, with its phase's reported name
+    /// (as in [`Self::phase_census`]).
+    pub fn cell_phases(&self) -> impl Iterator<Item = (&str, &'static str)> + '_ {
+        (self.cells.iter()).map(|(cell, state)| (cell.as_str(), phase_name(&state.phase)))
     }
 
     /// Cold routes that have not finished: cells that hold an activation
@@ -3670,7 +3601,13 @@ impl State {
         effects: &mut Vec<Effect>,
     ) {
         let op = self.cell_op(id);
-        let cause = StopCause::Cleanup;
+        let cause = match cell.storage_failed.take() {
+            Some(failed) if failed == epoch => {
+                self.probe(Probe::CleanupDiscardsFailedStorage);
+                StopCause::Reset
+            }
+            _ => StopCause::Cleanup,
+        };
         set_phase(
             &mut self.occupied,
             cell,
@@ -3903,6 +3840,17 @@ impl State {
                         // snapshot remains reusable as the previous epoch's
                         // baseline after the claim succeeds.
                         self.admit_or_queue_activation(&id, &mut cell, effects);
+                    }
+                    Phase::WaitingActivation | Phase::WaitingCapacity
+                        if cell.queued_generation.is_none() =>
+                    {
+                        // The queue's deadline already refused the requests
+                        // before this one, and an alarm wake or a record
+                        // confirmation kept the cell parked
+                        // (`expire_queued`). This request is the first
+                        // client since, so it bounds its wait as the first
+                        // one did.
+                        self.watch_queued(&id, &mut cell, effects);
                     }
                     _ => {}
                 }
@@ -5924,8 +5872,6 @@ impl State {
         // before resident work can spend the complete bounded batch. The
         // general dormant walk below remains after residents because an idle
         // application cell carries no comparable background obligation.
-        #[cfg(celld_internal_tests)]
-        self.record_drain_table_visits(self.cells.len());
         let mut kept = KeptRecords::default();
         let dormant_queues: Vec<(CellId, Epoch)> = self
             .cells
@@ -5957,8 +5903,6 @@ impl State {
         // Reserve the complete batch even when its cells are active. Future
         // requests wait in `cell.requests`; the already-running requests keep
         // the runtime pinned until their activity guards finish.
-        #[cfg(celld_internal_tests)]
-        self.record_drain_table_visits(self.cells.len());
         let mut residents: Vec<(CellId, bool, u64, RequestId, u64)> = self
             .cells
             .iter()
@@ -6023,8 +5967,6 @@ impl State {
         // that record only makes a successor wait out the node lease. The
         // runtime is already stopped, so the drain releases the record
         // directly.
-        #[cfg(celld_internal_tests)]
-        self.record_drain_table_visits(self.cells.len());
         let mut kept = KeptRecords::default();
         let dormant: Vec<(CellId, Epoch)> = self
             .cells
@@ -6328,6 +6270,7 @@ impl State {
         // requests. A clean-reload resume is retired here instead, so a slow
         // resume does not hold readiness.
         if queued.alarm_wake || queued.confirming {
+            self.probe(Probe::QueuedKeptParked);
             return;
         }
         self.activation_waiters.retain(|queued| queued != cell);
@@ -6690,6 +6633,32 @@ impl State {
             }
         }
         self.shed_one(effects);
+    }
+
+    /// The cell's local database at `epoch` failed an I/O call. Serving on
+    /// it would answer from a database the node cannot read, or cannot
+    /// trust after a failed write or sync, so reset the cell: a failed
+    /// proof's recovery, which restores from the bucket. While the runtime
+    /// starts or publishes at that epoch, the stop after its failure
+    /// discards the database instead. A report about an epoch the cell no
+    /// longer runs at changes nothing.
+    fn storage_failed(&mut self, id: &str, epoch: Epoch, effects: &mut Vec<Effect>) {
+        let Some(cell) = self.cells.get_mut(id) else {
+            return;
+        };
+        match cell.phase {
+            Phase::Resident { epoch: current } if current == epoch => {
+                self.probe(Probe::ResetOnStorageFailure);
+                self.reset_cell(id, epoch, effects);
+            }
+            // The start or the publish fails next, and its stop discards.
+            Phase::Starting { epoch: current, .. } | Phase::Publishing { epoch: current, .. }
+                if current == epoch =>
+            {
+                cell.storage_failed = Some(epoch);
+            }
+            _ => {}
+        }
     }
 
     /// Discard a runtime whose durability could not be proved.
@@ -7332,6 +7301,7 @@ pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
         Event::InvalidateRemote { cell, node, epoch } => {
             state.invalidate_remote(&cell, &node, epoch)
         }
+        Event::StorageFailed { cell, epoch } => state.storage_failed(&cell, epoch, &mut effects),
         Event::NodeFenced => state.fence_node(HaltReason::NodeLeaseExpired, &mut effects),
         Event::ReleaseAll { grace_ms, .. } => state.release_all(grace_ms, &mut effects),
         Event::Rebalance { cells } => state.rebalance(cells, &mut effects),
@@ -7461,6 +7431,11 @@ fn kept_or_released(cell: &Cell, kept: &mut KeptRecords) -> bool {
 fn set_phase(occupied: &mut usize, cell: &mut Cell, phase: Phase) {
     if !matches!(&phase, Phase::Resident { .. }) {
         cell.quiescing = false;
+    }
+    // A storage failure decides only the stop of the start or publish it
+    // was reported during.
+    if !matches!(&phase, Phase::Starting { .. } | Phase::Publishing { .. }) {
+        cell.storage_failed = None;
     }
     // Ownership follows the confirmed phases and survives the transient
     // wake phases between them; a phase that names another owner, no owner,
