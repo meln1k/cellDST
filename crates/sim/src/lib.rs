@@ -299,6 +299,13 @@ pub enum Mutation {
     /// cuts the work a drain or a deploy finds running, as celld did.
     /// Caught by `work-cut-early`.
     CutWorkEarly,
+    /// A start fails on a database with a bad sector without reporting
+    /// `StorageFailed` first, as when a rollback's error hid the I/O error
+    /// (celld 266be71). The core cleans the cell up instead of discarding
+    /// it, and the cleanup's capture, which reads the WAL and not that
+    /// page, keeps the database as a local base. Caught by
+    /// `kept-unreadable-base`.
+    StartFailureUnreported,
     /// A cleanup whose final capture cannot read its database retries
     /// forever instead of reporting `RuntimeStopFailed`, as celld did
     /// before its release named the storage error. The cell never leaves
@@ -307,7 +314,7 @@ pub enum Mutation {
 }
 
 impl Mutation {
-    pub const ALL: [Mutation; 42] = [
+    pub const ALL: [Mutation; 43] = [
         Mutation::IgnoreCasGuard,
         Mutation::PhantomClaim,
         Mutation::SkipPublish,
@@ -349,6 +356,7 @@ impl Mutation {
         Mutation::RepairWithoutHold,
         Mutation::CondemnedHeapsUnreported,
         Mutation::CutWorkEarly,
+        Mutation::StartFailureUnreported,
         Mutation::CleanupRetriesUnreadable,
     ];
 }

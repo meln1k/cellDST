@@ -19,6 +19,8 @@
 
 # The test suite's configurations.
 17 chaos validated panic: handoffs 3 exceeds release ceiling 2
+
+# SimConfig::swarm, seeds 0..10000, validated.
 28 swarm validated panic: handoffs 3 exceeds release ceiling 2
 49 swarm validated panic: indexed cell op 82 has no owning slot in "c3"
 96 swarm validated panic: indexed cell op 154 has no owning slot in "c4"
@@ -358,6 +360,8 @@
 9909 swarm validated panic: handoffs 3 exceeds release ceiling 2
 9911 swarm validated panic: confirming cell "c1" left the owner read in Inactive
 9999 swarm validated panic: handoffs 3 exceeds release ceiling 2
+
+# SimConfig::swarm, seeds 0..10000, unvalidated.
 2052 swarm unvalidated uncovered-alarm
 3706 swarm unvalidated uncovered-alarm
 4269 swarm unvalidated uncovered-alarm

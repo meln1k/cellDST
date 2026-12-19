@@ -718,6 +718,7 @@ fn every_planted_bug_is_caught_by_its_check() {
             Mutation::RepairWithoutHold => &["answer-after-repair"],
             Mutation::CondemnedHeapsUnreported => &["condemned-heap-kept"],
             Mutation::CutWorkEarly => &["work-cut-early"],
+            Mutation::StartFailureUnreported => &["kept-unreadable-base"],
             Mutation::CleanupRetriesUnreadable => &["liveness"],
         };
         let base = match mutation {
@@ -895,6 +896,14 @@ fn every_planted_bug_is_caught_by_its_check() {
                     drains: 6.0,
                     deploys: 6.0,
                     ..crashing_and_pausing().operator
+                },
+                ..crashing_and_pausing()
+            },
+            // Only a database with a bad sector fails a start on it.
+            Mutation::StartFailureUnreported => SimConfig {
+                faults: Faults {
+                    storage_failures: 0.05,
+                    ..crashing_and_pausing().faults
                 },
                 ..crashing_and_pausing()
             },

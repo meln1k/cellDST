@@ -466,23 +466,31 @@ every attempt fails, and a stop that kept retrying would hold its cell in
 cleanup whose capture may be the first read to hit the bad sector, as
 system DST seed 91 found. So a cleanup reports `RuntimeStopFailed` at once
 when its capture cannot read the database, and the core answers with a
-reset stop that discards it (probe `CleanupUnreadableDiscards`); the next
-activation restores from the bucket. The shell's capture marks a cell
-whose database failed an I/O call or lost frames, and `LtxRepl::release`
-then names the failure (`DatabaseUnreadable`), which the stop loop reports
-as `RuntimeStopFailed` (the production test
-`an_unreadable_cleanup_reports_its_stop_failed`). The system DST does not
+reset stop that discards it (probe `CleanupUnreadableDiscards`); requests
+waiting on the cell get `DurabilityUnproven`, and the next activation
+restores from the bucket. `LtxRepl::release` names the failure
+(`DatabaseUnreadable`) when the final barrier fails on a device error,
+which `storage::is_io_failure` decides: an SQLite I/O error, an OS `EIO`
+or lost frames, not a full disk, a timeout or a network error (the
+production tests `an_unreadable_cleanup_reports_its_stop_failed` and
+`only_a_device_error_makes_a_barrier_failure_unreadable`). The stop loop
+reports it as `RuntimeStopFailed`. The system DST does not
 reach it yet: in 3,200 seeds with every extra, a start that read a bad
 sector was discarded 267 times, but no start failed for another reason over
 one, and the scripted host has no way to fail a start. In this simulator a
-cleanup's capture draws from
-`Faults::storage_failures` too, and a swarm sweep takes the branch in about
-one seed in a hundred. The planted bug `CleanupRetriesUnreadable` keeps
-retrying instead, and fails **liveness**. In seeds 0..10000, 82 lines of
-`known-failures.txt` changed in a debug build and 3 with validation compiled
-out, every one a seed that draws storage faults, each to a known kind or to
-a pass. A shell that does not report a start's storage failure (celld
-266be71) now costs a cleanup attempt, not the cell. A 100k swarm sweep
+cleanup's capture draws from `Faults::storage_failures` once, and a hit
+fails each later attempt of that stop too; a swarm sweep takes the branch
+in about one seed in a hundred. The planted bug `CleanupRetriesUnreadable`
+keeps retrying instead, and fails **liveness**. A capture reads the WAL,
+not the page a failed start hit, so a cleanup after a start that did not
+report its storage failure passes and keeps the bad database as the next
+activation's base: the watched check **kept-unreadable-base** fires on it,
+and catches the planted bug `StartFailureUnreported` (celld 266be71). In
+seeds 0..10000, against the lines before `StorageFailed` (443fd37), 135
+seeds changed their line of `known-failures.txt` in a debug build and 4 with
+validation compiled out, each to a known kind or to a pass. Every one draws
+storage faults but swarm 1913, which the `fold_tail` degrade moves off its
+known panic. A 100k swarm sweep
 against 443fd37, before `StorageFailed`, found no new failure kind in either
 mode (seeds 0..100000 less 18000..20000): validated 3,331 failing seeds
 against 3,374, unvalidated 28 against 27, the same kinds in about the same

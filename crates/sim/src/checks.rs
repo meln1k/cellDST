@@ -399,6 +399,20 @@ impl Checker {
         );
     }
 
+    /// Watched: **a cleanup keeps no database a start could not read.** A
+    /// cleanup makes the closed database this node's local base for the
+    /// cell's next activation, and its capture reads the WAL, not the page
+    /// a start found on a bad sector; only the start's report, which turns
+    /// the cleanup into a discard, keeps that database from being reused.
+    pub fn kept_unreadable_base(&mut self, t: u64, who: &str, cell: &str, epoch: Epoch) {
+        self.watch(
+            t,
+            "kept-unreadable-base",
+            format!("{who} {cell}"),
+            format!("{who} keeps {cell} epoch {epoch}'s unreadable database as a local base"),
+        );
+    }
+
     /// Watched: **a deploy finishes.** After `max_age_ms`, celld forces a
     /// resident cell onto the new generation (README).
     pub fn deploy_stuck(&mut self, t: u64, who: &str, cell: &str, detail: String) {

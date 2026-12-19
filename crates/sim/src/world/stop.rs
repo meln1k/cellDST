@@ -26,11 +26,10 @@ const MAX_CAPTURE_MS: u64 = 300;
 
 pub(super) struct Stop {
     pub(super) op: OpId,
-    /// An eviction captures a snapshot before it publishes; a cleanup
-    /// does not.
-    evict: bool,
-    /// A cleanup gives up at once on a database it cannot read.
-    cleanup: bool,
+    cause: StopCause,
+    /// A cleanup's capture met a bad sector in what it reads, which fails
+    /// every later attempt of it the same way.
+    capture_unreadable: bool,
     /// Whether the closed database stays on the node as an eviction
     /// snapshot.
     pub(super) snapshot: bool,
@@ -93,8 +92,8 @@ impl World {
         let evict = matches!(cause, StopCause::Evict { .. });
         self.replica_mut(node, cell, epoch).stop = Some(Stop {
             op,
-            evict,
-            cleanup: cause == StopCause::Cleanup,
+            cause,
+            capture_unreadable: false,
             snapshot: cause != (StopCause::Evict { rebalance: true }),
             abandonable: evict && bounded,
             deadline_mono,
@@ -161,7 +160,9 @@ impl World {
         }
         stop.phase = Phase::Capturing;
         stop.attempt_until = attempt_until;
-        if !stop.evict {
+        // An eviction captures a snapshot before it publishes; a cleanup
+        // does not.
+        if !matches!(stop.cause, StopCause::Evict { .. }) {
             return self.publish_stop(node, cell, epoch);
         }
         let capture_ms = self.stop_rng.range(1, MAX_CAPTURE_MS);
@@ -190,16 +191,24 @@ impl World {
         // attempt: only a stop that discards it lets the cell go. A cleanup
         // says so at once (`LtxRepl::release`'s storage error), and the core
         // discards the database.
-        let cleanup = self.stop_mut(node, cell, epoch).expect("a stop").cleanup;
-        let unreadable = match cleanup {
-            true => self.reads_bad_sector(node, cell, epoch),
-            false => self.replica_mut(node, cell, epoch).unreadable,
-        };
-        if unreadable {
-            if cleanup && self.config.mutation != Some(Mutation::CleanupRetriesUnreadable) {
-                return self.stop_failed(node, cell, epoch);
+        let stop = self.stop_mut(node, cell, epoch).expect("a stop");
+        let (cause, capture_unreadable) = (stop.cause, stop.capture_unreadable);
+        if cause != StopCause::Cleanup {
+            if self.replica_mut(node, cell, epoch).unreadable {
+                return self.stop_attempt_failed(node, cell, epoch);
             }
-            return self.stop_attempt_failed(node, cell, epoch);
+        } else if capture_unreadable || self.cleanup_reads_bad_sector(node, cell, epoch) {
+            if self.config.mutation == Some(Mutation::CleanupRetriesUnreadable) {
+                return self.stop_attempt_failed(node, cell, epoch);
+            }
+            return self.stop_failed(node, cell, epoch);
+        } else if self.replica_mut(node, cell, epoch).unreadable {
+            // A cleanup's capture reads the WAL, not the page the failed
+            // start hit, so it passes and keeps the database as the next
+            // activation's base. Only a start that reported the failure
+            // (`StartFailureUnreported`) turns the cleanup into a discard.
+            let who = self.who(node);
+            self.checker.kept_unreadable_base(self.t, &who, cell, epoch);
         }
         self.settle_proofs(node, cell, epoch);
         self.upload(node, cell, epoch);
@@ -233,6 +242,20 @@ impl World {
             epoch,
         };
         self.stop_step(node, cell, epoch, RELEASE_RETRY_MS, work);
+    }
+
+    /// Whether a cleanup's capture meets a new bad sector
+    /// (`Faults::storage_failures`). One a start or a handler hit lies in a
+    /// page the capture does not read.
+    fn cleanup_reads_bad_sector(&mut self, node: usize, cell: &str, epoch: Epoch) -> bool {
+        if self.replica_mut(node, cell, epoch).unreadable {
+            return false;
+        }
+        let met = self.reads_bad_sector(node, cell, epoch);
+        self.stop_mut(node, cell, epoch)
+            .expect("a stop")
+            .capture_unreadable = met;
+        met
     }
 
     /// The stop ends without letting the cell go: `RuntimeStopFailed`.
