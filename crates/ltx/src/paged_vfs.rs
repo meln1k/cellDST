@@ -44,13 +44,14 @@ use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
-/// Type-erased page reader so one VFS registration can serve any client type.
 /// The extended result code of a read whose page the bucket did not
-/// deliver. SQLite treats it as any I/O error, but it says nothing of the
-/// local disk, so celld does not count it as a failed device. SQLite's own
-/// extended I/O codes stay far below it.
+/// deliver. SQLite treats it as any I/O error, keying on the low byte, but
+/// it says nothing of the local disk, so celld does not count it as a
+/// failed device. SQLite reserves no range for applications: this relies
+/// on its own extended I/O codes (about 34 today) staying below 200.
 pub const SQLITE_IOERR_FETCH: std::ffi::c_int = ffi::SQLITE_IOERR | (200 << 8);
 
+/// Type-erased page reader so one VFS registration can serve any client type.
 pub trait PageReader: Send + Sync {
     fn page_size(&self) -> u32;
     fn commit(&self) -> u32;

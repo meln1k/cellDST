@@ -5,10 +5,11 @@
 //! A thin wrapper over SQLite's default VFS. Every method forwards, except
 //! `xOpen`, which labels the file with the connection role in force on the
 //! opening thread, `xWrite`, which fails with `SQLITE_IOERR_WRITE` while
-//! the write fault is armed, and `xRead`, which fails with
-//! `SQLITE_IOERR_READ`, as a bad sector does, while the calling thread
-//! holds the read fault ([`under_read_fault`]). A role names who opened a connection, so a test
-//! can tell the cell's own connection from celld's replication connections.
+//! the write fault is armed, and `xRead`, which fails with the code the
+//! calling thread's read fault names ([`under_read_fault`]):
+//! `SQLITE_IOERR_READ` for a bad sector, or a paged read's failed fetch. A
+//! role names who opened a connection, so a test can tell the cell's own
+//! connection from celld's replication connections.
 
 use rusqlite::ffi;
 use std::cell::RefCell;
@@ -27,20 +28,21 @@ static WRITE_FAULT: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     static ROLE: RefCell<&'static str> = const { RefCell::new(DEFAULT_ROLE) };
-    static READ_FAULT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The code every read on this thread fails with, or `SQLITE_OK`.
+    static READ_FAULT: std::cell::Cell<c_int> = const { std::cell::Cell::new(ffi::SQLITE_OK) };
 }
 
 /// Run `read` with every read through the fault VFS on this thread
-/// failing. SQLite reads on the thread that calls it, so the fault reaches
-/// no other thread's connections.
-pub fn under_read_fault<T>(read: impl FnOnce() -> T) -> T {
+/// failing with `code`. SQLite reads on the thread that calls it, so the
+/// fault reaches no other thread's connections.
+pub fn under_read_fault<T>(code: c_int, read: impl FnOnce() -> T) -> T {
     struct Disarm;
     impl Drop for Disarm {
         fn drop(&mut self) {
-            READ_FAULT.with(|fault| fault.set(false));
+            READ_FAULT.with(|fault| fault.set(ffi::SQLITE_OK));
         }
     }
-    READ_FAULT.with(|fault| fault.set(true));
+    READ_FAULT.with(|fault| fault.set(code));
     let _disarm = Disarm;
     read()
 }
@@ -178,8 +180,9 @@ unsafe extern "C" fn x_read(
     amt: c_int,
     ofst: ffi::sqlite3_int64,
 ) -> c_int {
-    if READ_FAULT.with(|fault| fault.get()) {
-        return ffi::SQLITE_IOERR_READ;
+    let fault = READ_FAULT.with(|fault| fault.get());
+    if fault != ffi::SQLITE_OK {
+        return fault;
     }
     ((*base_methods(file)).xRead.unwrap())(base_file(file), buf, amt, ofst)
 }

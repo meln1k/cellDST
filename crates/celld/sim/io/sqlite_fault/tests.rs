@@ -129,6 +129,12 @@ const PAGES_OF_ROWS: &str = "CREATE TABLE t(v BLOB);
      WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<64)
      INSERT INTO t SELECT zeroblob(4000) FROM n;";
 
+/// A bad sector's read error.
+const BAD_SECTOR: std::ffi::c_int = rusqlite::ffi::SQLITE_IOERR_READ;
+
+/// A paged read's failed fetch, which says nothing of the local disk.
+const FAILED_FETCH: std::ffi::c_int = celld_ltx::paged_vfs::SQLITE_IOERR_FETCH;
+
 /// The storage failures the turn reported, after `scope` failed a read.
 fn reported_failures(scope: &str) -> Vec<(String, u64)> {
     let failures = crate::storage::take_turn_report().storage_failures;
@@ -149,7 +155,7 @@ fn a_cursor_step_that_fails_a_read_reports_the_cell() {
     let _turn = cells.install();
     reopened_cell(&directory, "cursor", PAGES_OF_ROWS);
     let started = crate::storage::sql_cursor_start("cursor", "SELECT v FROM t", &[]).unwrap();
-    let stepped = crate::sim::io::sqlite_fault::under_read_fault(|| {
+    let stepped = crate::sim::io::sqlite_fault::under_read_fault(BAD_SECTOR, || {
         crate::storage::sql_cursor_next("cursor", started.0)
     });
     assert!(stepped.is_err(), "the step read under the fault");
@@ -166,7 +172,7 @@ fn a_d1_batch_that_fails_a_read_reports_the_cell() {
     let request = r#"{"mode":"batch","statements":[
         {"sql":"INSERT INTO t VALUES (1)"},
         {"sql":"SELECT sum(length(v)) FROM t"}]}"#;
-    let response = crate::sim::io::sqlite_fault::under_read_fault(|| {
+    let response = crate::sim::io::sqlite_fault::under_read_fault(BAD_SECTOR, || {
         crate::storage::d1_run_json("batch", request)
     });
     assert!(response.contains(r#""error""#), "{response}");
@@ -185,9 +191,48 @@ fn an_alarm_read_that_fails_reports_the_cell() {
         "INSERT INTO _cf_ALARM(scope,at_ms,retry,counted_retry,generation)
          VALUES ('alarm', 5, 0, 0, 1);",
     );
-    let due = crate::sim::io::sqlite_fault::under_read_fault(|| {
+    let due = crate::sim::io::sqlite_fault::under_read_fault(BAD_SECTOR, || {
         crate::storage::due_alarm_entry("alarm", i64::MAX)
     });
     assert_eq!(due, None);
     assert_eq!(reported_failures("alarm"), vec![("alarm".into(), 2)]);
+}
+
+/// A failed fetch outside a transaction fails only its read: the cell
+/// still answers, and nothing resets it.
+#[test]
+fn a_failed_fetch_outside_a_transaction_fails_only_the_read() {
+    let directory = tempfile::tempdir().unwrap();
+    let cells = crate::storage::Cells::default();
+    let _turn = cells.install();
+    reopened_cell(&directory, "fetch", PAGES_OF_ROWS);
+    let started = crate::storage::sql_cursor_start("fetch", "SELECT v FROM t", &[]).unwrap();
+    let stepped = crate::sim::io::sqlite_fault::under_read_fault(FAILED_FETCH, || {
+        crate::storage::sql_cursor_next("fetch", started.0)
+    });
+    assert!(stepped.is_err(), "the step read under the fault");
+    assert!(crate::storage::take_turn_report()
+        .storage_failures
+        .is_empty());
+    assert_eq!(crate::storage::sql_critical_error("fetch"), None);
+    crate::storage::close("fetch");
+}
+
+/// A failed fetch that destroys a transaction leaves the cell refusing every
+/// request until it reopens, so it reports the cell as a bad sector does,
+/// and the core resets it.
+#[test]
+fn a_failed_fetch_that_destroys_a_transaction_reports_the_cell() {
+    let directory = tempfile::tempdir().unwrap();
+    let cells = crate::storage::Cells::default();
+    let _turn = cells.install();
+    reopened_cell(&directory, "poisoned", PAGES_OF_ROWS);
+    let request = r#"{"mode":"batch","statements":[
+        {"sql":"INSERT INTO t VALUES (1)"},
+        {"sql":"SELECT sum(length(v)) FROM t"}]}"#;
+    let response = crate::sim::io::sqlite_fault::under_read_fault(FAILED_FETCH, || {
+        crate::storage::d1_run_json("poisoned", request)
+    });
+    assert!(response.contains(r#""error""#), "{response}");
+    assert_eq!(reported_failures("poisoned"), vec![("poisoned".into(), 2)]);
 }

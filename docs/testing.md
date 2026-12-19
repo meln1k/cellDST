@@ -479,8 +479,11 @@ the database, which `storage::is_io_failure` decides: an SQLite I/O
 error, an `EIO` from an ltx read of the database's files or lost frames,
 not a full disk, a timeout, a network error, a paged read whose page the
 bucket did not deliver (`SQLITE_IOERR_FETCH`,
-`a_failed_fetch_fails_the_read_with_its_own_code`) or an `EIO` from any
-other file (`is_io_failure_counts_only_device_errors_on_the_database`). The stop
+`a_failed_fetch_fails_the_read_with_its_own_code`; unless the failure
+destroyed a transaction, which leaves the cell refusing every request until
+it reopens, so it resets the cell:
+`a_failed_fetch_that_destroys_a_transaction_reports_the_cell`) or an `EIO`
+from any other file (`is_io_failure_counts_only_device_errors_on_the_database`). The stop
 loop reports it as `RuntimeStopFailed`
 (`an_unreadable_cleanup_reports_its_stop_failed`), and so does a facet's
 cleanup, which `FacetStreams::stop_root` otherwise retries until it

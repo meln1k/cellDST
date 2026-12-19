@@ -3636,12 +3636,24 @@ fn record_sqlite_operation_failure(
             && celld_logic::sqlite::SQLITE_NOMEM == rusqlite::ffi::SQLITE_NOMEM
             && celld_logic::sqlite::SQLITE_INTERRUPT == rusqlite::ffi::SQLITE_INTERRUPT,
     );
-    // Classify an I/O failure at the call that failed: the finalize, reset
-    // or rollback after it resets the code [`note_io_failure`] reads.
     // SAFETY: `database` is the live handle the failed call ran on.
-    unsafe { keep_io_failure_of(database, false) };
-    let now_autocommit = unsafe { rusqlite::ffi::sqlite3_get_autocommit(database) != 0 };
-    if celld_logic::sqlite::poisons_actor(result_code, started_in_transaction, now_autocommit) {
+    let (now_autocommit, fetch) = unsafe {
+        (
+            rusqlite::ffi::sqlite3_get_autocommit(database) != 0,
+            rusqlite::ffi::sqlite3_extended_errcode(database)
+                == celld_ltx::paged_vfs::SQLITE_IOERR_FETCH,
+        )
+    };
+    let poisoned =
+        celld_logic::sqlite::poisons_actor(result_code, started_in_transaction, now_autocommit);
+    // Classify an I/O failure at the call that failed: the finalize, reset
+    // or rollback after it resets the code [`note_io_failure`] reads. A
+    // failed fetch is no bad sector, but one that destroyed a transaction
+    // leaves the cell refusing every request until it reopens, so it
+    // resets the cell as one does.
+    // SAFETY: as above.
+    unsafe { keep_io_failure_of(database, poisoned && fetch) };
+    if poisoned {
         sql_critical_errors(|errors| {
             errors
                 .borrow_mut()
