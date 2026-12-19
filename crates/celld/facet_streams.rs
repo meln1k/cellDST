@@ -229,7 +229,11 @@ impl FacetStreams {
     /// it succeeds instead of returning: the facet's handoff snapshot is what
     /// carries its acknowledged tail into the bucket, and a stop that failed
     /// would let the caller restart a root whose stream is gone. The actor's
-    /// release loop has no overall timeout for the same reason.
+    /// release loop has no overall timeout for the same reason. Only a
+    /// cleanup that cannot read a facet's database returns
+    /// (`DatabaseUnreadable`), since every attempt would fail the same way:
+    /// the core answers with a reset, whose stop skips the root, which is no
+    /// longer resident, and discards the facets this stop did not finish.
     pub(crate) async fn stop_root<R, F, FF>(
         &self,
         root: &str,
@@ -253,6 +257,9 @@ impl FacetStreams {
         for facet in self.stopping(root, epoch) {
             let mut delay = FACET_STOP_RETRY_FIRST;
             while let Err(error) = stop_facet(facet.clone()).await {
+                if (error.downcast_ref::<crate::replication::DatabaseUnreadable>()).is_some() {
+                    return Err(error);
+                }
                 tracing::warn!(
                     root,
                     epoch,
@@ -315,5 +322,79 @@ impl FacetStreams {
         if roots.get(root).is_some_and(|entry| entry.epoch == epoch) {
             roots.remove(root);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::asyncrt::test_runtime as runtime;
+
+    /// A cleanup that cannot read a facet's database returns at once, so the
+    /// core can reset the cell, and the reset's stop still reaches that
+    /// facet. Any other facet failure is retried until it passes.
+    #[test]
+    fn an_unreadable_facet_ends_the_stop_and_the_reset_discards_it() {
+        runtime().block_on(async {
+            let streams = FacetStreams::default();
+            streams.0.lock().unwrap().insert(
+                "r".into(),
+                FacetRoot {
+                    epoch: 1,
+                    spec: None,
+                    streams: ["r/a", "r/b", "r/c"].map(String::from).into(),
+                    stopping: false,
+                    opening: Arc::default(),
+                },
+            );
+            let mut tries: BTreeMap<String, u32> = BTreeMap::new();
+            let cleanup = streams.stop_root(
+                "r",
+                1,
+                true,
+                || async { Ok(()) },
+                |facet| {
+                    let tries = tries.entry(facet.clone()).or_default();
+                    *tries += 1;
+                    let result = match (facet.as_str(), *tries) {
+                        ("r/a", 1) => Err(anyhow!("the bucket hung up")),
+                        ("r/b", _) => Err(anyhow!("final durability failed").context(
+                            crate::replication::DatabaseUnreadable {
+                                cell: facet,
+                                epoch: 1,
+                            },
+                        )),
+                        _ => Ok(()),
+                    };
+                    async move { result }
+                },
+            );
+            let error = crate::asyncrt::timeout(std::time::Duration::from_secs(5), cleanup)
+                .await
+                .expect("the cleanup returns instead of retrying")
+                .expect_err("the cleanup fails");
+            assert!(error
+                .downcast_ref::<crate::replication::DatabaseUnreadable>()
+                .is_some());
+            assert_eq!(
+                tries,
+                BTreeMap::from([("r/a".into(), 2), ("r/b".into(), 1)])
+            );
+
+            let mut discarded = Vec::new();
+            let reset = streams.stop_root(
+                "r",
+                1,
+                false,
+                || async { unreachable!("the root already stopped") },
+                |facet| {
+                    discarded.push(facet);
+                    async { Ok(()) }
+                },
+            );
+            reset.await.expect("the reset stops");
+            assert_eq!(discarded, ["r/b", "r/c"]);
+            assert!(streams.0.lock().unwrap().is_empty());
+        });
     }
 }

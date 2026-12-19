@@ -1308,8 +1308,9 @@ where
             );
             return CompletedEffect::plain(Event::RuntimeStopCancelled { op });
         }
-        // Only a cleanup's release returns this. Every attempt would fail the
-        // same way, so the core decides instead: it discards the database.
+        // Only a cleanup's release of the root or of a facet returns this.
+        // Every attempt would fail the same way, so the core decides
+        // instead: it discards the databases.
         if let Some(unreadable) = error.downcast_ref::<crate::replication::DatabaseUnreadable>() {
             tracing::warn!(
                 event,
