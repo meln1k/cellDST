@@ -5170,7 +5170,8 @@ impl NodeLogManager {
                 may_have_fleet_acks,
                 complete_witnesses > 0,
                 inconclusive > 0,
-                false,
+                // A dead leader ships nothing more.
+                log_tier::Shipper::Stopped,
             ) {
                 log_tier::FoldVerdict::Fold => {}
                 log_tier::FoldVerdict::Refuse => anyhow::bail!(
@@ -5179,7 +5180,7 @@ impl NodeLogManager {
                      member state remains unverified",
                     record.ensemble
                 ),
-                log_tier::FoldVerdict::DeclareLoss => {
+                log_tier::FoldVerdict::DeclareLoss { .. } => {
                     self.declare_epoch_loss(dead, &record, LossCause::Recovery)
                         .await?;
                 }
@@ -6931,36 +6932,37 @@ impl NodeLogManager {
                     .or_insert(entry.bytes);
             }
         }
-        // While a round is out at the record's epoch, a member that answered
-        // without the whole fragment may yet receive it. With none out, it
-        // missed rows that only a later frame's refusal would reveal, and
-        // this cell may be the only writer, so that frame may never come:
-        // degrade now, as a missed frame does. Acks then fall to the bucket,
-        // and the verdict below no longer waits on this shipper.
-        let shipping = self.inner.lock().unwrap().as_ref().is_some_and(|shipper| {
-            if shipper.epoch != record.epoch {
-                return false;
-            }
-            if shipper.outstanding.load(Ordering::SeqCst) > 0 {
-                return true;
-            }
-            if shipper.is_active() && !undecided && complete_witnesses == 0 {
+        // Decide and degrade under one lock, so the shipper the verdict saw
+        // is the one that degrades. Acks then fall to the bucket.
+        let verdict = {
+            let inner = self.inner.lock().unwrap();
+            let shipper = inner.as_ref().filter(|s| s.epoch == record.epoch);
+            let verdict = log_tier::fold_verdict(
+                folded.may_have_fleet_acks,
+                complete_witnesses > 0,
+                undecided,
+                match shipper {
+                    Some(s) if s.outstanding.load(Ordering::SeqCst) > 0 => {
+                        log_tier::Shipper::RoundOut
+                    }
+                    Some(s) if s.is_active() => log_tier::Shipper::Active,
+                    _ => log_tier::Shipper::Stopped,
+                },
+            );
+            if let (Some(shipper), log_tier::FoldVerdict::DeclareLoss { degrade: true }) =
+                (shipper, verdict)
+            {
                 shipper.degrade("a fold found no member holding the log epoch");
             }
-            shipper.is_active()
-        });
-        match log_tier::fold_verdict(
-            folded.may_have_fleet_acks,
-            complete_witnesses > 0,
-            undecided,
-            shipping,
-        ) {
+            verdict
+        };
+        match verdict {
             log_tier::FoldVerdict::Fold => {}
             log_tier::FoldVerdict::Refuse => anyhow::bail!(
                 "fold session {} has no complete follower tail for {cell}",
                 self.session
             ),
-            log_tier::FoldVerdict::DeclareLoss => {
+            log_tier::FoldVerdict::DeclareLoss { .. } => {
                 warn!(
                     cell,
                     "fold declares the bounded loss of its session's log epoch"

@@ -370,8 +370,22 @@ pub enum FoldVerdict {
     /// a member's answer may still change.
     Refuse,
     /// Every answer is final and none holds the epoch whole: declare the
-    /// bounded loss, then fold.
-    DeclareLoss,
+    /// bounded loss, then fold. With `degrade`, the leader's shipper must
+    /// degrade first: it is active at the epoch with no round out, so no
+    /// frame it already sent can complete a member.
+    DeclareLoss { degrade: bool },
+}
+
+/// The leader's shipper at the record's log epoch, as the gather sees it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shipper {
+    /// Ships nothing more at the epoch: the leader is dead, degraded, or
+    /// at another epoch.
+    Stopped,
+    /// Ships at the epoch with no round out.
+    Active,
+    /// A round at the epoch is out: a member may still receive it.
+    RoundOut,
 }
 
 /// The verdict for `fold_cell` and node-log recovery. An epoch without
@@ -380,24 +394,28 @@ pub enum FoldVerdict {
 /// a complete witness, a member holding every sequence of the epoch.
 /// Without one, the gather waits while any answer can change: a member that
 /// did not answer may still hold the rows, and a member that answered may
-/// still receive them while the leader ships at the epoch (it has not
-/// degraded, or a round is still out; a dead leader never ships). Only the
-/// leader appends to its own log, so once it does not, and every member
-/// answered, the rows are lost for good. Refusing then would refuse
-/// forever, and a live leader's log reopens only after the fold
-/// (`may_reconfigure`), so it would also stay degraded forever.
+/// still receive a round that is out. Only the leader appends to its own
+/// log, so once no round is out and every member answered, the rows are
+/// lost for good. An active shipper then missed rows only a later frame's
+/// refusal would reveal, and the folded cell may be its only writer, so
+/// that frame may never come: it degrades, as a missed frame does, and the
+/// loss is declared. Refusing instead would refuse forever, and a live
+/// leader's log reopens only after the fold (`may_reconfigure`), so it
+/// would also stay degraded forever.
 pub fn fold_verdict(
     may_have_fleet_acks: bool,
     complete_witness: bool,
     undecided: bool,
-    shipping: bool,
+    shipper: Shipper,
 ) -> FoldVerdict {
     if !may_have_fleet_acks || complete_witness {
         FoldVerdict::Fold
-    } else if undecided || shipping {
+    } else if undecided || shipper == Shipper::RoundOut {
         FoldVerdict::Refuse
     } else {
-        FoldVerdict::DeclareLoss
+        FoldVerdict::DeclareLoss {
+            degrade: shipper == Shipper::Active,
+        }
     }
 }
 
@@ -517,17 +535,25 @@ mod tests {
     #[test]
     fn a_fold_declares_a_loss_only_when_no_answer_can_change() {
         use FoldVerdict::*;
-        // (may_have_fleet_acks, complete_witness, undecided, shipping)
+        use Shipper::*;
+        // (may_have_fleet_acks, complete_witness, undecided, shipper)
         for (inputs, verdict) in [
-            ((false, false, true, true), Fold),
-            ((true, true, true, true), Fold),
-            ((true, false, true, false), Refuse),
-            ((true, false, false, true), Refuse),
-            ((true, false, false, false), DeclareLoss),
+            // A fresh epoch before its first ack degrades nothing.
+            ((false, false, false, Active), Fold),
+            ((false, false, true, RoundOut), Fold),
+            ((true, true, false, Active), Fold),
+            ((true, false, true, Stopped), Refuse),
+            ((true, false, true, Active), Refuse),
+            ((true, false, false, RoundOut), Refuse),
+            (
+                (true, false, false, Stopped),
+                DeclareLoss { degrade: false },
+            ),
+            ((true, false, false, Active), DeclareLoss { degrade: true }),
         ] {
-            let (acks, witness, undecided, shipping) = inputs;
+            let (acks, witness, undecided, shipper) = inputs;
             assert_eq!(
-                fold_verdict(acks, witness, undecided, shipping),
+                fold_verdict(acks, witness, undecided, shipper),
                 verdict,
                 "{inputs:?}"
             );

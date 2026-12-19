@@ -29,7 +29,7 @@
 //! A step's read or write of the record does not fail on its own; only a
 //! partition fails it.
 
-use celld_logic::log_tier::{self, FoldVerdict, LogState};
+use celld_logic::log_tier::{self, FoldVerdict, LogState, Shipper};
 use celld_logic::{Event, Failure, OpId};
 
 use super::super::{Item, Work, World};
@@ -261,7 +261,7 @@ impl World {
             proved,
             gathered.witnessed,
             gathered.undecided && wait,
-            false,
+            Shipper::Stopped,
         );
         if verdict == FoldVerdict::Refuse {
             return Err(Failure::Ambiguous);
@@ -279,7 +279,7 @@ impl World {
         }
         // Declared once what the recovery restores is in, so it forgives
         // only what it could not restore.
-        if verdict == FoldVerdict::DeclareLoss {
+        if let FoldVerdict::DeclareLoss { .. } = verdict {
             let on_disk: Vec<_> = (self.machines.iter())
                 .filter(|m| !m.retired)
                 .flat_map(|m| &m.disk.log.copies)

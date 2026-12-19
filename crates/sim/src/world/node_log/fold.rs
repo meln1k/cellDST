@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 
-use celld_logic::log_tier::{self, FoldVerdict};
+use celld_logic::log_tier::{self, FoldVerdict, Shipper};
 use celld_logic::{Epoch, Failure};
 
 use super::super::{shutdown, World};
@@ -111,15 +111,11 @@ impl World {
         let gathered = self.gather(&session, Some(cell));
         self.judge_activated(&session);
         let entry = self.session(&session);
-        // The shipper can still send at the record's log epoch: while a
-        // round is out, a member that answered without the whole epoch may
-        // yet receive it. With none out, it missed rows only a later frame's
-        // refusal would reveal, and this cell may be the only writer, so
-        // the shell's `fold_cell` degrades the shipper now, as a missed
-        // frame does, and the verdict no longer waits on it. The answer can
-        // outlive the process that asked; then no restore takes it, a dead
+        // The shipper at the record's log epoch, which `fold_verdict` may
+        // degrade, as the shell's `fold_cell` does. The answer can outlive
+        // the process that asked; then no restore takes it, a dead
         // session's loss is recovery's to declare, and the fold stays as
-        // conservative as a shipping one.
+        // conservative as one with a round out.
         let (epoch, proved, witnessed) = (entry.epoch, entry.proved, gathered.witnessed);
         let m = &self.machines[node];
         let asker = m.proc.as_ref().filter(|_| m.inc == inc);
@@ -128,16 +124,19 @@ impl World {
         let posture = (asker.and_then(|p| p.log.as_ref()))
             .filter(|log| log.session == session && log.epoch == epoch)
             .map(|log| log.posture);
-        let outstanding = posture.is_some() && self.outstanding(node);
-        let degrade = posture.is_some() && !outstanding && !gathered.undecided && !witnessed;
-        if degrade {
-            self.degrade(node, "a fold found no member holding the log epoch");
-        }
-        let shipping =
-            gone || posture.is_some_and(|p| outstanding || (p == Posture::Shipping && !degrade));
+        let shipper = match posture {
+            // A gone asker's last rounds may still land.
+            _ if gone => Shipper::RoundOut,
+            Some(_) if self.outstanding(node) => Shipper::RoundOut,
+            Some(Posture::Shipping) => Shipper::Active,
+            _ => Shipper::Stopped,
+        };
         let wait = self.config.mutation != Some(Mutation::LossWithoutWaiting);
         let undecided = gathered.undecided && wait;
-        let verdict = log_tier::fold_verdict(proved, witnessed, undecided, shipping);
+        let verdict = log_tier::fold_verdict(proved, witnessed, undecided, shipper);
+        if verdict == (FoldVerdict::DeclareLoss { degrade: true }) {
+            self.degrade(node, "a fold found no member holding the log epoch");
+        }
         if verdict == FoldVerdict::Refuse {
             self.note(|| format!("fold of {cell} in {session} finds no complete follower"));
             return Err(Failure::Ambiguous);
@@ -151,7 +150,7 @@ impl World {
         }
         // Declared once what the fold restores is in, and of this cell
         // only: the process's other cells are still open or fold later.
-        if verdict == FoldVerdict::DeclareLoss {
+        if let FoldVerdict::DeclareLoss { .. } = verdict {
             self.note(|| format!("fold of {cell} in {session} declares a loss"));
             let on_disk: Vec<_> = (self.machines.iter())
                 .filter(|m| !m.retired)

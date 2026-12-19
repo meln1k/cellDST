@@ -81,6 +81,7 @@
 1658 swarm validated panic: handoffs 3 exceeds release ceiling 2
 1681 swarm validated panic: indexed cell op 102 has no owning slot in "c4"
 1830 swarm validated panic: handoffs 3 exceeds release ceiling 2
+1913 swarm validated panic: handoffs 3 exceeds release ceiling 2
 1928 swarm validated panic: indexed cell op 184 has no owning slot in "c1"
 1944 swarm validated panic: handoffs 3 exceeds release ceiling 2
 2039 swarm validated panic: handoffs 3 exceeds release ceiling 2

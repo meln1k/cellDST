@@ -495,8 +495,9 @@ below, in a786d81). In
 seeds 0..10000, against the lines before `StorageFailed` (443fd37), 135
 seeds changed their line of `known-failures.txt` in a debug build and 4 with
 validation compiled out, each to a known kind or to a pass. Every one draws
-storage faults but swarm 1913, which the `fold_tail` degrade moves off its
-known panic. A 100k swarm sweep
+storage faults but swarm 1913, which a fold's degrade of an epoch without
+fleet acks then moved off its known panic; the fold no longer degrades
+there. A 100k swarm sweep
 against 443fd37, before `StorageFailed`, found no new failure kind in either
 mode (seeds 0..100000 less 18000..20000): validated 3,331 failing seeds
 against 3,374, unvalidated 28 against 27, the same kinds in about the same
@@ -1707,16 +1708,18 @@ the cell whose fold kept refusing on a shipper still active at that log
 epoch. Retransmission resends only unanswered frames, so with no round
 out, a member that lacks acknowledged rows never receives them. The
 shell's `fold_cell` now degrades an active shipper in that case, as a
-missed frame does, and declares the loss. The core simulator's `fold_tail`
-does the same: with no round out, every member decided and none a complete
-witness, it degrades the shipper before the verdict, whether or not the
-epoch has fleet acks, as the shell does. Of swarm seeds 0..400, 64 and 344
-take it, each on an epoch without fleet acks, so the fold folds; in seeds
-0..10000 only 1913 changes, from a known `handoffs 3 exceeds release
-ceiling 2` panic to a pass, because the degraded log reroutes the run
-after t=29532. Over seeds 0..100000 the failing seeds went from 3,454 to
-3,448 with validation on, six known invariants turning to passes and no
-new kind, and stayed the same 28 with it off.
+missed frame does, and declares the loss. `log_tier::fold_verdict` owns
+that rule, and the shell's `fold_cell` and the core simulator's
+`fold_tail` both carry out its answer: with an epoch that may have fleet
+acks, no round out, every member decided and none a complete witness, it
+declares the loss and degrades an active shipper. An epoch without fleet
+acks folds and degrades nothing: a fresh log epoch before its first append
+has no member holding it, and its shipper is healthy. The fold used to
+degrade such a shipper too, which moved swarm 1913 off a known `handoffs 3
+exceeds release ceiling 2` panic, because the degraded log rerouted the run
+after t=29532; without that degrade it fails as listed again. The system
+DST's trace hashes did not move on 200 seeds in each of its four
+configurations.
 
 A failed activation used to hand its cell away. A cell epoch that ended
 without its final upload leaves acknowledged writes that only its node's
