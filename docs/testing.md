@@ -490,7 +490,8 @@ keeps retrying instead, and fails **liveness**. A capture reads the WAL,
 not the page a failed start hit (`Sector::Page`), so a cleanup after a start that did not
 report its storage failure passes and keeps the bad database as the next
 activation's base: the watched check **kept-unreadable-base** fires on it,
-and catches the planted bug `StartFailureUnreported` (celld 266be71). In
+and catches the planted bug `StartFailureUnreported` (the unwind fix
+below, in a786d81). In
 seeds 0..10000, against the lines before `StorageFailed` (443fd37), 135
 seeds changed their line of `known-failures.txt` in a debug build and 4 with
 validation compiled out, each to a known kind or to a pass. Every one draws
@@ -2060,6 +2061,14 @@ hash per seed. `CELLD_SIM_CHECK_DETERMINISM=1` runs every seed twice in
 one process and reports the first draw where the runs part (moonpool's
 determinism canary).
 
+Three seeds in 30,000 (18267, 22207 and 28833) gave a different trace
+hash in two K3s runs of the same binary: a node's process generation,
+which names its lease and its log, came from the OS's entropy. It now
+comes from `asyncrt::rng()`, the node's random stream, and in a simulated
+build a draw outside a node panics instead of falling back to the OS.
+`peer_auth` and `peer_probe` still draw keys from `OsRng`, which only
+`main` reaches.
+
 Moonpool's network and storage fault families run only with the
 **network** and **storage** extras below. Without them the peer network
 loses nothing, and the disk loses only what a crash or wipe takes.
@@ -2311,10 +2320,33 @@ The extras so far:
   the machine. A failed writeback drops WAL bytes from the page cache, and
   SQLite never notices. A capture reads SQLite's WAL index first, which
   says where the committed frames end, and reads the WAL only that far: a
-  commit whose sync failed leaves valid frames past it that SQLite never
-  committed. A capture whose WAL ends short of the index, is a generation
-  behind it, or starts past its end fails with `LostFrames`, every
-  durability wait on the cell fails with it, and the core resets the cell.
+  commit whose write failed partway, or under `synchronous=FULL` whose
+  sync failed, leaves valid frames past it that SQLite never committed. A
+  capture whose WAL ends short of the index, is a generation behind it, or
+  starts past its end in the same generation fails with `LostFrames`,
+  every durability wait on the cell fails with it, and the core resets the
+  cell. A handoff snapshot checks what it read the same way. A commit that
+  restarts the WAL between the capture's continuity check (`verify`) and
+  its read of the index leaves the last capture's offset in the generation
+  that ended; the capture then takes a snapshot, as `verify` does when it
+  cannot prove continuity. Before, that race failed a healthy cell with
+  `LostFrames` (`a_capture_passes_when_the_wal_restarts_after_verify`);
+  4 of 400 reference seeds with every extra changed their trace with the
+  fix, none with a violation before or after.
+
+  An I/O error inside a transaction makes SQLite roll the whole
+  transaction back, savepoints with it. A `ROLLBACK TO` after it then
+  fails, and its error reached the caller instead of the I/O error: a
+  start whose wake installation met a bad sector failed without
+  reporting `StorageFailed`, so the core cleaned the cell up instead of
+  discarding its database (seed 91; the core DST's planted bug
+  `StartFailureUnreported`). `storage::unwind` now undoes only while a
+  transaction is still open, and a D1 rollback does the same. Every
+  statement after a failed one resets SQLite's error code, so the
+  connection keeps the failure until `failed_io` reads it
+  (`keep_io_failure`;
+  `a_wake_installation_whose_write_fails_reports_the_io_error`,
+  `an_io_failure_outlives_the_statements_after_it`).
 
   In 80 seeds of each posture with both extras, the network faults added
   nothing new. A read `EIO` is a latent sector error that outlives the

@@ -301,7 +301,7 @@ pub enum Mutation {
     CutWorkEarly,
     /// A start fails on a database with a bad sector without reporting
     /// `StorageFailed` first, as when a rollback's error hid the I/O error
-    /// (celld 266be71). The core cleans the cell up instead of discarding
+    /// (celld a786d81). The core cleans the cell up instead of discarding
     /// it, and the cleanup's capture, which reads the WAL and not that
     /// page, keeps the database as a local base. Caught by
     /// `kept-unreadable-base`.

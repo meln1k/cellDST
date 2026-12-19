@@ -64,7 +64,7 @@ fn cell_database(directory: &tempfile::TempDir) -> rusqlite::Connection {
 /// An I/O error inside a transaction makes SQLite roll the transaction
 /// back, savepoints with it. The wake installation a start runs must still
 /// fail with that I/O error, not with the failed unwind's: the start's
-/// caller resets the cell only on an I/O error (celld 266be71, system DST
+/// caller resets the cell only on an I/O error (celld a786d81, system DST
 /// seed 91).
 #[test]
 fn a_wake_installation_whose_write_fails_reports_the_io_error() {
