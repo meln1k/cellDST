@@ -902,9 +902,9 @@ fn with_mut<T>(scope: &str, f: impl FnOnce(&mut Connection) -> T) -> Option<T> {
 /// reports it again, so a check after the caller's last call sees it. An
 /// out-of-memory error SQLite files under I/O is not one.
 ///
-/// A statement after the failed call resets its code, so an unwind keeps
-/// the failure on the connection first ([`keep_io_failure`]); it counts
-/// here once, and clears.
+/// A statement after the failed call resets its code, so an unwind, and
+/// every failure an FFI call records, keeps the failure on the connection
+/// first ([`keep_io_failure`]); it counts here once, and clears.
 pub(crate) fn failed_io(connection: &Connection) -> bool {
     // SAFETY: the handle belongs to this live connection, and the client
     // data under `IO_FAILED` is a marker SQLite never dereferences.
@@ -931,10 +931,18 @@ const IO_FAILED: &std::ffi::CStr = c"celld_io_failed";
 /// connection if it failed an I/O call, as `failed` or the connection's code
 /// says, because the statement resets that code. [`failed_io`] finds it.
 pub(crate) fn keep_io_failure(connection: &Connection, failed: bool) {
-    // SAFETY: the handle belongs to this live connection; the marker is a
-    // static address SQLite stores and never frees or dereferences.
+    // SAFETY: the handle belongs to this live connection.
+    unsafe { keep_io_failure_of(connection.handle(), failed) }
+}
+
+/// [`keep_io_failure`] on a raw handle, for the calls made through FFI.
+///
+/// # Safety
+/// `database` is a live connection's handle.
+unsafe fn keep_io_failure_of(database: *mut rusqlite::ffi::sqlite3, failed: bool) {
+    // SAFETY: the caller's handle is live; the marker is a static address
+    // SQLite stores and never frees or dereferences.
     unsafe {
-        let database = connection.handle();
         if failed || io_code(rusqlite::ffi::sqlite3_extended_errcode(database)) {
             static MARKER: u8 = 0;
             rusqlite::ffi::sqlite3_set_clientdata(
@@ -995,6 +1003,16 @@ fn note_io_failure(scope: &str, cell: &OpenCell) {
             .or_insert_with(|| format!("{scope}'s database failed an I/O call"));
     });
     cells(|c| c.storage_failures.borrow_mut().insert(root, cell.epoch));
+}
+
+/// [`note_io_failure`] after a call made outside [`with`], as a cursor's
+/// step is.
+fn note_scope_io_failure(scope: &str) {
+    dbs(|d| {
+        if let Some(cell) = d.borrow().get(scope) {
+            note_io_failure(scope, cell);
+        }
+    });
 }
 
 /// Return the epoch installed with the active cell database.
@@ -2267,6 +2285,8 @@ pub fn sql_cursor_next(
                     "step SQL cursor",
                 )
                 .to_string();
+                // The step ran outside `with`, so nothing else notes it.
+                note_scope_io_failure(&cursor.scope);
                 if let Some(query) = cursor.cache_query.take() {
                     discard_cached_sql_statement(&cursor.scope, &query);
                 }
@@ -3613,6 +3633,10 @@ fn record_sqlite_operation_failure(
             && celld_logic::sqlite::SQLITE_NOMEM == rusqlite::ffi::SQLITE_NOMEM
             && celld_logic::sqlite::SQLITE_INTERRUPT == rusqlite::ffi::SQLITE_INTERRUPT,
     );
+    // Classify an I/O failure at the call that failed: the finalize, reset
+    // or rollback after it resets the code [`note_io_failure`] reads.
+    // SAFETY: `database` is the live handle the failed call ran on.
+    unsafe { keep_io_failure_of(database, false) };
     let now_autocommit = unsafe { rusqlite::ffi::sqlite3_get_autocommit(database) != 0 };
     if celld_logic::sqlite::poisons_actor(result_code, started_in_transaction, now_autocommit) {
         sql_critical_errors(|errors| {
