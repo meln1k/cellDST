@@ -28,7 +28,8 @@
 //!   database opened by its name is a plain file, so no second sparse view
 //!   can mark the cell's hydration set for bytes the cell never received.
 //! - The fault runs on the calling thread and touches no runtime; a failure
-//!   surfaces to SQLite as `SQLITE_IOERR_READ` on that read.
+//!   surfaces to SQLite as an I/O error on that read: a failed fetch as
+//!   [`SQLITE_IOERR_FETCH`], anything else as `SQLITE_IOERR_READ`.
 //! - Unregistering frees the registration; open files keep their own
 //!   references to the reader and the hydration set, and SQLite opens
 //!   nothing new through an unregistered VFS.
@@ -44,6 +45,12 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 /// Type-erased page reader so one VFS registration can serve any client type.
+/// The extended result code of a read whose page the bucket did not
+/// deliver. SQLite treats it as any I/O error, but it says nothing of the
+/// local disk, so celld does not count it as a failed device. SQLite's own
+/// extended I/O codes stay far below it.
+pub const SQLITE_IOERR_FETCH: std::ffi::c_int = ffi::SQLITE_IOERR | (200 << 8);
+
 pub trait PageReader: Send + Sync {
     fn page_size(&self) -> u32;
     fn commit(&self) -> u32;
@@ -167,7 +174,7 @@ unsafe fn x_read_inner(
                 // reads. The page is in the local file by then; read it there
                 // instead of failing the query.
                 Err(_) if state.hydrated.lock().unwrap().contains(&pgno) => continue,
-                Err(_) => return ffi::SQLITE_IOERR_READ,
+                Err(_) => return SQLITE_IOERR_FETCH,
             };
             let mut hydrated = state.hydrated.lock().unwrap();
             if hydrated.contains(&pgno) {

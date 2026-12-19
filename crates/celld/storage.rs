@@ -976,10 +976,13 @@ pub(crate) fn is_io_failure(error: &anyhow::Error) -> bool {
     })
 }
 
-/// Whether a SQLite extended result code reports a failed I/O call. An
-/// out-of-memory error SQLite files under I/O is not one.
+/// Whether a SQLite extended result code reports a failed I/O call on the
+/// local disk. An out-of-memory error SQLite files under I/O is not one,
+/// nor is a paged read whose page the bucket did not deliver.
 fn io_code(code: std::ffi::c_int) -> bool {
-    code & 0xff == rusqlite::ffi::SQLITE_IOERR && code != rusqlite::ffi::SQLITE_IOERR_NOMEM
+    code & 0xff == rusqlite::ffi::SQLITE_IOERR
+        && code != rusqlite::ffi::SQLITE_IOERR_NOMEM
+        && code != celld_ltx::paged_vfs::SQLITE_IOERR_FETCH
 }
 
 /// After a call on `scope`'s database: if it failed an I/O call, fail the

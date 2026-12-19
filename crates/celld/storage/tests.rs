@@ -2,8 +2,9 @@
 
 /// Only a device error on the cell's database or lost frames make an error
 /// a storage failure (`is_io_failure`), so the core discards the database.
-/// A full disk, a timed-out wait, a failed upload or an `EIO` from another
-/// file may pass on the next attempt, or is not this database's.
+/// A full disk, a timed-out wait, a failed upload, a paged read whose fetch
+/// failed or an `EIO` from another file may pass on the next attempt, or is
+/// not this database's.
 #[test]
 fn is_io_failure_counts_only_device_errors_on_the_database() {
     let barrier = |error: anyhow::Error| {
@@ -25,4 +26,13 @@ fn is_io_failure_counts_only_device_errors_on_the_database() {
     assert!(!super::is_io_failure(&barrier(ltx(upload))));
     let elsewhere = anyhow::Error::new(os(libc::EIO)).context("read the module bundle");
     assert!(!super::is_io_failure(&elsewhere));
+    let sqlite = |code| {
+        let failure = rusqlite::ffi::Error::new(code);
+        anyhow::Error::new(rusqlite::Error::SqliteFailure(failure, None))
+    };
+    assert!(super::is_io_failure(&sqlite(
+        rusqlite::ffi::SQLITE_IOERR_READ
+    )));
+    let fetch = celld_ltx::paged_vfs::SQLITE_IOERR_FETCH;
+    assert!(!super::is_io_failure(&sqlite(fetch)));
 }
