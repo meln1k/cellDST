@@ -179,37 +179,6 @@ async fn flush_shutdown_connections<Frames, Connections>(
 }
 
 // Keep the runtime owner and the follower fallback in one consumed selection.
-// The process must finalize this value before it starts application services,
-// so a caller cannot forget the follower-only owner on a non-runtime path.
-struct DurabilityOwnerSelection {
-    runtime_owner: Option<celld::node_log::DurabilityOwner>,
-    follower: Option<Arc<celld::node_log::FollowerStore>>,
-}
-
-impl DurabilityOwnerSelection {
-    fn new(follower: Option<Arc<celld::node_log::FollowerStore>>) -> Self {
-        Self {
-            runtime_owner: None,
-            follower,
-        }
-    }
-
-    fn install_runtime(&mut self, owner: celld::node_log::DurabilityOwner) {
-        assert!(
-            self.runtime_owner.is_none(),
-            "the runtime durability owner was already installed"
-        );
-        self.runtime_owner = Some(owner);
-    }
-
-    fn select(self) -> Option<celld::node_log::DurabilityOwner> {
-        self.runtime_owner.or_else(|| {
-            self.follower
-                .map(celld::node_log::DurabilityOwner::new_follower)
-        })
-    }
-}
-
 // Keep the phase-one durability result inside the complete preparation
 // decision. A timeout runs fallback, so it must override a successful drain.
 fn clean_reload_is_eligible(
@@ -3895,33 +3864,92 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
     let resume_generation = celld::runtime::take_clean_reload_generation(&data_dir, &node);
     let clean_reload_candidate = resume_generation.is_some();
     let drain_pins = DrainPinRegistry::default();
-    let actor = Actor::from_environment_with_services(
-        AdmissionLimits {
-            resident: max_resident,
-            activations: max_activations,
-            evictions: MAX_EVICTIONS,
-            releases: max_releases,
-            placement_weight,
-        },
-        fail_publish_once,
-        fence_tx,
-        ActorHostServices::engine(
-            runtime.clone(),
-            peer_http.clone(),
-            ActorServices {
-                drain_pins: drain_pins.clone(),
-                ownership,
-                peer_auth: peer_auth.clone(),
+    // The in-fleet log tier. Fleet is the default: without a healthy
+    // follower, writes need bucket proof. Maintenance recruits up to two
+    // followers; one healthy follower is sufficient for fleet proof.
+    // CELLD_DURABILITY=bucket always requires bucket proof, including when
+    // peers are available.
+    let durability = std::env::var("CELLD_DURABILITY").unwrap_or_else(|_| "fleet".into());
+    anyhow::ensure!(
+        matches!(durability.as_str(), "bucket" | "fleet"),
+        "CELLD_DURABILITY must be `bucket` or `fleet`"
+    );
+    let explorer_replication = runtime.as_ref().and_then(|runtime| runtime.replication());
+    let local_cache_replication = explorer_replication.clone();
+    let (websocket_tx, mut websocket_rx) = mpsc::unbounded_channel();
+    let ownership_configured = settings.bucket.is_some();
+    let booted = celld::node_boot::boot_node(
+        celld::node_boot::NodeSpec {
+            limits: AdmissionLimits {
+                resident: max_resident,
+                activations: max_activations,
+                evictions: MAX_EVICTIONS,
+                releases: max_releases,
+                placement_weight,
             },
-        ),
-        ActorIdentity {
-            node: node.clone(),
-            advertise: advertise.clone(),
-            region: settings.region.clone(),
+            fail_publish_once,
+            fence: fence_tx,
+            services: ActorHostServices::engine(
+                runtime.clone(),
+                peer_http.clone(),
+                ActorServices {
+                    drain_pins: drain_pins.clone(),
+                    ownership,
+                    peer_auth: peer_auth.clone(),
+                },
+            ),
+            identity: ActorIdentity {
+                node: node.clone(),
+                advertise: advertise.clone(),
+                region: settings.region.clone(),
+            },
+            resume_generation,
+            data_dir: data_dir.clone(),
+            // Bundle the paced tiering: one PUT per node-flush instead of
+            // one per cell-transaction, the Class A collapse, measured at
+            // 208x against per-transaction PUTs.
+            ltx: (explorer_replication.as_ref())
+                .filter(|_| ownership_configured)
+                .map(|replication| replication.ltx()),
+            log_transport: Arc::new(celld::node_log::SignedPeerTransport::new(peer_auth.clone())),
+            nudge: tx.clone(),
+            fleet: durability == "fleet",
         },
-        resume_generation,
+        |follower| {
+            Ok(AppHandle {
+                tx,
+                runtime,
+                hosted_cells: Default::default(),
+                reload: reload_tx.clone(),
+                peer_http,
+                peer_auth,
+                advertise: advertise.clone(),
+                websockets: websocket_tx,
+                draining: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                fleet_ready: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                public_in_flight: Arc::new(AtomicUsize::new(0)),
+                drain_pins,
+                trust_forwarded_headers: settings.trust_forwarded_headers,
+                max_outbound_websockets: celld::env_vars::positive_or(
+                    "CELLD_MAX_OUTBOUND_WEBSOCKETS",
+                    DEFAULT_MAX_OUTBOUND_WEBSOCKETS,
+                )?,
+                max_request_body_bytes,
+                operation_deadline_ms: celld::actor::operation_deadline_ms()?,
+                follower,
+            })
+        },
+        // Serve the retained follower disks throughout the recovery ladder,
+        // including retry backoffs, so a fleet restart can recover without
+        // waiting for another node's lease.
+        |app, recovery| recover_with_follower_listener(&internal_listener, app, recovery),
     )
     .await?;
+    let celld::node_boot::BootedNode {
+        actor,
+        app,
+        durability: mut durability_owner,
+    } = booted;
     let process_generation = actor.lease_spec.generation.clone();
     let ownership_name = actor.ownership.name();
     // Keep the fleet reader beside the readiness task before the actor moves
@@ -3931,97 +3959,6 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
         Ownership::Bucket(ownership) => Some(ownership.clone()),
         Ownership::Memory(_) => None,
     };
-    let explorer_replication = runtime.as_ref().and_then(|runtime| runtime.replication());
-    let local_cache_replication = explorer_replication.clone();
-    let (websocket_tx, mut websocket_rx) = mpsc::unbounded_channel();
-    // The log tier's follower store (crate::node_log): fragments other
-    // leaders replicate here live under the node's data dir beside the cell
-    // databases.
-    let follower = match &actor.ownership {
-        Ownership::Bucket(bucket_ownership) if settings.bucket.is_some() => {
-            Some(Arc::new(celld::node_log::FollowerStore::new(
-                &data_dir,
-                Some(Arc::new(bucket_ownership.bucket_client())),
-                &node,
-            )))
-        }
-        _ => None,
-    };
-    let app = AppHandle {
-        tx,
-        runtime,
-        hosted_cells: Default::default(),
-        reload: reload_tx.clone(),
-        peer_http,
-        peer_auth,
-        advertise: advertise.clone(),
-        websockets: websocket_tx,
-        draining: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        fleet_ready: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        public_in_flight: Arc::new(AtomicUsize::new(0)),
-        drain_pins,
-        trust_forwarded_headers: settings.trust_forwarded_headers,
-        max_outbound_websockets: celld::env_vars::positive_or(
-            "CELLD_MAX_OUTBOUND_WEBSOCKETS",
-            DEFAULT_MAX_OUTBOUND_WEBSOCKETS,
-        )?,
-        max_request_body_bytes,
-        operation_deadline_ms: celld::actor::operation_deadline_ms()?,
-        follower: follower.clone(),
-    };
-
-    // The in-fleet log tier, v0. The takeover interlock is installed in
-    // every posture — a bucket-posture node can take over from a
-    // fleet-posture one and must find a complete bucket — while shipping
-    // requires the explicit fleet posture.
-    // Fleet is the default: without a healthy follower, writes need bucket
-    // proof. Maintenance recruits up to two followers; one healthy follower
-    // is sufficient for fleet proof. CELLD_DURABILITY=bucket always requires
-    // bucket proof, including when peers are available.
-    let durability = std::env::var("CELLD_DURABILITY").unwrap_or_else(|_| "fleet".into());
-    anyhow::ensure!(
-        matches!(durability.as_str(), "bucket" | "fleet"),
-        "CELLD_DURABILITY must be `bucket` or `fleet`"
-    );
-    let mut durability_owner = DurabilityOwnerSelection::new(follower.clone());
-    if let Ownership::Bucket(bucket_ownership) = &actor.ownership {
-        if let (Some(replication), Some(spec)) = (
-            app.runtime
-                .as_ref()
-                .and_then(|runtime| runtime.replication()),
-            settings.bucket.clone(),
-        ) {
-            let _ = spec;
-            let ltx = replication.ltx();
-            // Bundle the paced tiering: one PUT per node-flush instead of
-            // one per cell-transaction — the Class A collapse, measured at
-            // 208x against per-transaction PUTs. The shipper and the bundle
-            // sink are installed as one durability registration.
-            let manager = celld::node_boot::install_node_log(
-                &actor,
-                &node,
-                bucket_ownership.clone(),
-                ltx.clone(),
-                Arc::new(celld::node_log::SignedPeerTransport::new(
-                    app.peer_auth.clone(),
-                )),
-                app.tx.clone(),
-            )?;
-            // Serve the retained follower disks throughout the recovery
-            // ladder, including retry backoffs, so a fleet restart can
-            // recover without waiting for another node's lease.
-            let recovered = recover_with_follower_listener(
-                &internal_listener,
-                app.clone(),
-                celld::node_boot::recover_predecessor(manager, actor.lease_spec.ttl_ms),
-            )
-            .await?;
-            let mut owner = celld::node_log::DurabilityOwner::new(recovered, durability == "fleet");
-            owner.start_background(follower.clone());
-            durability_owner.install_runtime(owner);
-        }
-    }
-    let mut durability_owner = durability_owner.select();
     let (do_call_tx, mut do_call_rx) = mpsc::unbounded_channel();
     celld::js::set_do_call_tx(do_call_tx);
     let (gate_tx, mut gate_rx) = mpsc::unbounded_channel();

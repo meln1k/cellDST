@@ -2564,8 +2564,12 @@ restore, memory pressure, deploys, HTTP itself (hyper does not replay, so
 the wire carries requests in its own frame), and the ordered log stream.
 Peer handoff and the handoff shutdown run only with the **drain** extra.
 Moonpool's network and storage fault families run only with their extras.
-The node assembly
-and the waker task in `sim/fleet/node.rs` follow `main.rs` by hand; the
+A node boots as `main` does, through `node_boot::boot_node`: the actor,
+the follower store, the node log, the predecessor's recovery while the
+recovery listener serves, and the durability owner. What stays by hand in
+`sim/fleet/node.rs` is what differs by platform: the scripted host and
+its services, the handle's fields, the wire listener, the core run on the
+process's own task (`main` gives it a thread), and the waker task. The
 shutdown's deadlines, drain token and pacing are the shipped
 `ShutdownDrain`.
 

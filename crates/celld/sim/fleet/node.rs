@@ -7,8 +7,8 @@ use super::run::{Bundle, Config, Run};
 use super::shutdown::{drain_and_seal, judge_stop, Shutdown};
 use crate::accept_backoff::AcceptBackoff;
 use crate::actor::{
-    Actor, ActorHostServices, ActorIdentity, ActorServices, AdmissionLimits, AppHandle,
-    DrainPinRegistry, Ownership,
+    ActorHostServices, ActorIdentity, ActorServices, AdmissionLimits, AppHandle, DrainPinRegistry,
+    Ownership,
 };
 use crate::asyncrt::{self, Exec, ProcessGate, ProviderExec};
 use crate::cell_host::CellHost;
@@ -244,133 +244,117 @@ impl Life {
         let (fence, mut fenced) = mpsc::unbounded_channel();
         let peer_auth = Arc::new(crate::peer_auth::PeerAuth::new([0; 32], &node).unwrap());
         let drain_pins = DrainPinRegistry::default();
-        let actor = Actor::from_environment_with_services(
-            AdmissionLimits {
-                resident: 4,
-                activations: 2,
-                evictions: 2,
-                releases: 2,
-                placement_weight: 1,
-            },
-            false,
-            fence,
-            ActorHostServices {
-                host: Some(CellHost::Hosted(Arc::new(host.clone()))),
-                handoff: Arc::new(WireHandoffTransport { wire: wire.clone() }),
-                shared: ActorServices {
-                    drain_pins: drain_pins.clone(),
-                    ownership: Some(Ownership::Bucket(ownership.clone())),
-                    peer_auth: peer_auth.clone(),
-                },
-            },
-            ActorIdentity {
-                node: node.clone(),
-                advertise: advertise.clone(),
-                region: "sim".into(),
-            },
-            None,
-        )
-        .await
-        .expect("the actor builds");
         run.audit_boot(&trace, &ip, core.clone());
-        let follower = {
-            let (bucket, node) = (bucket.clone(), node.clone());
-            asyncrt::on_disk(move || {
-                Arc::new(crate::node_log::FollowerStore::new(
-                    std::path::Path::new("/data"),
-                    Some(Arc::new(bucket)),
-                    &node,
-                ))
-            })
-            .await
-        };
-        let manager = crate::node_boot::install_node_log(
-            &actor,
-            &node,
-            ownership.clone(),
-            host.ltx(),
-            Arc::new(WireLogTransport {
-                wire,
-                auth: peer_auth.clone(),
-            }),
-            messages.clone(),
-        )
-        .expect("the node log installs");
         let shutdown = Shutdown {
             bucket: bucket.clone(),
-            ownership,
+            ownership: ownership.clone(),
             durability: Arc::default(),
             drain_grace_ms: options.extras.drain_grace_ms,
         };
-        let app = AppHandle {
-            tx: messages,
-            runtime: None,
-            hosted_cells: crate::actor::HostedCellsHandle(Some(Arc::new(host.clone()))),
-            reload: crate::generation::reload_channel().0,
-            // Only `main`'s routes send with it. Built without root
-            // certificates, so a boot reads none from the host's disk.
-            peer_http: reqwest::Client::builder()
-                .tls_built_in_root_certs(false)
-                .build()
-                .expect("an HTTP client without TLS roots builds"),
-            peer_auth,
-            advertise,
-            websockets: mpsc::unbounded_channel().0,
-            max_outbound_websockets: 0,
-            draining: Arc::default(),
-            fleet_ready: Arc::default(),
-            public_in_flight: Arc::default(),
-            drain_pins,
-            follower: Some(follower.clone()),
-            trust_forwarded_headers: false,
-            max_request_body_bytes: 1 << 20,
-            operation_deadline_ms: 30_000,
-        };
-        // The listener comes up before recovery, as `main`'s recovery
-        // listener does, serving only seal and tail until the node recovers.
         let recovered = Arc::new(AtomicBool::new(false));
-        let listener = match bundle
-            .providers
-            .network()
-            .bind(&format!("{ip}:{}", wire::PORT))
-            .await
-        {
-            Ok(listener) => listener,
-            Err(error) => return format!("bind failed: {error}"),
-        };
         let serving = Serving {
             recovering: false,
             eager_handoff_ack: options.planted(Mutation::EagerHandoffAck),
         };
-        asyncrt::spawn(serve(
-            listener,
-            app.clone(),
-            serving,
-            recovered.clone(),
-            core.tally.clone(),
-        ))
-        .detach();
-        // Recovery before install, as at boot: the predecessor's folded log
-        // is in the lease record this process is about to replace.
-        // `main` takes SIGTERM only once it has recovered its predecessor's
-        // log; before that the signal ends the process.
-        let recovered_log = asyncrt::select! {
-            recovered = crate::node_boot::recover_predecessor(manager, LEASE_TTL_MS) => {
-                match recovered {
-                    Ok(recovered_log) => recovered_log,
-                    Err(error) => return format!("{error:#}"),
+        let booted = crate::node_boot::boot_node(
+            crate::node_boot::NodeSpec {
+                limits: AdmissionLimits {
+                    resident: 4,
+                    activations: 2,
+                    evictions: 2,
+                    releases: 2,
+                    placement_weight: 1,
+                },
+                fail_publish_once: false,
+                fence,
+                services: ActorHostServices {
+                    host: Some(CellHost::Hosted(Arc::new(host.clone()))),
+                    handoff: Arc::new(WireHandoffTransport { wire: wire.clone() }),
+                    shared: ActorServices {
+                        drain_pins: drain_pins.clone(),
+                        ownership: Some(Ownership::Bucket(ownership)),
+                        peer_auth: peer_auth.clone(),
+                    },
+                },
+                identity: ActorIdentity {
+                    node: node.clone(),
+                    advertise: advertise.clone(),
+                    region: "sim".into(),
+                },
+                resume_generation: None,
+                data_dir: "/data".into(),
+                ltx: Some(host.ltx()),
+                log_transport: Arc::new(WireLogTransport {
+                    wire,
+                    auth: peer_auth.clone(),
+                }),
+                nudge: messages.clone(),
+                fleet: options.posture == Posture::Fleet,
+            },
+            |follower| {
+                Ok(AppHandle {
+                    tx: messages,
+                    runtime: None,
+                    hosted_cells: crate::actor::HostedCellsHandle(Some(Arc::new(host.clone()))),
+                    reload: crate::generation::reload_channel().0,
+                    // Only `main`'s routes send with it. Built without root
+                    // certificates, so a boot reads none from the host's disk.
+                    peer_http: reqwest::Client::builder()
+                        .tls_built_in_root_certs(false)
+                        .build()
+                        .expect("an HTTP client without TLS roots builds"),
+                    peer_auth,
+                    advertise,
+                    websockets: mpsc::unbounded_channel().0,
+                    max_outbound_websockets: 0,
+                    draining: Arc::default(),
+                    fleet_ready: Arc::default(),
+                    public_in_flight: Arc::default(),
+                    drain_pins,
+                    follower,
+                    trust_forwarded_headers: false,
+                    max_request_body_bytes: 1 << 20,
+                    operation_deadline_ms: 30_000,
+                })
+            },
+            |app, recovery| async {
+                // The listener comes up before recovery, as `main`'s
+                // recovery listener does, serving only seal and tail until
+                // the node recovers.
+                let listener = (bundle.providers.network())
+                    .bind(&format!("{ip}:{}", wire::PORT))
+                    .await
+                    .map_err(|error| anyhow::anyhow!("bind failed: {error}"))?;
+                asyncrt::spawn(serve(
+                    listener,
+                    app,
+                    serving,
+                    recovered.clone(),
+                    core.tally.clone(),
+                ))
+                .detach();
+                // `main` takes SIGTERM only once it has recovered its
+                // predecessor's log; before that the signal ends the process.
+                asyncrt::select! {
+                    recovered = recovery => recovered,
+                    () = sigterm.cancelled() => Err(anyhow::anyhow!("stopped before it recovered")),
                 }
-            }
-            () = sigterm.cancelled() => return "stopped before it recovered".into(),
+            },
+        )
+        .await;
+        let crate::node_boot::BootedNode {
+            actor,
+            app,
+            durability,
+        } = match booted {
+            Ok(booted) => booted,
+            Err(error) => return format!("{error:#}"),
         };
         recovered.store(true, Ordering::SeqCst);
+        *shutdown.durability.lock().unwrap() = durability;
         if options.extras.alarms {
             asyncrt::spawn(waker(app.clone(), shutdown.clone(), node.clone())).detach();
         }
-        let mut durability =
-            crate::node_log::DurabilityOwner::new(recovered_log, options.posture == Posture::Fleet);
-        durability.start_background(Some(follower));
-        *shutdown.durability.lock().unwrap() = Some(durability);
         // SIGTERM drains the node while its core runs on, as `main` does.
         let stop = async {
             sigterm.cancelled().await;
