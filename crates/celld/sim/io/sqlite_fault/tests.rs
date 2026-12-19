@@ -106,3 +106,88 @@ fn an_io_failure_outlives_the_statements_after_it() {
     assert!(crate::storage::failed_io(&connection));
     assert!(!crate::storage::failed_io(&connection));
 }
+
+/// Open `scope` through the fault VFS at epoch 2, after `setup` ran on its
+/// database, with an empty page cache: the cell's next read of a page that
+/// `setup` wrote reaches the disk. The caller holds a turn.
+fn reopened_cell(directory: &tempfile::TempDir, scope: &str, setup: &str) {
+    let path = directory.path().join(format!("{scope}.db"));
+    let path = path.to_str().unwrap();
+    crate::storage::open_at_epoch(scope, path, 2, false, None, false).unwrap();
+    crate::storage::close(scope);
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .execute_batch(setup)
+        .unwrap();
+    crate::sim::io::sqlite_fault::register();
+    let vfs = Some(crate::sim::io::sqlite_fault::VFS_NAME);
+    crate::storage::open_at_epoch(scope, path, 2, false, vfs, false).unwrap();
+}
+
+/// Sixty-four rows of 4,000 bytes, each on its own page.
+const PAGES_OF_ROWS: &str = "CREATE TABLE t(v BLOB);
+     WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<64)
+     INSERT INTO t SELECT zeroblob(4000) FROM n;";
+
+/// The storage failures the turn reported, after `scope` failed a read.
+fn reported_failures(scope: &str) -> Vec<(String, u64)> {
+    let failures = crate::storage::take_turn_report().storage_failures;
+    assert!(
+        crate::storage::sql_critical_error(scope).is_some(),
+        "the cell answers after its read failed"
+    );
+    crate::storage::close(scope);
+    failures
+}
+
+/// A cursor's step that meets a bad sector reports the cell's storage
+/// failure, though the step runs outside `with` (celld 871e77e).
+#[test]
+fn a_cursor_step_that_fails_a_read_reports_the_cell() {
+    let directory = tempfile::tempdir().unwrap();
+    let cells = crate::storage::Cells::default();
+    let _turn = cells.install();
+    reopened_cell(&directory, "cursor", PAGES_OF_ROWS);
+    let started = crate::storage::sql_cursor_start("cursor", "SELECT v FROM t", &[]).unwrap();
+    let stepped = crate::sim::io::sqlite_fault::under_read_fault(|| {
+        crate::storage::sql_cursor_next("cursor", started.0)
+    });
+    assert!(stepped.is_err(), "the step read under the fault");
+    assert_eq!(reported_failures("cursor"), vec![("cursor".into(), 2)]);
+}
+
+/// A D1 batch whose read fails rolls back and reports the cell.
+#[test]
+fn a_d1_batch_that_fails_a_read_reports_the_cell() {
+    let directory = tempfile::tempdir().unwrap();
+    let cells = crate::storage::Cells::default();
+    let _turn = cells.install();
+    reopened_cell(&directory, "batch", PAGES_OF_ROWS);
+    let request = r#"{"mode":"batch","statements":[
+        {"sql":"INSERT INTO t VALUES (1)"},
+        {"sql":"SELECT sum(length(v)) FROM t"}]}"#;
+    let response = crate::sim::io::sqlite_fault::under_read_fault(|| {
+        crate::storage::d1_run_json("batch", request)
+    });
+    assert!(response.contains(r#""error""#), "{response}");
+    assert_eq!(reported_failures("batch"), vec![("batch".into(), 2)]);
+}
+
+/// An alarm's due read that fails finds no alarm and reports the cell.
+#[test]
+fn an_alarm_read_that_fails_reports_the_cell() {
+    let directory = tempfile::tempdir().unwrap();
+    let cells = crate::storage::Cells::default();
+    let _turn = cells.install();
+    reopened_cell(
+        &directory,
+        "alarm",
+        "INSERT INTO _cf_ALARM(scope,at_ms,retry,counted_retry,generation)
+         VALUES ('alarm', 5, 0, 0, 1);",
+    );
+    let due = crate::sim::io::sqlite_fault::under_read_fault(|| {
+        crate::storage::due_alarm_entry("alarm", i64::MAX)
+    });
+    assert_eq!(due, None);
+    assert_eq!(reported_failures("alarm"), vec![("alarm".into(), 2)]);
+}

@@ -4,8 +4,10 @@
 //!
 //! A thin wrapper over SQLite's default VFS. Every method forwards, except
 //! `xOpen`, which labels the file with the connection role in force on the
-//! opening thread, and `xWrite`, which fails with `SQLITE_IOERR_WRITE` while
-//! the write fault is armed. A role names who opened a connection, so a test
+//! opening thread, `xWrite`, which fails with `SQLITE_IOERR_WRITE` while
+//! the write fault is armed, and `xRead`, which fails with
+//! `SQLITE_IOERR_READ`, as a bad sector does, while the calling thread
+//! holds the read fault ([`under_read_fault`]). A role names who opened a connection, so a test
 //! can tell the cell's own connection from celld's replication connections.
 
 use rusqlite::ffi;
@@ -25,6 +27,22 @@ static WRITE_FAULT: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     static ROLE: RefCell<&'static str> = const { RefCell::new(DEFAULT_ROLE) };
+    static READ_FAULT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `read` with every read through the fault VFS on this thread
+/// failing. SQLite reads on the thread that calls it, so the fault reaches
+/// no other thread's connections.
+pub fn under_read_fault<T>(read: impl FnOnce() -> T) -> T {
+    struct Disarm;
+    impl Drop for Disarm {
+        fn drop(&mut self) {
+            READ_FAULT.with(|fault| fault.set(false));
+        }
+    }
+    READ_FAULT.with(|fault| fault.set(true));
+    let _disarm = Disarm;
+    read()
 }
 
 /// Arm or disarm the write fault: while armed, every write through the fault
@@ -154,6 +172,18 @@ unsafe extern "C" fn x_write(
     ((*base_methods(file)).xWrite.unwrap())(base_file(file), buf, amt, ofst)
 }
 
+unsafe extern "C" fn x_read(
+    file: *mut ffi::sqlite3_file,
+    buf: *mut c_void,
+    amt: c_int,
+    ofst: ffi::sqlite3_int64,
+) -> c_int {
+    if READ_FAULT.with(|fault| fault.get()) {
+        return ffi::SQLITE_IOERR_READ;
+    }
+    ((*base_methods(file)).xRead.unwrap())(base_file(file), buf, amt, ofst)
+}
+
 unsafe extern "C" fn x_close(file: *mut ffi::sqlite3_file) -> c_int {
     let inner = base_file(file);
     let rc = match (*base_methods(file)).xClose {
@@ -172,7 +202,6 @@ macro_rules! forward_io {
     };
 }
 
-forward_io!(x_read(buf: *mut c_void, amt: c_int, ofst: ffi::sqlite3_int64) -> c_int => xRead);
 forward_io!(x_truncate(size: ffi::sqlite3_int64) -> c_int => xTruncate);
 forward_io!(x_sync(flags: c_int) -> c_int => xSync);
 forward_io!(x_file_size(size: *mut ffi::sqlite3_int64) -> c_int => xFileSize);
