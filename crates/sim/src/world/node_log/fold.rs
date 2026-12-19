@@ -122,21 +122,19 @@ impl World {
         // conservative as a shipping one.
         let (epoch, proved, witnessed) = (entry.epoch, entry.proved, gathered.witnessed);
         let m = &self.machines[node];
-        let live = (m.proc.as_ref().filter(|_| m.inc == inc))
-            .and_then(|p| p.log.as_ref())
-            .is_some_and(|log| log.session == session && log.epoch == epoch);
-        if live && !self.outstanding(node) && !gathered.undecided && !witnessed {
+        let asker = m.proc.as_ref().filter(|_| m.inc == inc);
+        let gone = asker.is_none();
+        // The asker's log posture, if it still ships this session's epoch.
+        let posture = (asker.and_then(|p| p.log.as_ref()))
+            .filter(|log| log.session == session && log.epoch == epoch)
+            .map(|log| log.posture);
+        let outstanding = posture.is_some() && self.outstanding(node);
+        let degrade = posture.is_some() && !outstanding && !gathered.undecided && !witnessed;
+        if degrade {
             self.degrade(node, "a fold found no member holding the log epoch");
         }
-        let m = &self.machines[node];
-        let shipping = match m.proc.as_ref().filter(|_| m.inc == inc) {
-            None => true,
-            Some(p) => p.log.as_ref().is_some_and(|log| {
-                log.session == session
-                    && log.epoch == epoch
-                    && (log.posture == Posture::Shipping || self.outstanding(node))
-            }),
-        };
+        let shipping =
+            gone || posture.is_some_and(|p| outstanding || (p == Posture::Shipping && !degrade));
         let wait = self.config.mutation != Some(Mutation::LossWithoutWaiting);
         let undecided = gathered.undecided && wait;
         let verdict = log_tier::fold_verdict(proved, witnessed, undecided, shipping);
