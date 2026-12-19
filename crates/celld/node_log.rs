@@ -6942,11 +6942,11 @@ impl NodeLogManager {
                 complete_witnesses > 0,
                 undecided,
                 match shipper {
-                    Some(s) if s.outstanding.load(Ordering::SeqCst) > 0 => {
-                        log_tier::Shipper::RoundOut
-                    }
-                    Some(s) if s.is_active() => log_tier::Shipper::Active,
-                    _ => log_tier::Shipper::Stopped,
+                    Some(s) => log_tier::Shipper::at_epoch(
+                        s.outstanding.load(Ordering::SeqCst) > 0,
+                        s.is_active(),
+                    ),
+                    None => log_tier::Shipper::Stopped,
                 },
             );
             if let (Some(shipper), log_tier::FoldVerdict::DeclareLoss { degrade: true }) =

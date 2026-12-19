@@ -388,6 +388,18 @@ pub enum Shipper {
     RoundOut,
 }
 
+impl Shipper {
+    /// The shipper at the epoch: a round out decides before whether it
+    /// still ships, since that round may still complete a member.
+    pub fn at_epoch(round_out: bool, active: bool) -> Self {
+        match (round_out, active) {
+            (true, _) => Self::RoundOut,
+            (false, true) => Self::Active,
+            (false, false) => Self::Stopped,
+        }
+    }
+}
+
 /// The verdict for `fold_cell` and node-log recovery. An epoch without
 /// fleet acknowledgements folds whatever the followers hold: a bundle PUT
 /// can credit it with no follower appended to. One that may have them needs
@@ -558,5 +570,9 @@ mod tests {
                 "{inputs:?}"
             );
         }
+        // An active shipper with a round out waits for that round instead
+        // of degrading: the round may still complete a member.
+        let shipper = Shipper::at_epoch(true, true);
+        assert_eq!(fold_verdict(true, false, false, shipper), Refuse);
     }
 }

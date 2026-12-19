@@ -125,11 +125,14 @@ impl World {
             .filter(|log| log.session == session && log.epoch == epoch)
             .map(|log| log.posture);
         let shipper = match posture {
-            // A gone asker's last rounds may still land.
+            // A gone asker's last rounds may still land, so the fold waits
+            // as for a round out. Production has no such case: a process
+            // that is gone decides nothing.
             _ if gone => Shipper::RoundOut,
-            Some(_) if self.outstanding(node) => Shipper::RoundOut,
-            Some(Posture::Shipping) => Shipper::Active,
-            _ => Shipper::Stopped,
+            Some(posture) => {
+                Shipper::at_epoch(self.outstanding(node), posture == Posture::Shipping)
+            }
+            None => Shipper::Stopped,
         };
         let wait = self.config.mutation != Some(Mutation::LossWithoutWaiting);
         let undecided = gathered.undecided && wait;
