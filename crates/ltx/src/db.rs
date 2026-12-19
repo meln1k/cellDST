@@ -1130,21 +1130,41 @@ impl Db {
                 ffi::SQLITE_FCNTL_FILE_POINTER,
                 std::ptr::from_mut(&mut file).cast(),
             );
+            let unmapped = || {
+                tracing::debug!(
+                    event = "wal_index_unmapped",
+                    "the WAL index is not mapped; this capture checks no lost frames"
+                );
+                None
+            };
             if found != ffi::SQLITE_OK || file.is_null() || (*file).pMethods.is_null() {
-                return None;
+                return unmapped();
             }
             let methods = &*(*file).pMethods;
-            let map = methods.xShmMap.filter(|_| methods.iVersion >= 2)?;
+            let Some(map) = methods.xShmMap.filter(|_| methods.iVersion >= 2) else {
+                return unmapped();
+            };
             let mut region: *mut std::ffi::c_void = std::ptr::null_mut();
             if map(file, 0, 32 * 1024, 0, &mut region) != ffi::SQLITE_OK || region.is_null() {
-                return None;
+                return unmapped();
             }
             let copies = region.cast::<[u8; 48]>();
-            (0..8).find_map(|_| {
+            let index = (0..8).find_map(|_| {
+                // A writer updates the second copy, then the first, with a
+                // barrier between (`walIndexWriteHdr`); read them in the
+                // other order with one between, as `walIndexTryHdr` does.
                 let first = std::ptr::read_volatile(copies);
+                std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
                 let second = std::ptr::read_volatile(copies.add(1));
                 (first == second && first[12] != 0).then(|| WalIndex::parse(&first))
-            })
+            });
+            if index.is_none() {
+                tracing::debug!(
+                    event = "wal_index_unread",
+                    "the WAL index is being rewritten; this capture checks no lost frames"
+                );
+            }
+            index
         }
     }
 
