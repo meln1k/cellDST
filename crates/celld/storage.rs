@@ -1015,16 +1015,6 @@ fn note_io_failure(scope: &str, cell: &OpenCell) {
     cells(|c| c.storage_failures.borrow_mut().insert(root, cell.epoch));
 }
 
-/// [`note_io_failure`] after a call made outside [`with`], as a cursor's
-/// step is.
-fn note_scope_io_failure(scope: &str) {
-    dbs(|d| {
-        if let Some(cell) = d.borrow().get(scope) {
-            note_io_failure(scope, cell);
-        }
-    });
-}
-
 /// Return the epoch installed with the active cell database.
 pub(crate) fn activation_epoch(scope: &str) -> Option<u64> {
     dbs(|d| d.borrow().get(scope).map(|cell| cell.epoch))
@@ -2276,27 +2266,34 @@ pub fn sql_cursor_next(
         // live until the cursor is removed.
         let started_in_transaction =
             unsafe { rusqlite::ffi::sqlite3_get_autocommit(cursor.database) == 0 };
-        let step = unsafe { rusqlite::ffi::sqlite3_step(cursor.statement) };
-        match step {
-            rusqlite::ffi::SQLITE_ROW => Ok((Some(unsafe { sql_cursor_row(cursor.statement) }), 0)),
-            rusqlite::ffi::SQLITE_DONE => {
-                let rows_written = unsafe {
-                    total_changes_for_handle(cursor.database).saturating_sub(cursor.changes_before)
-                };
-                cursors.remove(&cursor_id);
-                Ok((None, rows_written))
-            }
-            _ => {
-                let error = sqlite_operation_failure(
+        // The step and its failure's handling run in `with`, which notes a
+        // failed I/O call on the cell's database as it does any other call's.
+        let stepped = with(&cursor.scope, |_| {
+            let step = unsafe { rusqlite::ffi::sqlite3_step(cursor.statement) };
+            match step {
+                rusqlite::ffi::SQLITE_ROW | rusqlite::ffi::SQLITE_DONE => Ok(step),
+                _ => Err(sqlite_operation_failure(
                     &cursor.scope,
                     cursor.database,
                     started_in_transaction,
                     step,
                     "step SQL cursor",
                 )
-                .to_string();
-                // The step ran outside `with`, so nothing else notes it.
-                note_scope_io_failure(&cursor.scope);
+                .to_string()),
+            }
+        });
+        match stepped.unwrap_or_else(|| Err(format!("no db for {scope}"))) {
+            Ok(rusqlite::ffi::SQLITE_ROW) => {
+                Ok((Some(unsafe { sql_cursor_row(cursor.statement) }), 0))
+            }
+            Ok(_) => {
+                let rows_written = unsafe {
+                    total_changes_for_handle(cursor.database).saturating_sub(cursor.changes_before)
+                };
+                cursors.remove(&cursor_id);
+                Ok((None, rows_written))
+            }
+            Err(error) => {
                 if let Some(query) = cursor.cache_query.take() {
                     discard_cached_sql_statement(&cursor.scope, &query);
                 }
