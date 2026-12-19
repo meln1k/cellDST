@@ -195,10 +195,13 @@ pub fn get(port: u16, path: &str) -> Option<(u16, String)> {
 /// `announced`, so a health check never reaches another test's process.
 fn ready(mut command: Command, announced: &str) -> Option<(Server, u16)> {
     // The tests read `console` lines at INFO, without color codes, whatever
-    // the developer's shell sets; a developer's own `RUST_LOG` still applies
-    // to everything else.
-    let filter = match std::env::var("RUST_LOG") {
-        Ok(filter) if !filter.is_empty() => format!("{filter},cell_console=info"),
+    // the developer's shell sets; a `RUST_LOG` the test sets, or else the
+    // developer's own, still applies to everything else.
+    let set = (command.get_envs())
+        .find(|(name, _)| *name == "RUST_LOG")
+        .and_then(|(_, filter)| filter?.to_str().map(str::to_string));
+    let filter = match set.or_else(|| std::env::var("RUST_LOG").ok()) {
+        Some(filter) if !filter.is_empty() => format!("{filter},cell_console=info"),
         _ => "info".to_string(),
     };
     command

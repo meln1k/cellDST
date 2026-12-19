@@ -447,9 +447,10 @@ database hits one fails every request on it until something drops that
 database; the system DST found the wedge under moonpool's storage faults
 (the **storage** extra, below). Production's storage classifies an I/O
 failure at the SQLite call that failed and fails the cell closed, and the
-turn that saw it reports it to the actor as it ends (`storage_observer`),
+turn that saw it reports it to the actor as it ends (`CellObserver`),
 before the turn's activity can finish; an alarm's turn reports the same
-way. The host marks the database failed before it reports
+way. `tests/storage_failure.rs` pins both orders on a real `celld dev`
+node, whose cell WAL writes a preloaded library fails with `EIO`. The host marks the database failed before it reports
 (`LtxRepl::mark_failed`, the flag a capture that finds lost frames also
 sets), and the mark is sticky: every later proof, eviction and release of
 that epoch refuses with `DatabaseUnreadable`. So the core decides the same
