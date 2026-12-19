@@ -2997,8 +2997,13 @@ fn d1_transaction_control(
     failure: fn(String) -> D1Failure,
 ) -> Result<(), D1Failure> {
     // A batch rolls back after a statement failed, and the rollback resets
-    // the code that says whether the statement failed an I/O call.
+    // the code that says whether the statement failed an I/O call. An I/O
+    // error can already have rolled the whole transaction back: then there
+    // is nothing to undo, and a ROLLBACK would only fail.
     if operation == D1TransactionOperation::Rollback {
+        if connection.is_autocommit() {
+            return Ok(());
+        }
         keep_io_failure(connection, false);
     }
     let result = without_sql_authorizer(connection, || connection.execute_batch(operation.sql()));
@@ -3118,14 +3123,12 @@ pub fn d1_run(scope: &str, request: &D1Request) -> Result<D1Response, D1Failure>
                     Ok(D1Response::Batch(results))
                 }
                 Err(failure) => {
-                    if !connection.is_autocommit() {
-                        let _ = d1_transaction_control(
-                            scope,
-                            connection,
-                            D1TransactionOperation::Rollback,
-                            d1_error,
-                        );
-                    }
+                    let _ = d1_transaction_control(
+                        scope,
+                        connection,
+                        D1TransactionOperation::Rollback,
+                        d1_error,
+                    );
                     Err(failure)
                 }
             }
@@ -3174,14 +3177,12 @@ pub fn d1_run(scope: &str, request: &D1Request) -> Result<D1Response, D1Failure>
                         })
                     }
                     Err(failure) => {
-                        if !connection.is_autocommit() {
-                            let _ = d1_transaction_control(
-                                scope,
-                                connection,
-                                D1TransactionOperation::Rollback,
-                                d1_exec_error,
-                            );
-                        }
+                        let _ = d1_transaction_control(
+                            scope,
+                            connection,
+                            D1TransactionOperation::Rollback,
+                            d1_exec_error,
+                        );
                         Err(failure)
                     }
                 }
@@ -3257,14 +3258,12 @@ pub fn d1_run(scope: &str, request: &D1Request) -> Result<D1Response, D1Failure>
                         // Keep the statement error. SQLite can already have
                         // rolled the transaction back, and a real rollback
                         // failure goes through the critical-error classifier.
-                        if !connection.is_autocommit() {
-                            let _ = d1_transaction_control(
-                                scope,
-                                connection,
-                                D1TransactionOperation::Rollback,
-                                d1_error,
-                            );
-                        }
+                        let _ = d1_transaction_control(
+                            scope,
+                            connection,
+                            D1TransactionOperation::Rollback,
+                            d1_error,
+                        );
                         Err(failure)
                     }
                 }
