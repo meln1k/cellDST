@@ -276,6 +276,10 @@ impl World {
         // reset's stop has not dropped yet.
         let observation = self.observation(node, cell);
         if let Some(epoch) = storage_failed {
+            let key = (cell.to_string(), epoch);
+            if let Some(replica) = self.machines[node].proc_mut().replicas.get_mut(&key) {
+                replica.io_failed = true;
+            }
             let cell = cell.to_string();
             self.drive(node, Event::StorageFailed { cell, epoch });
         }

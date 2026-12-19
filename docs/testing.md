@@ -449,14 +449,24 @@ database; the system DST found the wedge under moonpool's storage faults
 failure at the SQLite call that failed and fails the cell closed, and the
 turn that saw it reports it to the actor as it ends (`storage_observer`),
 before the turn's activity can finish; an alarm's turn reports the same
-way. A start that failed on the database says so in its result
-(`StartFailure::Storage`), and so does an eviction's durability proof
-(`EvictFailure::Storage`). The core resets a resident cell, as a failed
-proof does; refuses an eviction's proof still in flight and resets the
-cell (`ProofRefusedOnStorageFailure`); and the stop after a start that
-failed on storage discards the database instead of proving and keeping it
+way. The host marks the database failed before it reports
+(`LtxRepl::mark_failed`, the flag a capture that finds lost frames also
+sets), and the mark is sticky: every later proof, eviction and release of
+that epoch refuses with `DatabaseUnreadable`. So the core decides the same
+whichever order the report and a proof's or a stop's answer reach it in.
+Each answer says when it failed on storage (`RuntimeFailure::Storage`): a
+start's (`RuntimeStarted`), an eviction proof's (`DurabilityChecked`) and a
+stop's (`RuntimeStopFailed`). The core resets a resident cell, as a failed
+proof does, and ignores the report in any other phase; refuses an eviction
+whose proof failed on storage and resets the cell
+(`ProofFailedOnStorage`); discards the database with a reset stop when an
+eviction stop failed on storage, instead of restarting the cell on it
+(`EvictionUnreadableDiscards`); and the stop after a start that failed on
+storage discards the database instead of proving and keeping it
 (`CleanupDiscardsFailedStorage`). The next activation restores from the
-bucket. `Faults::storage_failures`
+bucket. Both orders are scripted in `reset_lifecycle.rs`
+(`a_proof_that_fails_on_storage_resets_the_cell`,
+`an_eviction_stop_that_fails_on_storage_discards_the_database`). `Faults::storage_failures`
 makes a handler's or a start's read hit a bad sector, from a stream forked
 after every other, and the mark stays on that database. In 2,000 swarm
 seeds the core resets a resident cell in 729 and discards a failed start's

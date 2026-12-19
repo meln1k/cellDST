@@ -3586,22 +3586,22 @@ impl State {
 
     /// Stop a cell whose runtime failed to start or publish with a cleanup
     /// stop, which proves its database durable and closes it before the cell
-    /// parks dormant (`runtime_stopped`). A start that failed on its
-    /// database (`StartFailure::Storage`) discards it with a reset instead.
+    /// parks dormant (`runtime_stopped`). A runtime that failed on its
+    /// database (`RuntimeFailure::Storage`) discards it with a reset instead.
     fn begin_cleanup(
         &mut self,
         id: &str,
         cell: &mut Cell,
         epoch: Epoch,
-        storage_failed: bool,
+        failure: RuntimeFailure,
         effects: &mut Vec<Effect>,
     ) {
-        let cause = match storage_failed {
-            true => {
+        let cause = match failure {
+            RuntimeFailure::Storage => {
                 self.probe(Probe::CleanupDiscardsFailedStorage);
                 StopCause::Reset
             }
-            false => StopCause::Cleanup,
+            RuntimeFailure::Failed => StopCause::Cleanup,
         };
         self.stop_cleaning(id, cell, epoch, cause, effects);
     }
@@ -4948,7 +4948,7 @@ impl State {
         op: OpId,
         isolate: Option<isolate::HeapId>,
         generation: u64,
-        result: Result<(), StartFailure>,
+        result: Result<(), RuntimeFailure>,
         effects: &mut Vec<Effect>,
     ) {
         let Some(id) = self.take_cell_op(
@@ -4995,8 +4995,7 @@ impl State {
                     true => Probe::SwapRestartFailed,
                     false => Probe::StartFailed,
                 });
-                let storage_failed = failure == StartFailure::Storage;
-                self.begin_cleanup(&id, &mut cell, epoch, storage_failed, effects);
+                self.begin_cleanup(&id, &mut cell, epoch, failure, effects);
                 self.finish_requests(&id, &mut cell, Err(RequestError::RuntimeFailed), effects);
                 resume_failed = cell.resume_demand;
             }
@@ -5057,7 +5056,7 @@ impl State {
             }
             Err(_) => {
                 self.probe(Probe::PublishFailed);
-                self.begin_cleanup(&id, &mut cell, epoch, false, effects);
+                self.begin_cleanup(&id, &mut cell, epoch, RuntimeFailure::Failed, effects);
             }
         }
         self.cells.insert(id.clone(), cell);
@@ -5339,21 +5338,39 @@ impl State {
 
     /// A stop could not finish. A bounded eviction ran out of time
     /// (`eviction_stop_failed`). A cleanup's final capture could not read
-    /// the database, which fails every attempt the same way: nothing on it
-    /// is the only copy of an acknowledged write, so the core discards it
-    /// with a reset stop, as a failed proof does. The next activation
+    /// the database, which fails every attempt the same way, or an
+    /// eviction's stop failed on storage: nothing on the database is the
+    /// only copy of an acknowledged write, so the core discards it with a
+    /// reset stop, as a failed proof does. The next activation
     /// restores from the bucket, and the requests that waited on the failed
     /// start get `DurabilityUnproven`.
-    fn runtime_stop_failed(&mut self, op: OpId, effects: &mut Vec<Effect>) {
+    fn runtime_stop_failed(
+        &mut self,
+        op: OpId,
+        failure: RuntimeFailure,
+        effects: &mut Vec<Effect>,
+    ) {
         let Some((id, mut cell, epoch, cause)) = self.take_cleaning(op) else {
             return;
         };
-        match cause {
-            StopCause::Evict { .. } => {
+        match (cause, failure) {
+            (StopCause::Evict { .. }, RuntimeFailure::Failed) => {
                 let error = EvictError::Failed(EvictFailure::RuntimeStop);
                 self.eviction_stop_failed(op, id, cell, epoch, error, effects);
             }
-            StopCause::Cleanup => {
+            // Restarting on a database the node cannot read or trust would
+            // serve from it: discard it, and fail the eviction.
+            (StopCause::Evict { .. }, RuntimeFailure::Storage) => {
+                self.probe(Probe::EvictionUnreadableDiscards);
+                let error = EvictError::Failed(EvictFailure::RuntimeStop);
+                self.finish_eviction(op, Err(error), effects);
+                self.eviction_permits.remove(&id);
+                cell.evict_rebalance = false;
+                cell.handoff = false;
+                self.stop_cleaning(&id, &mut cell, epoch, StopCause::Reset, effects);
+                self.cells.insert(id, cell);
+            }
+            (StopCause::Cleanup, _) => {
                 self.probe(Probe::CleanupUnreadableDiscards);
                 self.stop_cleaning(&id, &mut cell, epoch, StopCause::Reset, effects);
                 self.cells.insert(id, cell);
@@ -5650,6 +5667,28 @@ impl State {
         self.cells.values().filter(|cell| cell.swapping).count()
     }
 
+    /// The shell answered an eviction's proof. One that failed on the
+    /// cell's database refuses the eviction, and the resident cell resets.
+    fn proof_answered(
+        &mut self,
+        op: OpId,
+        result: Result<(), RuntimeFailure>,
+        effects: &mut Vec<Effect>,
+    ) {
+        // The proof's cell and epoch, before its answer moves the cell on.
+        let proving = (self.cell_ops.get(&op)).and_then(|id| match self.cells.get(id)?.phase {
+            Phase::EnsuringDurability { op: current, epoch } if current == op => {
+                Some((id.clone(), epoch))
+            }
+            _ => None,
+        });
+        self.durability_checked(op, result.map_err(|_| EvictFailure::Durability), effects);
+        if let (Some((id, epoch)), Err(RuntimeFailure::Storage)) = (proving, result) {
+            self.probe(Probe::ProofFailedOnStorage);
+            self.storage_failed(&id, epoch, effects);
+        }
+    }
+
     fn durability_checked(
         &mut self,
         op: OpId,
@@ -5700,10 +5739,6 @@ impl State {
                 self.eviction_permits.remove(&id);
                 self.probe(Probe::EvictionRefused);
                 self.finish_eviction(op, Err(EvictError::Failed(reason)), effects);
-                if reason == EvictFailure::Storage {
-                    self.probe(Probe::ResetOnStorageFailure);
-                    self.reset_cell(&id, epoch, effects);
-                }
             }
         }
     }
@@ -6700,11 +6735,12 @@ impl State {
 
     /// The cell's local database at `epoch` failed an I/O call. Serving on
     /// it would answer from a database the node cannot read, or cannot
-    /// trust after a failed write or sync, so reset the cell: a failed
-    /// proof's recovery, which restores from the bucket. While the runtime
-    /// starts or publishes at that epoch, the stop after its failure
-    /// discards the database instead. A report about an epoch the cell no
-    /// longer runs at changes nothing.
+    /// trust after a failed write or sync, so reset a resident cell: a
+    /// failed proof's recovery, which restores from the bucket. In any
+    /// other phase this changes nothing: the shell marks the database where
+    /// it lives, so the start, proof or stop under way fails on storage by
+    /// itself (`RuntimeFailure::Storage`), whichever order the report and
+    /// its answer arrive in.
     fn storage_failed(&mut self, id: &str, epoch: Epoch, effects: &mut Vec<Effect>) {
         let Some(cell) = self.cells.get_mut(id) else {
             return;
@@ -6714,16 +6750,6 @@ impl State {
                 self.probe(Probe::ResetOnStorageFailure);
                 self.reset_cell(id, epoch, effects);
             }
-            // An eviction's proof cannot keep a database the node cannot
-            // read: refuse it, as its deadline does, and reset the cell. Its
-            // answer, whenever it comes, finds the proof gone.
-            Phase::EnsuringDurability { op, epoch: current } if current == epoch => {
-                self.probe(Probe::ProofRefusedOnStorageFailure);
-                self.durability_checked(op, Err(EvictFailure::Storage), effects);
-            }
-            // A start reports its own (`StartFailure::Storage`); no turn
-            // runs before the publish; and a stop already under way decides
-            // its database by its own capture.
             _ => {}
         }
     }
@@ -7341,11 +7367,11 @@ pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
             ..
         } => state.generation_changed(generation, max_age_ms, &eager_classes),
         Event::Published { op, result } => state.published(op, result, &mut effects),
-        Event::DurabilityChecked { op, result } => {
-            state.durability_checked(op, result, &mut effects)
-        }
+        Event::DurabilityChecked { op, result } => state.proof_answered(op, result, &mut effects),
         Event::RuntimeStopped { op } => state.runtime_stopped(op, &mut effects),
-        Event::RuntimeStopFailed { op } => state.runtime_stop_failed(op, &mut effects),
+        Event::RuntimeStopFailed { op, failure } => {
+            state.runtime_stop_failed(op, failure, &mut effects)
+        }
         Event::RuntimeStopCancelled { op } => state.runtime_stop_cancelled(op, &mut effects),
         Event::Evict { cell } => state.evict(&cell, &mut effects),
         Event::EvictRequested { request, cell, .. } => {

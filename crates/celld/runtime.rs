@@ -566,8 +566,9 @@ struct AdmittedCellRequest {
 
 /// How a turn's report reaches the host. `drive_cell` calls it with what
 /// `take_turn_report` drained. It caches each alarm move on the cell's
-/// handle and forwards a real change to the alarm observer, and tells the
-/// storage observer of each cell whose database failed an I/O call. Both
+/// handle and forwards a real change to the alarm observer, and marks each
+/// cell's database that failed an I/O call failed (`LtxRepl::mark_failed`)
+/// before it tells the storage observer. Both
 /// send before the turn's activity can end, so the core resets the cell
 /// before it releases what may be the cell's last activity.
 #[doc(hidden)]
@@ -589,6 +590,7 @@ fn turn_reporter(
     cells: &Arc<Mutex<CellRegistry>>,
     observe: &AlarmObserver,
     storage: StorageObserver,
+    ltx: Option<Arc<crate::ltx_repl::LtxRepl>>,
 ) -> TurnReporter {
     let cells_ = cells.clone();
     let observe_ = observe.clone();
@@ -609,6 +611,9 @@ fn turn_reporter(
         // The core ignores a failure at an epoch the cell no longer runs
         // at: it belongs to a runtime already gone.
         for (scope, epoch) in report.storage_failures {
+            if let Some(ltx) = &ltx {
+                ltx.mark_failed(&scope, epoch);
+            }
             storage(scope, epoch);
         }
     })
@@ -759,7 +764,11 @@ impl RuntimeManager {
             region,
         )?;
         let cells = Arc::new(Mutex::new(CellRegistry::default()));
-        let turn_reporter = turn_reporter(&cells, &core.alarm_observer, storage_observer);
+        let ltx = core
+            .replication
+            .as_ref()
+            .map(|replication| replication.ltx());
+        let turn_reporter = turn_reporter(&cells, &core.alarm_observer, storage_observer, ltx);
         let manager = Self {
             core,
             cells,

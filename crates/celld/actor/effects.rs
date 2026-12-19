@@ -574,7 +574,7 @@ mod tests {
     }
 
     /// An unbounded cleanup whose release cannot read the database reports
-    /// the stop failed at once, so the core can discard it, instead of
+    /// the stop failed on storage at once, so the core can discard it, instead of
     /// retrying an attempt that fails the same way forever.
     #[test]
     fn an_unreadable_cleanup_reports_its_stop_failed() {
@@ -598,7 +598,10 @@ mod tests {
                 .expect("the stop reports instead of retrying");
             assert!(matches!(
                 completed.event,
-                Event::RuntimeStopFailed { op: 9 }
+                Event::RuntimeStopFailed {
+                    op: 9,
+                    failure: celld_logic::RuntimeFailure::Storage
+                }
             ));
             assert_eq!(attempts, 1);
         });

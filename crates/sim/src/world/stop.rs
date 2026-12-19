@@ -10,7 +10,7 @@
 //! `Failed`, and `evict` returns the error). Only then does a bounded stop
 //! read its deadline; any other stop tries again after a pause.
 
-use celld_logic::{Epoch, Event, OpId, StopCause};
+use celld_logic::{Epoch, Event, OpId, RuntimeFailure, StopCause};
 
 use super::replicator::Sector;
 use super::{AgendaKey, Work, World, OPERATION_DEADLINE_MS};
@@ -155,6 +155,14 @@ impl World {
         if stop.abandon {
             return self.abandoned(node, cell, epoch);
         }
+        // The shell refuses to evict or release a database it marked failed
+        // (`LtxRepl::evict`, `LtxRepl::release`): every attempt would fail
+        // the same way.
+        let refuses = matches!(stop.cause, StopCause::Evict { .. } | StopCause::Cleanup);
+        if refuses && self.replica_mut(node, cell, epoch).io_failed {
+            return self.stop_failed(node, cell, epoch, RuntimeFailure::Storage);
+        }
+        let stop = self.stop_mut(node, cell, epoch).expect("a stop");
         stop.phase = Phase::Capturing;
         stop.attempt_until = attempt_until;
         // An eviction captures a snapshot before it publishes; a cleanup
@@ -205,7 +213,7 @@ impl World {
                 self.checker.kept_unreadable_base(self.t, &who, cell, epoch);
             }
             (StopCause::Cleanup, Some(Sector::Wal)) if !retries => {
-                return self.stop_failed(node, cell, epoch);
+                return self.stop_failed(node, cell, epoch, RuntimeFailure::Storage);
             }
             (_, Some(_)) => return self.stop_attempt_failed(node, cell, epoch),
         }
@@ -232,7 +240,7 @@ impl World {
         let mono = self.mono(node);
         let stop = self.stop_mut(node, cell, epoch).expect("a stop");
         if stop.deadline_mono.is_some_and(|deadline| mono >= deadline) {
-            return self.stop_failed(node, cell, epoch);
+            return self.stop_failed(node, cell, epoch, RuntimeFailure::Failed);
         }
         stop.phase = Phase::Retrying;
         self.stats.stop_retries += 1;
@@ -244,12 +252,13 @@ impl World {
     }
 
     /// The stop ends without letting the cell go: `RuntimeStopFailed`.
-    fn stop_failed(&mut self, node: usize, cell: &str, epoch: Epoch) {
+    fn stop_failed(&mut self, node: usize, cell: &str, epoch: Epoch, failure: RuntimeFailure) {
         let stop = (self.replica_mut(node, cell, epoch).stop.take()).expect("a stop");
         if let Some(step) = stop.step {
             self.cancel(step);
         }
-        self.deliver(node, 1, Event::RuntimeStopFailed { op: stop.op });
+        let op = stop.op;
+        self.deliver(node, 1, Event::RuntimeStopFailed { op, failure });
     }
 
     /// `EvictionAbandoned`: the cell stays open at its epoch, and the core

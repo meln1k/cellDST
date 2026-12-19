@@ -17,7 +17,7 @@ use anyhow::Context as _;
 use celld_logic::{
     on_event, AdoptedCell, CapacityPeer, CasGuard, CasOutcome, CellId, Channel, Config, Effect,
     Event, EvictionAdmission, Failure, LeaseCasOutcome, NodeLeaseRecord, NodeLeaseSpec, OpId,
-    OwnerRecord, OwnershipOnEvict, Phase, RequestError, Route, StartFailure, State, StopCause,
+    OwnerRecord, OwnershipOnEvict, Phase, RequestError, Route, RuntimeFailure, State, StopCause,
     Timer, WebSocketKind, WorkerRoute,
 };
 use futures_util::stream::FuturesUnordered;
@@ -1288,18 +1288,19 @@ where
             );
             return CompletedEffect::plain(Event::RuntimeStopCancelled { op });
         }
-        // Only a cleanup's release of the root or of a facet returns this.
-        // Every attempt would fail the same way, so the core decides
-        // instead: it discards the databases.
+        // A database the node cannot read or trust: every attempt would
+        // fail the same way, so the core decides instead: it discards the
+        // databases.
         if (error.downcast_ref::<crate::replication::DatabaseUnreadable>()).is_some() {
             tracing::warn!(
                 event,
                 %cell,
                 epoch,
                 error = %format_args!("{error:#}"),
-                "the cleanup cannot read the database; the core discards it"
+                "the stop cannot read or trust the database; the core discards it"
             );
-            return CompletedEffect::plain(Event::RuntimeStopFailed { op });
+            let failure = RuntimeFailure::Storage;
+            return CompletedEffect::plain(Event::RuntimeStopFailed { op, failure });
         }
         if deadline_mono_ms.is_some_and(|deadline| crate::asyncrt::mono_ms() >= deadline) {
             tracing::warn!(
@@ -1309,7 +1310,8 @@ where
                 error = %format_args!("{error:#}"),
                 "the host did not release the cell before the deadline; restarting it in place"
             );
-            return CompletedEffect::plain(Event::RuntimeStopFailed { op });
+            let failure = RuntimeFailure::Failed;
+            return CompletedEffect::plain(Event::RuntimeStopFailed { op, failure });
         }
         tracing::warn!(
             event,
@@ -3171,7 +3173,7 @@ impl Actor {
         while let Some(event) = events.pop_front() {
             self.close_handoff_phase(&event);
             if let Event::RuntimeStopped { op }
-            | Event::RuntimeStopFailed { op }
+            | Event::RuntimeStopFailed { op, .. }
             | Event::RuntimeStopCancelled { op } = &event
             {
                 self.eviction_abandons.remove(op);
@@ -3747,8 +3749,8 @@ impl Actor {
                             .map_err(|error| {
                                 eprintln!("celld runtime start failed for {cell}: {error:#}");
                                 match crate::storage::is_io_failure(&error) {
-                                    true => StartFailure::Storage,
-                                    false => StartFailure::Failed,
+                                    true => RuntimeFailure::Storage,
+                                    false => RuntimeFailure::Failed,
                                 }
                             });
                         let isolate = placed.as_ref().ok().map(|(isolate, _)| *isolate);
@@ -3853,17 +3855,17 @@ impl Actor {
                     // (see `StepOutput::spawn_detached`).
                     out.spawn_detached(async move {
                         let proved = runtime.ensure_durable(&cell, epoch, revocable).await;
-                        // A database that lost what it committed fails every
-                        // later proof too. The core resets the cell when the
-                        // proof failed on it, or an idle cell would retry its
+                        // A database the node marked failed fails every later
+                        // proof too. The core resets the cell when the proof
+                        // failed on it, or an idle cell would retry its
                         // eviction forever.
                         let result = proved.map_err(|error| {
                             eprintln!(
                                 "celld durability proof failed for {cell} epoch {epoch}: {error:#}"
                             );
                             match crate::storage::is_io_failure(&error) {
-                                true => EvictFailure::Storage,
-                                false => EvictFailure::Durability,
+                                true => RuntimeFailure::Storage,
+                                false => RuntimeFailure::Failed,
                             }
                         });
                         CompletedEffect::plain(Event::DurabilityChecked { op, result })

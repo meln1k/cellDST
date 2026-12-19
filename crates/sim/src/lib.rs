@@ -300,7 +300,7 @@ pub enum Mutation {
     /// Caught by `work-cut-early`.
     CutWorkEarly,
     /// A start fails on a database with a bad sector without saying it
-    /// failed on storage (`StartFailure::Failed`), as when a rollback's
+    /// failed on storage (`RuntimeFailure::Failed`), as when a rollback's
     /// error hid the I/O error (celld a786d81). The core cleans the cell up instead of discarding
     /// it, and the cleanup's capture, which reads the WAL and not that
     /// page, keeps the database as a local base. Caught by
@@ -463,9 +463,10 @@ pub struct Faults {
     /// Chance that a handler's read of its cell's open database hits a bad
     /// sector, as a disk's latent sector error does: the handler fails
     /// with `SQLITE_IOERR`, and every later handler on that database fails
-    /// too. The shell reports `Event::StorageFailed`, and the core resets
-    /// the cell. The mark goes with the database when it closes. Only in
-    /// the chaos window.
+    /// too. The shell marks the database failed and reports
+    /// `Event::StorageFailed`, and the core resets the cell; an eviction's
+    /// proof or stop of a marked database fails on storage. The mark goes
+    /// with the database when it closes. Only in the chaos window.
     pub storage_failures: f64,
     /// Someone outside the fleet deletes the owner record of a cell, as a
     /// lifecycle rule can, once the record's epoch has LTX in the bucket.

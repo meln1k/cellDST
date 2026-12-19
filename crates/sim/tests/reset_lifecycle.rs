@@ -1,7 +1,7 @@
 use celld_logic::{
     on_event, pressure, wake, CasOutcome, Channel, Config, Effect, Event, Failure, OpId,
-    OwnershipOnEvict, Phase, ProofSource, RequestError, RestoreOutcome, RestoredAlarm, State,
-    StopCause, Timer, WebSocketKind,
+    OwnershipOnEvict, Phase, ProofSource, RequestError, RestoreOutcome, RestoredAlarm,
+    RuntimeFailure, State, StopCause, Timer, WebSocketKind,
 };
 
 fn reset_test_state() -> State {
@@ -545,25 +545,21 @@ fn successful_proof_keeps_sockets_and_settles_alarm_once() {
     .is_empty());
 }
 
-/// A storage failure while an eviction proves the cell refuses the proof
-/// and resets the cell, so the eviction cannot keep a database the node
-/// cannot read. The proof's late answer changes nothing.
-#[test]
-fn storage_failure_during_an_eviction_proof_resets_the_cell() {
-    let mut state = reset_test_state();
-    reset_test_activate(&mut state, 1, None);
-    on_event(&mut state, Event::ActivityFinished { request: 1 });
-    let effects = on_event(&mut state, Event::Evict { cell: "c".into() });
-    let (proof, epoch) = effects
-        .iter()
+/// An idle cell evicting, up to its proof: the proof's op and epoch.
+fn evict_to_proof(state: &mut State) -> (OpId, u64) {
+    reset_test_activate(state, 1, None);
+    on_event(state, Event::ActivityFinished { request: 1 });
+    let effects = on_event(state, Event::Evict { cell: "c".into() });
+    (effects.iter())
         .find_map(|e| match e {
             Effect::EnsureDurable { op, epoch, .. } => Some((*op, *epoch)),
             _ => None,
         })
-        .expect("an eviction proves the cell");
-    let cell = "c".to_string();
-    let effects = on_event(&mut state, Event::StorageFailed { cell, epoch });
-    let reset = |e: &Effect| {
+        .expect("an eviction proves the cell")
+}
+
+fn resets(effects: &[Effect]) -> bool {
+    (effects.iter()).any(|e| {
         matches!(
             e,
             Effect::StopRuntime {
@@ -571,15 +567,63 @@ fn storage_failure_during_an_eviction_proof_resets_the_cell() {
                 ..
             }
         )
-    };
-    assert!(effects.iter().any(reset), "{effects:?}");
-    let late = on_event(
+    })
+}
+
+/// The cell's database fails while its eviction proves it. The shell marks
+/// the database, so the core needs neither the report nor the proof's
+/// answer first: a report before the answer changes nothing, and the proof
+/// that fails on storage refuses the eviction and resets the cell.
+#[test]
+fn a_proof_that_fails_on_storage_resets_the_cell() {
+    let mut state = reset_test_state();
+    let (proof, epoch) = evict_to_proof(&mut state);
+    let cell = "c".to_string();
+    let reported = on_event(&mut state, Event::StorageFailed { cell, epoch });
+    assert!(reported.is_empty(), "{reported:?}");
+    let answered = on_event(
+        &mut state,
+        Event::DurabilityChecked {
+            op: proof,
+            result: Err(RuntimeFailure::Storage),
+        },
+    );
+    assert!(resets(&answered), "{answered:?}");
+}
+
+/// The report arrives after a proof that passed: the eviction stop under
+/// way fails on the marked database, and the core discards it with a reset
+/// stop instead of restarting the cell on it.
+#[test]
+fn an_eviction_stop_that_fails_on_storage_discards_the_database() {
+    let mut state = reset_test_state();
+    let (proof, epoch) = evict_to_proof(&mut state);
+    let proved = on_event(
         &mut state,
         Event::DurabilityChecked {
             op: proof,
             result: Ok(()),
         },
     );
-    let stops = |e: &Effect| matches!(e, Effect::StopRuntime { .. });
-    assert!(!late.iter().any(stops), "{late:?}");
+    let stop = (proved.iter())
+        .find_map(|e| match e {
+            Effect::StopRuntime {
+                op,
+                cause: StopCause::Evict { .. },
+                ..
+            } => Some(*op),
+            _ => None,
+        })
+        .expect("a proved eviction stops the runtime");
+    let cell = "c".to_string();
+    let reported = on_event(&mut state, Event::StorageFailed { cell, epoch });
+    assert!(!resets(&reported), "{reported:?}");
+    let failed = on_event(
+        &mut state,
+        Event::RuntimeStopFailed {
+            op: stop,
+            failure: RuntimeFailure::Storage,
+        },
+    );
+    assert!(resets(&failed), "{failed:?}");
 }

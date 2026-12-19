@@ -124,10 +124,12 @@ struct Resident {
     alarm: Arc<Mutex<celld_logic::wake::AlarmSnapshot>>,
 }
 
-/// Where a job on a cell's database reports a failed I/O call: to the
-/// storage observer, as the engine's turn reporter does when the turn ends
-/// (`storage::note_io_failure`, `runtime.rs`'s `turn_reporter`).
+/// Where a job on a cell's database reports a failed I/O call: it marks
+/// the database failed and tells the storage observer, as the engine's turn
+/// reporter does when the turn ends (`storage::note_io_failure`,
+/// `runtime.rs`'s `turn_reporter`).
 struct IoReport {
+    ltx: Arc<LtxRepl>,
     observer: Option<crate::engine_api::StorageObserver>,
     cell: String,
     epoch: u64,
@@ -138,6 +140,7 @@ impl IoReport {
     /// I/O call.
     fn note(&self, connection: &rusqlite::Connection) {
         if crate::storage::failed_io(connection) {
+            self.ltx.mark_failed(&self.cell, self.epoch);
             if let Some(observe) = &self.observer {
                 observe(self.cell.clone(), self.epoch);
             }
@@ -295,6 +298,7 @@ impl SimCellHost {
 
     fn io_report(&self, cell: &str, epoch: u64) -> IoReport {
         IoReport {
+            ltx: self.inner.ltx.clone(),
             observer: self.inner.storage_observer.lock().unwrap().clone(),
             cell: cell.to_string(),
             epoch,

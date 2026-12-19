@@ -5,7 +5,7 @@
 use std::collections::VecDeque;
 
 use celld_logic::log_tier::LogState;
-use celld_logic::{Effect, Event, Failure, StartFailure, StopCause, Timer};
+use celld_logic::{Effect, Event, Failure, RuntimeFailure, StopCause, Timer};
 
 use super::bucket::{Fate, StoreReq, STORE_TIMEOUT_MS};
 use super::node_log::LogWork;
@@ -240,8 +240,8 @@ impl World {
                 let reported = self.config.mutation != Some(Mutation::StartFailureUnreported);
                 let result = match opened {
                     true if !start_fails && !unreadable => Ok(()),
-                    true if unreadable && reported => Err(StartFailure::Storage),
-                    _ => Err(StartFailure::Failed),
+                    true if unreadable && reported => Err(RuntimeFailure::Storage),
+                    _ => Err(RuntimeFailure::Failed),
                 };
                 // The generation and the heap the runtime was placed on.
                 let generation = self.machines[node].proc().generation;

@@ -14,8 +14,8 @@ use std::collections::BTreeMap;
 use celld_logic::durability::{proof_deadline, ProofProgress, ProofWait};
 use celld_logic::restore::previous_epoch_reusable;
 use celld_logic::{
-    Epoch, Event, EvictFailure, Failure, LocalCell, OpId, ProofSource, RestoreOutcome, RestoreSpec,
-    RestoredAlarm, StopCause,
+    Epoch, Event, Failure, LocalCell, OpId, ProofSource, RestoreOutcome, RestoreSpec,
+    RestoredAlarm, RuntimeFailure, StopCause,
 };
 
 use super::bucket::StoreReq;
@@ -112,6 +112,10 @@ pub(super) struct Replica {
     /// A read hit a bad sector of it (`Faults::storage_failures`), and
     /// where: every later read of that part fails the same way.
     pub(super) bad_sector: Option<Sector>,
+    /// A turn that failed an I/O call on it ended, and the shell marked it
+    /// (`LtxRepl::mark_unreadable`): its eviction's proof and any stop of
+    /// it refuse, on storage.
+    pub(super) io_failed: bool,
 }
 
 /// Where a database's bad sector lies, which decides what reads fail on it.
@@ -148,13 +152,20 @@ impl Waiter {
         self.wait.ticket
     }
 
-    /// The event that answers this proof.
-    fn answer(&self, result: Result<u64, Failure>) -> Event {
-        self.answer_from(result, ProofSource::Bucket)
+    /// The event that answers this proof. An eviction's proof of a
+    /// database the shell marked failed refuses on storage, whatever the
+    /// wait found (`LtxRepl::handoff_gate`).
+    fn answer(&self, result: Result<u64, Failure>, io_failed: bool) -> Event {
+        self.answer_from(result, ProofSource::Bucket, io_failed)
     }
 
     /// The event that answers this proof, proved by `source`.
-    fn answer_from(&self, result: Result<u64, Failure>, source: ProofSource) -> Event {
+    fn answer_from(
+        &self,
+        result: Result<u64, Failure>,
+        source: ProofSource,
+        io_failed: bool,
+    ) -> Event {
         let op = self.op;
         match self.asker {
             // Stamped where the core takes it (`Event::stamp_delivery`).
@@ -166,7 +177,11 @@ impl Waiter {
             },
             Asker::Evict => Event::DurabilityChecked {
                 op,
-                result: result.map(|_| ()).map_err(|_| EvictFailure::Durability),
+                result: match (io_failed, result) {
+                    (true, _) => Err(RuntimeFailure::Storage),
+                    (false, Ok(_)) => Ok(()),
+                    (false, Err(_)) => Err(RuntimeFailure::Failed),
+                },
             },
         }
     }
@@ -311,7 +326,7 @@ impl World {
         if let Some(replica) = self.machines[node].proc_mut().replicas.remove(&key) {
             // Its proofs can no longer be given here.
             for waiter in &replica.waiters {
-                let event = waiter.answer(Err(Failure::Ambiguous));
+                let event = waiter.answer(Err(Failure::Ambiguous), false);
                 self.deliver(node, 0, event);
             }
             for deadline in replica.deadlines.values() {
@@ -509,6 +524,7 @@ impl World {
             stop: None,
             filling: false,
             bad_sector: None,
+            io_failed: false,
         };
         self.machines[node]
             .proc_mut()
@@ -577,7 +593,7 @@ impl World {
     ) {
         let waiter = self.waiter(node, op, position, Asker::Gate);
         if self.config.mutation == Some(Mutation::AckBeforeUpload) {
-            return self.deliver(node, 1, waiter.answer(Ok(position)));
+            return self.deliver(node, 1, waiter.answer(Ok(position), false));
         }
         self.wait_for_upload(node, cell, epoch, waiter);
     }
@@ -613,9 +629,14 @@ impl World {
             .get_mut(&(cell.to_string(), epoch))
         else {
             // No open database here: there is nothing to prove from.
-            let event = waiter.answer(Err(Failure::Ambiguous));
+            let event = waiter.answer(Err(Failure::Ambiguous), false);
             return self.deliver(node, 1, event);
         };
+        // The gate refuses a marked database before it waits.
+        if evict && replica.io_failed {
+            let event = waiter.answer(Err(Failure::Ambiguous), true);
+            return self.deliver(node, 1, event);
+        }
         let op = waiter.op;
         replica.waiters.push(waiter);
         let deadline = Work::Replica(ReplicaWork::ProofDeadline {
@@ -676,7 +697,11 @@ impl World {
                     .insert(op, key);
                 return;
             }
-            replica.waiters.remove(i).answer(Err(Failure::Ambiguous))
+            let io_failed = replica.io_failed;
+            replica
+                .waiters
+                .remove(i)
+                .answer(Err(Failure::Ambiguous), io_failed)
         } else {
             return;
         };
@@ -890,6 +915,7 @@ impl World {
         let uploaded = replica.uploaded as u64;
         let durable = replica.uploaded.max(replica.bundled) as u64;
         let fleet = replica.fleet as u64;
+        let io_failed = replica.io_failed;
         let mut answers = Vec::new();
         let mut settled = Vec::new();
         let mut fleet_proved = false;
@@ -898,9 +924,9 @@ impl World {
             // both with ownership verification (`wait_for_durability_ticket`).
             let answer = if waiter.position() <= fleet {
                 fleet_proved = true;
-                waiter.answer_from(Ok(fleet), ProofSource::Fleet)
+                waiter.answer_from(Ok(fleet), ProofSource::Fleet, io_failed)
             } else if waiter.position() <= durable {
-                waiter.answer(Ok(durable))
+                waiter.answer(Ok(durable), io_failed)
             } else {
                 return true;
             };
@@ -926,7 +952,7 @@ impl World {
                 .remove(&key)
                 .unwrap();
             for waiter in &replica.waiters {
-                answers.push(waiter.answer(Err(Failure::Ambiguous)));
+                answers.push(waiter.answer(Err(Failure::Ambiguous), false));
             }
             settled.extend(replica.deadlines.values());
             if snapshot {

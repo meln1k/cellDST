@@ -78,9 +78,12 @@ probes! {
     /// A runtime whose database failed an I/O call failed to start, and
     /// its stop discards the database instead of proving it.
     CleanupDiscardsFailedStorage,
-    /// The database of a cell whose eviction is proving it failed an I/O
-    /// call: the core refuses the proof and resets the cell.
-    ProofRefusedOnStorageFailure,
+    /// An eviction's proof failed on the cell's database: the core refuses
+    /// the eviction and resets the cell.
+    ProofFailedOnStorage,
+    /// An eviction stop failed on the cell's database: the core discards
+    /// it with a reset stop instead of restarting on it.
+    EvictionUnreadableDiscards,
     /// A cleanup's final capture could not read its database, and the core
     /// discards it with a reset stop instead.
     CleanupUnreadableDiscards,

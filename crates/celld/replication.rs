@@ -71,9 +71,10 @@ impl std::fmt::Display for EvictionAbandoned {
 
 impl std::error::Error for EvictionAbandoned {}
 
-/// A cleanup's final capture could not read the cell's database: it failed
-/// an I/O call or found frames a commit wrote gone. Every attempt would fail
-/// the same way, so the shell reports the stop failed instead of retrying,
+/// The node cannot read or trust the cell's database: a cleanup's final
+/// capture failed an I/O call on it, or the database was marked failed
+/// (`LtxRepl::mark_failed`). Every attempt would fail the same way, so the
+/// shell reports the proof or stop failed on storage instead of retrying,
 /// and the core discards the database.
 #[derive(Debug)]
 pub struct DatabaseUnreadable {
@@ -85,7 +86,7 @@ impl std::fmt::Display for DatabaseUnreadable {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             formatter,
-            "the final capture of {} epoch {} cannot read its database",
+            "the node cannot read or trust the database of {} epoch {}",
             self.cell, self.epoch
         )
     }

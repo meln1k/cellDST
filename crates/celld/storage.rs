@@ -956,24 +956,31 @@ unsafe fn keep_io_failure_of(database: *mut rusqlite::ffi::sqlite3, failed: bool
 }
 
 /// Whether `error` came from a SQLite call that failed an I/O call, as
-/// [`failed_io`] judges a connection, or from an ltx read of the database
+/// [`failed_io`] judges a connection, from an ltx read of the database
 /// that the device failed (`EIO`, as a capture's read of the WAL meets a
-/// bad sector) or that found a commit's frames lost to a failed writeback.
+/// bad sector) or that found a commit's frames lost to a failed writeback,
+/// or from a database the node marked failed (`DatabaseUnreadable`).
 /// A full disk, an `EIO` from any other file, or any other refusal is not
 /// one: it may pass on the next call, or it is not this database's.
 pub(crate) fn is_io_failure(error: &anyhow::Error) -> bool {
-    error.chain().any(|cause| {
-        matches!(
-            cause.downcast_ref::<celld_ltx::Error>(),
-            Some(celld_ltx::Error::LostFrames)
-        ) || matches!(
-            cause.downcast_ref::<celld_ltx::Error>(),
-            Some(celld_ltx::Error::Io(error)) if error.raw_os_error() == Some(libc::EIO)
-        ) || matches!(
-            cause.downcast_ref::<rusqlite::Error>(),
-            Some(rusqlite::Error::SqliteFailure(failure, _)) if io_code(failure.extended_code)
-        )
-    })
+    // A context, as `release` adds it, is found by `downcast_ref`, not in
+    // the chain.
+    let marked = error
+        .downcast_ref::<crate::replication::DatabaseUnreadable>()
+        .is_some();
+    marked
+        || error.chain().any(|cause| {
+            matches!(
+                cause.downcast_ref::<celld_ltx::Error>(),
+                Some(celld_ltx::Error::LostFrames)
+            ) || matches!(
+                cause.downcast_ref::<celld_ltx::Error>(),
+                Some(celld_ltx::Error::Io(error)) if error.raw_os_error() == Some(libc::EIO)
+            ) || matches!(
+                cause.downcast_ref::<rusqlite::Error>(),
+                Some(rusqlite::Error::SqliteFailure(failure, _)) if io_code(failure.extended_code)
+            )
+        })
 }
 
 /// Whether a SQLite extended result code reports a failed I/O call on the

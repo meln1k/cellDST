@@ -904,10 +904,14 @@ struct Cell {
     node_proof_ms: Arc<AtomicU64>,
     /// Notified when `synced_seq` advances (or a sync fails), waking waiters.
     ready: Notify,
-    /// A capture found frames a commit wrote gone. The database no longer
-    /// holds what it committed, and no capture can reach a later commit, so
-    /// every durability wait fails from now on; the core resets the cell.
-    frames_lost: AtomicBool,
+    /// The database failed: a capture found frames a commit wrote gone, or
+    /// a turn failed an I/O call on it ([`LtxRepl::mark_failed`]). The node
+    /// can no longer read or trust it, so every durability wait, eviction
+    /// and release of this epoch fails from now on with
+    /// `DatabaseUnreadable`, and the core discards it. Sticky, so the core
+    /// reaches that whichever order the turn's report and a proof's answer
+    /// arrive in.
+    failed: AtomicBool,
     compaction: Option<CellCompaction>,
 }
 type CellHandle = Arc<Cell>;
@@ -953,14 +957,29 @@ fn ship_batch_covered(cells: &[(CellHandle, u64)]) -> bool {
         .all(|(handle, txid)| handle.durable_txid.load(Ordering::SeqCst) >= *txid)
 }
 
+impl Cell {
+    fn mark_failed(&self) {
+        self.failed.store(true, Ordering::SeqCst);
+        self.ready.notify_waiters();
+    }
+
+    fn refuse_failed(&self, cell: &str, epoch: u64) -> anyhow::Result<()> {
+        match self.failed.load(Ordering::SeqCst) {
+            true => Err(anyhow::Error::new(crate::replication::DatabaseUnreadable {
+                cell: cell.to_string(),
+                epoch,
+            })),
+            false => Ok(()),
+        }
+    }
+}
+
 /// Capture `handle`'s WAL into `db`'s next L0 file. A capture that found
-/// frames lost fails every durability wait on the cell from now on
-/// ([`Cell::frames_lost`]).
+/// frames lost marks the database failed ([`Cell::failed`]).
 fn capture(handle: &Cell, db: &mut Db) -> celld_ltx::Result<()> {
     let captured = db.sync();
     if matches!(captured, Err(celld_ltx::Error::LostFrames)) {
-        handle.frames_lost.store(true, Ordering::SeqCst);
-        handle.ready.notify_waiters();
+        handle.mark_failed();
     }
     captured
 }
@@ -2603,7 +2622,7 @@ impl LtxRepl {
             percell_txid: AtomicU64::new(seed.map_or(0, |pos| pos.txid.0)),
             syncing: AtomicBool::new(false),
             ready: Notify::new(),
-            frames_lost: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
             compaction: self.compaction_queue.as_ref().map(|queue| {
                 let fetcher = Arc::new(SinkFetcher {
                     registration: self.registration.clone(),
@@ -2909,6 +2928,10 @@ impl LtxRepl {
         revocable: bool,
     ) -> anyhow::Result<()> {
         let proof = self.handoff_wait(cell, epoch).await?;
+        // A proof that reached its ticket before the database failed does
+        // not stand: the eviction would keep a database the node cannot
+        // read or trust.
+        self.refuse_failed(cell, epoch)?;
         if revocable
             && matches!(proof, celld_logic::ProofSource::Bucket)
             && !self.epoch_replicated(cell, epoch).await
@@ -2959,10 +2982,7 @@ impl LtxRepl {
                 );
                 return Ok(source);
             }
-            if handle.frames_lost.load(Ordering::SeqCst) {
-                return Err(anyhow::Error::new(celld_ltx::Error::LostFrames)
-                    .context(format!("ltx capture of {cell} epoch {epoch}")));
-            }
+            handle.refuse_failed(cell, epoch)?;
             // The deadline moves: a proof landing anywhere on the node while
             // this write is queued, or this cell's capture beginning, each
             // push it out (`celld_logic::durability`). So a timer firing is
@@ -3013,6 +3033,7 @@ impl LtxRepl {
     /// downloads the same older snapshot again (#479). Use [`Self::close_in_place`]
     /// only when the caller cannot authorize a final durability pass.
     pub async fn release(self: &Arc<Self>, cell: &str, epoch: u64) -> anyhow::Result<()> {
+        self.refuse_failed(cell, epoch)?;
         if let Err(error) = self.final_durability_barrier(cell, epoch).await {
             // A database the capture cannot read fails every attempt the same
             // way; anything else, such as a slow or unreachable bucket, may
@@ -3211,6 +3232,7 @@ impl LtxRepl {
         if abandon.is_some_and(EvictionAbandon::requested) {
             return Err(abandoned());
         }
+        handle.refuse_failed(cell, epoch)?;
         let (snapshot, compaction_pause) = self.prepare_handoff_snapshot(&handle).await?;
         if abandon.is_some_and(EvictionAbandon::requested) {
             return Err(abandoned());
@@ -3368,6 +3390,29 @@ impl LtxRepl {
 
     /// Whether a stream is resident: a stop that is retried after the stream
     /// stopped must not stop it again.
+    /// A turn failed an I/O call on `cell`'s database at `epoch`: mark it
+    /// failed ([`Cell::failed`]). Each host calls this as the turn ends,
+    /// before it reports the failure to the core.
+    pub fn mark_failed(&self, cell: &str, epoch: u64) {
+        let handle = (self.cells.lock().unwrap())
+            .get(&(cell.to_string(), epoch))
+            .cloned();
+        if let Some(handle) = handle {
+            handle.mark_failed();
+        }
+    }
+
+    /// Refuse if `cell`'s database at `epoch` is resident and failed.
+    fn refuse_failed(&self, cell: &str, epoch: u64) -> anyhow::Result<()> {
+        let handle = (self.cells.lock().unwrap())
+            .get(&(cell.to_string(), epoch))
+            .cloned();
+        match handle {
+            Some(handle) => handle.refuse_failed(cell, epoch),
+            None => Ok(()),
+        }
+    }
+
     pub(crate) fn is_resident(&self, cell: &str, epoch: u64) -> bool {
         self.cells
             .lock()
