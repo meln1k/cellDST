@@ -3804,7 +3804,7 @@ impl State {
                 // rescue above cannot reach it, and the runtime is gone. Ask
                 // the shell to abandon the stop anyway: it restarts the cell
                 // on the same open database at the same epoch, which is what
-                // `runtime_stop_failed` does for a stop that ran out of time.
+                // `eviction_stop_failed` does for a stop that ran out of time.
                 // Without this the request waits out the whole stop and then
                 // a cold route at epoch+1, which is the cost #801 reports.
                 //
@@ -5324,14 +5324,60 @@ impl State {
         self.evict_idle(self.now_mono_ms, effects);
     }
 
-    /// A cleanup's final capture could not read the database, which fails
-    /// every attempt the same way. Nothing on it is the only copy of an
-    /// acknowledged write, so the core discards it with a reset stop, as a
-    /// failed proof does: the next activation restores from the bucket, and
-    /// the requests that waited on the failed start get `DurabilityUnproven`
-    /// rather than `PublishFailed`.
-    ///
-    /// A bounded stop gave up. The host dropped the runtime and kept the
+    /// The cell in `Cleaning` that the stop `op` was for, taken out of
+    /// `cells`, with the stop's epoch and cause. `None` for a stale op.
+    fn take_cleaning(&mut self, op: OpId) -> Option<(CellId, Cell, Epoch, StopCause)> {
+        let id = self.take_cell_op(
+            op,
+            |cell| matches!(cell.phase, Phase::Cleaning { op: current, .. } if current == op),
+        )?;
+        let cell = self.cells.remove(&id).expect("cell found above");
+        let Phase::Cleaning { epoch, cause, .. } = cell.phase else {
+            unreachable!()
+        };
+        Some((id, cell, epoch, cause))
+    }
+
+    /// A stop could not finish. A bounded eviction ran out of time
+    /// (`eviction_stop_failed`). A cleanup's final capture could not read
+    /// the database, which fails every attempt the same way: nothing on it
+    /// is the only copy of an acknowledged write, so the core discards it
+    /// with a reset stop, as a failed proof does. The next activation
+    /// restores from the bucket, and the requests that waited on the failed
+    /// start get `DurabilityUnproven`.
+    fn runtime_stop_failed(&mut self, op: OpId, effects: &mut Vec<Effect>) {
+        let Some((id, mut cell, epoch, cause)) = self.take_cleaning(op) else {
+            return;
+        };
+        match cause {
+            StopCause::Evict { .. } => {
+                let error = EvictError::Failed(EvictFailure::RuntimeStop);
+                self.eviction_stop_failed(op, id, cell, epoch, error, effects);
+            }
+            StopCause::Cleanup => {
+                self.probe(Probe::CleanupUnreadableDiscards);
+                self.stop_cleaning(&id, &mut cell, epoch, StopCause::Reset, effects);
+                self.cells.insert(id, cell);
+            }
+            _ => unreachable!("only an eviction or a cleanup stop fails"),
+        }
+    }
+
+    /// A request reached a cell its bounded eviction was taking, and the
+    /// shell gave it back (`EvictionAbandoned`).
+    fn runtime_stop_cancelled(&mut self, op: OpId, effects: &mut Vec<Effect>) {
+        let Some((id, cell, epoch, cause)) = self.take_cleaning(op) else {
+            return;
+        };
+        assert!(
+            matches!(cause, StopCause::Evict { .. }),
+            "only an eviction stop is cancelled"
+        );
+        let error = EvictError::Cancelled(EvictCancellation::Activity);
+        self.eviction_stop_failed(op, id, cell, epoch, error, effects);
+    }
+
+    /// A bounded eviction gave up. The host dropped the runtime and kept the
     /// database open, which is the state a generation swap leaves between
     /// its halves, so the cell restarts on the open handle at the same
     /// epoch through the swap's own path. The eviction is recorded as
@@ -5339,27 +5385,15 @@ impl State {
     /// the cell again instead of stopping it on every sample. Without this a
     /// cell whose final proof stalled retried every 10 s without end and
     /// answered nobody (the 2026-09-03 whale runs).
-    fn runtime_stop_failed(&mut self, op: OpId, error: EvictError, effects: &mut Vec<Effect>) {
-        let Some(id) = self.take_cell_op(
-            op,
-            |cell| matches!(cell.phase, Phase::Cleaning { op: current, .. } if current == op),
-        ) else {
-            return;
-        };
-        let mut cell = self.cells.remove(&id).expect("cell found above");
-        let Phase::Cleaning { epoch, cause, .. } = cell.phase else {
-            unreachable!()
-        };
-        match (cause, &error) {
-            (StopCause::Evict { .. }, _) => {}
-            (StopCause::Cleanup, EvictError::Failed(_)) => {
-                self.probe(Probe::CleanupUnreadableDiscards);
-                self.stop_cleaning(&id, &mut cell, epoch, StopCause::Reset, effects);
-                self.cells.insert(id, cell);
-                return;
-            }
-            _ => unreachable!("only an eviction stop is cancelled, and only it or a cleanup fails"),
-        }
+    fn eviction_stop_failed(
+        &mut self,
+        op: OpId,
+        id: CellId,
+        mut cell: Cell,
+        epoch: Epoch,
+        error: EvictError,
+        effects: &mut Vec<Effect>,
+    ) {
         self.finish_eviction(op, Err(error), effects);
         self.probe(Probe::StopFailedRestarts);
 
@@ -7306,16 +7340,8 @@ pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
             &mut effects,
         ),
         Event::RuntimeStopped { op } => state.runtime_stopped(op, &mut effects),
-        Event::RuntimeStopFailed { op } => state.runtime_stop_failed(
-            op,
-            EvictError::Failed(EvictFailure::RuntimeStop),
-            &mut effects,
-        ),
-        Event::RuntimeStopCancelled { op } => state.runtime_stop_failed(
-            op,
-            EvictError::Cancelled(EvictCancellation::Activity),
-            &mut effects,
-        ),
+        Event::RuntimeStopFailed { op } => state.runtime_stop_failed(op, &mut effects),
+        Event::RuntimeStopCancelled { op } => state.runtime_stop_cancelled(op, &mut effects),
         Event::Evict { cell } => state.evict(&cell, &mut effects),
         Event::EvictRequested { request, cell, .. } => {
             state.evict_requested(request, cell, &mut effects)

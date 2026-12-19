@@ -1359,9 +1359,9 @@ pub enum Effect {
         /// After a returned error, the shell stops retrying at its deadline
         /// and reports `RuntimeStopFailed`. An in-flight release has no
         /// timeout. A drain and a fence keep retrying returned errors until
-        /// the process ends, because their node is leaving. A cleanup,
-        /// bounded or not, reports `RuntimeStopFailed` at once when its
-        /// final capture cannot read the database.
+        /// the process ends, because their node is leaving. A cleanup, which is
+        /// never bounded, reports `RuntimeStopFailed` at once when its final
+        /// capture cannot read the database.
         bounded: bool,
     },
     /// Give the cell back instead of finishing this eviction stop.
