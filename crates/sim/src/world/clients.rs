@@ -607,15 +607,7 @@ impl World {
             let delay = self.net_rng.range(0, 3);
             if routed {
                 let cell = req.cell;
-                self.work(
-                    node,
-                    delay,
-                    Work::ActivityDone {
-                        request,
-                        cell,
-                        storage_failed: None,
-                    },
-                );
+                self.work(node, delay, Work::ActivityDone { request, cell });
             } else {
                 self.deliver(node, delay, Event::Cancel { request });
             }
@@ -671,18 +663,19 @@ impl World {
             return;
         };
         if (self.bad_sector(node, &cell, epoch, Sector::Page)).is_some() {
-            // The handler throws `SQLITE_IOERR` in its first turn, and the
-            // shell reports the database with the activity's end, as a
-            // message of its own after the step that routed it.
+            // The handler throws `SQLITE_IOERR` in its first turn. The turn
+            // reports the database as it ends, and the activity ends later:
+            // what else reaches the core may come between the two.
             self.machines[node].proc_mut().take_client(request);
             self.settle(op, false);
-            let delay = self.work_rng.range(1, 10);
-            let work = Work::ActivityDone {
-                request,
-                cell,
-                storage_failed: Some(epoch),
+            let turn = self.work_rng.range(1, 10);
+            let work = Work::StorageFailed {
+                cell: cell.clone(),
+                epoch,
             };
-            self.work(node, delay, work);
+            self.work(node, turn, work);
+            let end = turn + self.work_rng.range(0, 10);
+            self.work(node, end, Work::ActivityDone { request, cell });
             return;
         }
         let t = self.t;
@@ -771,7 +764,7 @@ impl World {
     fn handler_failed(&mut self, node: usize, request: RequestId) {
         let req = self.machines[node].proc_mut().take_client(request).unwrap();
         self.settle(req.op, false);
-        self.activity_done(node, request, &req.cell, None);
+        self.activity_done(node, request, &req.cell);
     }
 
     /// The handler returns, or throws inside its turn. Either answer goes to
@@ -792,7 +785,7 @@ impl World {
         if req.error && self.config.mutation == Some(Mutation::ErrorsBypassGate) {
             let req = self.machines[node].proc_mut().take_client(request).unwrap();
             self.error_answered(node, req, OwnershipBasis::Read);
-            return self.activity_done(node, request, &cell, None);
+            return self.activity_done(node, request, &cell);
         }
         if req.upgrade {
             // The handler accepts a WebSocket before it answers.
@@ -809,7 +802,7 @@ impl World {
                 now_mono_ms: 0,
             },
         );
-        self.activity_done(node, request, &cell, None);
+        self.activity_done(node, request, &cell);
     }
 
     /// The gate released or refused the response: the client hears back.

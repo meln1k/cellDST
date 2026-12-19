@@ -468,10 +468,31 @@ storage discards the database instead of proving and keeping it
 bucket. Both orders are scripted in `reset_lifecycle.rs`
 (`a_proof_that_fails_on_storage_resets_the_cell`,
 `an_eviction_stop_that_fails_on_storage_discards_the_database`). `Faults::storage_failures`
-makes a handler's or a start's read hit a bad sector, from a stream forked
-after every other, and the mark stays on that database. In 2,000 swarm
-seeds the core resets a resident cell in 729 and discards a failed start's
-database in 155. In
+makes a read hit a bad sector, from a stream forked after every other, and
+the mark stays on that database: a request handler's, an alarm handler's,
+a background task's or a start's read of a page, or the WAL read of the
+capture an eviction's proof kicks or a stop's final capture. A turn's
+failure reaches the core as its own work item, before the activity's or
+the alarm's end and apart from it, so other answers can come between; a
+background task's reaches it with no activity at all, perhaps while an
+eviction proves the cell. The fault in the WAL stands for a bad sector or
+for frames a failed writeback lost: a capture that meets it marks the
+database failed, as `ltx_repl::capture` does when it finds frames lost. In 2,000 swarm
+seeds the core resets a resident cell in 751, discards a failed start's
+database in 161, refuses an eviction whose proof failed on storage in 32
+(`ProofFailedOnStorage`) and discards an eviction's database in 12
+(`EvictionUnreadableDiscards`). Delivering a turn's failure apart from its
+activity's end, and the reads that can now meet a bad sector, changed 156
+lines of `known-failures.txt` in seeds 0..10000 in a debug build and 2 with
+validation compiled out, every one a seed with storage faults, each to a
+known kind or to a pass (traced: swarm 42's first difference is a request's
+end delivered after its failure's report instead of with it, swarm 9392's a
+failure a new read drew). Before that, reporting a request's failure
+ahead of its alarm observation, as the turn reporter does, and a start's
+failure in its own result (`RuntimeFailure::Storage`) instead of as a
+separate report, changed the lines of 16 seeds (traced each: 53, 1380,
+1529, 2447, 2448, 5353, 6371, 6938, 7557, 8019 and 8466 the first, 3560,
+4881, 6392, 6745 and 7997 the second). In
 seeds 0..10000, 133 lines of `known-failures.txt` changed in a debug build
 and 3 with validation compiled out, every one a seed that drew the fault,
 each to a known kind (traced: swarm 6797's **uncovered-alarm** is the

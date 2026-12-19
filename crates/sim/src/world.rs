@@ -186,12 +186,18 @@ enum Work {
     },
     /// The process samples its load and tells its core.
     LoadSample,
-    /// An activity on the cell ends: report its alarm, and the epoch whose
-    /// database failed an I/O call under it if one did, then finish it.
+    /// An activity on the cell ends: report its alarm, then finish it.
     ActivityDone {
         request: RequestId,
         cell: String,
-        storage_failed: Option<Epoch>,
+    },
+    /// A turn that failed an I/O call on the cell's database at `epoch`
+    /// ends: the host marks the database failed and reports it, as
+    /// production's turn reporter does, apart from the end of any activity
+    /// the turn ran for.
+    StorageFailed {
+        cell: String,
+        epoch: Epoch,
     },
     /// A top-level Worker request reaches the node.
     WorkerRequest,
@@ -792,11 +798,8 @@ impl World {
             Work::Deliver(event) => self.drive(node, event),
             Work::Timer { slot, ordinal } => self.timer(node, slot, ordinal),
             Work::LoadSample => self.sample_load(node),
-            Work::ActivityDone {
-                request,
-                cell,
-                storage_failed,
-            } => self.activity_done(node, request, &cell, storage_failed),
+            Work::ActivityDone { request, cell } => self.activity_done(node, request, &cell),
+            Work::StorageFailed { cell, epoch } => self.storage_turn_failed(node, cell, epoch),
             Work::WorkerRequest => self.worker_request(node),
             Work::Nothing => {}
             Work::Replica(work) => self.replica_work(node, work),

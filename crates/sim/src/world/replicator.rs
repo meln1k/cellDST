@@ -599,8 +599,14 @@ impl World {
     }
 
     /// An eviction's proof: answer once the bucket holds every write
-    /// committed so far.
+    /// committed so far. The capture it kicks reads the WAL, and may find
+    /// frames a commit wrote gone to a failed writeback (drawn as a fault
+    /// in the WAL): the shell marks the database failed
+    /// (`ltx_repl::capture`), and the proof refuses on storage.
     pub(super) fn ensure_durable(&mut self, node: usize, op: OpId, cell: &str, epoch: Epoch) {
+        if (self.bad_sector(node, cell, epoch, Sector::Wal)) == Some(Sector::Wal) {
+            self.replica_mut(node, cell, epoch).io_failed = true;
+        }
         let position = self.machines[node]
             .proc()
             .replicas

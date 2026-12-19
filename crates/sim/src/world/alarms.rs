@@ -37,6 +37,7 @@ use celld_logic::wake::{AlarmSnapshot, AlarmSource, PublicationId, Retirement};
 use celld_logic::{Epoch, Event, Failure, OpId, ProofSource, RequestId};
 
 use super::bucket::StoreReq;
+use super::replicator::Sector;
 use super::waker::WakerReq;
 use super::{Time, Work, World};
 use crate::{Mutation, WriteId};
@@ -260,29 +261,25 @@ impl World {
                 .is_some_and(|at_ms| !self.store.wake_covers(cell, at_ms))
     }
 
-    /// An activity on the cell is over: report the epoch whose database
-    /// failed an I/O call under it if one did, as production's turn reporter
-    /// does at the turn's end, and its alarm, then finish it, as
-    /// production's `ActivityFinished` message does.
-    pub(super) fn activity_done(
-        &mut self,
-        node: usize,
-        request: RequestId,
-        cell: &str,
-        storage_failed: Option<Epoch>,
-    ) {
+    /// A turn that failed an I/O call on the cell's database at `epoch`
+    /// ended: mark the database failed, then report it, as production's
+    /// turn reporter does (`LtxRepl::mark_failed`, `Event::StorageFailed`).
+    pub(super) fn storage_turn_failed(&mut self, node: usize, cell: String, epoch: Epoch) {
+        let key = (cell, epoch);
+        if let Some(replica) = self.machines[node].proc_mut().replicas.get_mut(&key) {
+            replica.io_failed = true;
+        }
+        let (cell, epoch) = key;
+        self.drive(node, Event::StorageFailed { cell, epoch });
+    }
+
+    /// An activity on the cell is over: report its alarm, then finish it,
+    /// as production's `ActivityFinished` message does.
+    pub(super) fn activity_done(&mut self, node: usize, request: RequestId, cell: &str) {
         self.touch(node, cell);
         // The activity's end reads the alarm the runtime caches, which a
         // reset's stop has not dropped yet.
         let observation = self.observation(node, cell);
-        if let Some(epoch) = storage_failed {
-            let key = (cell.to_string(), epoch);
-            if let Some(replica) = self.machines[node].proc_mut().replicas.get_mut(&key) {
-                replica.io_failed = true;
-            }
-            let cell = cell.to_string();
-            self.drive(node, Event::StorageFailed { cell, epoch });
-        }
         if let Some((alarm, covered)) = observation {
             self.drive(node, observed(cell, alarm, covered));
         }
@@ -315,6 +312,12 @@ impl World {
         let live = p.published.get(&cell) == Some(&epoch)
             && (p.replicas.get(&(cell.clone(), epoch))).is_some_and(|r| r.stop.is_none());
         if !live {
+            return;
+        }
+        // Its write may meet a bad sector: it fails, and its turn reports
+        // the database, perhaps while the cell is idle and evicting.
+        if (self.bad_sector(node, &cell, epoch, Sector::Page)).is_some() {
+            self.work(node, 0, Work::StorageFailed { cell, epoch });
             return;
         }
         let Some((write, _)) = self.commit_write(node, &cell, epoch) else {
@@ -453,6 +456,28 @@ impl World {
             return;
         };
         self.touch(node, &cell);
+        // The handler may meet a bad sector: it fails, committing nothing,
+        // and its turn reports the database before the alarm's end.
+        if (self.seen(node, &cell, epoch)).is_some()
+            && (self.bad_sector(node, &cell, epoch, Sector::Page)).is_some()
+        {
+            let failed = Work::StorageFailed {
+                cell: cell.clone(),
+                epoch,
+            };
+            self.work(node, 0, failed);
+            let end = self.work_rng.range(1, 10);
+            let result = Err(Failure::Definite);
+            let event = Event::AlarmFinished {
+                op,
+                cell,
+                epoch,
+                now_ms: 0,
+                now_mono_ms: 0,
+                result,
+            };
+            return self.deliver(node, end, event);
+        }
         let now = self.wall(node) as i64;
         let result = match self.seen(node, &cell, epoch) {
             None => Err(Failure::Definite),

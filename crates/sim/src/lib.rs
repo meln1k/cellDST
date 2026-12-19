@@ -460,10 +460,11 @@ pub struct Faults {
     /// production's `restore_cell` renames and opens that file, and either
     /// can fail. The file stays where it was. Only in the chaos window.
     pub reuse_failures: f64,
-    /// Chance that a handler's read of its cell's open database hits a bad
-    /// sector, as a disk's latent sector error does: the handler fails
-    /// with `SQLITE_IOERR`, and every later handler on that database fails
-    /// too. The shell marks the database failed and reports
+    /// Chance that a read of a cell's open database hits a bad sector, as
+    /// a disk's latent sector error does: a request or alarm handler's, a
+    /// background task's or a start's, or a capture's read of the WAL. The
+    /// handler fails with `SQLITE_IOERR`, and every later read of that part
+    /// fails too. The shell marks the database failed and reports
     /// `Event::StorageFailed`, and the core resets the cell; an eviction's
     /// proof or stop of a marked database fails on storage. The mark goes
     /// with the database when it closes. Only in the chaos window.
