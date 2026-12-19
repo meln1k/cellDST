@@ -469,20 +469,25 @@ when its capture cannot read the database, and the core answers with a
 reset stop that discards it (probe `CleanupUnreadableDiscards`); requests
 waiting on the cell get `DurabilityUnproven`, and the next activation
 restores from the bucket. `LtxRepl::release` names the failure
-(`DatabaseUnreadable`) when the final barrier fails on a device error,
-which `storage::is_io_failure` decides: an SQLite I/O error, an OS `EIO`
-or lost frames, not a full disk, a timeout or a network error (the
-production tests `an_unreadable_cleanup_reports_its_stop_failed` and
-`only_a_device_error_makes_a_barrier_failure_unreadable`). The stop loop
-reports it as `RuntimeStopFailed`. The system DST does not
+(`DatabaseUnreadable`) when the final barrier fails on a device error on
+the database, which `storage::is_io_failure` decides: an SQLite I/O
+error, an `EIO` from an ltx read of the database's files or lost frames,
+not a full disk, a timeout, a network error or an `EIO` from any other
+file (`is_io_failure_counts_only_device_errors_on_the_database`). The stop
+loop reports it as `RuntimeStopFailed`
+(`an_unreadable_cleanup_reports_its_stop_failed`), and so does a facet's
+cleanup, which `FacetStreams::stop_root` otherwise retries until it
+passes; the reset then discards the facets the cleanup did not finish
+(`an_unreadable_facet_ends_the_stop_and_the_reset_discards_it`). The system DST does not
 reach it yet: in 3,200 seeds with every extra, a start that read a bad
 sector was discarded 267 times, but no start failed for another reason over
 one, and the scripted host has no way to fail a start. In this simulator a
-cleanup's capture draws from `Faults::storage_failures` once, and a hit
-fails each later attempt of that stop too; a swarm sweep takes the branch
-in about one seed in a hundred. The planted bug `CleanupRetriesUnreadable`
+cleanup's capture draws from `Faults::storage_failures` on every attempt
+until one hits, and the replica records the bad sector as lying in the WAL
+(`Sector::Wal`), so a hit fails each later capture too; a swarm sweep
+takes the branch in about one seed in a hundred. The planted bug `CleanupRetriesUnreadable`
 keeps retrying instead, and fails **liveness**. A capture reads the WAL,
-not the page a failed start hit, so a cleanup after a start that did not
+not the page a failed start hit (`Sector::Page`), so a cleanup after a start that did not
 report its storage failure passes and keeps the bad database as the next
 activation's base: the watched check **kept-unreadable-base** fires on it,
 and catches the planted bug `StartFailureUnreported` (celld 266be71). In
