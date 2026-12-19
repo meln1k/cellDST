@@ -908,10 +908,6 @@ struct Cell {
     /// holds what it committed, and no capture can reach a later commit, so
     /// every durability wait fails from now on; the core resets the cell.
     frames_lost: AtomicBool,
-    /// A capture failed an I/O call on the database or found frames lost.
-    /// A bad sector fails every later capture the same way, so a cleanup
-    /// stops retrying (`DatabaseUnreadable`).
-    unreadable: AtomicBool,
     compaction: Option<CellCompaction>,
 }
 type CellHandle = Arc<Cell>;
@@ -959,16 +955,9 @@ fn ship_batch_covered(cells: &[(CellHandle, u64)]) -> bool {
 
 /// Capture `handle`'s WAL into `db`'s next L0 file. A capture that found
 /// frames lost fails every durability wait on the cell from now on
-/// ([`Cell::frames_lost`]), and one that failed an I/O call or lost frames
-/// marks the database unreadable ([`Cell::unreadable`]).
+/// ([`Cell::frames_lost`]).
 fn capture(handle: &Cell, db: &mut Db) -> celld_ltx::Result<()> {
     let captured = db.sync();
-    if matches!(
-        captured,
-        Err(celld_ltx::Error::LostFrames | celld_ltx::Error::Io(_))
-    ) {
-        handle.unreadable.store(true, Ordering::SeqCst);
-    }
     if matches!(captured, Err(celld_ltx::Error::LostFrames)) {
         handle.frames_lost.store(true, Ordering::SeqCst);
         handle.ready.notify_waiters();
@@ -2615,7 +2604,6 @@ impl LtxRepl {
             syncing: AtomicBool::new(false),
             ready: Notify::new(),
             frames_lost: AtomicBool::new(false),
-            unreadable: AtomicBool::new(false),
             compaction: self.compaction_queue.as_ref().map(|queue| {
                 let fetcher = Arc::new(SinkFetcher {
                     registration: self.registration.clone(),
@@ -3009,8 +2997,9 @@ impl LtxRepl {
             return SyncWait::Unsupported;
         };
         match asyncrt::timeout(timeout, sync_cell(handle.clone())).await {
-            Ok(Some(true)) => SyncWait::Durable,
-            Ok(Some(false)) | Err(_) => SyncWait::Failed,
+            Ok(Some(Ok(()))) => SyncWait::Durable,
+            Ok(Some(Err(error))) => SyncWait::Failed(error),
+            Err(_) => SyncWait::Failed(anyhow!("timed out after {timeout:?}")),
             Ok(None) => SyncWait::Unsupported,
         }
     }
@@ -3025,9 +3014,10 @@ impl LtxRepl {
     /// only when the caller cannot authorize a final durability pass.
     pub async fn release(self: &Arc<Self>, cell: &str, epoch: u64) -> anyhow::Result<()> {
         if let Err(error) = self.final_durability_barrier(cell, epoch).await {
-            let unreadable = (self.cells.lock().unwrap().get(&(cell.to_string(), epoch)))
-                .is_some_and(|handle| handle.unreadable.load(Ordering::SeqCst));
-            if unreadable {
+            // A database the capture cannot read fails every attempt the same
+            // way; anything else, such as a slow or unreachable bucket, may
+            // pass on the next.
+            if crate::storage::is_io_failure(&error) {
                 return Err(error.context(crate::replication::DatabaseUnreadable {
                     cell: cell.to_string(),
                     epoch,
@@ -3307,8 +3297,10 @@ impl LtxRepl {
                     "final durability is unsupported for {cell} epoch {epoch}"
                 ));
             }
-            SyncWait::Failed => {
-                return Err(anyhow!("final durability failed for {cell} epoch {epoch}"));
+            SyncWait::Failed(error) => {
+                return Err(
+                    error.context(format!("final durability failed for {cell} epoch {epoch}"))
+                );
             }
         }
         info!(
@@ -4028,15 +4020,15 @@ impl LtxRepl {
 /// cell, so staging then uploading lock-free is the same protocol
 /// `Replica::sync` runs, minus the contention.
 ///
-/// `Some(true)` means success, `Some(false)` means failure, and `None` means
-/// that the replica lost its database.
-async fn sync_cell(handle: CellHandle) -> Option<bool> {
+/// `Some(Ok(()))` means success, `Some(Err(_))` carries the failure, and
+/// `None` means that the replica lost its database.
+async fn sync_cell(handle: CellHandle) -> Option<anyhow::Result<()>> {
     // Tickets taken before the capture: their writes committed before
     // `db.sync` runs, so it captures them. Read before the capture so a
     // ticket taken during the sync is credited by the next one, not this.
     type Staged = (u64, Vec<(u64, Vec<u8>)>);
     let handle_ = handle.clone();
-    let staged: Option<Result<Staged, ()>> = asyncrt::blocking(move || {
+    let staged: Option<anyhow::Result<Staged>> = asyncrt::blocking(move || {
         let captured = handle_.req_seq.load(Ordering::SeqCst);
         note_capture(&handle_, captured);
         let mut replica = handle_.replica.lock().unwrap();
@@ -4044,13 +4036,13 @@ async fn sync_cell(handle: CellHandle) -> Option<bool> {
         let db = replica.as_mut()?.db_mut()?;
         if let Err(error) = capture(&handle_, db) {
             warn!(%error, "ltx wal capture failed");
-            return Some(Err(()));
+            return Some(Err(anyhow::Error::new(error).context("ltx wal capture")));
         }
         let dpos = match db.pos() {
             Ok(pos) => pos,
             Err(error) => {
                 warn!(%error, "ltx position read failed");
-                return Some(Err(()));
+                return Some(Err(anyhow::Error::new(error).context("ltx position read")));
             }
         };
         let mut files = Vec::new();
@@ -4059,19 +4051,19 @@ async fn sync_cell(handle: CellHandle) -> Option<bool> {
                 Ok(bytes) => files.push((txid, bytes)),
                 Err(error) => {
                     warn!(%error, txid, "read staged l0 failed");
-                    return Some(Err(()));
+                    return Some(Err(anyhow::Error::new(error).context("read staged l0")));
                 }
             }
         }
         Some(Ok((captured, files)))
     })
     .await
-    .unwrap_or(Some(Err(())));
+    .unwrap_or_else(|error| Some(Err(anyhow!("the capture task failed: {error}"))));
     let (captured, files) = match staged {
         None => return None,
-        Some(Err(())) => {
+        Some(Err(error)) => {
             handle.ready.notify_waiters();
-            return Some(false);
+            return Some(Err(error));
         }
         Some(Ok(staged)) => staged,
     };
@@ -4108,7 +4100,7 @@ async fn sync_cell(handle: CellHandle) -> Option<bool> {
                 .last_sync_ms
                 .store(asyncrt::wall_ms().max(0) as u64, Ordering::SeqCst);
             handle.ready.notify_waiters();
-            return Some(false);
+            return Some(Err(anyhow::Error::new(error).context("ltx upload")));
         }
     }
     if let Some(last) = last {
@@ -4137,7 +4129,7 @@ async fn sync_cell(handle: CellHandle) -> Option<bool> {
         .store(asyncrt::wall_ms().max(0) as u64, Ordering::SeqCst);
     note_proof(&handle);
     handle.ready.notify_waiters();
-    Some(true)
+    Some(Ok(()))
 }
 
 fn maybe_queue_compaction(handle: &CellHandle, durable_txid: u64) {
@@ -4585,7 +4577,7 @@ async fn sync_loop(
                     if paced {
                         break;
                     }
-                    if ok != Some(true) {
+                    if !matches!(ok, Some(Ok(()))) {
                         asyncrt::select_biased! {
                             "a stop signal that ties retry backoff prevents another sync attempt";
                             _ = worker_stop.stopped() => break,

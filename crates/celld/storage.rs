@@ -945,17 +945,21 @@ pub(crate) fn keep_io_failure(connection: &Connection, failed: bool) {
 }
 
 /// Whether `error` came from a SQLite call that failed an I/O call, as
-/// [`failed_io`] judges a connection, or from a capture that found a
-/// commit's frames lost to a failed writeback.
+/// [`failed_io`] judges a connection, from a file call the device failed
+/// (`EIO`, as a capture's read of the WAL meets a bad sector), or from a
+/// capture that found a commit's frames lost to a failed writeback. A full
+/// disk or any other refusal is not one: it may pass on the next call.
 pub(crate) fn is_io_failure(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
         matches!(
             cause.downcast_ref::<celld_ltx::Error>(),
             Some(celld_ltx::Error::LostFrames)
-        ) || matches!(
-            cause.downcast_ref::<rusqlite::Error>(),
-            Some(rusqlite::Error::SqliteFailure(failure, _)) if io_code(failure.extended_code)
-        )
+        ) || (cause.downcast_ref::<std::io::Error>())
+            .is_some_and(|error| error.raw_os_error() == Some(libc::EIO))
+            || matches!(
+                cause.downcast_ref::<rusqlite::Error>(),
+                Some(rusqlite::Error::SqliteFailure(failure, _)) if io_code(failure.extended_code)
+            )
     })
 }
 

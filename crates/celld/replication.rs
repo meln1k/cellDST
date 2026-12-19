@@ -100,8 +100,8 @@ pub enum SyncWait {
     /// The replicator does not track this cell; the caller decides its
     /// fallback.
     Unsupported,
-    /// The wait failed or timed out.
-    Failed,
+    /// The wait failed, with why, or timed out.
+    Failed(anyhow::Error),
 }
 
 pub struct RestoredSnapshot {
