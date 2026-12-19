@@ -120,25 +120,25 @@ impl World {
         // outlive the process that asked; then no restore takes it, a dead
         // session's loss is recovery's to declare, and the fold stays as
         // conservative as a shipping one.
-        let wait = self.config.mutation != Some(Mutation::LossWithoutWaiting);
-        let undecided = gathered.undecided && wait;
         let (epoch, proved, witnessed) = (entry.epoch, entry.proved, gathered.witnessed);
         let m = &self.machines[node];
-        let live = (m.proc.as_ref().filter(|_| m.inc == inc)).map(|p| {
-            (p.log.as_ref()).is_some_and(|log| log.session == session && log.epoch == epoch)
-        });
-        let shipping = match live {
+        let live = (m.proc.as_ref().filter(|_| m.inc == inc))
+            .and_then(|p| p.log.as_ref())
+            .is_some_and(|log| log.session == session && log.epoch == epoch);
+        if live && !self.outstanding(node) && !gathered.undecided && !witnessed {
+            self.degrade(node, "a fold found no member holding the log epoch");
+        }
+        let m = &self.machines[node];
+        let shipping = match m.proc.as_ref().filter(|_| m.inc == inc) {
             None => true,
-            Some(false) => false,
-            Some(true) if self.outstanding(node) => true,
-            Some(true) => {
-                if !undecided && !witnessed {
-                    self.degrade(node, "a fold found no member holding the log epoch");
-                }
-                let log = self.machines[node].proc().log.as_ref();
-                log.is_some_and(|log| log.posture == Posture::Shipping)
-            }
+            Some(p) => p.log.as_ref().is_some_and(|log| {
+                log.session == session
+                    && log.epoch == epoch
+                    && (log.posture == Posture::Shipping || self.outstanding(node))
+            }),
         };
+        let wait = self.config.mutation != Some(Mutation::LossWithoutWaiting);
+        let undecided = gathered.undecided && wait;
         let verdict = log_tier::fold_verdict(proved, witnessed, undecided, shipping);
         if verdict == FoldVerdict::Refuse {
             self.note(|| format!("fold of {cell} in {session} finds no complete follower"));

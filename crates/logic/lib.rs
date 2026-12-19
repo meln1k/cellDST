@@ -3600,7 +3600,6 @@ impl State {
         epoch: Epoch,
         effects: &mut Vec<Effect>,
     ) {
-        let op = self.cell_op(id);
         let cause = match cell.storage_failed.take() {
             Some(failed) if failed == epoch => {
                 self.probe(Probe::CleanupDiscardsFailedStorage);
@@ -3608,6 +3607,20 @@ impl State {
             }
             _ => StopCause::Cleanup,
         };
+        self.stop_cleaning(id, cell, epoch, cause, effects);
+    }
+
+    /// Stop a cell's runtime with no deadline: a cleanup, or the reset that
+    /// discards its database.
+    fn stop_cleaning(
+        &mut self,
+        id: &str,
+        cell: &mut Cell,
+        epoch: Epoch,
+        cause: StopCause,
+        effects: &mut Vec<Effect>,
+    ) {
+        let op = self.cell_op(id);
         set_phase(
             &mut self.occupied,
             cell,
@@ -5311,6 +5324,13 @@ impl State {
         self.evict_idle(self.now_mono_ms, effects);
     }
 
+    /// A cleanup's final capture could not read the database, which fails
+    /// every attempt the same way. Nothing on it is the only copy of an
+    /// acknowledged write, so the core discards it with a reset stop, as a
+    /// failed proof does: the next activation restores from the bucket, and
+    /// the requests that waited on the failed start get `DurabilityUnproven`
+    /// rather than `PublishFailed`.
+    ///
     /// A bounded stop gave up. The host dropped the runtime and kept the
     /// database open, which is the state a generation swap leaves between
     /// its halves, so the cell restarts on the open handle at the same
@@ -5330,36 +5350,16 @@ impl State {
         let Phase::Cleaning { epoch, cause, .. } = cell.phase else {
             unreachable!()
         };
-        if cause == StopCause::Cleanup {
-            // The cleanup's final capture could not read the database, and
-            // every attempt would fail the same way. Nothing on it is the
-            // only copy of an acknowledged write, so discard it as a failed
-            // proof does: the next activation restores from the bucket.
-            self.probe(Probe::CleanupUnreadableDiscards);
-            let next = self.cell_op(&id);
-            set_phase(
-                &mut self.occupied,
-                &mut cell,
-                Phase::Cleaning {
-                    op: next,
-                    epoch,
-                    cause: StopCause::Reset,
-                },
-            );
-            effects.push(Effect::StopRuntime {
-                op: next,
-                cell: id.clone(),
-                epoch,
-                cause: StopCause::Reset,
-                bounded: false,
-            });
-            self.cells.insert(id, cell);
-            return;
+        match (cause, &error) {
+            (StopCause::Evict { .. }, _) => {}
+            (StopCause::Cleanup, EvictError::Failed(_)) => {
+                self.probe(Probe::CleanupUnreadableDiscards);
+                self.stop_cleaning(&id, &mut cell, epoch, StopCause::Reset, effects);
+                self.cells.insert(id, cell);
+                return;
+            }
+            _ => unreachable!("only an eviction stop is cancelled, and only it or a cleanup fails"),
         }
-        assert!(
-            matches!(cause, StopCause::Evict { .. }),
-            "only an eviction or a cleanup stop fails"
-        );
         self.finish_eviction(op, Err(error), effects);
         self.probe(Probe::StopFailedRestarts);
 
