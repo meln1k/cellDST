@@ -1311,12 +1311,12 @@ where
         // Only a cleanup's release of the root or of a facet returns this.
         // Every attempt would fail the same way, so the core decides
         // instead: it discards the databases.
-        if let Some(unreadable) = error.downcast_ref::<crate::replication::DatabaseUnreadable>() {
+        if (error.downcast_ref::<crate::replication::DatabaseUnreadable>()).is_some() {
             tracing::warn!(
                 event,
                 %cell,
                 epoch,
-                reason = %unreadable,
+                error = %format_args!("{error:#}"),
                 "the cleanup cannot read the database; the core discards it"
             );
             return CompletedEffect::plain(Event::RuntimeStopFailed { op });
@@ -1326,7 +1326,7 @@ where
                 event,
                 %cell,
                 epoch,
-                %error,
+                error = %format_args!("{error:#}"),
                 "the host did not release the cell before the deadline; restarting it in place"
             );
             return CompletedEffect::plain(Event::RuntimeStopFailed { op });
@@ -1335,7 +1335,7 @@ where
             event,
             %cell,
             epoch,
-            %error,
+            error = %format_args!("{error:#}"),
             "the host did not release the cell; retrying before reporting it stopped"
         );
         crate::asyncrt::sleep(std::time::Duration::from_millis(

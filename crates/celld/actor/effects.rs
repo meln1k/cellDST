@@ -236,12 +236,13 @@ pub(crate) fn drain_step_output(
     }
 }
 
-// This exercises the production timer queues, not the simulated clock.
+// The actor's tests on the production runtime and timer queues, not the
+// simulated ones.
 #[cfg(all(test, not(celld_internal_tests)))]
 mod tests {
     use super::super::{
-        Actor, ActorIdentity, ActorInput, AdmissionLimits, GateTicket, Message, TimerSlot,
-        WebSocketOpening, MAX_EVICTIONS,
+        report_stopped_when_released, Actor, ActorIdentity, ActorInput, AdmissionLimits,
+        GateTicket, Message, TimerSlot, WebSocketOpening, MAX_EVICTIONS,
     };
     use super::*;
     use crate::asyncrt::test_runtime as runtime;
@@ -579,13 +580,8 @@ mod tests {
     fn an_unreadable_cleanup_reports_its_stop_failed() {
         runtime().block_on(async {
             let mut attempts = 0;
-            let stop = super::super::report_stopped_when_released(
-                9,
-                "c".into(),
-                1,
-                "stop_runtime_retry",
-                None,
-                || {
+            let stop =
+                report_stopped_when_released(9, "c".into(), 1, "stop_runtime_retry", None, || {
                     attempts += 1;
                     async {
                         Err(anyhow::anyhow!("final durability failed").context(
@@ -595,8 +591,7 @@ mod tests {
                             },
                         ))
                     }
-                },
-            );
+                });
             // Without the report, the loop retries forever.
             let completed = crate::asyncrt::timeout(std::time::Duration::from_secs(5), stop)
                 .await
