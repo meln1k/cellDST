@@ -325,7 +325,8 @@ impl FacetStreams {
     }
 }
 
-#[cfg(test)]
+// This runs on the production runtime, not the simulated one.
+#[cfg(all(test, not(celld_internal_tests)))]
 mod tests {
     use super::*;
     use crate::asyncrt::test_runtime as runtime;
