@@ -24,6 +24,9 @@ use std::sync::Arc;
 
 pub(crate) mod wake_record;
 
+#[cfg(test)]
+mod tests;
+
 /// Read the alarm and its identity before releasing the source's SQLite lock.
 pub(crate) fn alarm_snapshot(scope: &str) -> anyhow::Result<celld_logic::wake::AlarmSnapshot> {
     if !dbs(|dbs| {
@@ -945,21 +948,23 @@ pub(crate) fn keep_io_failure(connection: &Connection, failed: bool) {
 }
 
 /// Whether `error` came from a SQLite call that failed an I/O call, as
-/// [`failed_io`] judges a connection, from a file call the device failed
-/// (`EIO`, as a capture's read of the WAL meets a bad sector), or from a
-/// capture that found a commit's frames lost to a failed writeback. A full
-/// disk or any other refusal is not one: it may pass on the next call.
+/// [`failed_io`] judges a connection, or from an ltx read of the database
+/// that the device failed (`EIO`, as a capture's read of the WAL meets a
+/// bad sector) or that found a commit's frames lost to a failed writeback.
+/// A full disk, an `EIO` from any other file, or any other refusal is not
+/// one: it may pass on the next call, or it is not this database's.
 pub(crate) fn is_io_failure(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
         matches!(
             cause.downcast_ref::<celld_ltx::Error>(),
             Some(celld_ltx::Error::LostFrames)
-        ) || (cause.downcast_ref::<std::io::Error>())
-            .is_some_and(|error| error.raw_os_error() == Some(libc::EIO))
-            || matches!(
-                cause.downcast_ref::<rusqlite::Error>(),
-                Some(rusqlite::Error::SqliteFailure(failure, _)) if io_code(failure.extended_code)
-            )
+        ) || matches!(
+            cause.downcast_ref::<celld_ltx::Error>(),
+            Some(celld_ltx::Error::Io(error)) if error.raw_os_error() == Some(libc::EIO)
+        ) || matches!(
+            cause.downcast_ref::<rusqlite::Error>(),
+            Some(rusqlite::Error::SqliteFailure(failure, _)) if io_code(failure.extended_code)
+        )
     })
 }
 

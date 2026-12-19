@@ -106,33 +106,3 @@ fn an_io_failure_outlives_the_statements_after_it() {
     assert!(crate::storage::failed_io(&connection));
     assert!(!crate::storage::failed_io(&connection));
 }
-
-/// A cleanup's final barrier fails with the sync pass's own error
-/// (`LtxRepl::release`). Only a device error on the database or lost
-/// frames make the database unreadable, so the core discards it; a full
-/// disk, a timed-out wait or a failed upload may pass on the next attempt.
-#[test]
-fn only_a_device_error_makes_a_barrier_failure_unreadable() {
-    let barrier = |error: anyhow::Error| {
-        error
-            .context("ltx wal capture")
-            .context("final durability failed for c epoch 1")
-    };
-    let os = |code| {
-        anyhow::Error::new(celld_ltx::Error::Io(std::io::Error::from_raw_os_error(
-            code,
-        )))
-    };
-    assert!(crate::storage::is_io_failure(&barrier(os(libc::EIO))));
-    assert!(crate::storage::is_io_failure(&barrier(anyhow::Error::new(
-        celld_ltx::Error::LostFrames
-    ))));
-    assert!(!crate::storage::is_io_failure(&barrier(os(libc::ENOSPC))));
-    assert!(!crate::storage::is_io_failure(&barrier(anyhow::anyhow!(
-        "timed out after 10s"
-    ))));
-    let upload = std::io::Error::new(std::io::ErrorKind::ConnectionReset, "the bucket hung up");
-    assert!(!crate::storage::is_io_failure(&barrier(
-        anyhow::Error::new(celld_ltx::Error::Io(upload))
-    )));
-}
