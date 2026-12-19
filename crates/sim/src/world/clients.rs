@@ -24,6 +24,7 @@ use celld_logic::{
 };
 
 use super::faults::Partition;
+use super::replicator::Sector;
 use super::{alarms, Item, Pending, Time, Work, World, OPERATION_DEADLINE_MS};
 use crate::checks::Reveal;
 use crate::{Mutation, WriteId};
@@ -669,7 +670,7 @@ impl World {
             self.settle(op, false);
             return;
         };
-        if self.reads_bad_sector(node, &cell, epoch) {
+        if (self.bad_sector(node, &cell, epoch, Sector::Page)).is_some() {
             // The handler throws `SQLITE_IOERR` in its first turn, and the
             // shell reports the database with the activity's end, as a
             // message of its own after the step that routed it.
@@ -747,19 +748,23 @@ impl World {
         }
     }
 
-    /// Whether a read of `cell`'s open database at `epoch`, by a handler or
-    /// a start, hits a bad sector: one an earlier read hit, or a new one
+    /// Where a read of `cell`'s open database at `epoch` in `part` finds a
+    /// bad sector: one an earlier read hit, or a new one in `part`
     /// (`Faults::storage_failures`).
-    pub(super) fn reads_bad_sector(&mut self, node: usize, cell: &str, epoch: Epoch) -> bool {
+    pub(super) fn bad_sector(
+        &mut self,
+        node: usize,
+        cell: &str,
+        epoch: Epoch,
+        part: Sector,
+    ) -> Option<Sector> {
         let chaos = self.in_chaos();
         let key = (cell.to_string(), epoch);
-        let Some(replica) = self.machines[node].proc_mut().replicas.get_mut(&key) else {
-            return false;
-        };
-        if !replica.unreadable && self.storage_failure.fires(chaos) {
-            replica.unreadable = true;
+        let replica = self.machines[node].proc_mut().replicas.get_mut(&key)?;
+        if replica.bad_sector.is_none() && self.storage_failure.fires(chaos) {
+            replica.bad_sector = Some(part);
         }
-        replica.unreadable
+        replica.bad_sector
     }
 
     /// The handler threw: the request fails and its activity ends.

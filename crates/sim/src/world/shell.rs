@@ -9,6 +9,7 @@ use celld_logic::{Effect, Event, Failure, StopCause, Timer};
 
 use super::bucket::{Fate, StoreReq, STORE_TIMEOUT_MS};
 use super::node_log::LogWork;
+use super::replicator::Sector;
 use super::{Pending, Work, World};
 use crate::store::Load;
 use crate::Mutation;
@@ -233,8 +234,9 @@ impl World {
                 // sector there (`Faults::storage_failures`): it fails, and
                 // the shell reports the database first.
                 let opened = self.machines[node].proc().replicas.contains_key(&key);
-                let unreadable =
-                    opened && !start_fails && self.reads_bad_sector(node, &cell, epoch);
+                let unreadable = opened
+                    && !start_fails
+                    && (self.bad_sector(node, &cell, epoch, Sector::Page)).is_some();
                 let result = match opened {
                     true if !start_fails && !unreadable => Ok(()),
                     _ => Err(Failure::Definite),

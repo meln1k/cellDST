@@ -109,9 +109,19 @@ pub(super) struct Replica {
     /// chain it restored, so epoch GC leaves the cell alone
     /// (`pinned_reads`).
     filling: bool,
-    /// A handler read a bad sector of it (`Faults::storage_failures`):
-    /// every later handler on it fails.
-    pub(super) unreadable: bool,
+    /// A read hit a bad sector of it (`Faults::storage_failures`), and
+    /// where: every later read of that part fails the same way.
+    pub(super) bad_sector: Option<Sector>,
+}
+
+/// Where a database's bad sector lies, which decides what reads fail on it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Sector {
+    /// A page a handler or a start read. A capture, which reads the WAL,
+    /// does not meet it.
+    Page,
+    /// The WAL a stop's final capture read: every later capture fails.
+    Wal,
 }
 
 /// A durability proof someone is waiting on. Production waits for an
@@ -498,7 +508,7 @@ impl World {
             deadlines: BTreeMap::new(),
             stop: None,
             filling: false,
-            unreadable: false,
+            bad_sector: None,
         };
         self.machines[node]
             .proc_mut()

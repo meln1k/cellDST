@@ -12,6 +12,7 @@
 
 use celld_logic::{Epoch, Event, OpId, StopCause};
 
+use super::replicator::Sector;
 use super::{AgendaKey, Work, World, OPERATION_DEADLINE_MS};
 use crate::Mutation;
 
@@ -27,9 +28,6 @@ const MAX_CAPTURE_MS: u64 = 300;
 pub(super) struct Stop {
     pub(super) op: OpId,
     cause: StopCause,
-    /// A cleanup's capture met a bad sector in what it reads, which fails
-    /// every later attempt of it the same way.
-    capture_unreadable: bool,
     /// Whether the closed database stays on the node as an eviction
     /// snapshot.
     pub(super) snapshot: bool,
@@ -93,7 +91,6 @@ impl World {
         self.replica_mut(node, cell, epoch).stop = Some(Stop {
             op,
             cause,
-            capture_unreadable: false,
             snapshot: cause != (StopCause::Evict { rebalance: true }),
             abandonable: evict && bounded,
             deadline_mono,
@@ -191,24 +188,26 @@ impl World {
         // attempt: only a stop that discards it lets the cell go. A cleanup
         // says so at once (`LtxRepl::release`'s storage error), and the core
         // discards the database.
-        let stop = self.stop_mut(node, cell, epoch).expect("a stop");
-        let (cause, capture_unreadable) = (stop.cause, stop.capture_unreadable);
-        if cause != StopCause::Cleanup {
-            if self.replica_mut(node, cell, epoch).unreadable {
-                return self.stop_attempt_failed(node, cell, epoch);
-            }
-        } else if capture_unreadable || self.cleanup_reads_bad_sector(node, cell, epoch) {
-            if self.config.mutation == Some(Mutation::CleanupRetriesUnreadable) {
-                return self.stop_attempt_failed(node, cell, epoch);
-            }
-            return self.stop_failed(node, cell, epoch);
-        } else if self.replica_mut(node, cell, epoch).unreadable {
+        let cause = self.stop_mut(node, cell, epoch).expect("a stop").cause;
+        let bad_sector = match cause {
+            StopCause::Cleanup => self.bad_sector(node, cell, epoch, Sector::Wal),
+            _ => self.replica_mut(node, cell, epoch).bad_sector,
+        };
+        let retries = self.config.mutation == Some(Mutation::CleanupRetriesUnreadable);
+        match (cause, bad_sector) {
+            (_, None) => {}
             // A cleanup's capture reads the WAL, not the page the failed
             // start hit, so it passes and keeps the database as the next
             // activation's base. Only a start that reported the failure
             // (`StartFailureUnreported`) turns the cleanup into a discard.
-            let who = self.who(node);
-            self.checker.kept_unreadable_base(self.t, &who, cell, epoch);
+            (StopCause::Cleanup, Some(Sector::Page)) => {
+                let who = self.who(node);
+                self.checker.kept_unreadable_base(self.t, &who, cell, epoch);
+            }
+            (StopCause::Cleanup, Some(Sector::Wal)) if !retries => {
+                return self.stop_failed(node, cell, epoch);
+            }
+            (_, Some(_)) => return self.stop_attempt_failed(node, cell, epoch),
         }
         self.settle_proofs(node, cell, epoch);
         self.upload(node, cell, epoch);
@@ -242,20 +241,6 @@ impl World {
             epoch,
         };
         self.stop_step(node, cell, epoch, RELEASE_RETRY_MS, work);
-    }
-
-    /// Whether a cleanup's capture meets a new bad sector
-    /// (`Faults::storage_failures`). One a start or a handler hit lies in a
-    /// page the capture does not read.
-    fn cleanup_reads_bad_sector(&mut self, node: usize, cell: &str, epoch: Epoch) -> bool {
-        if self.replica_mut(node, cell, epoch).unreadable {
-            return false;
-        }
-        let met = self.reads_bad_sector(node, cell, epoch);
-        self.stop_mut(node, cell, epoch)
-            .expect("a stop")
-            .capture_unreadable = met;
-        met
     }
 
     /// The stop ends without letting the cell go: `RuntimeStopFailed`.
