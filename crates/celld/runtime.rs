@@ -18,11 +18,9 @@ use crate::js::{self, CellJob, CellStorage, HttpResponse, Worker, WorkerConfig};
 pub use crate::clean_reload::take_clean_reload_generation;
 pub use crate::clean_reload::write_clean_reload_marker;
 pub use crate::engine_api::admission_wait;
-pub use crate::engine_api::AlarmObserver;
 pub use crate::engine_api::RuntimeFetch;
 pub use crate::engine_api::RuntimeOptions;
 pub use crate::engine_api::ServiceFetch;
-pub use crate::engine_api::StorageObserver;
 pub use crate::ltx_replication::Replication;
 use anyhow::{anyhow, Context};
 use futures_util::StreamExt as _;
@@ -566,9 +564,9 @@ struct AdmittedCellRequest {
 
 /// How a turn's report reaches the host. `drive_cell` calls it with what
 /// `take_turn_report` drained. It caches each alarm move on the cell's
-/// handle and forwards a real change to the alarm observer, and marks each
+/// handle and reports a real change to the cell observer, and marks each
 /// cell's database that failed an I/O call failed (`LtxRepl::mark_failed`)
-/// before it tells the storage observer. Both
+/// before it reports that too. Both
 /// send before the turn's activity can end, so the core resets the cell
 /// before it releases what may be the cell's last activity.
 #[doc(hidden)]
@@ -588,12 +586,11 @@ pub type TurnReporter = Arc<dyn Fn(crate::storage::TurnReport) + Send + Sync>;
 /// an unbounded channel, so holding the lock across it cannot block.
 fn turn_reporter(
     cells: &Arc<Mutex<CellRegistry>>,
-    observe: &AlarmObserver,
-    storage: StorageObserver,
+    observer: &crate::actor::CellObserver,
     ltx: Option<Arc<crate::ltx_repl::LtxRepl>>,
 ) -> TurnReporter {
     let cells_ = cells.clone();
-    let observe_ = observe.clone();
+    let observer = observer.clone();
     Arc::new(move |report: crate::storage::TurnReport| {
         let mut registry = cells_.lock().expect("cell registry poisoned");
         for (scope, alarm) in report.alarm_moves {
@@ -605,7 +602,7 @@ fn turn_reporter(
             // change. An ActivityFinished must use that source's snapshot.
             handle.alarm = alarm;
             if changed {
-                observe_(scope, alarm);
+                observer.alarm_moved(scope, alarm);
             }
         }
         // The core ignores a failure at an epoch the cell no longer runs
@@ -614,7 +611,7 @@ fn turn_reporter(
             if let Some(ltx) = &ltx {
                 ltx.mark_failed(&scope, epoch);
             }
-            storage(scope, epoch);
+            observer.storage_failed(scope, epoch);
         }
     })
 }
@@ -745,8 +742,7 @@ impl RuntimeManager {
             data_dir,
             replication,
             wake,
-            alarm_observer,
-            storage_observer,
+            observer,
             node,
             region,
             bucket,
@@ -759,7 +755,7 @@ impl RuntimeManager {
             data_dir,
             replication,
             wake,
-            alarm_observer,
+            observer,
             node,
             region,
         )?;
@@ -768,7 +764,7 @@ impl RuntimeManager {
             .replication
             .as_ref()
             .map(|replication| replication.ltx());
-        let turn_reporter = turn_reporter(&cells, &core.alarm_observer, storage_observer, ltx);
+        let turn_reporter = turn_reporter(&cells, &core.observer, ltx);
         let manager = Self {
             core,
             cells,
@@ -1301,7 +1297,7 @@ impl RuntimeManager {
                 return Err(error);
             }
         };
-        (self.alarm_observer)(cell.clone(), alarm);
+        self.observer.alarm_moved(cell.clone(), alarm);
         let startup_us = startup_timing.emit("ready", "");
 
         {

@@ -198,8 +198,10 @@ impl Life {
             Arc::new(move || crate::sim::moonpool::clock::world_wall_ms(&world));
         let clock = run.clock(&node);
         let node_seen_ms: crate::sim::io::cell_host::WorldClock = Arc::new(move || clock.seen_ms());
+        let (messages, inbox) = mpsc::unbounded_channel();
         let host = {
             let (client, node, world_ms) = (client.clone(), node.clone(), world_ms.clone());
+            let observer = crate::actor::CellObserver::new(messages.clone());
             asyncrt::on_disk(move || {
                 SimCellHost::start(
                     std::path::Path::new("/data"),
@@ -209,6 +211,7 @@ impl Life {
                     &node,
                     world_ms.clone(),
                     node_seen_ms,
+                    observer,
                 )
             })
             .await
@@ -216,11 +219,8 @@ impl Life {
         };
         host.set_wait_until(options.extras.drain_grace_ms > 0);
         host.set_ack_before_proof(options.planted(Mutation::EarlyAck));
-        let (messages, inbox) = mpsc::unbounded_channel();
-        host.set_storage_observer(crate::actor::storage_observer(messages.clone()));
         if options.extras.alarms {
             host.set_alarms(true);
-            host.set_alarm_observer(crate::actor::alarm_observer(messages.clone()));
             host.set_silent_alarm(options.planted(Mutation::SilentAlarm));
             // `main.rs` installs the arm gate beside the bucket client.
             crate::wake_entry::set_arm_gate(crate::wake_entry::ArmGate {

@@ -446,26 +446,34 @@ pub enum ResidentWork {
     OutputGate,
 }
 
-/// The runtime's alarm observer: it reports to the actor each alarm a cell
-/// starts with or a turn moves, apart from the one an activity's end
-/// carries. The wake entry's coverage is the core's to learn later.
-pub fn alarm_observer(tx: mpsc::UnboundedSender<Message>) -> crate::engine_api::AlarmObserver {
-    Arc::new(move |cell, alarm| {
-        let _ = tx.send(Message::AlarmObserved {
+/// Where the runtime reports to the actor what it learns of a cell outside
+/// an activity's end, as a turn ends: each alarm a cell starts with or a
+/// turn moves, and each root cell whose database failed an I/O call.
+#[derive(Clone)]
+pub struct CellObserver(mpsc::UnboundedSender<Message>);
+
+impl CellObserver {
+    pub fn new(tx: mpsc::UnboundedSender<Message>) -> Self {
+        Self(tx)
+    }
+
+    /// An alarm a cell starts with or a turn moved, apart from the one an
+    /// activity's end carries. The wake entry's coverage is the core's to
+    /// learn later.
+    pub fn alarm_moved(&self, cell: String, alarm: celld_logic::wake::AlarmSnapshot) {
+        let covered = false;
+        let _ = self.0.send(Message::AlarmObserved {
             cell,
             alarm,
-            covered: false,
+            covered,
         });
-    })
-}
+    }
 
-/// The runtime's storage observer: it reports to the actor each root cell
-/// whose database failed an I/O call, with the epoch it was open at, as the
-/// turn that saw it ends. The core resets the cell.
-pub fn storage_observer(tx: mpsc::UnboundedSender<Message>) -> crate::engine_api::StorageObserver {
-    Arc::new(move |cell, epoch| {
-        let _ = tx.send(Message::StorageFailed { cell, epoch });
-    })
+    /// A root cell whose database failed an I/O call, with the epoch it was
+    /// open at. The core resets the cell (`Event::StorageFailed`).
+    pub fn storage_failed(&self, cell: String, epoch: u64) {
+        let _ = self.0.send(Message::StorageFailed { cell, epoch });
+    }
 }
 
 pub enum Message {

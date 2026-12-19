@@ -640,10 +640,6 @@ pub(crate) fn decode_durable_object_id(value: &str) -> Option<[u8; 32]> {
     }
     Some(output)
 }
-pub type AlarmObserver = Arc<dyn Fn(String, celld_logic::wake::AlarmSnapshot) + Send + Sync>;
-/// Told each root cell whose database failed an I/O call, with the epoch it
-/// was open at (`Event::StorageFailed`).
-pub type StorageObserver = Arc<dyn Fn(String, u64) + Send + Sync>;
 
 #[derive(Clone)]
 pub(crate) enum StopMode {
@@ -727,8 +723,7 @@ pub struct RuntimeOptions {
     pub data_dir: std::path::PathBuf,
     pub replication: Option<crate::ltx_replication::Replication>,
     pub wake: Option<Arc<crate::wake::WakeFlusher>>,
-    pub alarm_observer: AlarmObserver,
-    pub storage_observer: StorageObserver,
+    pub observer: crate::actor::CellObserver,
     pub node: String,
     pub region: String,
     /// The fleet bucket, where container images live. `None` for a local

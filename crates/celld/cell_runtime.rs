@@ -13,7 +13,6 @@ use anyhow::anyhow;
 use anyhow::Context;
 
 use crate::asyncrt;
-use crate::engine_api::AlarmObserver;
 use crate::generation::Generation;
 use crate::generation::GenerationId;
 use crate::ltx_replication::Replication;
@@ -39,7 +38,7 @@ pub struct CellRuntime {
     pub(crate) data_dir: Arc<PathBuf>,
     pub(crate) replication: Option<Replication>,
     pub(crate) wake: Option<Arc<WakeFlusher>>,
-    pub(crate) alarm_observer: AlarmObserver,
+    pub(crate) observer: crate::actor::CellObserver,
     /// The facet streams of each resident root object.
     pub(crate) facets: crate::facet_streams::FacetStreams,
     pub(crate) node: Arc<str>,
@@ -52,7 +51,7 @@ impl CellRuntime {
         data_dir: PathBuf,
         replication: Option<Replication>,
         wake: Option<Arc<WakeFlusher>>,
-        alarm_observer: AlarmObserver,
+        observer: crate::actor::CellObserver,
         node: String,
         region: String,
     ) -> anyhow::Result<Self> {
@@ -65,7 +64,7 @@ impl CellRuntime {
             data_dir: Arc::new(data_dir),
             replication,
             wake,
-            alarm_observer,
+            observer,
             facets: Default::default(),
             node: Arc::from(node),
             region: Arc::from(region),
