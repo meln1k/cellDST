@@ -7,8 +7,8 @@ use super::run::{Bundle, Config, Run};
 use super::shutdown::{drain_and_seal, judge_stop, Shutdown};
 use crate::accept_backoff::AcceptBackoff;
 use crate::actor::{
-    ActorHostServices, ActorIdentity, ActorServices, AdmissionLimits, AppHandle, DrainPinRegistry,
-    Ownership,
+    Actor, ActorHostServices, ActorIdentity, ActorServices, AdmissionLimits, AppHandle,
+    DrainPinRegistry, Ownership,
 };
 use crate::asyncrt::{self, Exec, ProcessGate, ProviderExec};
 use crate::cell_host::CellHost;
@@ -244,10 +244,38 @@ impl Life {
         let (fence, mut fenced) = mpsc::unbounded_channel();
         let peer_auth = Arc::new(crate::peer_auth::PeerAuth::new([0; 32], &node).unwrap());
         let drain_pins = DrainPinRegistry::default();
+        let actor = Actor::from_environment_with_services(
+            AdmissionLimits {
+                resident: 4,
+                activations: 2,
+                evictions: 2,
+                releases: 2,
+                placement_weight: 1,
+            },
+            false,
+            fence,
+            ActorHostServices {
+                host: Some(CellHost::Hosted(Arc::new(host.clone()))),
+                handoff: Arc::new(WireHandoffTransport { wire: wire.clone() }),
+                shared: ActorServices {
+                    drain_pins: drain_pins.clone(),
+                    ownership: Some(Ownership::Bucket(ownership.clone())),
+                    peer_auth: peer_auth.clone(),
+                },
+            },
+            ActorIdentity {
+                node: node.clone(),
+                advertise: advertise.clone(),
+                region: "sim".into(),
+            },
+            None,
+        )
+        .await
+        .expect("the actor builds");
         run.audit_boot(&trace, &ip, core.clone());
         let shutdown = Shutdown {
             bucket: bucket.clone(),
-            ownership: ownership.clone(),
+            ownership,
             durability: Arc::default(),
             drain_grace_ms: options.extras.drain_grace_ms,
         };
@@ -256,66 +284,45 @@ impl Life {
             recovering: false,
             eager_handoff_ack: options.planted(Mutation::EagerHandoffAck),
         };
+        let log = crate::node_boot::NodeLogSpec {
+            ltx: host.ltx(),
+            transport: Arc::new(WireLogTransport {
+                wire,
+                auth: peer_auth.clone(),
+            }),
+            nudge: messages.clone(),
+            fleet: options.posture == Posture::Fleet,
+            eviction_policy: crate::node_log::eviction_policy_from_env()
+                .expect("the eviction policy parses"),
+        };
         let booted = crate::node_boot::boot_node(
-            crate::node_boot::NodeSpec {
-                limits: AdmissionLimits {
-                    resident: 4,
-                    activations: 2,
-                    evictions: 2,
-                    releases: 2,
-                    placement_weight: 1,
-                },
-                fail_publish_once: false,
-                fence,
-                services: ActorHostServices {
-                    host: Some(CellHost::Hosted(Arc::new(host.clone()))),
-                    handoff: Arc::new(WireHandoffTransport { wire: wire.clone() }),
-                    shared: ActorServices {
-                        drain_pins: drain_pins.clone(),
-                        ownership: Some(Ownership::Bucket(ownership)),
-                        peer_auth: peer_auth.clone(),
-                    },
-                },
-                identity: ActorIdentity {
-                    node: node.clone(),
-                    advertise: advertise.clone(),
-                    region: "sim".into(),
-                },
-                resume_generation: None,
-                data_dir: "/data".into(),
-                ltx: Some(host.ltx()),
-                log_transport: Arc::new(WireLogTransport {
-                    wire,
-                    auth: peer_auth.clone(),
-                }),
-                nudge: messages.clone(),
-                fleet: options.posture == Posture::Fleet,
-            },
-            |follower| {
-                Ok(AppHandle {
-                    tx: messages,
-                    runtime: None,
-                    hosted_cells: crate::actor::HostedCellsHandle(Some(Arc::new(host.clone()))),
-                    reload: crate::generation::reload_channel().0,
-                    // Only `main`'s routes send with it. Built without root
-                    // certificates, so a boot reads none from the host's disk.
-                    peer_http: reqwest::Client::builder()
-                        .tls_built_in_root_certs(false)
-                        .build()
-                        .expect("an HTTP client without TLS roots builds"),
-                    peer_auth,
-                    advertise,
-                    websockets: mpsc::unbounded_channel().0,
-                    max_outbound_websockets: 0,
-                    draining: Arc::default(),
-                    fleet_ready: Arc::default(),
-                    public_in_flight: Arc::default(),
-                    drain_pins,
-                    follower,
-                    trust_forwarded_headers: false,
-                    max_request_body_bytes: 1 << 20,
-                    operation_deadline_ms: 30_000,
-                })
+            actor,
+            &node,
+            "/data".into(),
+            Some(log),
+            |follower| AppHandle {
+                tx: messages,
+                runtime: None,
+                hosted_cells: crate::actor::HostedCellsHandle(Some(Arc::new(host.clone()))),
+                reload: crate::generation::reload_channel().0,
+                // Only `main`'s routes send with it. Built without root
+                // certificates, so a boot reads none from the host's disk.
+                peer_http: reqwest::Client::builder()
+                    .tls_built_in_root_certs(false)
+                    .build()
+                    .expect("an HTTP client without TLS roots builds"),
+                peer_auth,
+                advertise,
+                websockets: mpsc::unbounded_channel().0,
+                max_outbound_websockets: 0,
+                draining: Arc::default(),
+                fleet_ready: Arc::default(),
+                public_in_flight: Arc::default(),
+                drain_pins,
+                follower,
+                trust_forwarded_headers: false,
+                max_request_body_bytes: 1 << 20,
+                operation_deadline_ms: 30_000,
             },
             |app, recovery| async {
                 // The listener comes up before recovery, as `main`'s
@@ -348,6 +355,7 @@ impl Life {
             durability,
         } = match booted {
             Ok(booted) => booted,
+            // Only a recovery fails a boot: a refusal, a bind or a SIGTERM.
             Err(error) => return format!("{error:#}"),
         };
         recovered.store(true, Ordering::SeqCst);

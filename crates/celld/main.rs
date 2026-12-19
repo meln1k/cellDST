@@ -178,7 +178,6 @@ async fn flush_shutdown_connections<Frames, Connections>(
     .await;
 }
 
-// Keep the runtime owner and the follower fallback in one consumed selection.
 // Keep the phase-one durability result inside the complete preparation
 // decision. A timeout runs fallback, so it must override a successful drain.
 fn clean_reload_is_eligible(
@@ -3877,67 +3876,74 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
     let explorer_replication = runtime.as_ref().and_then(|runtime| runtime.replication());
     let local_cache_replication = explorer_replication.clone();
     let (websocket_tx, mut websocket_rx) = mpsc::unbounded_channel();
-    let ownership_configured = settings.bucket.is_some();
-    let booted = celld::node_boot::boot_node(
-        celld::node_boot::NodeSpec {
-            limits: AdmissionLimits {
-                resident: max_resident,
-                activations: max_activations,
-                evictions: MAX_EVICTIONS,
-                releases: max_releases,
-                placement_weight,
+    let actor = Actor::from_environment_with_services(
+        AdmissionLimits {
+            resident: max_resident,
+            activations: max_activations,
+            evictions: MAX_EVICTIONS,
+            releases: max_releases,
+            placement_weight,
+        },
+        fail_publish_once,
+        fence_tx,
+        ActorHostServices::engine(
+            runtime.clone(),
+            peer_http.clone(),
+            ActorServices {
+                drain_pins: drain_pins.clone(),
+                ownership,
+                peer_auth: peer_auth.clone(),
             },
-            fail_publish_once,
-            fence: fence_tx,
-            services: ActorHostServices::engine(
-                runtime.clone(),
-                peer_http.clone(),
-                ActorServices {
-                    drain_pins: drain_pins.clone(),
-                    ownership,
-                    peer_auth: peer_auth.clone(),
-                },
-            ),
-            identity: ActorIdentity {
-                node: node.clone(),
-                advertise: advertise.clone(),
-                region: settings.region.clone(),
-            },
-            resume_generation,
-            data_dir: data_dir.clone(),
-            // Bundle the paced tiering: one PUT per node-flush instead of
-            // one per cell-transaction, the Class A collapse, measured at
-            // 208x against per-transaction PUTs.
-            ltx: (explorer_replication.as_ref())
-                .filter(|_| ownership_configured)
-                .map(|replication| replication.ltx()),
-            log_transport: Arc::new(celld::node_log::SignedPeerTransport::new(peer_auth.clone())),
+        ),
+        ActorIdentity {
+            node: node.clone(),
+            advertise: advertise.clone(),
+            region: settings.region.clone(),
+        },
+        resume_generation,
+    )
+    .await?;
+    let max_outbound_websockets = celld::env_vars::positive_or(
+        "CELLD_MAX_OUTBOUND_WEBSOCKETS",
+        DEFAULT_MAX_OUTBOUND_WEBSOCKETS,
+    )?;
+    let operation_deadline_ms = celld::actor::operation_deadline_ms()?;
+    // Bundle the paced tiering: one PUT per node-flush instead of one per
+    // cell-transaction, the Class A collapse, measured at 208x against
+    // per-transaction PUTs. Only a node whose cells replicate has a log.
+    let log = match &explorer_replication {
+        Some(replication) => Some(celld::node_boot::NodeLogSpec {
+            ltx: replication.ltx(),
+            transport: Arc::new(celld::node_log::SignedPeerTransport::new(peer_auth.clone())),
             nudge: tx.clone(),
             fleet: durability == "fleet",
-        },
-        |follower| {
-            Ok(AppHandle {
-                tx,
-                runtime,
-                hosted_cells: Default::default(),
-                reload: reload_tx.clone(),
-                peer_http,
-                peer_auth,
-                advertise: advertise.clone(),
-                websockets: websocket_tx,
-                draining: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                fleet_ready: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                public_in_flight: Arc::new(AtomicUsize::new(0)),
-                drain_pins,
-                trust_forwarded_headers: settings.trust_forwarded_headers,
-                max_outbound_websockets: celld::env_vars::positive_or(
-                    "CELLD_MAX_OUTBOUND_WEBSOCKETS",
-                    DEFAULT_MAX_OUTBOUND_WEBSOCKETS,
-                )?,
-                max_request_body_bytes,
-                operation_deadline_ms: celld::actor::operation_deadline_ms()?,
-                follower,
-            })
+            eviction_policy: celld::node_log::eviction_policy_from_env()?,
+        }),
+        None => None,
+    };
+    let booted = celld::node_boot::boot_node(
+        actor,
+        &node,
+        data_dir.clone(),
+        log,
+        |follower| AppHandle {
+            tx,
+            runtime,
+            hosted_cells: Default::default(),
+            reload: reload_tx.clone(),
+            peer_http,
+            peer_auth,
+            advertise: advertise.clone(),
+            websockets: websocket_tx,
+            draining: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            fleet_ready: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            public_in_flight: Arc::new(AtomicUsize::new(0)),
+            drain_pins,
+            trust_forwarded_headers: settings.trust_forwarded_headers,
+            max_outbound_websockets,
+            max_request_body_bytes,
+            operation_deadline_ms,
+            follower,
         },
         // Serve the retained follower disks throughout the recovery ladder,
         // including retry backoffs, so a fleet restart can recover without

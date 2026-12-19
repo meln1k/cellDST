@@ -1,42 +1,31 @@
-//! How a node boots, for `main` and the system simulator alike:
-//! [`boot_node`] builds the actor, the follower store and the node log,
+//! How a node boots, for `main` and the system simulator alike: with its
+//! actor built, [`boot_node`] builds the follower store and the node log,
 //! recovers the predecessor's log before the lease install, and picks the
 //! durability owner. Then the caller runs the core ([`run_core`]) and the
 //! wake scans. `main` adds what only an OS process has: listeners, signals,
 //! the engine, its own threads and `exit_flushed`.
 
-use crate::actor::{
-    Actor, ActorHostServices, ActorIdentity, AdmissionLimits, AppHandle, Message, Ownership,
-};
+use crate::actor::{Actor, AppHandle, Message, Ownership};
 use crate::bucket::Bucket;
 use crate::node_log::{DurabilityOwner, FollowerStore, LogTransport, NodeLogManager, OwnLog};
 use crate::ownership_store::BucketOwnership;
+use celld_logic::log_evict::EvictionPolicy;
 use futures_util::future::BoxFuture;
 use futures_util::FutureExt as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
-/// What a node boots from: the pieces its platform builds.
-pub struct NodeSpec {
-    pub limits: AdmissionLimits,
-    pub fail_publish_once: bool,
-    /// Where the actor asks the process to halt, with an exit code.
-    pub fence: UnboundedSender<i32>,
-    pub services: ActorHostServices,
-    pub identity: ActorIdentity,
-    pub resume_generation: Option<String>,
-    /// The node's data directory: the follower store keeps the fragments
-    /// other leaders replicate here beside the cell databases.
-    pub data_dir: PathBuf,
-    /// The replicator the node log ships for. A node without replication
-    /// has no log of its own.
-    pub ltx: Option<Arc<crate::ltx_repl::LtxRepl>>,
-    pub log_transport: Arc<dyn LogTransport>,
-    /// The actor's inbox: the node log asks for a lease write through it.
+/// A node's own log: only a node whose cells replicate has one.
+pub struct NodeLogSpec {
+    /// The replicator the log ships for.
+    pub ltx: Arc<crate::ltx_repl::LtxRepl>,
+    pub transport: Arc<dyn LogTransport>,
+    /// The actor's inbox: the log asks for a lease write through it.
     pub nudge: UnboundedSender<Message>,
-    /// `CELLD_DURABILITY=fleet`: the node log ships to followers.
+    /// `CELLD_DURABILITY=fleet`: the log ships to followers.
     pub fleet: bool,
+    pub eviction_policy: EvictionPolicy,
 }
 
 /// A booted node, recovered and ready for its core to run.
@@ -48,53 +37,35 @@ pub struct BootedNode {
     pub durability: Option<DurabilityOwner>,
 }
 
-/// Boot a node from `spec`. `app` builds the node's handle around its
-/// follower store, which exists only with a bucket. `serve_recovery`
-/// awaits the predecessor's recovery while the node serves its peers the
-/// seal and tail requests a fleet restart needs (`main`'s recovery
-/// listener), and may cut it short.
+/// Boot `node` around its `actor`. A node with a bucket keeps a follower
+/// store under `data_dir` for the fragments other leaders replicate here,
+/// and `app` builds the node's handle around it. A node with a bucket and
+/// a `log` recovers its predecessor's log before its lease install:
+/// `serve_recovery` awaits that while the node serves its peers the seal
+/// and tail requests a fleet restart needs (`main`'s recovery listener), and
+/// may cut it short. A recovery that fails is the only error.
 ///
 /// The takeover interlock is installed in every posture, because a
 /// bucket-posture node can take over from a fleet-posture one and must find
 /// a complete bucket; only the fleet posture ships.
 pub async fn boot_node<R>(
-    spec: NodeSpec,
-    app: impl FnOnce(Option<Arc<FollowerStore>>) -> anyhow::Result<AppHandle>,
+    actor: Actor,
+    node: &str,
+    data_dir: PathBuf,
+    log: Option<NodeLogSpec>,
+    app: impl FnOnce(Option<Arc<FollowerStore>>) -> AppHandle,
     serve_recovery: impl FnOnce(AppHandle, BoxFuture<'static, anyhow::Result<RecoveredLog>>) -> R,
 ) -> anyhow::Result<BootedNode>
 where
     R: std::future::Future<Output = anyhow::Result<RecoveredLog>>,
 {
-    let NodeSpec {
-        limits,
-        fail_publish_once,
-        fence,
-        services,
-        identity,
-        resume_generation,
-        data_dir,
-        ltx,
-        log_transport,
-        nudge,
-        fleet,
-    } = spec;
-    let node = identity.node.clone();
-    let actor = Actor::from_environment_with_services(
-        limits,
-        fail_publish_once,
-        fence,
-        services,
-        identity,
-        resume_generation,
-    )
-    .await?;
     let ownership = match &actor.ownership {
         Ownership::Bucket(ownership) => Some(ownership.clone()),
         Ownership::Memory(_) => None,
     };
     let follower = match &ownership {
         Some(ownership) => {
-            let (bucket, node) = (ownership.bucket_client(), node.clone());
+            let (bucket, node) = (ownership.bucket_client(), node.to_string());
             Some(
                 crate::asyncrt::on_disk(move || {
                     Arc::new(FollowerStore::new(&data_dir, Some(Arc::new(bucket)), &node))
@@ -104,14 +75,15 @@ where
         }
         None => None,
     };
-    let app = app(follower.clone())?;
-    let durability = match (ownership, ltx) {
-        (Some(ownership), Some(ltx)) => {
-            let manager = install_node_log(&actor, &node, ownership, ltx, log_transport, nudge)?;
+    let app = app(follower.clone());
+    let durability = match (ownership, log) {
+        (Some(ownership), Some(log)) => {
+            let fleet = log.fleet;
+            let manager = install_node_log(&actor, node, ownership, log);
             let ttl_ms = actor.lease_spec.ttl_ms;
-            let recovered =
-                serve_recovery(app.clone(), recover_predecessor(manager, ttl_ms).boxed()).await?;
-            let mut owner = DurabilityOwner::new(recovered, fleet);
+            let recovery = recover_predecessor(manager, ttl_ms).boxed();
+            let mut owner =
+                DurabilityOwner::new(serve_recovery(app.clone(), recovery).await?, fleet);
             owner.start_background(follower);
             Some(owner)
         }
@@ -125,17 +97,15 @@ where
 }
 
 /// Build this process's node log on `ownership`'s bucket and hand it to
-/// `actor`'s takeover interlock. `nudge` reaches the actor's inbox: the
-/// log asks for a lease write through it.
+/// `actor`'s takeover interlock.
 fn install_node_log(
     actor: &Actor,
     node: &str,
     ownership: Arc<BucketOwnership>,
-    ltx: Arc<crate::ltx_repl::LtxRepl>,
-    transport: Arc<dyn LogTransport>,
-    nudge: UnboundedSender<Message>,
-) -> anyhow::Result<Arc<NodeLogManager>> {
+    log: NodeLogSpec,
+) -> Arc<NodeLogManager> {
     let bucket = Arc::new(ownership.bucket_client());
+    let nudge = log.nudge;
     let own_log = Arc::new(OwnLog {
         ownership,
         nudge: Box::new(move || {
@@ -147,12 +117,12 @@ fn install_node_log(
         &format!("{node}/{}", actor.lease_spec.generation),
         bucket,
         own_log,
-        ltx,
-        transport,
-        crate::node_log::eviction_policy_from_env()?,
+        log.ltx,
+        log.transport,
+        log.eviction_policy,
     ));
     *actor.node_log.lock().unwrap() = Some(manager.clone());
-    Ok(manager)
+    manager
 }
 
 /// A node log whose predecessor's log is recovered: the only kind a
