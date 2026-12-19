@@ -22,6 +22,7 @@ pub use crate::engine_api::AlarmObserver;
 pub use crate::engine_api::RuntimeFetch;
 pub use crate::engine_api::RuntimeOptions;
 pub use crate::engine_api::ServiceFetch;
+pub use crate::engine_api::StorageObserver;
 pub use crate::ltx_replication::Replication;
 use anyhow::{anyhow, Context};
 use futures_util::StreamExt as _;
@@ -520,9 +521,6 @@ struct CellHandle {
     /// authorize that old value to delete a later arm's entry.
     alarm: celld_logic::wake::AlarmSnapshot,
     requests: Arc<CellRequestAdmission>,
-    /// The cell's database failed an I/O call at `epoch`. Reported to the
-    /// core with every activity that ends on it, until the cell stops.
-    storage_failed: bool,
 }
 
 struct CellRequestAdmission {
@@ -568,9 +566,10 @@ struct AdmittedCellRequest {
 
 /// How a turn's report reaches the host. `drive_cell` calls it with what
 /// `take_turn_report` drained. It caches each alarm move on the cell's
-/// handle and forwards a real change to the observer, and marks a cell
-/// whose database failed an I/O call, which the activity's end reports to
-/// the core (`storage_failed`).
+/// handle and forwards a real change to the alarm observer, and tells the
+/// storage observer of each cell whose database failed an I/O call. Both
+/// send before the turn's activity can end, so the core resets the cell
+/// before it releases what may be the cell's last activity.
 #[doc(hidden)]
 pub type TurnReporter = Arc<dyn Fn(crate::storage::TurnReport) + Send + Sync>;
 
@@ -586,7 +585,11 @@ pub type TurnReporter = Arc<dyn Fn(crate::storage::TurnReport) + Send + Sync>;
 /// core overwrites on observation and deletes the wake entry on `None`,
 /// so that ordering loses the alarm outright. The observer only sends on
 /// an unbounded channel, so holding the lock across it cannot block.
-fn turn_reporter(cells: &Arc<Mutex<CellRegistry>>, observe: &AlarmObserver) -> TurnReporter {
+fn turn_reporter(
+    cells: &Arc<Mutex<CellRegistry>>,
+    observe: &AlarmObserver,
+    storage: StorageObserver,
+) -> TurnReporter {
     let cells_ = cells.clone();
     let observe_ = observe.clone();
     Arc::new(move |report: crate::storage::TurnReport| {
@@ -603,12 +606,10 @@ fn turn_reporter(cells: &Arc<Mutex<CellRegistry>>, observe: &AlarmObserver) -> T
                 observe_(scope, alarm);
             }
         }
-        // A failure at an epoch the cell no longer runs at belongs to a
-        // runtime already gone.
+        // The core ignores a failure at an epoch the cell no longer runs
+        // at: it belongs to a runtime already gone.
         for (scope, epoch) in report.storage_failures {
-            if let Some(handle) = registry.handle_mut(&scope) {
-                handle.storage_failed |= handle.epoch == epoch;
-            }
+            storage(scope, epoch);
         }
     })
 }
@@ -740,6 +741,7 @@ impl RuntimeManager {
             replication,
             wake,
             alarm_observer,
+            storage_observer,
             node,
             region,
             bucket,
@@ -757,7 +759,7 @@ impl RuntimeManager {
             region,
         )?;
         let cells = Arc::new(Mutex::new(CellRegistry::default()));
-        let turn_reporter = turn_reporter(&cells, &core.alarm_observer);
+        let turn_reporter = turn_reporter(&cells, &core.alarm_observer, storage_observer);
         let manager = Self {
             core,
             cells,
@@ -1311,7 +1313,6 @@ impl RuntimeManager {
                         saturated: AtomicBool::new(false),
                         limit: self.max_cell_requests,
                     }),
-                    storage_failed: false,
                 },
             );
             Ok((placed_in, generation.id))
@@ -1619,14 +1620,6 @@ impl RuntimeManager {
 
     pub fn alarm(&self, cell: &str) -> Option<i64> {
         self.with_alarm(cell, |at_ms| at_ms)
-    }
-
-    /// The epoch at which `cell`'s database failed an I/O call, if the
-    /// runtime running it now saw one.
-    pub(crate) fn storage_failed(&self, cell: &str) -> Option<u64> {
-        let mut cells = self.cells.lock().expect("cell registry poisoned");
-        let handle = cells.handle_mut(cell)?;
-        handle.storage_failed.then_some(handle.epoch)
     }
 
     /// Read the cell's alarm cache and call `f` before the registry lock is

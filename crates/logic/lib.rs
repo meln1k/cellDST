@@ -382,11 +382,6 @@ pub struct DrainPin {
 #[derive(Clone, Debug)]
 struct Cell {
     phase: Phase,
-    /// The epoch whose database failed an I/O call while its runtime was
-    /// starting or publishing. The stop that follows a failed start or
-    /// publish then discards it, as a reset does, instead of proving and
-    /// keeping a database the node cannot read.
-    storage_failed: Option<Epoch>,
     /// The highest committed-write position a verified proof has covered in
     /// this residency, and the epoch it belongs to. A read-only output that
     /// observed no more than this reveals nothing a crash can still lose, so
@@ -619,7 +614,6 @@ impl Default for Cell {
     fn default() -> Self {
         Self {
             phase: Phase::Inactive,
-            storage_failed: None,
             proven_position: None,
             ownership_proof: None,
             owner_log_recovery_attempts: 0,
@@ -3592,20 +3586,22 @@ impl State {
 
     /// Stop a cell whose runtime failed to start or publish with a cleanup
     /// stop, which proves its database durable and closes it before the cell
-    /// parks dormant (`runtime_stopped`).
+    /// parks dormant (`runtime_stopped`). A start that failed on its
+    /// database (`StartFailure::Storage`) discards it with a reset instead.
     fn begin_cleanup(
         &mut self,
         id: &str,
         cell: &mut Cell,
         epoch: Epoch,
+        storage_failed: bool,
         effects: &mut Vec<Effect>,
     ) {
-        let cause = match cell.storage_failed.take() {
-            Some(failed) if failed == epoch => {
+        let cause = match storage_failed {
+            true => {
                 self.probe(Probe::CleanupDiscardsFailedStorage);
                 StopCause::Reset
             }
-            _ => StopCause::Cleanup,
+            false => StopCause::Cleanup,
         };
         self.stop_cleaning(id, cell, epoch, cause, effects);
     }
@@ -4952,13 +4948,15 @@ impl State {
         op: OpId,
         isolate: Option<isolate::HeapId>,
         generation: u64,
-        result: Result<(), Failure>,
+        result: Result<(), StartFailure>,
         effects: &mut Vec<Effect>,
     ) {
         let Some(id) = self.take_cell_op(
             op,
             |cell| matches!(cell.phase, Phase::Starting { op: current, .. } if current == op),
         ) else {
+            // A failed start created nothing.
+            let result = result.map_err(|_| Failure::Definite);
             self.compensate_retired_runtime(op, result, effects);
             return;
         };
@@ -4992,12 +4990,13 @@ impl State {
             // epoch's last writes may live only in its log and bundles, and a
             // release or the next activation restored past them. A cleanup
             // stop proves and closes it first, as a failed publish does.
-            Err(_) => {
+            Err(failure) => {
                 self.probe(match cell.swapping {
                     true => Probe::SwapRestartFailed,
                     false => Probe::StartFailed,
                 });
-                self.begin_cleanup(&id, &mut cell, epoch, effects);
+                let storage_failed = failure == StartFailure::Storage;
+                self.begin_cleanup(&id, &mut cell, epoch, storage_failed, effects);
                 self.finish_requests(&id, &mut cell, Err(RequestError::RuntimeFailed), effects);
                 resume_failed = cell.resume_demand;
             }
@@ -5058,7 +5057,7 @@ impl State {
             }
             Err(_) => {
                 self.probe(Probe::PublishFailed);
-                self.begin_cleanup(&id, &mut cell, epoch, effects);
+                self.begin_cleanup(&id, &mut cell, epoch, false, effects);
             }
         }
         self.cells.insert(id.clone(), cell);
@@ -5701,6 +5700,10 @@ impl State {
                 self.eviction_permits.remove(&id);
                 self.probe(Probe::EvictionRefused);
                 self.finish_eviction(op, Err(EvictError::Failed(reason)), effects);
+                if reason == EvictFailure::Storage {
+                    self.probe(Probe::ResetOnStorageFailure);
+                    self.reset_cell(&id, epoch, effects);
+                }
             }
         }
     }
@@ -6711,12 +6714,16 @@ impl State {
                 self.probe(Probe::ResetOnStorageFailure);
                 self.reset_cell(id, epoch, effects);
             }
-            // The start or the publish fails next, and its stop discards.
-            Phase::Starting { epoch: current, .. } | Phase::Publishing { epoch: current, .. }
-                if current == epoch =>
-            {
-                cell.storage_failed = Some(epoch);
+            // An eviction's proof cannot keep a database the node cannot
+            // read: refuse it, as its deadline does, and reset the cell. Its
+            // answer, whenever it comes, finds the proof gone.
+            Phase::EnsuringDurability { op, epoch: current } if current == epoch => {
+                self.probe(Probe::ProofRefusedOnStorageFailure);
+                self.durability_checked(op, Err(EvictFailure::Storage), effects);
             }
+            // A start reports its own (`StartFailure::Storage`); no turn
+            // runs before the publish; and a stop already under way decides
+            // its database by its own capture.
             _ => {}
         }
     }
@@ -7334,11 +7341,9 @@ pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
             ..
         } => state.generation_changed(generation, max_age_ms, &eager_classes),
         Event::Published { op, result } => state.published(op, result, &mut effects),
-        Event::DurabilityChecked { op, result } => state.durability_checked(
-            op,
-            result.map_err(|_| EvictFailure::Durability),
-            &mut effects,
-        ),
+        Event::DurabilityChecked { op, result } => {
+            state.durability_checked(op, result, &mut effects)
+        }
         Event::RuntimeStopped { op } => state.runtime_stopped(op, &mut effects),
         Event::RuntimeStopFailed { op } => state.runtime_stop_failed(op, &mut effects),
         Event::RuntimeStopCancelled { op } => state.runtime_stop_cancelled(op, &mut effects),
@@ -7483,11 +7488,6 @@ fn kept_or_released(cell: &Cell, kept: &mut KeptRecords) -> bool {
 fn set_phase(occupied: &mut usize, cell: &mut Cell, phase: Phase) {
     if !matches!(&phase, Phase::Resident { .. }) {
         cell.quiescing = false;
-    }
-    // A storage failure decides only the stop of the start or publish it
-    // was reported during.
-    if !matches!(&phase, Phase::Starting { .. } | Phase::Publishing { .. }) {
-        cell.storage_failed = None;
     }
     // Ownership follows the confirmed phases and survives the transient
     // wake phases between them; a phase that names another owner, no owner,

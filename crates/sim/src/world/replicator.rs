@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 use celld_logic::durability::{proof_deadline, ProofProgress, ProofWait};
 use celld_logic::restore::previous_epoch_reusable;
 use celld_logic::{
-    Epoch, Event, Failure, LocalCell, OpId, ProofSource, RestoreOutcome, RestoreSpec,
+    Epoch, Event, EvictFailure, Failure, LocalCell, OpId, ProofSource, RestoreOutcome, RestoreSpec,
     RestoredAlarm, StopCause,
 };
 
@@ -166,7 +166,7 @@ impl Waiter {
             },
             Asker::Evict => Event::DurabilityChecked {
                 op,
-                result: result.map(|_| ()),
+                result: result.map(|_| ()).map_err(|_| EvictFailure::Durability),
             },
         }
     }

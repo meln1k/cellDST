@@ -299,9 +299,9 @@ pub enum Mutation {
     /// cuts the work a drain or a deploy finds running, as celld did.
     /// Caught by `work-cut-early`.
     CutWorkEarly,
-    /// A start fails on a database with a bad sector without reporting
-    /// `StorageFailed` first, as when a rollback's error hid the I/O error
-    /// (celld a786d81). The core cleans the cell up instead of discarding
+    /// A start fails on a database with a bad sector without saying it
+    /// failed on storage (`StartFailure::Failed`), as when a rollback's
+    /// error hid the I/O error (celld a786d81). The core cleans the cell up instead of discarding
     /// it, and the cleanup's capture, which reads the WAL and not that
     /// page, keeps the database as a local base. Caught by
     /// `kept-unreadable-base`.

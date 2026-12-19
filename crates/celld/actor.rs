@@ -17,8 +17,8 @@ use anyhow::Context as _;
 use celld_logic::{
     on_event, AdoptedCell, CapacityPeer, CasGuard, CasOutcome, CellId, Channel, Config, Effect,
     Event, EvictionAdmission, Failure, LeaseCasOutcome, NodeLeaseRecord, NodeLeaseSpec, OpId,
-    OwnerRecord, OwnershipOnEvict, Phase, RequestError, Route, State, StopCause, Timer,
-    WebSocketKind, WorkerRoute,
+    OwnerRecord, OwnershipOnEvict, Phase, RequestError, Route, StartFailure, State, StopCause,
+    Timer, WebSocketKind, WorkerRoute,
 };
 use futures_util::stream::FuturesUnordered;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -459,6 +459,15 @@ pub fn alarm_observer(tx: mpsc::UnboundedSender<Message>) -> crate::engine_api::
     })
 }
 
+/// The runtime's storage observer: it reports to the actor each root cell
+/// whose database failed an I/O call, with the epoch it was open at, as the
+/// turn that saw it ends. The core resets the cell.
+pub fn storage_observer(tx: mpsc::UnboundedSender<Message>) -> crate::engine_api::StorageObserver {
+    Arc::new(move |cell, epoch| {
+        let _ = tx.send(Message::StorageFailed { cell, epoch });
+    })
+}
+
 pub enum Message {
     /// A periodic resource sample. The measuring is the shell's job; every
     /// decision that follows belongs to the core.
@@ -529,9 +538,12 @@ pub enum Message {
         cell: String,
         alarm: celld_logic::wake::AlarmSnapshot,
         alarm_covered: bool,
-        /// The epoch at which the cell's database failed an I/O call, if
-        /// the runtime running it saw one.
-        storage_failed: Option<u64>,
+    },
+    /// A root cell's database failed an I/O call at `epoch`
+    /// (`storage_observer`).
+    StorageFailed {
+        cell: String,
+        epoch: u64,
     },
     /// An outbound effect is ready to leave on `channel`. A write opens a
     /// durability barrier, and a read trails the newest barrier already open on
@@ -1104,20 +1116,12 @@ impl Drop for ActivityGuard {
         // delete the wake entry (`alarm_reporter` documents the ordering).
         // The cache also retains the source revision: this notification can
         // still wait in the mailbox while an admitted handler arms the cell.
-        // The activity also reports a database that failed an I/O call
-        // under it, so the core resets the cell before it releases the
-        // activity that may have been the cell's last.
-        let storage_failed = self
-            .host
-            .as_ref()
-            .and_then(|host| host.storage_failed(&self.cell));
         let send = |tx: &mpsc::UnboundedSender<Message>, alarm, covered| {
             let _ = tx.send(Message::ActivityFinished {
                 request: self.request,
                 cell: self.cell.clone(),
                 alarm,
                 alarm_covered: covered,
-                storage_failed,
             });
         };
         match &self.host {
@@ -1151,24 +1155,13 @@ struct EffectTiming {
 }
 
 pub struct CompletedEffect {
-    /// What the effect's work found beside its own event.
-    finding: Option<Finding>,
     event: Event,
     timing: Option<EffectTiming>,
-}
-
-/// An event an effect's work found, and when the core must hear it.
-enum Finding {
-    /// Ahead of the effect's own event.
-    First(Event),
-    /// Once the effect's own event has settled where the cell stands.
-    Then(Event),
 }
 
 impl CompletedEffect {
     fn plain(event: Event) -> Self {
         Self {
-            finding: None,
             event,
             timing: None,
         }
@@ -1176,7 +1169,6 @@ impl CompletedEffect {
 
     fn timed(event: Event, cell: String, stage: RouteStage, started_mono_ms: u64) -> Self {
         Self {
-            finding: None,
             event,
             timing: Some(EffectTiming {
                 cell,
@@ -1184,18 +1176,6 @@ impl CompletedEffect {
                 elapsed_us: mono_elapsed_us(started_mono_ms),
             }),
         }
-    }
-
-    /// Drive `before` ahead of the effect's own event.
-    fn after(mut self, before: Option<Event>) -> Self {
-        self.finding = before.map(Finding::First);
-        self
-    }
-
-    /// Drive `then` behind the effect's own event.
-    fn before(mut self, then: Option<Event>) -> Self {
-        self.finding = then.map(Finding::Then);
-        self
     }
 }
 
@@ -2699,22 +2679,11 @@ impl Actor {
                 if let Some(timing) = completed.timing {
                     self.record_effect_timing(timing);
                 }
-                let then = match completed.finding {
-                    Some(Finding::First(before)) => {
-                        self.drive(before, out);
-                        None
-                    }
-                    Some(Finding::Then(then)) => Some(then),
-                    None => None,
-                };
                 // A completion can wait in the mailbox, or the process can
                 // stall, after its work finished.
                 let mut event = completed.event;
                 event.stamp_delivery(crate::asyncrt::mono_ms());
                 self.drive(event, out);
-                if let Some(then) = then {
-                    self.drive(then, out);
-                }
                 if let Some(cell) = route_cell {
                     self.observe_capacity_wait(&cell);
                 }
@@ -2941,7 +2910,6 @@ impl Actor {
                 cell,
                 alarm,
                 alarm_covered,
-                storage_failed,
             } => {
                 // Observe the alarm before releasing the activity. The core
                 // reports whether that observation cancels an eviction proof.
@@ -2955,10 +2923,10 @@ impl Actor {
                     },
                     out,
                 );
-                if let Some(epoch) = storage_failed {
-                    self.drive(Event::StorageFailed { cell, epoch }, out);
-                }
                 self.drive(Event::ActivityFinished { request }, out);
+            }
+            Message::StorageFailed { cell, epoch } => {
+                self.drive(Event::StorageFailed { cell, epoch }, out);
             }
             Message::WebSocketOpened {
                 cell,
@@ -3771,19 +3739,17 @@ impl Actor {
                     let timing_cell = cell.clone();
                     out.spawn_scoped(async move {
                         let started = crate::asyncrt::mono_ms();
-                        // A start that failed on the cell's database tells
-                        // the core first, so the stop discards it.
-                        let mut storage_failed = None;
+                        // A start that failed on the cell's database says
+                        // so, and its stop discards the database.
                         let placed = runtime
                             .start_cell(cell.clone(), epoch, fresh)
                             .await
                             .map_err(|error| {
                                 eprintln!("celld runtime start failed for {cell}: {error:#}");
-                                if crate::storage::is_io_failure(&error) {
-                                    let cell = cell.clone();
-                                    storage_failed = Some(Event::StorageFailed { cell, epoch });
+                                match crate::storage::is_io_failure(&error) {
+                                    true => StartFailure::Storage,
+                                    false => StartFailure::Failed,
                                 }
-                                Failure::Definite
                             });
                         let isolate = placed.as_ref().ok().map(|(isolate, _)| *isolate);
                         let generation = placed
@@ -3801,7 +3767,6 @@ impl Actor {
                             RouteStage::IsolateStartup,
                             started,
                         )
-                        .after(storage_failed)
                     });
                 } else {
                     self.record_effect_timing(EffectTiming {
@@ -3889,22 +3854,19 @@ impl Actor {
                     out.spawn_detached(async move {
                         let proved = runtime.ensure_durable(&cell, epoch, revocable).await;
                         // A database that lost what it committed fails every
-                        // later proof too. The refusal puts the cell back in
-                        // service, and the core then resets it, or an idle
-                        // cell would retry its eviction forever.
-                        let mut storage_failed = None;
+                        // later proof too. The core resets the cell when the
+                        // proof failed on it, or an idle cell would retry its
+                        // eviction forever.
                         let result = proved.map_err(|error| {
                             eprintln!(
                                 "celld durability proof failed for {cell} epoch {epoch}: {error:#}"
                             );
-                            if crate::storage::is_io_failure(&error) {
-                                let cell = cell.clone();
-                                storage_failed = Some(Event::StorageFailed { cell, epoch });
+                            match crate::storage::is_io_failure(&error) {
+                                true => EvictFailure::Storage,
+                                false => EvictFailure::Durability,
                             }
-                            Failure::Ambiguous
                         });
                         CompletedEffect::plain(Event::DurabilityChecked { op, result })
-                            .before(storage_failed)
                     });
                 } else {
                     immediate.push_back(Event::DurabilityChecked { op, result: Ok(()) });

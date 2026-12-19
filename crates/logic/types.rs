@@ -544,6 +544,17 @@ pub enum Failure {
     Ambiguous,
 }
 
+/// Why a runtime did not start. Either way the start created nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartFailure {
+    /// The start failed, and the database it was to open is sound.
+    Failed,
+    /// The start failed an I/O call on the cell's database: the cleanup
+    /// stop discards it, as a reset does, instead of proving and keeping a
+    /// database the node cannot read.
+    Storage,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WebSocketKind {
     Hibernatable,
@@ -898,7 +909,7 @@ pub enum Event {
         /// compares this with the current generation. Zero means the cell
         /// was never stamped, which the pump treats as stale.
         generation: u64,
-        result: Result<(), Failure>,
+        result: Result<(), StartFailure>,
     },
     /// The node adopted a new application generation. Every resident cell on
     /// an older generation moves to it at a safe point, or by force once
@@ -917,7 +928,9 @@ pub enum Event {
     },
     DurabilityChecked {
         op: OpId,
-        result: Result<(), Failure>,
+        /// `Durability` when the proof failed, `Storage` when it failed an
+        /// I/O call on the cell's database.
+        result: Result<(), EvictFailure>,
     },
     RuntimeStopped {
         op: OpId,
@@ -1106,6 +1119,9 @@ pub enum EvictCancellation {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EvictFailure {
     Durability,
+    /// The cell's database failed an I/O call during the proof: the core
+    /// resets the cell.
+    Storage,
     DurabilityTimeout,
     RuntimeStop,
     ActorUnavailable,
@@ -1145,6 +1161,7 @@ impl EvictError {
             Self::Cancelled(EvictCancellation::NodeFenced) => "node_fenced",
             Self::Failed(EvictFailure::Durability) => "durability_failed",
             Self::Failed(EvictFailure::DurabilityTimeout) => "durability_timeout",
+            Self::Failed(EvictFailure::Storage) => "storage_failed",
             Self::Failed(EvictFailure::RuntimeStop) => "runtime_stop_failed",
             Self::Failed(EvictFailure::ActorUnavailable) => "actor_unavailable",
             Self::Failed(EvictFailure::ReplyLost) => "reply_lost",

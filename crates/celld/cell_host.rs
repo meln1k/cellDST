@@ -58,9 +58,6 @@ pub(crate) trait HostedCells: Send + Sync + 'static {
     );
     /// Whether the host reports alarms through the activity path.
     fn observes_activity_alarms(&self) -> bool;
-    /// The epoch at which `cell`'s database failed an I/O call, if the
-    /// runtime running it now saw one.
-    fn storage_failed(&self, cell: &str) -> Option<u64>;
     async fn fire_alarm(
         &self,
         op: celld_logic::OpId,
@@ -215,15 +212,6 @@ impl CellHost {
                 );
                 out.expect("a host calls `f` once")
             }
-        }
-    }
-
-    /// The epoch at which `cell`'s database failed an I/O call, if the
-    /// runtime running it now saw one.
-    pub(crate) fn storage_failed(&self, cell: &str) -> Option<u64> {
-        match self {
-            Self::Engine(runtime) => runtime.storage_failed(cell),
-            Self::Hosted(host) => host.storage_failed(cell),
         }
     }
 

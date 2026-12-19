@@ -445,13 +445,18 @@ An unreadable local database resets its cell (`Event::StorageFailed`). A
 disk's latent sector error fails every read of its page, so a cell whose
 database hits one fails every request on it until something drops that
 database; the system DST found the wedge under moonpool's storage faults
-(the **storage** extra, below). Production's storage checks SQLite's error
-code after each call on a cell's database: an I/O failure fails the cell
-closed and the activity's end reports it, and a start that failed on one
-reports it before its result. The core resets a resident cell, as a failed
-proof does, and the stop after a failed start or publish discards the
-database instead of proving and keeping it (`CleanupDiscardsFailedStorage`);
-the next activation restores from the bucket. `Faults::storage_failures`
+(the **storage** extra, below). Production's storage classifies an I/O
+failure at the SQLite call that failed and fails the cell closed, and the
+turn that saw it reports it to the actor as it ends (`storage_observer`),
+before the turn's activity can finish; an alarm's turn reports the same
+way. A start that failed on the database says so in its result
+(`StartFailure::Storage`), and so does an eviction's durability proof
+(`EvictFailure::Storage`). The core resets a resident cell, as a failed
+proof does; refuses an eviction's proof still in flight and resets the
+cell (`ProofRefusedOnStorageFailure`); and the stop after a start that
+failed on storage discards the database instead of proving and keeping it
+(`CleanupDiscardsFailedStorage`). The next activation restores from the
+bucket. `Faults::storage_failures`
 makes a handler's or a start's read hit a bad sector, from a stream forked
 after every other, and the mark stays on that database. In 2,000 swarm
 seeds the core resets a resident cell in 729 and discards a failed start's

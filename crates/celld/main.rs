@@ -3453,6 +3453,7 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
     let (tx, rx) = mpsc::unbounded_channel();
     let sample_tx = tx.clone();
     let alarm_observer = alarm_observer(tx.clone());
+    let storage_observer = storage_observer(tx.clone());
     let (fence_tx, mut fence_rx) = mpsc::unbounded_channel();
     let node = std::env::var("CELLD_NODE").unwrap_or_else(|_| random_node_session_id());
     let clean_reload_node = node.clone();
@@ -3561,6 +3562,7 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                     replication,
                     wake: Some(wake.clone()),
                     alarm_observer: alarm_observer.clone(),
+                    storage_observer: storage_observer.clone(),
                     node: node.clone(),
                     region: settings.region.clone(),
                     bucket: Some(client.clone()),
@@ -3786,6 +3788,7 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                         replication: None,
                         wake: wake.clone(),
                         alarm_observer: alarm_observer.clone(),
+                        storage_observer: storage_observer.clone(),
                         node: node.clone(),
                         region: settings.region.clone(),
                         bucket: None,

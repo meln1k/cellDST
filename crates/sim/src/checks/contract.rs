@@ -727,7 +727,8 @@ impl Ops {
 mod tests {
     use celld_logic::wake::AlarmSnapshot;
     use celld_logic::{
-        Channel, EvictSuccess, Failure, HaltReason, OwnershipBasis, RestoreSpec, WorkerRoute,
+        Channel, EvictFailure, EvictSuccess, Failure, HaltReason, OwnershipBasis, RestoreSpec,
+        WorkerRoute,
     };
 
     use super::super::ledger::tests::Books;
@@ -881,7 +882,7 @@ mod tests {
         };
         let unproven = Event::DurabilityChecked {
             op: 3,
-            result: Err(Failure::Definite),
+            result: Err(EvictFailure::Durability),
         };
         // Each case: the kind, and the steps of a core that breaks it.
         let cases: Vec<(&str, Steps)> = vec![

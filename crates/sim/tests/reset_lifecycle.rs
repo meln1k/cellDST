@@ -544,3 +544,42 @@ fn successful_proof_keeps_sockets_and_settles_alarm_once() {
     )
     .is_empty());
 }
+
+/// A storage failure while an eviction proves the cell refuses the proof
+/// and resets the cell, so the eviction cannot keep a database the node
+/// cannot read. The proof's late answer changes nothing.
+#[test]
+fn storage_failure_during_an_eviction_proof_resets_the_cell() {
+    let mut state = reset_test_state();
+    reset_test_activate(&mut state, 1, None);
+    on_event(&mut state, Event::ActivityFinished { request: 1 });
+    let effects = on_event(&mut state, Event::Evict { cell: "c".into() });
+    let (proof, epoch) = effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::EnsureDurable { op, epoch, .. } => Some((*op, *epoch)),
+            _ => None,
+        })
+        .expect("an eviction proves the cell");
+    let cell = "c".to_string();
+    let effects = on_event(&mut state, Event::StorageFailed { cell, epoch });
+    let reset = |e: &Effect| {
+        matches!(
+            e,
+            Effect::StopRuntime {
+                cause: StopCause::Reset,
+                ..
+            }
+        )
+    };
+    assert!(effects.iter().any(reset), "{effects:?}");
+    let late = on_event(
+        &mut state,
+        Event::DurabilityChecked {
+            op: proof,
+            result: Ok(()),
+        },
+    );
+    let stops = |e: &Effect| matches!(e, Effect::StopRuntime { .. });
+    assert!(!late.iter().any(stops), "{late:?}");
+}

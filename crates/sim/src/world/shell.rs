@@ -5,7 +5,7 @@
 use std::collections::VecDeque;
 
 use celld_logic::log_tier::LogState;
-use celld_logic::{Effect, Event, Failure, StopCause, Timer};
+use celld_logic::{Effect, Event, Failure, StartFailure, StopCause, Timer};
 
 use super::bucket::{Fate, StoreReq, STORE_TIMEOUT_MS};
 use super::node_log::LogWork;
@@ -232,14 +232,16 @@ impl World {
                 };
                 // A start reads the cell's database, and may hit a bad
                 // sector there (`Faults::storage_failures`): it fails, and
-                // the shell reports the database first.
+                // says it failed on the database.
                 let opened = self.machines[node].proc().replicas.contains_key(&key);
                 let unreadable = opened
                     && !start_fails
                     && (self.bad_sector(node, &cell, epoch, Sector::Page)).is_some();
+                let reported = self.config.mutation != Some(Mutation::StartFailureUnreported);
                 let result = match opened {
                     true if !start_fails && !unreadable => Ok(()),
-                    _ => Err(Failure::Definite),
+                    true if unreadable && reported => Err(StartFailure::Storage),
+                    _ => Err(StartFailure::Failed),
                 };
                 // The generation and the heap the runtime was placed on.
                 let generation = self.machines[node].proc().generation;
@@ -253,13 +255,6 @@ impl World {
                     let max = self.config.faults.max_slow_start_ms;
                     delay += self.chances.slow_start.rng.range(1, max);
                     self.disturbed_until(self.t + delay);
-                }
-                if unreadable && self.config.mutation != Some(Mutation::StartFailureUnreported) {
-                    let failed = Event::StorageFailed {
-                        cell: cell.clone(),
-                        epoch,
-                    };
-                    self.deliver(node, delay, failed);
                 }
                 let event = Event::RuntimeStarted {
                     op,

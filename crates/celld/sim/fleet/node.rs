@@ -217,6 +217,7 @@ impl Life {
         host.set_wait_until(options.extras.drain_grace_ms > 0);
         host.set_ack_before_proof(options.planted(Mutation::EarlyAck));
         let (messages, inbox) = mpsc::unbounded_channel();
+        host.set_storage_observer(crate::actor::storage_observer(messages.clone()));
         if options.extras.alarms {
             host.set_alarms(true);
             host.set_alarm_observer(crate::actor::alarm_observer(messages.clone()));

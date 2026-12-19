@@ -70,6 +70,9 @@ struct HostInner {
     /// Where the runtime reports an alarm it starts with or a turn moves,
     /// as `main` installs it (`set_alarm_observer`).
     observer: Mutex<Option<crate::engine_api::AlarmObserver>>,
+    /// Where the runtime reports a database that failed an I/O call, as
+    /// `main` installs it (`set_storage_observer`).
+    storage_observer: Mutex<Option<crate::engine_api::StorageObserver>>,
 }
 
 /// One alarm handler the host ran.
@@ -119,16 +122,26 @@ struct Resident {
     /// write, as the engine's registry holds it: the actor reads it
     /// synchronously, where no storage call may run.
     alarm: Arc<Mutex<celld_logic::wake::AlarmSnapshot>>,
-    /// A job on the database failed an I/O call, as the engine's storage
-    /// records one (`storage::note_io_failure`).
-    io_failed: Arc<std::sync::atomic::AtomicBool>,
 }
 
-/// After a job on `connection`: whether its last call failed an I/O call,
-/// recorded in `failed`.
-fn note_io(connection: &rusqlite::Connection, failed: &std::sync::atomic::AtomicBool) {
-    if crate::storage::failed_io(connection) {
-        failed.store(true, std::sync::atomic::Ordering::SeqCst);
+/// Where a job on a cell's database reports a failed I/O call: to the
+/// storage observer, as the engine's turn reporter does when the turn ends
+/// (`storage::note_io_failure`, `runtime.rs`'s `turn_reporter`).
+struct IoReport {
+    observer: Option<crate::engine_api::StorageObserver>,
+    cell: String,
+    epoch: u64,
+}
+
+impl IoReport {
+    /// After a job on `connection`: report it if its last call failed an
+    /// I/O call.
+    fn note(&self, connection: &rusqlite::Connection) {
+        if crate::storage::failed_io(connection) {
+            if let Some(observe) = &self.observer {
+                observe(self.cell.clone(), self.epoch);
+            }
+        }
     }
 }
 
@@ -225,6 +238,7 @@ impl SimCellHost {
                 services: crate::asyncrt::services(),
                 wait_until: Default::default(),
                 observer: Default::default(),
+                storage_observer: Default::default(),
             }),
         })
     }
@@ -271,6 +285,20 @@ impl SimCellHost {
 
     fn observer(&self) -> Option<crate::engine_api::AlarmObserver> {
         self.inner.observer.lock().unwrap().clone()
+    }
+
+    /// Report a database that failed an I/O call to the actor, as the
+    /// engine does (`runtime.rs`, `turn_reporter`).
+    pub fn set_storage_observer(&self, observer: crate::engine_api::StorageObserver) {
+        *self.inner.storage_observer.lock().unwrap() = Some(observer);
+    }
+
+    fn io_report(&self, cell: &str, epoch: u64) -> IoReport {
+        IoReport {
+            observer: self.inner.storage_observer.lock().unwrap().clone(),
+            cell: cell.to_string(),
+            epoch,
+        }
     }
 
     /// Plant the silent-alarm bug; see `HostInner`.
@@ -321,15 +349,6 @@ impl SimCellHost {
             .filter(|resident| resident.published)
             .cloned()
             .ok_or_else(|| anyhow!("cell runtime is not published: {cell}"))
-    }
-
-    /// The epoch at which `cell`'s database failed an I/O call, if the
-    /// runtime running it now saw one.
-    pub(crate) fn storage_failed(&self, cell: &str) -> Option<u64> {
-        let cells = self.inner.cells.lock().unwrap();
-        let resident = cells.get(cell)?;
-        let failed = resident.io_failed.load(std::sync::atomic::Ordering::SeqCst);
-        failed.then_some(resident.epoch)
     }
 
     /// Remove the runtime of `cell` at `epoch` and close its database, once
@@ -388,9 +407,9 @@ impl SimCellHost {
             epoch,
             connection,
             alarm,
-            io_failed,
             ..
         } = resident;
+        let io = self.io_report(&cell, epoch);
         let connection = lock_open(connection, &cell).await?;
         let alarms = self.alarms();
         let body = body.bytes().to_vec();
@@ -402,7 +421,7 @@ impl SimCellHost {
                 &body,
                 alarms.then_some(&*alarm),
             );
-            note_io(&connection, &io_failed);
+            io.note(&connection);
             answered
         })
         .await?;
@@ -430,9 +449,9 @@ impl SimCellHost {
             epoch,
             connection,
             alarm,
-            io_failed,
             ..
         } = resident;
+        let io = self.io_report(cell, epoch);
         let body = String::from_utf8_lossy(body).into_owned();
         let (value, at_ms) = body
             .rsplit_once('@')
@@ -457,7 +476,7 @@ impl SimCellHost {
                 moved(&alarm, snapshot, observe.as_ref(), &scope);
                 anyhow::Ok((snapshot, position))
             })();
-            note_io(&connection, &io_failed);
+            io.note(&connection);
             armed
         })
         .await?;
@@ -622,7 +641,6 @@ impl SimCellHost {
                 published: false,
                 connection: Arc::new(tokio::sync::Mutex::new(connection)),
                 alarm: Arc::new(Mutex::new(alarm)),
-                io_failed: Default::default(),
             },
         );
         // One isolate holds every scripted cell.
@@ -744,11 +762,12 @@ impl SimCellHost {
     ) -> anyhow::Result<(celld_logic::wake::AlarmSnapshot, bool, Option<u64>)> {
         anyhow::ensure!(self.alarms(), "the scripted host runs no alarms: {cell}");
         let Resident {
+            epoch,
             connection,
             alarm,
-            io_failed,
             ..
         } = self.published(&cell)?;
+        let io = self.io_report(&cell, epoch);
         let due_by = scheduled_ms.max(crate::asyncrt::wall_ms());
         let (node_ms, world_ms) = ((self.inner.node_seen_ms)(), (self.inner.world_ms)());
         let silent = (self.inner.silent_alarm).load(std::sync::atomic::Ordering::SeqCst);
@@ -789,7 +808,7 @@ impl SimCellHost {
                 };
                 anyhow::Ok((Some(write_position(&connection)?), Some(fired)))
             })();
-            note_io(&connection, &io_failed);
+            io.note(&connection);
             fired
         })
         .await?;
@@ -954,10 +973,6 @@ impl crate::cell_host::HostedCells for SimCellHost {
 
     fn observes_activity_alarms(&self) -> bool {
         SimCellHost::observes_activity_alarms(self)
-    }
-
-    fn storage_failed(&self, cell: &str) -> Option<u64> {
-        SimCellHost::storage_failed(self, cell)
     }
 
     async fn fire_alarm(
