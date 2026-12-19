@@ -388,6 +388,41 @@ impl WalIndex {
             salts,
         }
     }
+
+    /// Where the committed frames end, in a WAL of `frame_size` frames.
+    fn end(&self, frame_size: i64) -> i64 {
+        WAL_HEADER_SIZE as i64 + i64::from(self.frames) * frame_size
+    }
+
+    /// Whether the last capture, which ended at `offset` in the WAL
+    /// generation of `salts`, took frames past the end SQLite committed:
+    /// writes it never committed, which a failed write left valid. A capture
+    /// of another generation, one a restart after `verify` ended, took none
+    /// of this one's.
+    fn ahead_of(&self, offset: i64, salts: (u32, u32), frame_size: i64) -> bool {
+        self.of(salts.0, salts.1) && offset > self.end(frame_size)
+    }
+
+    /// Whether this index is of the WAL generation with these salts.
+    fn of(&self, salt1: u32, salt2: u32) -> bool {
+        (salt1, salt2) == (be_u32(&self.salts[..4]), be_u32(&self.salts[4..]))
+    }
+
+    /// Whether a WAL file whose header salts are `header`, valid to
+    /// `reached` frames, lacks frames this index counts. A failed writeback
+    /// can revert frames, so the valid ones end short, or revert a restart,
+    /// so the file shows the previous generation, whose frames an earlier
+    /// capture took. SQLite adds one to the first salt at each restart, so a
+    /// file a generation ahead restarted after the index was read. An index
+    /// with no frames is being rewritten, and judges nothing.
+    fn behind(&self, header: &[u8], reached: i64) -> bool {
+        let lost = if header == self.salts {
+            reached < i64::from(self.frames)
+        } else {
+            (be_u32(header).wrapping_sub(be_u32(&self.salts)) as i32) < 0
+        };
+        self.frames > 0 && lost
+    }
 }
 
 impl Db {
@@ -1113,12 +1148,20 @@ impl Db {
         }
     }
 
-    /// Where the frames SQLite committed end in `wal`, by the index `owed`,
-    /// read before it, when both are of the same WAL generation.
-    fn committed_end(&self, owed: Option<WalIndex>, wal: &WalImage) -> Option<i64> {
-        let frame_size = i64::from(self.page_size) + WAL_FRAME_HEADER_SIZE as i64;
-        owed.filter(|owed| wal.bytes.get(16..24) == Some(&owed.salts[..]))
-            .map(|owed| WAL_HEADER_SIZE as i64 + i64::from(owed.frames) * frame_size)
+    /// Cut `wal` to where the frames SQLite committed end by the index
+    /// `owed`, read before it, when both are of the same WAL generation.
+    /// SQLite commits a frame only once its write succeeds, and under
+    /// `synchronous=FULL` its sync: a commit whose write or sync failed
+    /// partway leaves valid frames past the index's end, which the next
+    /// commit overwrites.
+    fn cut_to_committed(&self, owed: Option<WalIndex>, wal: &mut WalImage) {
+        if let Some(owed) = owed.filter(|owed| wal.bytes.get(16..24) == Some(&owed.salts[..])) {
+            wal.end_at(owed.end(self.frame_size()) as usize);
+        }
+    }
+
+    fn frame_size(&self) -> i64 {
+        i64::from(self.page_size) + WAL_FRAME_HEADER_SIZE as i64
     }
 
     /// Verifies the last sync against the current WAL, then syncs.
@@ -1495,6 +1538,18 @@ impl Db {
         // Read before the WAL is: every frame it counts was written before
         // the read, and a commit after it is owed to the next capture.
         let owed = self.wal_index();
+        // A WAL restart after `verify` leaves the last capture's offset in
+        // the generation that ended, and none of `verify`'s continuity
+        // checks ran on the new one: take a snapshot, as `verify` does when
+        // it cannot prove continuity.
+        if owed.is_some_and(|owed| owed.frames > 0 && !owed.of(info.salt1, info.salt2)) {
+            info = SyncInfo {
+                offset: WAL_HEADER_SIZE as i64,
+                snapshotting: true,
+                reason: "wal restarted after verify, snapshotting".to_string(),
+                ..SyncInfo::default()
+            };
+        }
         let phase = crate::host::telemetry_us();
         // A capture that starts at the WAL header reads a logical WAL with no
         // backfilled prefix: the first sync, a restart, or a boundary image.
@@ -1557,15 +1612,12 @@ impl Db {
             }
         };
 
-        // SQLite commits a frame only once its sync succeeds: a commit whose
-        // sync fails leaves valid frames past the index's end, which the next
-        // commit overwrites. Read only to that end. A capture that already
-        // took frames past it shipped writes SQLite never committed.
-        if let Some(end) = self.committed_end(owed, &wal) {
-            if info.offset > end {
-                return Err(Error::LostFrames);
-            }
-            wal.end_at(end as usize);
+        // A capture that already took frames past the committed end shipped
+        // writes SQLite never committed.
+        if owed.is_some_and(|owed| {
+            owed.ahead_of(info.offset, (info.salt1, info.salt2), self.frame_size())
+        }) {
+            return Err(Error::LostFrames);
         }
 
         self.last_sync_timing.wal_read_us = crate::host::telemetry_us().saturating_sub(phase);
@@ -1604,6 +1656,8 @@ impl Db {
                 wal = WalImage::whole(bytes);
             }
         }
+        // Read only what SQLite committed.
+        self.cut_to_committed(owed, &mut wal);
         let mut rd = if info.offset == WAL_HEADER_SIZE as i64 {
             WalReader::new(&wal.bytes).map_err(Error::from)?
         } else {
@@ -1631,20 +1685,10 @@ impl Db {
             ));
         }
 
-        // The file must hold what the index says SQLite committed: the same
-        // WAL generation, valid to its last frame. A failed writeback can
-        // revert frames, so the valid ones end short, or revert a restart,
-        // so the file shows the previous generation, whose frames an earlier
-        // capture took. SQLite adds one to the first salt at each restart,
-        // so a file a generation ahead restarted after the index was read.
+        // The file must hold what the index says SQLite committed.
+        let reached = (max_offset.max(info.offset) - WAL_HEADER_SIZE as i64) / frame_size_bytes;
         if let (Some(owed), Some(header)) = (owed, wal.bytes.get(16..24)) {
-            let reached = (max_offset.max(info.offset) - WAL_HEADER_SIZE as i64) / frame_size_bytes;
-            let lost = if header == owed.salts {
-                reached < i64::from(owed.frames)
-            } else {
-                (be_u32(header).wrapping_sub(be_u32(&owed.salts)) as i32) < 0
-            };
-            if owed.frames > 0 && lost {
+            if owed.behind(header, reached) {
                 return Err(Error::LostFrames);
             }
         }
@@ -2207,13 +2251,19 @@ impl Db {
 
         let owed = self.wal_index();
         let mut wal = WalImage::whole(self.host.read(&self.wal_path())?);
-        if let Some(end) = self.committed_end(owed, &wal) {
-            wal.end_at(end as usize);
-        }
+        self.cut_to_committed(owed, &mut wal);
         let mut rd = WalReader::new(&wal.bytes).map_err(Error::from)?;
         let (page_map, max_offset, wal_commit) = rd.page_map().map_err(Error::from)?;
         if wal_commit > 0 {
             commit = wal_commit;
+        }
+        // The snapshot must hold what the index says SQLite committed.
+        let reached =
+            (max_offset.max(WAL_HEADER_SIZE as i64) - WAL_HEADER_SIZE as i64) / self.frame_size();
+        if let (Some(owed), Some(header)) = (owed, wal.bytes.get(16..24)) {
+            if owed.behind(header, reached) {
+                return Err(Error::LostFrames);
+            }
         }
         let wal_offset = rd.offset();
         let sz = if max_offset > 0 {

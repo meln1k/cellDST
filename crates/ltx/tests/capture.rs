@@ -212,3 +212,45 @@ fn a_capture_skips_frames_whose_commit_failed() {
     db.sync().unwrap();
     assert_eq!(db.pos().unwrap().txid.0, captured.0 + 1);
 }
+
+/// A commit that restarts the WAL between `verify` and the capture's read
+/// of the index leaves the last capture's offset in the generation that
+/// ended. Nothing was lost: the capture takes the new generation whole.
+#[test]
+fn a_capture_passes_when_the_wal_restarts_after_verify() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cell.db");
+    let mut db = Db::open(&path).unwrap();
+    let app = app(&db, &path);
+    app.execute_batch("CREATE TABLE t(x)").unwrap();
+    for row in 0..20 {
+        app.execute("INSERT INTO t VALUES (?1)", [row]).unwrap();
+    }
+    db.sync().unwrap();
+    db.checkpoint(CheckpointMode::Passive).unwrap();
+    // A capture after the checkpoint puts its offset past where the next
+    // generation's first commit ends.
+    app.execute("INSERT INTO t VALUES (20)", []).unwrap();
+    db.sync().unwrap();
+    // Backfill every frame while the replicator reads nothing, so it reads
+    // again at read mark 0, which lets the next commit restart the WAL.
+    db_internal::release_read_lock(&mut db).unwrap();
+    app.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()))
+        .unwrap();
+    db_internal::acquire_read_lock(&mut db).unwrap();
+    let before = wal_bytes(&path, 24);
+    let writer = path.clone();
+    let synced = db_internal::sync_with_verify_hook(&mut db, move || {
+        Connection::open(writer)
+            .unwrap()
+            .execute("INSERT INTO t VALUES (21)", [])
+            .unwrap();
+    });
+    assert_ne!(
+        before[16..24],
+        wal_bytes(&path, 24)[16..24],
+        "the WAL restarted"
+    );
+    synced.expect("a restart after verify loses nothing");
+    db.sync().unwrap();
+}
