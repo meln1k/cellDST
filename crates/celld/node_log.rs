@@ -290,6 +290,15 @@ const RECRUIT_FOLLOWERS: usize = 2;
 /// and at eight in flight the 2026-09-03 restart spent 388 s of its 403 s
 /// recovery in this phase; the bucket takes far more in flight than that.
 const RECOVERY_UPLOAD_CONCURRENCY: usize = 32;
+
+/// How many of `rows`, ascending by txid, continue an epoch's chain that the
+/// bucket holds through `base`.
+fn continued(base: u64, rows: &[(u64, Vec<u8>)]) -> usize {
+    (rows.iter().zip(base.saturating_add(1)..))
+        .take_while(|((txid, _), next)| txid == next)
+        .count()
+}
+
 /// How many bytes of retained bundles one recovery gather window reads
 /// before it folds that window's rows into the per-cell layout and releases
 /// them. The whole-session gather held every row of every retained bundle
@@ -4724,10 +4733,33 @@ impl NodeLogManager {
             async move {
                 let through = rows.last().expect("a gathered cell has at least one row").0;
                 let watermark = ltx.covered_txid(&cell, cell_epoch, through).await;
-                let rows: Vec<(u64, Vec<u8>)> = rows
+                let mut rows: Vec<(u64, Vec<u8>)> = rows
                     .into_iter()
                     .filter(|(txid, _)| *txid > watermark)
                     .collect();
+                // A restore applies an epoch's transactions as one unbroken
+                // chain of page images, so a row past a hole can never be
+                // applied: uploaded, it makes every restore of the epoch
+                // fail. A hole is real only after a declared loss, when no
+                // member held the rows inside it. The watermark can sit below
+                // the bucket, so the bucket decides before anything is cut.
+                if continued(watermark, &rows) < rows.len() {
+                    let listed = ltx.listed_txid(&cell, cell_epoch).await?;
+                    rows.retain(|(txid, _)| *txid > listed);
+                    let chain = continued(listed, &rows);
+                    if chain < rows.len() {
+                        tracing::error!(
+                            cell,
+                            epoch = cell_epoch,
+                            through = listed,
+                            next = rows[chain].0,
+                            discarded = rows.len() - chain,
+                            "recovered rows past a hole in the epoch's chain cannot be \
+                             restored; discarding them"
+                        );
+                        rows.truncate(chain);
+                    }
+                }
                 if rows.is_empty() {
                     return anyhow::Ok((recovery_progress::CoveredCell { cell, epoch: cell_epoch, through }, 0_usize));
                 }

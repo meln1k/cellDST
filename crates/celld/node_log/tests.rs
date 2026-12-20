@@ -297,3 +297,81 @@ fn a_fold_declares_a_loss_only_when_every_answer_is_final() {
         tasks.join().await;
     });
 }
+
+/// A restore applies an epoch's transactions as one unbroken chain, so a
+/// recovery that holds rows past a hole (a declared loss took the rows in
+/// it) uploads only the rows that continue the chain. Uploading the rest
+/// failed every later restore of the epoch.
+#[test]
+fn recovery_uploads_no_row_past_a_hole_in_the_chain() {
+    crate::asyncrt::test_runtime().block_on(async {
+        let root = tempfile::tempdir().unwrap();
+        let bucket_path = root.path().join("bucket.sqlite");
+        let bucket = Arc::new(Bucket::open_dev(&bucket_path).unwrap());
+        let ltx = Arc::new(
+            LtxRepl::start(
+                &root.path().join("n0"),
+                crate::bucket::StorageBackend::Local,
+                bucket_path.display().to_string(),
+                String::new(),
+                None,
+                "test".into(),
+                None,
+                "n0",
+            )
+            .unwrap(),
+        );
+        let tasks = ltx.take_task_owner();
+        let manager = NodeLogManager::new(
+            "n0/g1",
+            bucket.clone(),
+            Arc::new(OwnLog {
+                ownership: Arc::new(crate::ownership_store::BucketOwnership::new(
+                    (*bucket).clone(),
+                    (*bucket).clone(),
+                    "n0".into(),
+                    String::new(),
+                )),
+                nudge: Box::new(|| {}),
+                write_lock: tokio::sync::Mutex::new(()),
+            }),
+            ltx.clone(),
+            Arc::new(TailOnly(Mutex::new(None))),
+            celld_logic::log_evict::EvictionPolicy::default(),
+        );
+        let row = |min: u64, max: u64| {
+            celld_ltx::ltx::Header {
+                min_txid: celld_ltx::TXID(min),
+                max_txid: celld_ltx::TXID(max),
+                ..Default::default()
+            }
+            .marshal()
+            .to_vec()
+        };
+        ltx.upload_raw_l0("c", 1, "n0", 1, 2, &row(1, 2))
+            .await
+            .unwrap();
+
+        let gathered = [3, 5, 6].map(|txid| (("c".to_string(), 1, txid), row(txid, txid)));
+        let uploaded = manager
+            .upload_gathered(gathered.into(), None)
+            .await
+            .unwrap();
+
+        assert_eq!(uploaded, 1);
+        let mut keys: Vec<String> = (bucket.list("cells/c/ltx/e1/").await.unwrap().into_iter())
+            .map(|meta| meta.location.filename().unwrap().to_string())
+            .collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            [
+                "0000000000000001-0000000000000002.ltx",
+                "0000000000000003-0000000000000003.ltx",
+            ]
+        );
+        manager.task_stop.request_stop();
+        tasks.request_stop();
+        tasks.join().await;
+    });
+}

@@ -1804,6 +1804,21 @@ impl LtxRepl {
         covered
     }
 
+    /// The highest txid the bucket holds for this cell epoch, listed now.
+    /// [`Self::covered_txid`] may answer lower than the bucket: from a held
+    /// handle's watermark, or with 0 after a failed listing. A caller that
+    /// discards rows on its answer reads this instead, and a failed listing
+    /// is an error, not zero.
+    pub async fn listed_txid(&self, cell: &str, epoch: u64) -> anyhow::Result<u64> {
+        let txid = self
+            .client_for(cell, epoch)
+            .max_txid_all_levels()
+            .await
+            .map_err(|error| anyhow!("list ltx {cell} e{epoch}: {error}"))?;
+        self.note_covered(cell, epoch, txid.0);
+        Ok(txid.0)
+    }
+
     /// Remember that the bucket holds this cell epoch through `txid`.
     fn note_covered(&self, cell: &str, epoch: u64, txid: u64) {
         let mut covered = self.covered_by_cell.lock().unwrap();
