@@ -448,6 +448,33 @@ fn recovery_uploads_only_rows_that_continue_the_chain() {
         assert_eq!(count, 1);
         assert_eq!(files("c").await, [file("c", 1, 2), file("c", 3, 3)]);
 
+        // A recovery's progress record learns only what the bucket holds:
+        // after the cut it covers the dead session's cell through 3, so a
+        // later pass that gathers the missing 4 fills the hole.
+        let dead = "n2/g9";
+        bucket
+            .put("log/n2/g9.e1.loss.json", b"{}".to_vec())
+            .await
+            .unwrap();
+        uploaded("d", 1, 2).await;
+        let mut beat = ClaimBeat::new();
+        let mut progress = recovery_progress::Progress::load(&manager, dead, &mut beat)
+            .await
+            .unwrap();
+        let claim = Some((dead, &mut beat, &mut progress));
+        manager
+            .upload_gathered(gathered("d", &[3, 5, 6]), claim)
+            .await
+            .unwrap();
+        assert_eq!(progress.through("d", 1), Some(3));
+        let claim = Some((dead, &mut beat, &mut progress));
+        let count = manager
+            .upload_gathered(gathered("d", &[4, 5, 6]), claim)
+            .await
+            .unwrap();
+        assert_eq!(count, 3);
+        assert_eq!(progress.through("d", 1), Some(6));
+
         manager.task_stop.request_stop();
         tasks.request_stop();
         tasks.join().await;
