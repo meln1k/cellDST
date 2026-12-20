@@ -2633,6 +2633,46 @@ Watched: **declared-loss** in about 1,230 seeds per fleet configuration,
 **drain-left**/**drain-kept** in about 8,500, and **lease-tombstoned-live**
 in about 2,000 bucket seeds.
 
+A sweep at `e3561ee` ran seeds 0..100000 in sixteen configurations: each
+posture, with and without epoch GC, with no extra and with every extra
+(`CELLD_SIM_EXTRAS=all`), in both validation modes (289,339,703
+acknowledged writes, 154,263,176 reads). The harness itself never failed,
+and no enforced property failed but **liveness**, once: seed 67038 (fleet,
+every extra, both modes), which serves with 600 s healed. **lost-write**
+hit nothing. With every extra it had hit 513 of 30,000 seeds before a
+capture refused lost WAL frames (`ltx_repl::capture`) and 20 after; which
+of the storage fixes since closed those 20 is not traced.
+**runtime-restarted** hit nothing, where it had hit up to 21 seeds per
+configuration before a restart in place was exempted. On the seeds both
+this sweep and the one before logged, every other watched kind hit the same
+seeds, except **declared-loss** and **declared-fork** (one to six more per
+fleet configuration with every extra) and **lease-expiry-regress** (one
+more), not yet traced. The core DST (`crates/sim`, `--swarm`) printed the
+same lines for seeds 0..100000 before and after `6613ba0` in both modes.
+Watched seeds per configuration, validation on (off differs by at most 8,
+and has no **actor-panic**):
+
+| Kind | bucket | bucket, GC | fleet | fleet, GC | every extra: bucket | bucket, GC | fleet | fleet, GC |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| **drain-left-record** | | | | | 13,384 | 13,351 | 12,487 | 12,464 |
+| **lease-expiry-regress** | 18 | 18 | 5,615 | 5,571 | 15 | 17 | 7,992 | 7,832 |
+| **lease-tombstoned-live** | | | | | 3,362 | 3,347 | 383 | 381 |
+| **drain-kept-record** | | | | | 1,670 | 1,630 | 1,425 | 1,445 |
+| **declared-loss** | | | 623 | 624 | | | 699 | 706 |
+| **drain-stalled** | | | | | 223 | 216 | 256 | 243 |
+| **declared-fork** | | | 119 | 115 | | | 168 | 180 |
+| **actor-panic** | 3 | 3 | 1 | 1 | 100 | 107 | 74 | 75 |
+| **log-degraded-at-end** | | | 3 | 1 | | | 9 | 10 |
+| **read-unowned** | 10 | 5 | 2 | 2 | 3 | 3 | | |
+| **stale-read** | 2 | 2 | 1 | 1 | 1 | | | |
+
+Every **actor-panic** is one of `KNOWN_CORE_PANICS` (`exceeds release
+ceiling`, `left the owner read in Fenced`, `has no owning slot`), which the
+core DST fails and the system DST watches. **read-unowned** and
+**stale-read** are the core's clock-skew bug. The other kinds are not yet
+traced on this tree. Each seed's trace hash and watched kinds are kept
+outside the repository, as the baseline for the next sweep.
+
 What it does not run: V8, `RuntimeManager` and the isolate pool (a scripted
 host stands in; it runs alarms, the wake entries and the waker only with
 the **alarms** extra, and a handler that fails, retries or re-arms never),
