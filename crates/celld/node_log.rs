@@ -291,14 +291,6 @@ const RECRUIT_FOLLOWERS: usize = 2;
 /// recovery in this phase; the bucket takes far more in flight than that.
 const RECOVERY_UPLOAD_CONCURRENCY: usize = 32;
 
-/// How many of `rows`, ascending by txid, continue an epoch's chain that the
-/// bucket holds through `base`.
-fn continued(base: u64, rows: &[(u64, Vec<u8>)]) -> usize {
-    (rows.iter().zip(base.saturating_add(1)..))
-        .take_while(|((txid, _), next)| txid == next)
-        .count()
-}
-
 /// How many bytes of retained bundles one recovery gather window reads
 /// before it folds that window's rows into the per-cell layout and releases
 /// them. The whole-session gather held every row of every retained bundle
@@ -4691,9 +4683,10 @@ impl NodeLogManager {
     /// the dead leader would have used, and CAS the record sealed. Every step
     /// is a CAS or an idempotent PUT, so racing recoverers re-run harmlessly.
     /// Upload gathered rows into the per-cell layout: grouped per
-    /// (cell, epoch), each group's contiguous tail merged into ONE L0
-    /// segment (per-row fallback for non-contiguous chains), skipping
-    /// rows the per-cell watermark already covers. Shared by recovery's
+    /// (cell, epoch), the rows that continue the bucket's chain
+    /// (`LtxRepl::chain_rows`) merged into ONE L0 segment (per-row when a
+    /// single row or a failed merge leaves nothing to merge), and a hole
+    /// past them settled by `discard_past_hole`. Shared by recovery's
     /// gather and `fold_cell`. Any failure propagates —
     /// callers must not seal past an incomplete fold. A recovery passes
     /// its claim and its progress record, which carries the watermarks
@@ -4724,41 +4717,22 @@ impl NodeLogManager {
         }
         // The node whose epochs these are: the dead leader in a recovery,
         // this node when it folds its own tail.
-        let leader = claim
+        let session = claim
             .as_ref()
-            .map_or(self.node.as_str(), |(dead, _, _)| split_session(dead).0);
+            .map_or(self.session.as_str(), |(dead, _, _)| *dead);
+        let leader = split_session(session).0;
         let uploads = groups.into_iter().map(|((cell, cell_epoch), rows)| {
             let ltx = self.ltx.clone();
             let owner = leader.to_string();
             async move {
-                let through = rows.last().expect("a gathered cell has at least one row").0;
-                let watermark = ltx.covered_txid(&cell, cell_epoch, through).await;
-                let mut rows: Vec<(u64, Vec<u8>)> = rows
-                    .into_iter()
-                    .filter(|(txid, _)| *txid > watermark)
-                    .collect();
-                // A restore applies an epoch's transactions as one unbroken
-                // chain of page images, so a row past a hole can never be
-                // applied: uploaded, it makes every restore of the epoch
-                // fail. A hole is real only after a declared loss, when no
-                // member held the rows inside it. The watermark can sit below
-                // the bucket, so the bucket decides before anything is cut.
-                if continued(watermark, &rows) < rows.len() {
-                    let listed = ltx.listed_txid(&cell, cell_epoch).await?;
-                    rows.retain(|(txid, _)| *txid > listed);
-                    let chain = continued(listed, &rows);
-                    if chain < rows.len() {
-                        tracing::error!(
-                            cell,
-                            epoch = cell_epoch,
-                            through = listed,
-                            next = rows[chain].0,
-                            discarded = rows.len() - chain,
-                            "recovered rows past a hole in the epoch's chain cannot be \
-                             restored; discarding them"
-                        );
-                        rows.truncate(chain);
-                    }
+                let crate::ltx_repl::Chain {
+                    rows,
+                    through,
+                    hole,
+                } = ltx.chain_rows(&cell, cell_epoch, rows).await?;
+                if let Some(hole) = hole {
+                    self.discard_past_hole(session, &cell, cell_epoch, &hole)
+                        .await?;
                 }
                 if rows.is_empty() {
                     return anyhow::Ok((recovery_progress::CoveredCell { cell, epoch: cell_epoch, through }, 0_usize));
@@ -6861,6 +6835,49 @@ impl NodeLogManager {
             epoch = record.epoch,
             cause = name,
             "declared bounded loss: {key}"
+        );
+        Ok(())
+    }
+
+    /// A gather of `session` holds rows of `cell` past a hole in its epoch's
+    /// chain, which no restore can ever apply. Rows go missing from a gather
+    /// only through a loss `session` recorded, of a log epoch or of a
+    /// bundle, so with such a record the rows past the hole are discarded,
+    /// under the loss it declares. Without one the hole is a bug, or rows
+    /// still in flight, and discarding would lose acknowledged writes with
+    /// no record: the upload fails instead, and the pass with it.
+    async fn discard_past_hole(
+        &self,
+        session: &str,
+        cell: &str,
+        epoch: u64,
+        hole: &crate::ltx_repl::Hole,
+    ) -> anyhow::Result<()> {
+        let (node, generation) = split_session(session);
+        let losses = self.bucket.children(&format!("log/{node}/")).await?;
+        let recorded = losses.iter().any(|key| {
+            let name = key.rsplit('/').next().unwrap_or(key);
+            name.strip_prefix(generation)
+                .is_some_and(|rest| rest.starts_with('.') && rest.ends_with(".loss.json"))
+        });
+        anyhow::ensure!(
+            recorded,
+            "recovery of {session}: {cell} e{epoch} has no row after t{} but {} from t{}, \
+             and {session} recorded no loss; refusing to discard them",
+            hole.after,
+            hole.discarded,
+            hole.next,
+        );
+        moonpool_buggify::hint!("recovery: rows past a hole discarded").await;
+        tracing::error!(
+            session,
+            cell,
+            epoch,
+            after = hole.after,
+            next = hole.next,
+            discarded = hole.discarded,
+            "recovered rows past a hole in the epoch's chain cannot be restored; \
+             discarding them under the session's recorded loss"
         );
         Ok(())
     }

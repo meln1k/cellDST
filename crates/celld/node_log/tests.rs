@@ -299,11 +299,11 @@ fn a_fold_declares_a_loss_only_when_every_answer_is_final() {
 }
 
 /// A restore applies an epoch's transactions as one unbroken chain, so a
-/// recovery that holds rows past a hole (a declared loss took the rows in
-/// it) uploads only the rows that continue the chain. Uploading the rest
-/// failed every later restore of the epoch.
+/// recovery uploads only the gathered rows that continue the bucket's chain
+/// (finding them from the bucket, not from what this node remembers), and
+/// discards rows past a hole only under a loss its session recorded.
 #[test]
-fn recovery_uploads_no_row_past_a_hole_in_the_chain() {
+fn recovery_uploads_only_rows_that_continue_the_chain() {
     crate::asyncrt::test_runtime().block_on(async {
         let root = tempfile::tempdir().unwrap();
         let bucket_path = root.path().join("bucket.sqlite");
@@ -348,28 +348,106 @@ fn recovery_uploads_no_row_past_a_hole_in_the_chain() {
             .marshal()
             .to_vec()
         };
-        ltx.upload_raw_l0("c", 1, "n0", 1, 2, &row(1, 2))
+        let file = |cell: &str, min: u64, max: u64| {
+            format!("cells/{cell}/ltx/e1/0000/{min:016x}-{max:016x}.ltx")
+        };
+        // Uploaded through this node, which then remembers the coverage.
+        let uploaded = |cell: &'static str, min: u64, max: u64| {
+            let (ltx, bytes) = (ltx.clone(), row(min, max));
+            async move {
+                ltx.upload_raw_l0(cell, 1, "n0", min, max, &bytes)
+                    .await
+                    .unwrap()
+            }
+        };
+        // Written by another node: this one does not know of it.
+        let foreign = |cell: &str, min: u64, max: u64| {
+            let (bucket, key, bytes) = (bucket.clone(), file(cell, min, max), row(min, max));
+            async move { bucket.put(&key, bytes).await.unwrap() }
+        };
+        let gathered = |cell: &str, txids: &[u64]| -> BTreeMap<(String, u64, u64), Vec<u8>> {
+            (txids.iter())
+                .map(|&txid| ((cell.to_string(), 1, txid), row(txid, txid)))
+                .collect()
+        };
+        let files = |cell: &str| {
+            let bucket = bucket.clone();
+            let prefix = format!("cells/{cell}/ltx/e1/");
+            async move {
+                let mut keys: Vec<String> = (bucket.list(&prefix).await.unwrap().into_iter())
+                    .map(|meta| meta.location.to_string())
+                    .collect();
+                keys.sort();
+                keys
+            }
+        };
+
+        // Another node uploaded 3-4, so 5 and 6 continue the chain even
+        // though this node remembers it only through 2.
+        uploaded("a", 1, 2).await;
+        foreign("a", 3, 4).await;
+        let count = manager
+            .upload_gathered(gathered("a", &[5, 6]), None)
             .await
             .unwrap();
-
-        let gathered = [3, 5, 6].map(|txid| (("c".to_string(), 1, txid), row(txid, txid)));
-        let uploaded = manager
-            .upload_gathered(gathered.into(), None)
-            .await
-            .unwrap();
-
-        assert_eq!(uploaded, 1);
-        let mut keys: Vec<String> = (bucket.list("cells/c/ltx/e1/").await.unwrap().into_iter())
-            .map(|meta| meta.location.filename().unwrap().to_string())
-            .collect();
-        keys.sort();
+        assert_eq!(count, 2);
         assert_eq!(
-            keys,
+            files("a").await,
             [
-                "0000000000000001-0000000000000002.ltx",
-                "0000000000000003-0000000000000003.ltx",
+                file("a", 1, 2),
+                file("a", 3, 4),
+                file("a", 5, 5),
+                file("a", 6, 6)
             ]
         );
+
+        // The bucket holds an orphan past its own hole: 3 and 4 fill the
+        // hole, and are not covered by the orphan's higher txids.
+        foreign("b", 1, 2).await;
+        foreign("b", 5, 6).await;
+        let count = manager
+            .upload_gathered(gathered("b", &[3, 4]), None)
+            .await
+            .unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(
+            files("b").await,
+            [
+                file("b", 1, 2),
+                file("b", 3, 3),
+                file("b", 4, 4),
+                file("b", 5, 6)
+            ]
+        );
+
+        // A hole the session recorded no loss for: nothing is uploaded or
+        // discarded, and the pass fails.
+        uploaded("c", 1, 2).await;
+        let error = manager
+            .upload_gathered(gathered("c", &[3, 5, 6]), None)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("recorded no loss"), "{error:#}");
+        assert_eq!(files("c").await, [file("c", 1, 2)]);
+
+        // Under a recorded loss, the rows past the hole are discarded, and
+        // the chain runs through the last row kept, not the last gathered.
+        bucket
+            .put("log/n0/g1.e1.loss.json", b"{}".to_vec())
+            .await
+            .unwrap();
+        let chain = ltx
+            .chain_rows("c", 1, vec![(3, row(3, 3)), (5, row(5, 5))])
+            .await
+            .unwrap();
+        assert_eq!(chain.through, 3);
+        let count = manager
+            .upload_gathered(gathered("c", &[3, 5, 6]), None)
+            .await
+            .unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(files("c").await, [file("c", 1, 2), file("c", 3, 3)]);
+
         manager.task_stop.request_stop();
         tasks.request_stop();
         tasks.join().await;

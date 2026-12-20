@@ -68,6 +68,7 @@ pub(super) const HINTS: &[&str] = &[
     "ltx activation: restored, not installed",
     "follower append: batch synced, not answered",
     "node log: epoch published, not installed",
+    "recovery: rows past a hole discarded",
 ];
 
 /// Every class with a closed list of names, in report order.

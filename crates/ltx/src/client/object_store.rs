@@ -741,22 +741,32 @@ impl ObjectStoreClient {
         format!("{}/", self.config.path)
     }
 
-    /// The highest transaction any level holds, from one listing of the
-    /// whole path. A caller that only needs the watermark, such as a log
-    /// recovery deciding which gathered rows the bucket already covers, pays
-    /// one round trip here instead of one per level.
-    pub async fn max_txid_all_levels(&self) -> Result<TXID> {
+    /// The last transaction a restore reaches without a break: the files of
+    /// every level, from txid 1 up to the first txid none of them covers.
+    /// A file that starts past that break is never applied, so it covers
+    /// nothing. One listing of the whole path, so a caller that only needs
+    /// the watermark, such as a log recovery deciding which gathered rows
+    /// the bucket already covers, pays one round trip, not one per level.
+    pub async fn chain_txid_all_levels(&self) -> Result<TXID> {
         let store = self.store().await?;
         let prefix = ObjPath::from(self.root_prefix());
         let mut listed = store.list(Some(&prefix));
-        let mut max = TXID(0);
+        let mut ranges = Vec::new();
         while let Some(meta) = listed.try_next().await.map_err(map_os_error)? {
             let name = meta.location.filename().unwrap_or("");
-            if let Ok((_, max_txid)) = ltx::parse_filename(name) {
-                max = max.max(max_txid);
+            if let Ok(range) = ltx::parse_filename(name) {
+                ranges.push(range);
             }
         }
-        Ok(max)
+        ranges.sort_unstable();
+        let mut end = TXID(0);
+        for (min_txid, max_txid) in ranges {
+            if min_txid.0 > end.0 + 1 {
+                break;
+            }
+            end = end.max(max_txid);
+        }
+        Ok(end)
     }
 }
 
