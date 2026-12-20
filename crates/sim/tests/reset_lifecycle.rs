@@ -93,6 +93,7 @@ fn reset_test_activate(
             }),
         },
     );
+    assert!(!state.restarts_in_place("c"), "an activation restores");
     let mut timers = effects.clone();
     let op = effects
         .iter()
@@ -626,4 +627,68 @@ fn an_eviction_stop_that_fails_on_storage_discards_the_database() {
         },
     );
     assert!(resets(&failed), "{failed:?}");
+}
+
+/// An eviction stop that a request cancels, or that runs out its deadline,
+/// starts the runtime again on the database the node holds open, at the
+/// epoch it holds: a restart in place, which the system DST does not count
+/// as a second activation of that epoch. It ends once the cell is resident.
+#[test]
+fn an_eviction_taken_back_restarts_in_place() {
+    for taken_back in [true, false] {
+        let mut state = reset_test_state();
+        let (proof, epoch) = evict_to_proof(&mut state);
+        let proved = on_event(
+            &mut state,
+            Event::DurabilityChecked {
+                op: proof,
+                result: Ok(()),
+            },
+        );
+        let op = (proved.iter())
+            .find_map(|e| match e {
+                Effect::StopRuntime { op, .. } => Some(*op),
+                _ => None,
+            })
+            .expect("a proved eviction stops the runtime");
+        let event = match taken_back {
+            true => Event::RuntimeStopCancelled { op },
+            false => Event::RuntimeStopFailed {
+                op,
+                failure: RuntimeFailure::Failed,
+            },
+        };
+        let restarted = on_event(&mut state, event);
+        let op = (restarted.iter())
+            .find_map(|e| match e {
+                Effect::StartRuntime {
+                    op,
+                    cell,
+                    epoch: at,
+                } if cell == "c" => {
+                    assert_eq!(*at, epoch, "a restart in place keeps the epoch");
+                    Some(*op)
+                }
+                _ => None,
+            })
+            .expect("the runtime starts again");
+        assert!(state.restarts_in_place("c"));
+        let started = on_event(
+            &mut state,
+            Event::RuntimeStarted {
+                op,
+                isolate: None,
+                generation: 0,
+                result: Ok(()),
+            },
+        );
+        let op = (started.iter())
+            .find_map(|e| match e {
+                Effect::Publish { op, .. } => Some(*op),
+                _ => None,
+            })
+            .expect("publish");
+        on_event(&mut state, Event::Published { op, result: Ok(()) });
+        assert!(!state.restarts_in_place("c"));
+    }
 }

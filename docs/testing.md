@@ -2136,7 +2136,9 @@ it left:
   **claim-for-another**, **ltx-without-claim** (LTX under an epoch only from
   the node the record named there, or from a node recovering that node's
   log), **runtime-without-claim**, **runtime-restarted** (a process starts
-  an epoch once, unless it takes an eviction back), **read-unowned**,
+  an epoch once, unless the core restarts it in place: a generation swap's
+  second half, or an eviction stop cancelled or past its deadline),
+  **read-unowned**,
   **lease-foreign-writer** (a peer changes only the folded log of a lease),
   **lease-expiry-regress**, **lease-tombstoned-live** (dead-node GC fenced
   a lease before it ran out), **gc-kept-epoch**, **log-degraded-at-end** and

@@ -1051,6 +1051,14 @@ impl State {
         self.cells.get(cell).map(|cell| &cell.phase)
     }
 
+    /// Whether `cell`'s runtime is being restarted in place: on the database
+    /// the node holds open, at the epoch it already holds. A generation
+    /// swap's second half does this, and so does a bounded eviction stop
+    /// that gave up; an activation, which restores, never does.
+    pub fn restarts_in_place(&self, cell: &str) -> bool {
+        self.cells.get(cell).is_some_and(|cell| cell.swapping)
+    }
+
     /// Which resource is currently holding the shedding latch, if any.
     ///
     /// A node that is refusing work should be able to say why; without this

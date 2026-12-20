@@ -93,9 +93,8 @@ pub(super) type Runtimes = Arc<Mutex<Vec<Started>>>;
 pub(super) struct Started {
     pub(super) cell: String,
     pub(super) epoch: u64,
-    /// The core took an eviction back (`RuntimeStopCancelled`) and put the
-    /// cell into service again at the epoch it already held.
-    pub(super) resumed: bool,
+    /// A restart in place (`Fact::StartRuntime::in_place`).
+    pub(super) in_place: bool,
 }
 
 /// What one process's core did, as its audit facts say: its coverage,
@@ -120,11 +119,11 @@ impl CoreView {
             Fact::StartRuntime {
                 cell,
                 epoch,
-                resumed,
+                in_place,
             } => self.started.lock().unwrap().push(Started {
                 cell: cell.clone(),
                 epoch: *epoch,
-                resumed: *resumed,
+                in_place: *in_place,
             }),
             Fact::Applied(applied) => {
                 self.tally.lock().unwrap().observe(applied);

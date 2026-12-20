@@ -78,12 +78,15 @@ pub enum Fact {
     },
     /// `Effect::ReadOwner`: the core reads `cell`'s owner record.
     ReadOwner { cell: String },
-    /// `Effect::StartRuntime`. `resumed`: the core took an eviction back
-    /// (`Event::RuntimeStopCancelled`) and serves the epoch it held.
+    /// `Effect::StartRuntime`. `in_place`: the core restarts the runtime on
+    /// the database it holds open, at the epoch it already holds
+    /// (`State::restarts_in_place`): a generation swap's second half, or a
+    /// bounded eviction it gave up. Every other start is an activation, at an
+    /// epoch the process has not started before.
     StartRuntime {
         cell: String,
         epoch: u64,
-        resumed: bool,
+        in_place: bool,
     },
     /// The event itself.
     Applied(Applied),
@@ -157,7 +160,7 @@ pub fn facts(state: &State, event: &Event, effects: &[Effect]) -> Vec<Fact> {
             Effect::StartRuntime { cell, epoch, .. } => Some(Fact::StartRuntime {
                 cell: cell.clone(),
                 epoch: *epoch,
-                resumed: matches!(event, Event::RuntimeStopCancelled { .. }),
+                in_place: state.restarts_in_place(cell),
             }),
             _ => None,
         });
@@ -220,10 +223,10 @@ pub fn emit(facts: &[Fact]) {
             Fact::StartRuntime {
                 cell,
                 epoch,
-                resumed,
+                in_place,
             } => tracing::info!(
                 target: "celld::core_audit",
-                cell = %cell, epoch, resumed, "core_start_runtime"
+                cell = %cell, epoch, in_place, "core_start_runtime"
             ),
             Fact::Applied(applied) => tracing::info!(
                 target: "celld::core_audit",

@@ -342,9 +342,9 @@ pub(super) fn check(
         for runtime in core.started.lock().unwrap().iter() {
             let (cell, epoch) = (&runtime.cell, &runtime.epoch);
             // Every activation advances the epoch, so one process starts
-            // one epoch of a cell once. An eviction taken back is not an
-            // activation: it resumes the epoch the process still holds.
-            if !started.insert((cell.clone(), *epoch)) && !runtime.resumed {
+            // one epoch of a cell once. A restart in place
+            // (`Fact::StartRuntime::in_place`) is not an activation.
+            if !started.insert((cell.clone(), *epoch)) && !runtime.in_place {
                 findings.push((
                     "runtime-restarted",
                     format!("{process} started {cell} at epoch {epoch} twice"),

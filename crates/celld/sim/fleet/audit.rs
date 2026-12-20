@@ -113,7 +113,7 @@ fn parse(event: &TraceEvent) -> Option<Fact> {
         "core_start_runtime" => Fact::StartRuntime {
             cell: text("cell")?,
             epoch: event.u64("epoch")?,
-            resumed: event.bool("resumed")?,
+            in_place: event.bool("in_place")?,
         },
         "core_event" => {
             let names = |key, known: &[&'static str]| -> Option<Vec<&'static str>> {
@@ -195,7 +195,7 @@ mod tests {
             Fact::StartRuntime {
                 cell: "app/c4".into(),
                 epoch: 6,
-                resumed: true,
+                in_place: true,
             },
             Fact::Applied(Applied {
                 event: "TimerFired",
