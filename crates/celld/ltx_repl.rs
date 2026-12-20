@@ -3278,19 +3278,24 @@ impl LtxRepl {
     ///   loaded node. Abandoning here costs nothing.
     /// - Before `publish_handoff_snapshot`, the snapshot exists only in this
     ///   process. Abandoning here throws away one local capture.
-    /// - After that PUT there is no way back. The snapshot is a full image at
-    ///   one txid, and `restore_plan` takes the highest snapshot at or below
-    ///   its target and then extends it only with the per-cell files above it.
-    ///   A resumed cell commits past that txid, and under a fleet proof those
-    ///   rows go to node bundles and not to the per-cell prefix, so a restore
-    ///   would read the image as a complete database that stops short of an
-    ///   acknowledged write. The rows are recoverable while the node-log
-    ///   session stays open, but that is a second mechanism and not a proof,
-    ///   so this pass does not rely on it.
+    /// - After that PUT this pass no longer reads it. The snapshot is a full
+    ///   image at one txid, and `restore_plan` takes the highest snapshot at
+    ///   or below its target and then extends it only with the per-cell files
+    ///   above it. A cell taken back commits past that txid, and under a
+    ///   fleet proof those rows reach node bundles before the per-cell
+    ///   prefix, so a restore that read the image alone would stop short of
+    ///   an acknowledged write. A request that arrives during the PUT and the
+    ///   visibility LIST therefore waits for the stop to finish.
     ///
-    /// The PUT and the visibility LIST therefore stay unrevocable in both
-    /// postures. A request that arrives during those two round trips still
-    /// waits for the cell to start again at a new epoch.
+    /// A stop that fails after the PUT still puts the cell back. A bounded
+    /// eviction that keeps returning errors stops retrying at its deadline
+    /// and reports `RuntimeStopFailed`, and the core restarts the runtime in
+    /// place at the same epoch (`eviction_stop_failed`) rather than leave the
+    /// cell answering nobody while the bucket stalls. Its rows past the
+    /// snapshot then rest on the log tier, not on the snapshot: a successor
+    /// folds the epoch's tail into the per-cell prefix before it restores
+    /// (`NodeLogManager::fold_cell`), and recovery uploads a dead session's
+    /// rows. The system DST's `lost-write` check holds this path to that.
     pub async fn evict(
         self: &Arc<Self>,
         cell: &str,
