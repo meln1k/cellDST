@@ -611,6 +611,15 @@ release, so keep operator tooling and celld releases together.
   flag, as on Cloudflare: a Worker dated before 2026-11-17 without the flag
   no longer sees the signal abort when its client disconnects. Set the date
   to 2026-11-17 or later, or add the flag, to keep it.
+- **v0.7.6 to v0.7.7: rolling.** The bucket layout, node lease and peer
+  protocol are unchanged. A rollback can also roll. A v0.7.7 node reuses an
+  ownership read for half of `CELLD_TTL_MS`, while a v0.7.6 peer repairs a
+  lost ownership record after a fixed 10 s hold. With the default
+  `CELLD_TTL_MS` of 10000 the two agree; with a longer lease, a record lost
+  while the fleet is mixed can let a v0.7.7 owner answer a read from an epoch
+  the v0.7.6 peer has already replaced, so finish the roll promptly. Each
+  node now reads every resident cell's ownership record about three times
+  per lease ([guarantees](guarantees.md)).
 
 ## Diagnose a fleet
 
