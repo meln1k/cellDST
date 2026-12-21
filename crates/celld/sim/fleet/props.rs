@@ -139,20 +139,28 @@ pub(super) fn check(
                 };
                 let history = records.entry(cell.to_string()).or_default();
                 // The repair of a lost record (`Effect::RepairOwner`): a
-                // node writes a record, naming the epoch's owner or none,
-                // while the loss is open. The only claim that can land on a
-                // missing record is a first one, at epoch 1 for its writer,
-                // so every other record then is the repair. It must land
-                // above every epoch the lost record could have given out;
-                // one below gives a later claim an epoch that may have run,
+                // node writes a record while the loss is open. A live owner
+                // restores the lost record as it was, its node at its
+                // epoch, and only that owner may write it so; any other
+                // repair names the newest epoch's owner or none. The only
+                // claim that can land on a missing record is a first one,
+                // at epoch 1 for its writer, so every other record then is
+                // the repair. It must restore the lost record
+                // or land above every epoch it could have given out; one
+                // below gives a later claim an epoch that may have run,
                 // which **one-writer** judges.
                 let open_loss = (losses.get_mut(cell))
                     .and_then(|losses| losses.last_mut())
                     .filter(|loss| loss.written_ms.is_none());
-                let first_claim = record.epoch == 1 && record.node == record.writer;
+                let restores = record.writer == record.node
+                    && (history.last())
+                        .is_some_and(|last| last.node == record.node && last.epoch == record.epoch);
+                let first_claim = record.epoch == 1 && record.node == record.writer && !restores;
                 if let Some(loss) = open_loss.filter(|_| !first_claim) {
                     loss.written_ms = Some(record.at_ms);
-                    if let Some(last) = history.last().filter(|last| record.epoch <= last.epoch) {
+                    if let Some(last) = (history.last()).filter(|last| {
+                        record.epoch < last.epoch || (record.epoch == last.epoch && !restores)
+                    }) {
                         findings.push((
                             "repair-below-record",
                             format!("{cell}: {record:?} repairs the loss of {last:?}"),

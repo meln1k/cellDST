@@ -1,7 +1,7 @@
 use celld_logic::{
     on_event, pressure, wake, CasOutcome, Channel, Config, Effect, Event, Failure, OpId,
     OwnershipOnEvict, Phase, ProofSource, RequestError, RestoreOutcome, RestoredAlarm,
-    RuntimeFailure, State, StopCause, Timer, WebSocketKind,
+    RuntimeFailure, State, StopCause, Timer, Unverified, WebSocketKind,
 };
 
 fn reset_test_state() -> State {
@@ -161,7 +161,7 @@ fn reset_test_fail(state: &mut State, op: OpId, ownership: bool, failure: Failur
             state,
             Event::OwnershipVerified {
                 op,
-                result: Err(failure),
+                result: Err(Unverified::Refused(failure)),
                 now_mono_ms: 10,
             },
         )

@@ -14,10 +14,10 @@
 //!
 //! A fold that declares a loss: n0 leads a fleet-posture log whose only
 //! follower is n1, and serves a steady writer. n0 is cut off from the
-//! bucket. Its writes are still proven by n1, and an ownership read under
-//! `OWNERSHIP_PROOF_MAX_AGE_MS` old vouches for them; once that read ages
-//! out, the next gate reads the owner record, fails, and resets the cell
-//! with a tail that only n1's fragment holds. Then n1's machine is wiped.
+//! bucket. Its writes are still proven by n1, and its last ownership read
+//! vouches for them while its lease does; once the lease, which it cannot
+//! renew, enters its last third, the next gate reads the owner record,
+//! fails, and resets the cell with a tail that only n1's fragment holds. Then n1's machine is wiped.
 //! Once the partition heals, the restore's fold finds no member with the
 //! fragment and no round out, degrades n0's log, declares the epoch's loss
 //! (`log/<session>.e<epoch>.loss.json`, cause `fold`), and the cell is

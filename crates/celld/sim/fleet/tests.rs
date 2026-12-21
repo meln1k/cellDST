@@ -227,21 +227,26 @@ fn every_planted_bug_is_caught() {
             planted: Some(mutation),
             ..options
         };
-        let caught = (0..6).find(|seed| {
+        // `HideLtx` is caught only when a peer claims before the owner
+        // restores its own record, which its next ownership read does; the
+        // first seed of a lost-record sweep with it to reach that is 9.
+        let caught = (0..12).find(|seed| {
             let fleet = fleet(*seed, options);
             (fleet.violations.iter().chain(&fleet.watched)).any(|finding| kind_of(finding) == check)
         });
         eprintln!("{mutation:?}: {check} caught it at seed {caught:?}");
         assert!(
             caught.is_some(),
-            "{mutation:?} passed {check} for six seeds"
+            "{mutation:?} passed {check} for twelve seeds"
         );
     }
     // Without its gap the repair releases the cell at the newest epoch with
-    // LTX, and an epoch that shipped nothing is given out again. Few seeds
+    // LTX, and an epoch that shipped nothing is given out again. Only a
+    // repair of a dead owner's record, or of the repairer's own, takes the
+    // gap, and only after a peer held the record for a lease, so few seeds
     // reach that; these are from a lost-record sweep with the mutation
-    // (`CELLD_SIM_MUTATION=ungapped-repair`); 10 of 3,000 seeds reached it.
-    for seed in [302, 718] {
+    // (`CELLD_SIM_MUTATION=ungapped-repair`); 5 of 1,000 seeds reached it.
+    for seed in [268, 302] {
         let kinds = |options: NodeOptions| {
             let fleet = fleet(seed, options);
             (fleet.violations.iter().chain(&fleet.watched))

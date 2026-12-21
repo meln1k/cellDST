@@ -18,7 +18,7 @@ use celld_logic::{
     on_event, AdoptedCell, CapacityPeer, CasGuard, CasOutcome, CellId, Channel, Config, Effect,
     Event, EvictionAdmission, Failure, LeaseCasOutcome, NodeLeaseRecord, NodeLeaseSpec, OpId,
     OwnerRecord, OwnershipOnEvict, Phase, RequestError, Route, RuntimeFailure, State, StopCause,
-    Timer, WebSocketKind, WorkerRoute,
+    Timer, Unverified, WebSocketKind, WorkerRoute,
 };
 use futures_util::stream::FuturesUnordered;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -221,15 +221,20 @@ impl Ownership {
     }
 
     /// Repair a lost record (`Effect::RepairOwner`).
-    async fn repair_owner(&self, cell: &str, newest: u64, epoch: u64) -> Result<(), Failure> {
+    async fn repair_owner(
+        &self,
+        cell: &str,
+        owner: Option<&str>,
+        newest: u64,
+        epoch: u64,
+    ) -> Result<(), Failure> {
         match self {
             Self::Memory(_) => Ok(()),
-            Self::Bucket(bucket) => {
-                (bucket.repair_lost_record(cell, newest, epoch).await).map_err(|error| {
+            Self::Bucket(bucket) => (bucket.repair_lost_record(cell, owner, newest, epoch).await)
+                .map_err(|error| {
                     eprintln!("celld ownership record repair failed for {cell}: {error:#}");
                     Failure::Definite
-                })
-            }
+                }),
         }
     }
 
@@ -3289,11 +3294,13 @@ impl Actor {
                     };
                     let event = match ownership.read_owner_for_core(&cell).await {
                         Ok(OwnerRead::Record(record)) => read(Ok(record)),
-                        Ok(OwnerRead::Lost(newest)) => Event::OwnerLost {
+                        Ok(OwnerRead::Lost(newest, owner)) => Event::OwnerLost {
                             op,
                             newest,
-                            // Stamped when the core takes it.
-                            now_mono_ms: 0,
+                            owner,
+                            now_ms: now_ms(),
+                            // Restamped when the core takes it.
+                            now_mono_ms: crate::asyncrt::mono_ms(),
                         },
                         Err(failure) => read(Err(failure)),
                     };
@@ -3303,6 +3310,7 @@ impl Actor {
             Effect::RepairOwner {
                 op,
                 cell,
+                owner,
                 newest,
                 epoch,
             } => {
@@ -3311,7 +3319,8 @@ impl Actor {
                 let timing_cell = cell.clone();
                 out.spawn_scoped(async move {
                     let started = crate::asyncrt::mono_ms();
-                    let result = ownership.repair_owner(&cell, newest, epoch).await;
+                    let owner = owner.as_deref();
+                    let result = ownership.repair_owner(&cell, owner, newest, epoch).await;
                     CompletedEffect::timed(
                         Event::OwnerRepaired { op, result },
                         timing_cell,
@@ -3932,7 +3941,10 @@ impl Actor {
                 // proven position do not establish current cell ownership;
                 // the core alone decides when a read or a fleet-proven write
                 // may reuse an earlier answer under the lease, and then asks
-                // for none.
+                // for none. A lease renewal also asks it for each resident
+                // cell, off the request path, to keep that answer young
+                // (`refresh_ownership`). A missing record is lost, as celld
+                // never deletes one, and the core restores it if it may.
                 // This GET authorizes only those immutable samples: physical
                 // delivery may follow a concurrent takeover, and any later
                 // sample needs another GET, not this delayed completion.
@@ -3946,14 +3958,21 @@ impl Actor {
                         {
                             Ok(())
                         }
+                        Ok(None) => {
+                            eprintln!(
+                                "celld output gate: {cell}'s owner record is lost at epoch \
+                                 {epoch}; refusing output until it is restored"
+                            );
+                            Err(Unverified::Lost)
+                        }
                         Ok(record) => {
                             eprintln!(
                                 "celld output gate: {cell} epoch {epoch} is no longer ours \
                                  (record: {record:?}); refusing output from an orphaned epoch"
                             );
-                            Err(Failure::Definite)
+                            Err(Unverified::Superseded)
                         }
-                        Err(failure) => Err(failure),
+                        Err(failure) => Err(Unverified::Refused(failure)),
                     };
                     // Restamped when the core takes it (`Event::stamp_delivery`).
                     CompletedEffect::plain(Event::OwnershipVerified {

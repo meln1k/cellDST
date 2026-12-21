@@ -89,10 +89,11 @@ impl Checker {
     /// request was sent.
     ///
     /// **No answer from below a repaired record.** A repair of a lost
-    /// record lands only after a hold twice as long as an ownership read
-    /// vouches for outputs, so the old owner has read the record again,
-    /// found it gone, and answers no request sent after the repair from
-    /// its epoch. A read the core released on its lease, in a run whose
+    /// record past the gap lands only after its owner's lease is dead and a
+    /// peer has held the record for a lease, so no node answers a request
+    /// sent after it on a read from before the loss (`lost_record.rs` in
+    /// `celld_logic`); an owner's restore of its own epoch supersedes
+    /// nothing. A read the core released on its lease, in a run whose
     /// clocks can disagree by more than the lease's margin, is watched as
     /// `leased-answer-after-repair` instead, as `stale-read` is.
     ///

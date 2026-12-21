@@ -162,7 +162,7 @@ pub enum Phase {
     },
     ReadingNodeLease {
         op: OpId,
-        owner: OwnerRecord,
+        owner: ForeignOwner,
         /// The wall instant when the read effect was issued. A returned
         /// snapshot can prove expiry only relative to its invocation; using
         /// response time lets transport delay age a previously live snapshot
@@ -338,23 +338,37 @@ struct Barrier {
     followers: Vec<Held>,
 }
 
-/// The lease continuity and monotonic instant an ownership read is dated
-/// by: those of the gate that issued it, taken before the read, so the read
-/// is never younger than its stamp.
+/// What an ownership read is dated by, taken before the read was issued:
+/// the lease continuity of the gate or refresh that issued it, and both
+/// clocks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct LeaseStamp {
     continuity: u64,
-    at_mono_ms: u64,
+    issued_ms: u64,
+    issued_mono_ms: u64,
+}
+
+/// An ownership read of a resident cell, a gate's or a background one:
+/// the cell, the epoch it is resident at, and what the read is dated by.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OwnershipRead {
+    cell: CellId,
+    epoch: Epoch,
+    stamp: LeaseStamp,
 }
 
 impl LeaseStamp {
-    /// Whether a read under this stamp still covers a sample taken at
-    /// `now_mono_ms`: no late renewal since (`State::lease_continuity` is
-    /// still `continuity`), and younger than `OWNERSHIP_PROOF_MAX_AGE_MS`.
-    /// The node lease must also vouch (`lease_vouches_for_ownership`).
-    fn vouches(&self, continuity: u64, now_mono_ms: u64) -> bool {
+    /// Whether a read under this stamp still covers a sample taken now: no
+    /// late renewal since (`State::lease_continuity` is still
+    /// `continuity`), and the read is younger than `max_age_ms` on both
+    /// clocks, so a VM suspend the monotonic clock does not count ages it
+    /// too. The node lease must also vouch (`lease_vouches_for_ownership`).
+    /// The lease excludes a takeover; the age covers a peer's repair of a
+    /// lost record (`lost_record.rs`).
+    fn vouches(&self, continuity: u64, now_ms: u64, now_mono_ms: u64, max_age_ms: u64) -> bool {
         self.continuity == continuity
-            && now_mono_ms.saturating_sub(self.at_mono_ms) < OWNERSHIP_PROOF_MAX_AGE_MS
+            && now_mono_ms.saturating_sub(self.issued_mono_ms) < max_age_ms
+            && now_ms.saturating_sub(self.issued_ms) < max_age_ms
     }
 }
 
@@ -412,6 +426,10 @@ struct Cell {
     waiting_for: Option<Activation>,
     /// The in-flight release of this cell's ownership record, if any.
     releasing: Option<OpId>,
+    /// This node's write of its own lost record back, at the epoch it holds
+    /// (`own_record_lost`), in flight. No release starts until it lands
+    /// (`may_release`).
+    restoring: Option<OpId>,
     /// Whether the eviction now under way hands this cell to the fleet.
     evict_rebalance: bool,
     /// The epoch this node holds the record at, kept across the transient
@@ -511,6 +529,14 @@ impl Cell {
     /// node recovers this node's log first.
     fn keeps_record(&self) -> bool {
         self.restore_failed || self.unrestored_claim
+    }
+
+    /// Whether a release of this cell's record may start: none is in
+    /// flight, and no restore of it (`restoring`) is. A release landing
+    /// before a restore finds no record and misses; the restore then writes
+    /// back a record naming this node after it gave the cell up.
+    fn may_release(&self) -> bool {
+        self.releasing.is_none() && self.restoring.is_none()
     }
 }
 
@@ -623,6 +649,7 @@ impl Default for Cell {
             websockets: BTreeMap::new(),
             waiting_for: None,
             releasing: None,
+            restoring: None,
             evict_rebalance: false,
             held_epoch: None,
             handoff: false,
@@ -741,8 +768,11 @@ pub struct State {
     /// before it vouches for nothing after it. Each gate and each cached
     /// ownership proof records the count it began under.
     lease_continuity: u64,
-    /// Cells whose owner record this node found lost (`lost_record.rs`).
-    lost_records: BTreeMap<CellId, lost_record::LostHold>,
+    /// Background ownership reads in flight (`refresh_ownership`).
+    ownership_refreshes: BTreeMap<OpId, OwnershipRead>,
+    /// Cells whose lost record this node holds before repairing it past the
+    /// gap (`lost_record.rs`).
+    lost_records: BTreeMap<CellId, lost_record::LostSighting>,
     /// Last resident selected for top-level Worker execution. Cell IDs are
     /// ordered, so this is enough to replay a fair round-robin without shell
     /// atomics or registry iteration order leaking into behavior.
@@ -916,6 +946,7 @@ impl State {
             barriers: BTreeMap::new(),
             gate_pinned: BTreeSet::new(),
             lease_continuity: 0,
+            ownership_refreshes: BTreeMap::new(),
             lost_records: BTreeMap::new(),
             worker_cursor: None,
             activity: ActivitySnapshot::default(),
@@ -1601,6 +1632,16 @@ impl State {
                     return Err(format!("cell {id:?} release op {op} is not indexed"));
                 }
             }
+            if let Some(op) = cell.restoring {
+                if !indexed(op) {
+                    return Err(format!("cell {id:?} restore op {op} is not indexed"));
+                }
+            }
+            if cell.ownership_proof.is_some() && !matches!(cell.phase, Phase::Resident { .. }) {
+                return Err(format!(
+                    "cell {id:?} keeps an ownership proof out of residency"
+                ));
+            }
         }
         let walked = self
             .cells
@@ -1628,9 +1669,15 @@ impl State {
             };
             if phase_op(&cell.phase) != Some(*op)
                 && cell.releasing != Some(*op)
+                && cell.restoring != Some(*op)
                 && !matches!(cell.alarm, Some(AlarmState::Firing { op: current, .. }) if current == *op)
             {
                 return Err(format!("indexed cell op {op} has no owning slot in {id:?}"));
+            }
+        }
+        for op in self.ownership_refreshes.keys() {
+            if self.cell_ops.contains_key(op) || self.barriers.contains_key(op) {
+                return Err(format!("ownership refresh {op} shares its op with another"));
             }
         }
         for op in &self.timed_out_runtime_starts {
@@ -2543,6 +2590,7 @@ impl State {
             self.confirming = true;
             effects.push(Effect::ReadLocalCells);
         }
+        self.refresh_ownership(effects);
     }
 
     fn resume_node_lease_after_failure(
@@ -2936,6 +2984,16 @@ impl State {
         if cell.releasing == Some(op) {
             self.probe(Probe::ReleaseDeadline);
             self.owner_released(op, Err(Failure::Definite), effects);
+            return;
+        }
+        // A restore that never answered may still land: it writes only over
+        // an absent record, so a release after it either finds the record
+        // or leaves it absent for the restore to fill, and then the record
+        // names this node, which nothing serves. That costs a lease, not a
+        // second writer, and a stuck write must not keep the drain from
+        // releasing the cell.
+        if cell.restoring == Some(op) {
+            self.owner_repaired(op, Err(Failure::Ambiguous), effects);
             return;
         }
         // Ownership is already blank before adoption starts. Retiring a stuck
@@ -4158,10 +4216,6 @@ impl State {
             self.route_refresh_owner_read(op, now_ms, result, effects);
             return;
         };
-        // Any answer but a lost record ends what loss this node saw.
-        if result.is_ok() {
-            self.forget_lost_record(&id);
-        }
         let mut cell = self.cells.remove(&id).expect("cell found above");
         let reconciling = self.resolve_owner_read(&id, &mut cell, now_ms, result, effects);
         self.cells.insert(id, cell);
@@ -4181,6 +4235,11 @@ impl State {
         result: Result<Option<OwnerRecord>, Failure>,
         effects: &mut Vec<Effect>,
     ) -> bool {
+        // Any answer but a lost record or a failure ends what loss this
+        // node saw.
+        if result.is_ok() {
+            self.forget_lost_record(id);
+        }
         if std::mem::take(&mut cell.confirming) {
             self.settle_confirmation(id);
             if cell.requests.is_empty() && !cell.alarm_wake {
@@ -4307,37 +4366,13 @@ impl State {
                     effects,
                 );
             }
-            Ok(Some(record)) => {
-                let owner = record.node.clone().expect("foreign owner checked above");
-                if let Some(lease) = self.cached_node_lease(&owner) {
-                    self.apply_node_lease_result(
-                        id,
-                        cell,
-                        record,
-                        now_ms,
-                        Ok(Some(lease)),
-                        effects,
-                    );
-                } else {
-                    self.node_lease_cache.remove(&owner);
-                    let next = self.cell_op(id);
-                    set_phase(
-                        &mut self.occupied,
-                        cell,
-                        Phase::ReadingNodeLease {
-                            op: next,
-                            owner: record,
-                            issued_ms: now_ms,
-                            issued_mono_ms: self.now_mono_ms,
-                        },
-                    );
-                    effects.push(Effect::ReadNodeLease {
-                        op: next,
-                        cell: id.to_string(),
-                        owner,
-                    });
-                }
-            }
+            Ok(Some(record)) => self.resolve_foreign_owner(
+                id,
+                cell,
+                ForeignOwner::Recorded(record),
+                now_ms,
+                effects,
+            ),
             Ok(None) => {
                 self.place_unowned(
                     id,
@@ -4360,6 +4395,41 @@ impl State {
         reconciling_claim.is_some()
     }
 
+    /// Resolve a cell whose record, or lost record's stand-in, names
+    /// another node: on that node's cached lease, or on a read of it.
+    pub(crate) fn resolve_foreign_owner(
+        &mut self,
+        id: &str,
+        cell: &mut Cell,
+        foreign: ForeignOwner,
+        now_ms: u64,
+        effects: &mut Vec<Effect>,
+    ) {
+        let owner = foreign.node().to_string();
+        if let Some(lease) = self.cached_node_lease(&owner) {
+            let lease = Ok(Some(lease));
+            self.apply_node_lease_result(id, cell, foreign, now_ms, lease, effects);
+            return;
+        }
+        self.node_lease_cache.remove(&owner);
+        let next = self.cell_op(id);
+        set_phase(
+            &mut self.occupied,
+            cell,
+            Phase::ReadingNodeLease {
+                op: next,
+                owner: foreign,
+                issued_ms: now_ms,
+                issued_mono_ms: self.now_mono_ms,
+            },
+        );
+        effects.push(Effect::ReadNodeLease {
+            op: next,
+            cell: id.to_string(),
+            owner,
+        });
+    }
+
     fn node_lease_read(
         &mut self,
         op: OpId,
@@ -4375,7 +4445,7 @@ impl State {
         };
         let mut cell = self.cells.remove(&id).expect("cell found above");
         let Phase::ReadingNodeLease {
-            owner: record,
+            owner: foreign,
             issued_ms,
             issued_mono_ms,
             ..
@@ -4383,14 +4453,13 @@ impl State {
         else {
             unreachable!()
         };
-        let record = record.clone();
-        let issued_ms = *issued_ms;
-        let issued_mono_ms = *issued_mono_ms;
-        let owner = (record.node.clone()).expect("only a foreign owner's lease is read");
+        let foreign = foreign.clone();
+        let (issued_ms, issued_mono_ms) = (*issued_ms, *issued_mono_ms);
+        let owner = foreign.node().to_string();
         let result = result.map(|lease| {
             lease.map(|lease| self.observe_node_lease(&owner, issued_mono_ms, now_ms, lease))
         });
-        self.apply_node_lease_result(&id, &mut cell, record, issued_ms, result, effects);
+        self.apply_node_lease_result(&id, &mut cell, foreign, issued_ms, result, effects);
         self.cells.insert(id, cell);
     }
 
@@ -4546,14 +4615,13 @@ impl State {
         &mut self,
         id: &str,
         cell: &mut Cell,
-        record: OwnerRecord,
+        foreign: ForeignOwner,
         issued_ms: u64,
         result: Result<Option<CachedNodeLease>, Failure>,
         effects: &mut Vec<Effect>,
     ) {
-        let names_owner = |lease: &NodeLeaseRecord| {
-            (record.node.as_deref()).is_some_and(|owner| lease_names_owner(owner, issued_ms, lease))
-        };
+        let (owner, epoch) = (foreign.node().to_string(), foreign.epoch());
+        let names_owner = |lease: &NodeLeaseRecord| lease_names_owner(&owner, issued_ms, lease);
         match result {
             Ok(Some(CachedNodeLease { record: lease, .. }))
                 if names_owner(&lease) && lease.peer_protocol != self.config.peer_protocol =>
@@ -4568,17 +4636,26 @@ impl State {
                 let route = Route::Remote {
                     node: lease.node.clone(),
                     addr: lease.addr.clone(),
-                    epoch: record.epoch,
+                    epoch,
                     peer_protocol: lease.peer_protocol,
                 };
+                if let ForeignOwner::Lost { .. } = foreign {
+                    self.lost_record_routed(id);
+                }
                 set_phase(
                     &mut self.occupied,
                     cell,
-                    owner_route(lease, record.epoch, deadline),
+                    owner_route(lease, epoch, deadline),
                 );
                 self.finish_requests(id, cell, Ok(route), effects);
             }
             Ok(lease) => {
+                let record = match foreign {
+                    ForeignOwner::Recorded(record) => record,
+                    ForeignOwner::Lost { node, newest } => {
+                        return self.repair_lost_record(id, cell, Some(node), newest, effects);
+                    }
+                };
                 if self.refuse_new_ownership_during_drain(id, cell, record.node.as_deref(), effects)
                 {
                     return;
@@ -5268,7 +5345,7 @@ impl State {
                 // stopping here: every later request for the cell routes to a
                 // node that has already decided it has no room. Publishing it
                 // as unowned is what turns an eviction into shed load.
-                if rebalance {
+                if rebalance && cell.restoring.is_none() {
                     self.probe(Probe::EvictionReleasedOwner);
                     let op = self.cell_op(&id);
                     cell.releasing = Some(op);
@@ -5983,7 +6060,7 @@ impl State {
             .cells
             .iter()
             .filter_map(|(id, cell)| match cell.phase {
-                Phase::Dormant { epoch } if cell.releasing.is_none() && is_queue_broker(id) => {
+                Phase::Dormant { epoch } if cell.may_release() && is_queue_broker(id) => {
                     kept_or_released(cell, &mut kept).then(|| (id.clone(), epoch))
                 }
                 _ => None,
@@ -6078,7 +6155,7 @@ impl State {
             .cells
             .iter()
             .filter_map(|(id, cell)| match cell.phase {
-                Phase::Dormant { epoch } if cell.releasing.is_none() => {
+                Phase::Dormant { epoch } if cell.may_release() => {
                     kept_or_released(cell, &mut kept).then(|| (id.clone(), epoch))
                 }
                 _ => None,
@@ -6170,7 +6247,7 @@ impl State {
             .iter()
             .filter_map(|(id, cell)| match cell.phase {
                 Phase::Dormant { epoch }
-                    if cell.releasing.is_none()
+                    if cell.may_release()
                         && cell.requests.is_empty()
                         && !self.alarm_is_imminent(cell) =>
                 {
@@ -7164,6 +7241,7 @@ fn event_now_ms(event: &Event) -> Option<u64> {
         Event::StartNodeLease { now_ms, .. }
         | Event::SelfNodeLeaseRead { now_ms, .. }
         | Event::OwnerRead { now_ms, .. }
+        | Event::OwnerLost { now_ms, .. }
         | Event::NodeLeaseRead { now_ms, .. }
         | Event::TimerFired { now_ms, .. }
         | Event::AlarmObserved { now_ms, .. }
@@ -7348,7 +7426,13 @@ pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
         Event::OwnerRead { op, now_ms, result } => {
             state.owner_read(op, now_ms, result, &mut effects)
         }
-        Event::OwnerLost { op, newest, .. } => state.owner_lost(op, newest, &mut effects),
+        Event::OwnerLost {
+            op,
+            newest,
+            owner,
+            now_ms,
+            ..
+        } => state.owner_lost(op, newest, owner, now_ms, &mut effects),
         Event::OwnerRepaired { op, result } => state.owner_repaired(op, result, &mut effects),
         Event::NodeLeaseRead { op, now_ms, result } => {
             state.node_lease_read(op, now_ms, result, &mut effects)

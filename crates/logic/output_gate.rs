@@ -78,10 +78,12 @@ impl State {
     ///   on it, so every channel uses one rule.
     /// - every sample needs an ownership read issued after its proof, unless
     ///   it is read-only or fleet-proven, an earlier read of this residency
-    ///   named this node at this epoch, and the node lease has vouched for
-    ///   that read without a gap since (`lease_vouches_for_ownership`), for
-    ///   less than `OWNERSHIP_PROOF_MAX_AGE_MS`. A node lease alone is not
-    ///   proof of cell ownership.
+    ///   named this node at this epoch, that read is younger than half the
+    ///   lease, and the node lease has vouched for it without a gap since
+    ///   (`ownership_vouched`). Lease renewals read the record again in the
+    ///   background (`refresh_ownership`) to keep that read young. The
+    ///   lease alone proves no residency's first output: only a read shows
+    ///   the claim or resume it began with is what the record says.
     ///
     /// A write opens its own barrier and waits for a proof that covers its
     /// position. A read-only output that observed a committed write no
@@ -243,10 +245,7 @@ impl State {
                 cell: cell.clone(),
                 epoch,
                 phase,
-                opened: LeaseStamp {
-                    continuity: self.lease_continuity,
-                    at_mono_ms: self.now_mono_ms,
-                },
+                opened: self.lease_stamp(),
                 followers: Vec::new(),
             },
         );
@@ -290,9 +289,10 @@ impl State {
     /// still vouches for, or open an ownership-only gate for this output.
     ///
     /// The reuse trades the fresh read's independence from clocks for its
-    /// object-store round trip: a peer whose clock runs ahead of this node's
-    /// by more than the lease's margin, or a VM suspend the monotonic clock
-    /// does not count, can let a read reveal a superseded epoch's state.
+    /// object-store round trip, for as long as the residency lasts: a peer
+    /// whose clock runs ahead of this node's by more than the lease's
+    /// margin, or a VM suspend the monotonic clock does not count, can let
+    /// a read reveal a superseded epoch's state.
     /// `durable_reached` makes the same trade for fleet-proven writes.
     fn trail_open_barrier(&mut self, held: Held, effects: &mut Vec<Effect>) {
         let Some((cell, epoch)) = self.resident_cell(held.request) else {
@@ -327,12 +327,156 @@ impl State {
     /// covers a sample taken now, read-only or fleet-proven: the node lease
     /// vouches, and so does the read's stamp (`LeaseStamp::vouches`).
     fn ownership_vouched(&self, cell: &CellId, epoch: Epoch) -> bool {
+        let Some(max_age_ms) = self.ownership_proof_max_age_ms() else {
+            return false;
+        };
         self.lease_vouches_for_ownership()
             && (self.cells.get(cell)).is_some_and(|record| {
                 matches!(record.phase, Phase::Resident { epoch: resident } if resident == epoch)
-                    && (record.ownership_proof)
-                        .is_some_and(|proof| proof.vouches(self.lease_continuity, self.now_mono_ms))
+                    && (record.ownership_proof).is_some_and(|proof| {
+                        let (now_ms, now_mono_ms) = (self.now_ms, self.now_mono_ms);
+                        proof.vouches(self.lease_continuity, now_ms, now_mono_ms, max_age_ms)
+                    })
             })
+    }
+
+    /// The stamp an ownership read issued now is dated by.
+    fn lease_stamp(&self) -> LeaseStamp {
+        LeaseStamp {
+            continuity: self.lease_continuity,
+            issued_ms: self.now_ms,
+            issued_mono_ms: self.now_mono_ms,
+        }
+    }
+
+    /// How long an ownership read vouches for later outputs, on the lease
+    /// this node holds (`NodeLeaseSpec::ownership_proof_max_age_ms`).
+    fn ownership_proof_max_age_ms(&self) -> Option<u64> {
+        (self.active_lease()).map(|held| held.spec.ownership_proof_max_age_ms())
+    }
+
+    /// Read the record of every resident cell with an ownership proof again,
+    /// off the request path, on each renewal of the node lease, a third of
+    /// the lease apart, so a cell in use keeps a read its outputs can
+    /// release on, and a node serving a cell whose record was lost finds it
+    /// gone (`lost_record.rs`). A residency with no read yet is left to its
+    /// first output, which must read: the lease alone proves no residency's
+    /// first output. A cell whose read is in flight is not read again, nor
+    /// one whose read is younger than a twelfth of a lease, as after a
+    /// renewal the log tier moved forward. Such a read reaches the next
+    /// renewal younger than five twelfths of a lease, which leaves that
+    /// renewal's own read a twelfth to answer before the proof lapses;
+    /// skipping any older one leaves it too little, and its outputs read
+    /// the record themselves.
+    pub(crate) fn refresh_ownership(&mut self, effects: &mut Vec<Effect>) {
+        let Some(spec) = (self.active_lease()).map(|held| held.spec.clone()) else {
+            return;
+        };
+        if !self.lease_vouches_for_ownership() {
+            return;
+        }
+        let max_age_ms = spec.ownership_proof_max_age_ms();
+        let young_ms = max_age_ms.saturating_sub(spec.renew_cadence_ms()) / 2;
+        // A read older than a proof's age could prove nothing when it
+        // answers: forget it, and read again.
+        let now_mono_ms = self.now_mono_ms;
+        (self.ownership_refreshes)
+            .retain(|_, read| now_mono_ms.saturating_sub(read.stamp.issued_mono_ms) < max_age_ms);
+        let in_flight: BTreeSet<&CellId> = (self.ownership_refreshes.values())
+            .map(|read| &read.cell)
+            .collect();
+        let due: Vec<(CellId, Epoch)> = (self.cells.iter())
+            .filter_map(
+                |(id, cell)| match (cell.phase.clone(), cell.ownership_proof) {
+                    (Phase::Resident { epoch }, Some(proof))
+                        if !in_flight.contains(id)
+                            && now_mono_ms.saturating_sub(proof.issued_mono_ms) >= young_ms =>
+                    {
+                        Some((id.clone(), epoch))
+                    }
+                    _ => None,
+                },
+            )
+            .collect();
+        for (cell, epoch) in due {
+            self.probe(Probe::OwnershipRefreshIssued);
+            let op = self.op();
+            let read = OwnershipRead {
+                cell: cell.clone(),
+                epoch,
+                stamp: self.lease_stamp(),
+            };
+            self.ownership_refreshes.insert(op, read);
+            effects.push(Effect::VerifyOwnership { op, cell, epoch });
+        }
+    }
+
+    /// An ownership read of a resident cell answered, a gate's or a
+    /// background one. While the cell is still resident at the read's
+    /// epoch, an answer naming this node, under the lease continuity it was
+    /// issued under, becomes the cell's proof unless a later read's already
+    /// is; any other drops the proof, so the next output reads the record
+    /// itself. A record found missing is this node's to restore
+    /// (`own_record_lost`). Returns whether the read proved ownership.
+    fn ownership_read_answered(
+        &mut self,
+        read: &OwnershipRead,
+        result: Result<(), Unverified>,
+        effects: &mut Vec<Effect>,
+    ) -> bool {
+        let continuity = self.lease_continuity;
+        let Some(cell) = self.cells.get_mut(&read.cell) else {
+            return false;
+        };
+        if cell.phase != (Phase::Resident { epoch: read.epoch }) {
+            return false;
+        }
+        if result.is_ok() && read.stamp.continuity == continuity {
+            if (cell.ownership_proof)
+                .is_none_or(|proof| proof.issued_mono_ms <= read.stamp.issued_mono_ms)
+            {
+                cell.ownership_proof = Some(read.stamp);
+            }
+            return true;
+        }
+        cell.ownership_proof = None;
+        if result == Err(Unverified::Lost) {
+            self.own_record_lost(&read.cell, read.epoch, effects);
+        }
+        false
+    }
+
+    /// A background ownership read answered (`ownership_read_answered`).
+    /// One acted on after this node's lease lapsed proves nothing. One that
+    /// found the record naming another node or epoch resets the cell, as a
+    /// refused output's read does: the node stops serving a cell it knows
+    /// it lost, and never restores that epoch if the record is lost later
+    /// (swarm 1544).
+    fn ownership_refreshed(
+        &mut self,
+        read: OwnershipRead,
+        result: Result<(), Unverified>,
+        effects: &mut Vec<Effect>,
+    ) {
+        let resident = (self.cells.get(&read.cell))
+            .is_some_and(|cell| cell.phase == Phase::Resident { epoch: read.epoch });
+        let result = match self.node_authoritative() {
+            true => result,
+            false => Err(Unverified::Refused(Failure::Definite)),
+        };
+        let proved = self.ownership_read_answered(&read, result, effects);
+        if !resident {
+            return;
+        }
+        if result == Err(Unverified::Superseded) {
+            self.probe(Probe::OwnershipRefreshSuperseded);
+            self.reset_cell(&read.cell, read.epoch, effects);
+            return;
+        }
+        self.probe(match proved {
+            true => Probe::OwnershipRefreshed,
+            false => Probe::OwnershipRefreshRefused,
+        });
     }
 
     /// A gated write's durability proof completed. Acknowledge the write only
@@ -390,9 +534,13 @@ impl State {
     pub(crate) fn ownership_verified(
         &mut self,
         op: OpId,
-        result: Result<(), Failure>,
+        result: Result<(), Unverified>,
         effects: &mut Vec<Effect>,
     ) {
+        if let Some(read) = self.ownership_refreshes.remove(&op) {
+            self.ownership_refreshed(read, result, effects);
+            return;
+        }
         if !self.barriers.get(&op).is_some_and(|gate| {
             matches!(
                 gate.phase,
@@ -418,6 +566,15 @@ impl State {
             Ok(()) => Probe::GateOwnershipConfirmed,
             Err(_) => Probe::GateOwnershipRefused,
         });
+        // A read that found the record lost refuses the output all the
+        // same: nothing showed the record naming this node when it left.
+        let gate = &self.barriers[&op];
+        let read = OwnershipRead {
+            cell: gate.cell.clone(),
+            epoch: gate.epoch,
+            stamp: gate.opened,
+        };
+        self.ownership_read_answered(&read, result, effects);
         let basis = result.is_ok().then_some(OwnershipBasis::Read);
         self.settle_gate(op, basis, effects);
     }
@@ -454,16 +611,6 @@ impl State {
         let result = if let Some(basis) = basis {
             if let GatePhase::VerifyingWrite { position } = gate.phase {
                 self.note_proven(&gate.cell, gate.epoch, position);
-            }
-            // A gate settled on its own ownership read, which named this node
-            // at this epoch, becomes the cell's proof. One settled on the
-            // lease read nothing, so the proof it rested on keeps its stamp.
-            if let Some(record) = self.cells.get_mut(&gate.cell) {
-                if basis == OwnershipBasis::Read
-                    && matches!(record.phase, Phase::Resident { epoch } if epoch == gate.epoch)
-                {
-                    record.ownership_proof = Some(gate.opened);
-                }
             }
             Ok(basis)
         } else {

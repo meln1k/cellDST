@@ -7,13 +7,15 @@
 //! released it, which takes the cell back. A record lost while its epoch has shipped
 //! nothing is an accepted edge case the repair does not cover
 //! (`docs/guarantees.md`), so the fault never takes one. The
-//! cell's owner goes on serving: its node lease rules out a takeover, so
-//! its core may release outputs on an earlier ownership read. A read of
-//! the record then answers `Event::OwnerLost`, and the core holds the cell
-//! and repairs the record (`celld_logic`'s `lost_record.rs`); the shell
-//! here only reads and writes the bucket, as `ownership_store.rs` does.
+//! cell's owner goes on serving on an earlier ownership read, for up to
+//! half a lease. A read of the record then answers `Event::OwnerLost` with
+//! the newest LTX's uploader; the core routes to it while its lease is
+//! live, and otherwise holds the record for a lease before it repairs it,
+//! while the owner finds the loss on its own ownership read and restores
+//! it (`celld_logic`'s `lost_record.rs`). The shell here only reads and
+//! writes the bucket, as `ownership_store.rs` does.
 
-use celld_logic::{CasGuard, Epoch, Event, OpId, LOST_RECORD_EPOCH_GAP, LOST_RECORD_HOLD_MS};
+use celld_logic::{CasGuard, Epoch, Event, OpId, LOST_RECORD_EPOCH_GAP};
 
 use super::{Item, World};
 use crate::Mutation;
@@ -49,7 +51,8 @@ impl World {
                 self.note(|| {
                     format!("{cell}'s owner record is lost; it named {node:?} at {epoch}")
                 });
-                self.disturbed_until(self.t + 2 * LOST_RECORD_HOLD_MS);
+                // A dead owner's record waits for its lease to lapse.
+                self.disturbed_until(self.t + 2 * self.config.ttl_ms);
             }
         }
         let gap = self.lost_gap();
@@ -57,14 +60,15 @@ impl World {
     }
 
     /// The bucket's answer to `node`'s read of `cell`'s record, as
-    /// `read_owner` in `ownership_store.rs` gives it: a missing record
-    /// beside LTX is lost (`Event::OwnerLost`), and the core holds the cell
-    /// before it repairs the record. Without the fault no record is ever
-    /// lost, and this is a plain read.
+    /// `read_owner_for_core` in `ownership_store.rs` gives it: a missing
+    /// record beside LTX is lost (`Event::OwnerLost`), with the node that
+    /// uploaded the newest LTX. Without the fault no record is ever lost,
+    /// and this is a plain read.
     pub(super) fn read_owner(&mut self, node: usize, op: OpId, cell: &str) -> Event {
         let record = self.store.read_owner(cell);
-        let newest = self.store.newest_ltx_epoch(cell);
-        let (None, Some(newest), true) = (&record, newest, self.config.faults.lost_records > 0.0)
+        let newest = self.store.newest_ltx_owner(cell);
+        let (None, Some((newest, owner)), true) =
+            (&record, newest, self.config.faults.lost_records > 0.0)
         else {
             return Event::OwnerRead {
                 op,
@@ -72,13 +76,9 @@ impl World {
                 result: Ok(record),
             };
         };
-        if self.config.mutation == Some(Mutation::RepairWithoutHold) {
-            self.repair_owner(
-                node,
-                cell,
-                newest,
-                newest.saturating_add(LOST_RECORD_EPOCH_GAP),
-            );
+        if self.config.mutation == Some(Mutation::RepairUnderLiveOwner) {
+            let epoch = newest.saturating_add(LOST_RECORD_EPOCH_GAP);
+            self.repair_owner(node, cell, Some(owner), newest, epoch);
             return Event::OwnerRead {
                 op,
                 now_ms: 0,
@@ -88,19 +88,31 @@ impl World {
         Event::OwnerLost {
             op,
             newest,
+            owner: Some(owner),
+            now_ms: 0,
             now_mono_ms: 0,
         }
     }
 
     /// `repair_lost_record` in `ownership_store.rs`: write `cell`'s record
-    /// at `epoch`, naming the node that uploaded `newest`, only if no record
-    /// exists.
-    pub(super) fn repair_owner(&mut self, node: usize, cell: &str, newest: Epoch, epoch: Epoch) {
-        if let Some(owner) = self.store.repair_owner(cell, newest, epoch) {
+    /// at `epoch`, naming `owner`, only if no record exists.
+    pub(super) fn repair_owner(
+        &mut self,
+        node: usize,
+        cell: &str,
+        owner: Option<String>,
+        newest: Epoch,
+        epoch: Epoch,
+    ) {
+        if self.store.repair_owner(cell, owner.clone(), epoch) {
             self.checker
                 .record_repaired(self.t, cell, epoch, owner.as_deref());
             self.stats.repaired_records += 1;
-            self.note(|| format!("n{node} repairs {cell}'s owner record: {owner:?} at {epoch}"));
+            self.note(|| {
+                format!(
+                    "n{node} repairs {cell}'s owner record: {owner:?} at {epoch} (LTX to {newest})"
+                )
+            });
         }
     }
 

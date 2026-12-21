@@ -18,7 +18,6 @@
 
 use super::bucket::STORE_TIMEOUT_MS;
 use super::{Item, Machine, Time, World};
-use celld_logic::LOST_RECORD_HOLD_MS;
 
 /// How long every cell has to take a write once the probe starts.
 pub(super) const PROBE_WINDOW_MS: u64 = 30_000;
@@ -74,9 +73,10 @@ impl World {
         self.note(|| "probe: every cell must take a write".into());
         let mut window = PROBE_WINDOW_MS;
         for cell in 0..self.config.cells {
-            // A lost record keeps its cell refused for a hold first.
+            // A lost record is held for a lease from the read that first
+            // finds it, and a dead owner's lease runs out within one too.
             let lost = self.store.is_lost(&format!("c{cell}"));
-            let cell_window = PROBE_WINDOW_MS + if lost { LOST_RECORD_HOLD_MS } else { 0 };
+            let cell_window = PROBE_WINDOW_MS + if lost { self.config.ttl_ms } else { 0 };
             window = window.max(cell_window);
             self.add_goal("probe", cell, true, None, self.t + cell_window);
         }

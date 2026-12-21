@@ -1,19 +1,7 @@
 use celld_logic::*;
 
-fn operation(effects: &[Effect]) -> OpId {
-    effects
-        .iter()
-        .find_map(|effect| match effect {
-            Effect::ReadOwner { op, .. }
-            | Effect::CasOwner { op, .. }
-            | Effect::Restore { op, .. }
-            | Effect::StartRuntime { op, .. }
-            | Effect::Publish { op, .. }
-            | Effect::AwaitDurable { op, .. } => Some(*op),
-            _ => None,
-        })
-        .unwrap_or_else(|| panic!("expected activation or durability operation: {effects:?}"))
-}
+mod common;
+use common::leased::*;
 
 fn ownership_read(effects: &[Effect]) -> OpId {
     assert!(!effects
@@ -38,153 +26,6 @@ fn resident() -> State {
 /// monotonic instant 1.
 fn leased_resident() -> State {
     leased_resident_renewing(5_000).0
-}
-
-/// [`leased_resident`] on a lease of `ttl_ms`, and the generation of its
-/// lease's renew timer.
-fn leased_resident_renewing(ttl_ms: u64) -> (State, u64) {
-    let mut state = State::new("holder", config(true));
-    let spec = NodeLeaseSpec {
-        addr: "holder".into(),
-        peer_protocol: 1,
-        generation: "g".into(),
-        resume_generation: None,
-        ttl_ms,
-    };
-    let effects = on_event(
-        &mut state,
-        Event::StartNodeLease {
-            now_ms: 1,
-            now_mono_ms: 1,
-            spec,
-        },
-    );
-    let read = effects
-        .iter()
-        .find_map(|effect| match effect {
-            Effect::ReadSelfNodeLease { op } => Some(*op),
-            _ => None,
-        })
-        .expect("lease read");
-    let effects = on_event(
-        &mut state,
-        Event::SelfNodeLeaseRead {
-            op: read,
-            now_ms: 1,
-            now_mono_ms: 1,
-            result: Ok(None),
-        },
-    );
-    let cas = effects
-        .iter()
-        .find_map(|effect| match effect {
-            Effect::CasNodeLease { op, .. } => Some(*op),
-            _ => None,
-        })
-        .expect("lease write");
-    let effects = on_event(
-        &mut state,
-        Event::NodeLeaseCasCompleted {
-            op: cas,
-            now_mono_ms: 1,
-            result: Ok(LeaseCasOutcome::Applied {
-                etag: "lease".into(),
-            }),
-            stamped_log_state: None,
-        },
-    );
-    let renew = effects
-        .iter()
-        .find_map(|effect| match effect {
-            Effect::ScheduleTimer {
-                timer: Timer::NodeLeaseRenew { generation },
-                ..
-            } => Some(*generation),
-            _ => None,
-        })
-        .expect("renew timer");
-    on_event(&mut state, Event::LocalCellsRead { result: Ok(vec![]) });
-    assert!(state.node_authoritative());
-    activate(&mut state);
-    (state, renew)
-}
-
-fn config(require_node_lease: bool) -> Config {
-    Config {
-        max_resident: 2,
-        max_activations: 2,
-        max_evictions: 1,
-        max_releases: 1,
-        max_outbound_websockets: 32,
-        ownership_on_evict: OwnershipOnEvict::Release,
-        require_node_lease,
-        peer_protocol: 1,
-        operation_deadline_ms: Some(15_000),
-        owner_log_recovery_backoff_ms: 1_000,
-        owner_log_recovery_attempts: 240,
-        alarm_resident_ms: 1_000,
-        idle_evict_ms: None,
-        pressure: pressure::PressureConfig::default(),
-    }
-}
-
-fn activate(state: &mut State) {
-    let effects = on_event(
-        state,
-        Event::RequestAt {
-            request: 1,
-            cell: "c".into(),
-            now_mono_ms: 100,
-        },
-    );
-    let effects = on_event(
-        state,
-        Event::OwnerRead {
-            op: operation(&effects),
-            now_ms: 100,
-            result: Ok(None),
-        },
-    );
-    let effects = on_event(
-        state,
-        Event::OwnerCasCompleted {
-            op: operation(&effects),
-            result: Ok(CasOutcome::Applied),
-        },
-    );
-    let effects = on_event(
-        state,
-        Event::RestoreCompleted {
-            op: operation(&effects),
-            result: Ok(RestoreOutcome {
-                restored: false,
-                alarm: None,
-            }),
-        },
-    );
-    let effects = on_event(
-        state,
-        Event::RuntimeStarted {
-            op: operation(&effects),
-            isolate: None,
-            generation: 0,
-            result: Ok(()),
-        },
-    );
-    let effects = on_event(
-        state,
-        Event::Published {
-            op: operation(&effects),
-            result: Ok(()),
-        },
-    );
-    assert!(effects.iter().any(|effect| matches!(
-        effect,
-        Effect::Complete {
-            request: 1,
-            result: Ok(Route::Local)
-        }
-    )));
 }
 
 fn output(
@@ -276,7 +117,7 @@ fn clean_and_already_proven_outputs_refuse_superseded_ownership_on_every_channel
                 &mut state,
                 Event::OwnershipVerified {
                     op,
-                    result: Err(Failure::Definite),
+                    result: Err(Unverified::Refused(Failure::Definite)),
                     now_mono_ms: 200,
                 },
             );
@@ -360,7 +201,7 @@ fn delayed_ownership_completion_covers_old_samples_not_later_outputs_or_chunks()
             &mut state,
             Event::OwnershipVerified {
                 op: later,
-                result: Err(Failure::Definite),
+                result: Err(Unverified::Refused(Failure::Definite)),
                 now_mono_ms: 200,
             },
         );
@@ -542,89 +383,25 @@ fn ownership_answer_delivered_after_the_node_lease_lapsed_refuses_the_write() {
     }
 }
 
-/// A clean read at `now_mono_ms`: whether it left at once on the lease, or
-/// the ownership read it waits on.
-fn clean_read(state: &mut State, request: RequestId, now_mono_ms: u64) -> Option<OpId> {
-    on_event(
-        state,
-        Event::RequestAt {
-            request,
-            cell: "c".into(),
-            now_mono_ms,
-        },
-    );
-    let effects = on_event(
-        state,
-        Event::OutputAt {
-            request,
-            channel: Channel::Response,
-            position: None,
-            observed: None,
-            epoch: Some(1),
-            now_mono_ms,
-        },
-    );
-    let released = released_on_lease(&effects, request);
-    let read = effects.iter().find_map(|effect| match effect {
-        Effect::VerifyOwnership { op, .. } => Some(*op),
-        _ => None,
-    });
-    assert!(released != read.is_some(), "{effects:?}");
-    on_event(state, Event::ActivityFinished { request });
-    read
-}
-
-/// Whether `effects` release `request` on the node lease, with no read.
-fn released_on_lease(effects: &[Effect], request: RequestId) -> bool {
-    effects.iter().any(|effect| {
-        matches!(effect, Effect::Release { request: r, result: Ok(OwnershipBasis::Lease), .. } if *r == request)
-    })
-}
-
 /// Renew the lease from `leased_resident_renewing`: the write is issued at
-/// 1,667 and lands at `lands_at`.
-fn renew(state: &mut State, generation: u64, lands_at: u64) {
-    let effects = on_event(
-        state,
-        Event::TimerFired {
-            timer: Timer::NodeLeaseRenew { generation },
-            now_ms: 1_667,
-            now_mono_ms: 1_667,
-        },
-    );
-    let cas = effects
-        .iter()
-        .find_map(|effect| match effect {
-            Effect::CasNodeLease { op, .. } => Some(*op),
-            _ => None,
-        })
-        .expect("renewal write");
-    on_event(
-        state,
-        Event::NodeLeaseCasCompleted {
-            op: cas,
-            now_mono_ms: lands_at,
-            result: Ok(LeaseCasOutcome::Applied {
-                etag: "lease-2".into(),
-            }),
-            stamped_log_state: None,
-        },
-    );
-    assert!(state.node_authoritative());
+/// 1,667 and lands at `lands_at`. Returns the effects of the landing.
+fn renew(state: &mut State, generation: u64, lands_at: u64) -> Vec<Effect> {
+    renew_at(state, generation, 1_667, lands_at)
 }
 
-/// A resident cell on a 5 s lease anchored at 1, whose first clean read
-/// read the record: the lease vouches for that read until 3,334, the start
-/// of its last third. Also the renew timer's generation.
+/// A resident cell on a 5 s lease anchored at 1, whose first clean read,
+/// at 1,000, read the record: the lease vouches for that read until 3,334,
+/// the start of its last third, and its age until 3,499, half the lease.
+/// Also the renew timer's generation.
 fn read_once_under_lease() -> (State, u64) {
     let (mut state, generation) = leased_resident_renewing(5_000);
-    let read = clean_read(&mut state, 2, 200).expect("the first read reads the record");
+    let read = clean_read(&mut state, 2, 1_000).expect("the first read reads the record");
     on_event(
         &mut state,
         Event::OwnershipVerified {
             op: read,
             result: Ok(()),
-            now_mono_ms: 250,
+            now_mono_ms: 1_050,
         },
     );
     (state, generation)
@@ -673,7 +450,7 @@ fn proven_write(
 fn a_clean_read_reuses_an_ownership_read_until_the_lease_margin() {
     let (mut state, _) = read_once_under_lease();
     // Later clean reads leave at once, up to the margin.
-    assert_eq!(clean_read(&mut state, 3, 300), None);
+    assert_eq!(clean_read(&mut state, 3, 1_100), None);
     assert_eq!(clean_read(&mut state, 4, 3_334), None);
     // A fleet-proven write is acknowledged on the same read; a bucket-proven
     // one still reads the record, which costs it nothing it did not pay.
@@ -702,7 +479,16 @@ fn a_clean_read_reuses_an_ownership_read_until_the_lease_margin() {
 #[test]
 fn a_renewal_before_the_margin_keeps_an_ownership_read() {
     let (mut state, generation) = read_once_under_lease();
-    renew(&mut state, generation, 1_700);
+    let effects = renew(&mut state, generation, 1_900);
+    // The renewal reads the record again in the background; answered, it
+    // dates the proof at 1,900, past the first read's half lease.
+    let op = refresh(&effects).expect("the renewal refreshes c's proof");
+    let verified = Event::OwnershipVerified {
+        op,
+        result: Ok(()),
+        now_mono_ms: 1_950,
+    };
+    on_event(&mut state, verified);
     assert_eq!(clean_read(&mut state, 3, 4_000), None);
 }
 
@@ -726,11 +512,12 @@ fn a_renewal_inside_the_margin_ends_an_ownership_read() {
 }
 
 #[test]
-fn an_ownership_read_stops_vouching_once_it_is_older_than_its_max_age() {
-    // A lifecycle rule can delete the record while the lease holds, and a
-    // peer repairs it at another epoch once its own hold ends, without
-    // waiting for this node's lease, which here vouches until 20,001.
-    let mut state = leased_resident_renewing(30_000).0;
+fn an_idle_cell_answers_on_background_ownership_reads_without_reading_its_record() {
+    // A read vouches for half the lease, 15 s here, and every renewal reads
+    // the record of each resident cell again off the request path. So a
+    // cell idle for longer than any proof's age still answers without
+    // reading `own.json` on the request. The lease vouches until 20,001.
+    let (mut state, generation) = leased_resident_renewing(30_000);
     let read = clean_read(&mut state, 2, 200).expect("the first read reads the record");
     on_event(
         &mut state,
@@ -740,19 +527,58 @@ fn an_ownership_read_stops_vouching_once_it_is_older_than_its_max_age() {
             now_mono_ms: 250,
         },
     );
-    // The read is dated by its gate's opening, at 200. A release on the
-    // lease does not make it younger.
-    let last = 200 + OWNERSHIP_PROOF_MAX_AGE_MS - 1;
-    let effects = proven_write(&mut state, 3, ProofSource::Fleet, last - 100, last - 100);
-    assert!(released_on_lease(&effects, 3), "{effects:?}");
-    assert_eq!(clean_read(&mut state, 4, last), None);
-    // A fleet proof is judged when it lands: a write sampled while the read
-    // vouched, proven a moment after it aged out, reads the record.
-    ownership_read(&proven_write(
-        &mut state,
-        5,
-        ProofSource::Fleet,
-        last,
-        last + 1,
-    ));
+    // The renewal issued at 10,000 lands at 10,050 and reads the record in
+    // the background then: that read vouches until 25,050.
+    let effects = renew_at(&mut state, generation, 10_000, 10_050);
+    let op = refresh(&effects).expect("the renewal refreshes c's proof");
+    let verified = Event::OwnershipVerified {
+        op,
+        result: Ok(()),
+        now_mono_ms: 10_200,
+    };
+    on_event(&mut state, verified);
+    // Idle for 19.8 s since the request's own read, then a read and a
+    // fleet-proven write: neither reads the record.
+    assert_eq!(clean_read(&mut state, 3, 20_000), None);
+    let effects = proven_write(&mut state, 4, ProofSource::Fleet, 20_100, 20_100);
+    assert!(released_on_lease(&effects, 4), "{effects:?}");
+    assert_eq!(clean_read(&mut state, 5, 25_049), None);
+    // Past the background read's half lease, with no renewal since, a read
+    // reads the record itself.
+    assert!(clean_read(&mut state, 6, 25_050).is_some());
+}
+
+#[test]
+fn a_background_ownership_read_that_fails_drops_the_proof() {
+    // A record a background read finds gone, or cannot read, vouches for
+    // nothing: the next output reads it itself, and refuses if it is gone.
+    let (mut state, generation) = read_once_under_lease();
+    let effects = renew(&mut state, generation, 1_900);
+    let op = refresh(&effects).expect("the renewal refreshes c's proof");
+    let refused = Event::OwnershipVerified {
+        op,
+        result: Err(Unverified::Refused(Failure::Definite)),
+        now_mono_ms: 1_950,
+    };
+    on_event(&mut state, refused);
+    assert!(clean_read(&mut state, 3, 2_000).is_some());
+}
+
+#[test]
+fn a_renewal_reads_again_only_a_record_whose_read_would_lapse_before_the_next_one() {
+    // On a 5 s lease a read vouches for 2,500 ms and renewals come 1,666
+    // apart. A read younger than half the difference, 417 ms, still has
+    // that half left for the next renewal's read to answer in, as after a
+    // renewal the log tier moved forward; any older one is read again.
+    let (mut state, generation) = read_once_under_lease();
+    let effects = renew_at(&mut state, generation, 1_200, 1_300);
+    assert_eq!(refresh(&effects), None, "a 300 ms old read: {effects:?}");
+    let effects = renew_at(&mut state, next_renewal(&effects), 3_300, 3_310);
+    assert!(refresh(&effects).is_some(), "{effects:?}");
+    // One read in flight is enough...
+    let effects = renew_at(&mut state, next_renewal(&effects), 3_400, 3_410);
+    assert_eq!(refresh(&effects), None, "{effects:?}");
+    // ...until it is older than any proof it could give.
+    let effects = renew_at(&mut state, next_renewal(&effects), 5_800, 5_810);
+    assert!(refresh(&effects).is_some(), "{effects:?}");
 }

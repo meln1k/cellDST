@@ -1512,6 +1512,246 @@ modes, 3,399 validated and 27 unvalidated, and the same watched hits.
 `known-failures.txt` changed in four lines, 347, 1173, 7259 and 9511,
 each only in the op id its panic names.
 
+#### Background ownership reads replace the 5 s read age (2026-12-20)
+
+An ownership read vouched for 5 s (`OWNERSHIP_PROOF_MAX_AGE_MS`), so any
+output of a cell idle for longer read `own.json` before it left. In a
+two-node fleet behind 150 ms of added S3 latency, a Worker request that
+touched five cells in a chain paid five sequential reads, about 800 ms
+instead of 40. The age existed for lost-record repair: a peer that found a
+record lost repaired it after a 10 s hold, so the owner had to read the
+record again before the repair landed.
+
+A read now vouches for half the lease, on both clocks, and every lease
+renewal, a third of the lease apart, reads the record of each resident cell
+that has one again in the background (`refresh_ownership`, probes
+`OwnershipRefreshIssued`, `OwnershipRefreshed`,
+`OwnershipRefreshRefused`). A cell in use keeps a young read, so no request
+reads `own.json`; a background read that fails drops the cell's read, and
+its next output reads the record itself. A renewal skips a cell whose read
+is younger than a twelfth of a lease, so a renewal the log tier moved
+forward soon after another costs nothing. A first version skipped reads up
+to a sixth of a lease old: such a read reached the next renewal close to
+half a lease old and lapsed before that renewal's read answered, so outputs
+read the record again, and the system DST's seed 2 fell to 83 acknowledged
+writes, below its floor of 100. The cost is
+about three record reads per resident cell per lease. Gate and background
+reads settle through one rule (`ownership_read_answered`): only a cell still
+resident at the read's epoch takes the read, and a later read's stamp wins.
+
+A lease alone could not do this. Letting a read vouch for the whole lease
+needs a peer to repair a lost record only once its owner's lease is dead,
+but the newest LTX need not name the node serving the cell: one that
+claimed it since and shipped nothing yet, or whose LTX predates celld
+0.7.0 and names no node, goes on answering on its read while the finder
+reads someone else's lease, or none. So a peer that would repair past the
+gap holds the cell, failing its requests (`LostRecordHeld`) and then
+refusing them without a read (`LostRecordRefused`), for a whole lease from
+the read that first found the loss (`hold_lost_record`); the serving node
+reads the record again within half a lease and stops first.
+`Event::OwnerLost` carries the monotonic clock, stamped at delivery, so
+the hold never starts before the loss. Only a peer that would repair past
+the gap notes a sighting, and it ends when the cell routes to a live owner,
+when any read finds a record, a route refresh's included, and once it is
+two holds old: an owner's
+restore leaves the LTX as it was, so a sighting kept from an earlier loss
+let a peer repair a later one at once, while a node that had read the
+restored record still answered on it.
+
+A read that finds the record lost names the node that uploaded the newest
+LTX, and the core reads that node's lease as for a record that named it
+(`ForeignOwner::Lost`). While it is live, the cell routes to the owner
+(`LostRecordRoutedToOwner`). The owner finds the loss on its own
+ownership reads: `Effect::VerifyOwnership` answers a missing record as
+`Unverified::Lost`, and the owner writes its record back at the epoch it
+holds (`own_record_lost`, `LostRecordRepairedByOwner`), on a background
+read within a third of a lease, or on an output's read for a residency
+that has none yet, while the cell is still resident at the read's epoch.
+The restore is the cell's `restoring` op, and no release of the record
+starts before it lands (`Cell::may_release`): a release that landed first
+missed the absent record, and the restore then named a node that had given
+the cell up. A background read that finds the record naming another node
+or epoch now answers `Unverified::Superseded`, not a refusal, and resets the
+cell (`OwnershipRefreshSuperseded`), as a refused output does: swarm 1544
+found an owner, its wall clock stepped 1.76 s back, keep c2 resident at
+epoch 2 after a peer took it at epoch 3 on that clock, read the peer's
+record, and, when the record was lost again before epoch 3 shipped, write
+epoch 2 back below it (**epoch-reused**). A refusal only dropped its read,
+so the residency, and its claim to restore, outlived the read that showed
+it over. A first version had the peer tell the owner over a peer
+route instead; the background read made that redundant, and it is gone.
+An owner restores its epoch only while its lease vouches and no release of
+the record is under way (`owned_repair_epoch`), and otherwise repairs past
+the gap after the hold. Swarm 4385 found the first rule, with the report:
+a suspended owner woke to a queued report, still authoritative on its
+monotonic clock, and wrote epoch 1 back below a peer's 1048578
+(**epoch-reused**). Swarm 8292 found the second: n1, told that c8's record
+was lost while its own release of c8 was in flight, wrote epoch 3 back and
+its release op lost its slot. A background read that answers after a drain
+began releasing the cell reaches the same branch. The bucket judge counts a record equal to the
+lost one as its repair only when the node it names wrote it. The planted
+bug `RepairWithoutHold` is now `RepairUnderLiveOwner`, a shell that repairs
+past the gap at the first read that finds the record lost, and
+**answer-after-repair** catches it.
+
+Core tests: `an_idle_cell_answers_on_background_ownership_reads_without_reading_its_record`,
+`a_renewal_before_the_margin_keeps_an_ownership_read`,
+`a_background_ownership_read_that_fails_drops_the_proof`,
+`a_renewal_reads_again_only_a_record_whose_read_would_lapse_before_the_next_one`,
+and, in `tests/lost_record.rs`,
+`a_peer_holds_a_lost_record_for_a_lease_without_reading_it_then_repairs_it_past_the_gap`,
+`a_peer_holds_each_loss_from_its_own_first_sighting`,
+`an_owner_restoring_its_record_releases_it_only_once_the_restore_lands`,
+`a_background_read_answered_once_its_cell_began_stopping_restores_nothing`,
+`an_owner_whose_background_read_finds_another_owner_stops_and_restores_nothing_later`,
+`an_owner_whose_background_read_finds_its_record_lost_restores_it_while_its_lease_vouches`
+and `an_owner_releasing_its_record_leaves_a_lost_record_alone` each fail
+when their mechanism is removed. Against a delayed S3 fake (two
+nodes, fleet, 150 ms per request, RustFS, the default 10 s lease), a read
+of each of three Durable Objects after 20 s idle went from one `own.json`
+GET in flight and about 155 ms to none and 1 to 2 ms, while the idle
+period carried 18 background `own.json` GETs, one per cell per renewal.
+
+Over swarm seeds 0..10000, every changed line was traced against a build of
+the same tree with the refresh, the age, the hold and the delivery stamp
+switched off, which reproduced the old list exactly. 429 validated seeds
+moved (204 now fail, 199 no longer do, 26 fail differently), all on known
+panic kinds, and 4 unvalidated ones (3720 and 6298 now fail
+**uncovered-alarm**, 5409 and 8801 no longer do). Each one's first
+divergence is a background ownership read issued on a lease renewal (426,
+10 of those on a renewal an ambiguous write's readback confirmed), a
+fleet-proven alarm write whose read had aged past half the lease (5621), the
+hold (6066), or a deadline armed after `OwnerLost` that moved 5 ms with the
+delivery stamp (6632). Chaos seed 17 no longer fails; it first diverges at a
+background read too, as do all four unvalidated ones. Witnesses moved:
+paged restore 1238, 4184, 6956; re-arm over an uncovered alarm 15; wake
+during handoff 417; log recovery given up 470, 593; alarm cancels an
+eviction 26, 109; walk-down recut 32.
+
+Dropping the report moved 70 more validated seeds (34 now fail, 32 no
+longer do, 4 fail differently), all on known panic kinds, and one
+unvalidated one (9019 now fails **uncovered-alarm**), traced against the
+build with the report: each first diverges where that build sent the
+report (30) or where an ownership read now answers `Unverified::Lost`
+instead of a refusal (41). The suite's frequent-loss test ran without crashes, so its owners
+never died; with the owner finding its own loss, no peer then held or
+repaired a record. It now crashes nodes twice a minute and runs seeds 8 and
+20, which take every lost-record probe.
+
+The review's fixes moved 420 more validated seeds (196 now fail, 198 no
+longer do, 26 fail differently) and 5 unvalidated ones (7524 and 8378 now
+fail **uncovered-alarm**, 3720, 6298 and 9019 no longer do), all on known
+kinds, traced against a build of the tree before them that reproduced the
+old list exactly in both modes. 415 first diverge at a renewal that no
+longer reads a cell whose read is young, 3 where a background read answers
+`Superseded`, and 2 (6066, 9511) where a held cell is refused without a
+read. Chaos seeds 8, 13 and 19 now fail on the known overwritten release
+slot, each first diverging at a skipped background read. The first build
+of the fixes checked `releasing` as well at the eviction's release, which
+moved 47 seeds, 6157 and 6208 among them no longer failing on that bug; the
+release now waits on `restoring` alone, and that bug keeps its entry. The list has 351 validated / 3
+unvalidated swarm failures. Witnesses moved: paged restore 2348, 2389,
+10117 (none of 3000..9000 reaches it); re-arm over an uncovered alarm 47;
+wake during handoff 1826; alarm cancels an eviction 53, 67; walk-down
+recut 15. `RetireUnproven` first fires **rearm-undiscoverable** at seed
+61, so the planted-bug test tries 80 seeds.
+
+In the system DST the bucket judge read an owner's own repair as a fault:
+**repair-below-record** wanted every repair above the lost record, and an
+epoch-1 record its owner writes looks like a first claim. A record equal to
+the lost one, its node at its epoch, is now its repair. `UngappedRepair`
+takes its gap only for a repair past the hold, so its witnesses moved to 268
+and 302, 2 of the 5 of 1,000 seeds that reach it with the bug planted after
+the review's fixes. With the **lost-record**
+extra over seeds 0..200, both sweeps reached every lost-record probe,
+event and effect but `OwnershipRefreshSuperseded`, which a takeover under
+clock skew reaches (3 of swarm seeds 0..400 in the core DST). The bucket
+posture found nothing. `HideLtx` is caught only when a peer claims before
+the owner restores its own record; the first seed of a lost-record sweep
+with it to do so is 9, so its test tries twelve. With the report, its
+seed 74 found one **read-unowned**: n2's wall clock ran 2.9 s ahead and
+n0's 4 s behind, so n2 read n0's lease as dead while n0's renewal had
+landed in time on its own clock, took c4 at epoch 4, and n0 answered a read
+from epoch 3 on its lease: the clock-skew stale read `docs/guarantees.md`
+accepts. After the review's fixes, the fleet posture found **declared-loss**
+in 3 seeds (3 before, on base), **declared-fork** in none (none), and
+**lease-expiry-regress** in 11 (10), within the rates the 100k fleet sweep below reports; seed 1 has
+the documented shape, every node crashed and wiped before recovery read
+its log.
+
+Over swarm seeds 0..100000, against `bef06c5`, 3,555 validated seeds fail
+(3,464 before) and 23 unvalidated ones (23), every one on a known kind:
+
+| Kind | Before | After |
+| --- | --- | --- |
+| handoffs exceed the release ceiling | 2,385 | 2,480 |
+| indexed cell op has no owning slot | 520 | 527 |
+| owner read left in Fenced / Inactive | 180 / 202 | 210 / 163 |
+| handoff cell outside the pipeline | 155 | 153 |
+| **uncovered-alarm** (unvalidated) | 15 (16) | 20 (20) |
+| **liveness** (unvalidated) | 5 (5) | 2 (2) |
+| **epoch-reused** (unvalidated) | 2 (2) | 1 (1) |
+
+Each kind churns far more than it moves: 590 seeds fail the release
+ceiling in both builds, 550 only before and 624 only after, and swarm 489,
+one of those, reaches it through overlapping evictions in a drain, with no
+restore and no `Superseded` answer. The one new **liveness** seed, 38870,
+is the wedged walk-down below: after a pause, n0 sampled three resident
+cells but two cells' memory in the step its eviction stop of c3 landed, and
+stayed latched, refusing c3 while its lease kept peers off it.
+
+The refresh halves the stale reads the core DST watches: **leased-stale-read**
+fell from 276 to 124 seeds and **superseded-read** from 424 to 290.
+**stranded-on-kept-record** rose from 878 to 971 (685 only before, 778
+only after); swarm 85, 188 and 244, three of the new ones, each keep the
+record after a restore that failed on a draining node, with no lost record,
+restore or `Superseded` answer. **bundle-deleted-uncovered** fired once,
+in 80685 in both modes: n1 crashed and wiped in a two-node fleet, the fleet
+declared a loss of 6 writes, and bundle GC deleted the bundles holding
+those 6, the shape of the untraced hits of the 1,000,000-seed sweep.
+
+The system DST ran each build over seeds 0..8000 of the bucket posture and
+of the fleet posture with epoch GC, and 0..2000 of each with the
+**lost-record** extra (seeds with a finding, before / after):
+
+| Configuration | Findings |
+| --- | --- |
+| bucket | **read-unowned** 1 / 2, **stale-read** 0 / 1, **lease-expiry-regress** 1 / 0 |
+| fleet | **lease-expiry-regress** 456 / 483, **declared-loss** 52 / 42, **declared-fork** 12 / 10, **read-unowned** 0 / 1, **actor-panic** 0 / 1 |
+| lost-record, bucket | none / none |
+| lost-record, fleet | **lease-expiry-regress** 104 / 102, **declared-loss** 18 / 12, **declared-fork** 3 / 2 |
+
+The nine lost-write seeds traced in the change's lost-record fleet run
+each followed disks emptied by moonpool's `crash_and_wipe`, and in 1035,
+the one whose lost writes were on the cell with the lost record, every
+node was wiped within half a second of the write, 11 s before any node
+found the record gone. Seven of the nine lose writes before the change
+too; 1544 and 1745 drew no crash there, since the change uses the random
+stream differently. The **actor-panic** (fleet 6120) is the known `confirming cell …
+left the owner read in Fenced`. Bucket 2884 and fleet 6643, like 7404
+before the change, are clock steps past the margin: 4.4 s to 8 s between
+the two nodes' clocks.
+
+Bucket 2317 is not. n1's renewal landed 2.2 s after its authority ended
+(`LeaseRenewedInsideMargin`), and n1 then read `do:c5`'s record, still
+its own at epoch 1. n2, whose clock ran 2.8 s ahead of n1's, inside the
+3.3 s margin, had read n1's lease just before the renewal landed, found
+it expired, and queued a takeover behind a capacity wait. Its
+compare-and-swap at epoch 2 landed after n1's read, and n1 answered from
+epoch 1 on that read 0.8 s later, missing two writes n2 had acknowledged.
+A read taken after a renewal inside the margin does not exclude a takeover
+a peer decided before the renewal and lands after the read. The rule is
+the same before the change (`a_renewal_inside_the_margin_ends_an_ownership_read`
+asserts it), with reuse bounded by 5 s instead of half a lease; it is
+listed with the known core bugs below.
+
+`LostRecordRoutedToOwner` and `LostRecordRepairedByOwner` are reached only
+with the extra (about 1,050 and 800 of 2,000 seeds), and
+`OwnershipRefreshSuperseded` only in the bucket posture (31 seeds, 11 with
+the extra): no fleet seed tests the background read that finds another
+owner.
+
+
 ### Historical pinned-main failures
 
 The following descriptions and sweep counts record the baseline and
@@ -1539,6 +1779,16 @@ The core at the pinned `main` revision fails some seeds.
   none, so the owner goes on acknowledging writes the claim then restores
   without (swarm 38836, after a 0.9 s step against a 5 s lease). A VM
   suspend does the same (swarm 40737).
+- **A stale read after a renewal inside the margin** (watched as
+  **stale-read** and **read-unowned**; system DST bucket posture, seed
+  2317). A renewal that lands inside the prior lease's margin makes the
+  owner read the record again, and the gate then reuses that read. A peer
+  whose clock runs ahead by less than the margin may already have read the
+  old lease as expired and decided a takeover that lands after that read,
+  so the owner answers from a superseded epoch. Reuse lasts at most half a
+  lease (5 s by default, 45 s with a 90 s lease). A fix would make every
+  output read the record for itself until the old lease's expiry plus a
+  peer's activation deadline has passed.
 - **Nine `State::validate` invariants:**
   - `indexed cell op N has no owning slot`.
   - `confirming cell … left the owner read in Fenced`.
@@ -2167,16 +2417,21 @@ The extras so far:
 
 - **lost-record**: someone outside the fleet deletes the owner record of a
   cell that has LTX in the bucket, as a lifecycle rule can. celld repairs
-  it itself (the core's `lost_record.rs`, `docs/guarantees.md`): after a
-  10 s refusal, a node writes a record 2^20 epochs above the newest epoch with
-  LTX, naming that epoch's owner from the LTX object's `celld-owner`
-  metadata, and the liveness check needs every cell served again.
+  it itself (the core's `lost_record.rs`, `docs/guarantees.md`): a node
+  that finds the loss reads the lease of the newest LTX's owner, from the
+  LTX object's `celld-owner` metadata. While it is live the node routes to
+  the owner, which finds the loss on its own ownership reads and writes its
+  record back at its own epoch; once it is dead, and the node has held the
+  record for a lease, the node writes a record 2^20 epochs above the newest
+  epoch with LTX, naming that owner. The
+  liveness check needs every cell served again.
   Watched: **claim-over-lost-record** (no node
   writes a record over a lost one; planted bug `HideLtx`, where the listing
   that tells a lost record from a new cell finds nothing),
   **ack-record-lost** (in the bucket posture nothing is acknowledged while
-  the record is gone) and **repair-below-record** (a repair at or below the
-  lost record's epoch). A process that runs an epoch an earlier one ran is
+  the record is gone) and **repair-below-record** (a repair below the lost
+  record's epoch, or at it naming another node; the owner's own repair
+  restores the lost record exactly). A process that runs an epoch an earlier one ran is
   **one-writer**, enforced with or without a repair.
 
   Over seeds 0..1000 of each posture with epoch GC, the record was lost in
@@ -2226,9 +2481,9 @@ The extras so far:
   1048578 from the bucket, where `k5.18` was not yet; it was in n0's log,
   which n1 recovered at 40.1 s. Now the repair names n0, n0 claims epoch
   1048578 itself with its own tail, and the seed passes. The tally counts the
-  hold's probes, `LostRecordHeld`, `LostRecordRefused` and
-  `LostRecordRepaired`, and the `OwnerLost`, `OwnerRepaired` and
-  `RepairOwner` events and effect.
+  probes `LostRecordRoutedToOwner`, `LostRecordHeld`,
+  `LostRecordRepairedByOwner` and `LostRecordRepaired`, the `OwnerLost`
+  and `OwnerRepaired` events, and the `RepairOwner` effect.
 
 - **drain**: an operator stops one to three nodes gracefully while the
   clients run, as a rolling restart does with SIGTERM; half the runs with

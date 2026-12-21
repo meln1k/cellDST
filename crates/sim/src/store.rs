@@ -504,27 +504,24 @@ impl Store {
             .map(|((_, epoch), prefix)| (epoch, prefix))
     }
 
+    /// The newest epoch of `cell` a listing finds objects in, and the node
+    /// that uploaded into it last, as `read_owner_for_core` in
+    /// `ownership_store.rs` finds them.
+    pub fn newest_ltx_owner(&self, cell: &str) -> Option<(Epoch, String)> {
+        self.newest_ltx(cell)
+            .map(|(epoch, prefix)| (*epoch, prefix.owner.clone()))
+    }
+
     /// `repair_lost_record` in `ownership_store.rs`: write a record at
-    /// `epoch`, naming the node that uploaded into epoch `newest` last (none
-    /// once its prefix is gone), only if no record exists. Returns the owner it
-    /// wrote.
-    pub fn repair_owner(
-        &mut self,
-        cell: &str,
-        newest: Epoch,
-        epoch: Epoch,
-    ) -> Option<Option<String>> {
+    /// `epoch` naming `owner`, only if no record exists. Whether it wrote.
+    pub fn repair_owner(&mut self, cell: &str, owner: Option<String>, epoch: Epoch) -> bool {
         if self.owners.contains_key(cell) {
-            return None;
+            return false;
         }
-        let key = (cell.to_string(), newest);
-        let owner = (self.prefixes.get(&key))
-            .filter(|prefix| prefix.listed())
-            .map(|prefix| prefix.owner.clone());
         let etag = self.etag();
-        (self.owners).insert(cell.to_string(), (owner.clone(), epoch, etag));
+        (self.owners).insert(cell.to_string(), (owner, epoch, etag));
         self.lost.remove(cell);
-        Some(owner)
+        true
     }
 
     /// `release_owner` in `ownership_store.rs`: if `node` still owns the

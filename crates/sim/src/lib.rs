@@ -287,11 +287,11 @@ pub enum Mutation {
     /// alarm, so the alarm fires again and its call goes out twice. Caught
     /// by `alarm-call-repeated`.
     KeepConsumedAlarm,
-    /// The shell repairs a lost owner record at the first read that finds it
-    /// gone and answers the read with it, so the core never holds the cell,
-    /// while the old owner's last ownership read may still vouch for its
-    /// outputs. Caught by `answer-after-repair`.
-    RepairWithoutHold,
+    /// The shell repairs a lost owner record past the gap at the first read
+    /// that finds it gone and answers the read with it, so the core never
+    /// checks the owner's lease, while the owner's ownership read still
+    /// vouches for its outputs. Caught by `answer-after-repair`.
+    RepairUnderLiveOwner,
     /// The shell condemns heaps but never tells the core, so their cells
     /// stay in them. Caught by `condemned-heap-kept`.
     CondemnedHeapsUnreported,
@@ -353,7 +353,7 @@ impl Mutation {
         Mutation::AlarmClockAhead,
         Mutation::LostFetchRelease,
         Mutation::KeepConsumedAlarm,
-        Mutation::RepairWithoutHold,
+        Mutation::RepairUnderLiveOwner,
         Mutation::CondemnedHeapsUnreported,
         Mutation::CutWorkEarly,
         Mutation::StartFailureUnreported,
@@ -471,8 +471,9 @@ pub struct Faults {
     pub storage_failures: f64,
     /// Someone outside the fleet deletes the owner record of a cell, as a
     /// lifecycle rule can, once the record's epoch has LTX in the bucket.
-    /// A read then answers `Event::OwnerLost`, and the core holds the cell
-    /// and repairs the record (`lost_record.rs` in `celld_logic`). Only in
+    /// A read then answers `Event::OwnerLost`, and the core routes to the
+    /// newest LTX's live owner, which repairs it, or repairs it itself once
+    /// that owner's lease is dead (`lost_record.rs` in `celld_logic`). Only in
     /// the chaos window.
     pub lost_records: f64,
     /// Per simulated minute: the shell condemns one of a process's cell

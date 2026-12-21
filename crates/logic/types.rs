@@ -170,6 +170,36 @@ pub struct OwnerRecord {
     pub etag: String,
 }
 
+/// Another node a cell's owner is read from, whose lease decides the cell.
+/// A live lease routes to it either way; a dead one lets this node act.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ForeignOwner {
+    /// The cell's record names it: a dead lease lets this node take over.
+    Recorded(OwnerRecord),
+    /// The record is lost, and `node` uploaded the newest LTX, at epoch
+    /// `newest`: a dead lease lets this node repair the record rather than
+    /// claim over it (`lost_record.rs`).
+    Lost { node: NodeId, newest: Epoch },
+}
+
+impl ForeignOwner {
+    /// The node whose lease decides the cell.
+    pub fn node(&self) -> &str {
+        match self {
+            Self::Recorded(record) => (record.node.as_deref()).expect("a foreign owner"),
+            Self::Lost { node, .. } => node,
+        }
+    }
+
+    /// The epoch a live owner is routed to.
+    pub fn epoch(&self) -> Epoch {
+        match self {
+            Self::Recorded(record) => record.epoch,
+            Self::Lost { newest, .. } => *newest,
+        }
+    }
+}
+
 /// The routing and authority fields read from `nodes/<node>.json`.
 ///
 /// The executor samples wall time and returns the verbatim record. The core,
@@ -287,32 +317,12 @@ pub struct NodeLeaseSpec {
 pub enum OwnershipBasis {
     /// An ownership read issued after the output's sample.
     Read,
-    /// An earlier ownership read of this residency that the node lease still
-    /// vouches for. It holds only while no peer's clock runs ahead of this
-    /// node's by more than the lease's ownership margin.
+    /// An earlier ownership read of this residency, younger than half the
+    /// lease, that the node lease has vouched for without a gap since. It
+    /// holds only while no peer's clock runs ahead of this node's by more
+    /// than the lease's ownership margin.
     Lease,
 }
-
-/// How long, on the monotonic clock from the opening of the gate that read
-/// it, an ownership read may vouch for later outputs (`OwnershipBasis::Lease`).
-///
-/// The lease rules out a takeover, but not a lost record: a lifecycle rule
-/// can delete `own.json` while this node holds the cell, and a peer then
-/// repairs it at another epoch without waiting for this node's lease. The
-/// repairing node first refuses the cell for its hold
-/// ([`LOST_RECORD_HOLD_MS`], twice this) from a read that found the record
-/// missing, so a read this node made before the loss stops vouching before
-/// the repair lands, and the next output reads the record and finds it gone.
-pub const OWNERSHIP_PROOF_MAX_AGE_MS: u64 = 5_000;
-
-/// How long a node refuses a cell whose owner record it found lost before it
-/// repairs the record ([`Effect::RepairOwner`]). A held cell is refused
-/// without a bucket request, so a due alarm retrying its wake every 100 ms
-/// costs nothing. It outlasts, twice over, the time an owner's earlier
-/// ownership read may vouch for its outputs, so an owner that read the record
-/// before the loss reads it again before the repair lands.
-pub const LOST_RECORD_HOLD_MS: u64 = 10_000;
-const _: () = assert!(LOST_RECORD_HOLD_MS >= 2 * OWNERSHIP_PROOF_MAX_AGE_MS);
 
 /// How far above the newest epoch with LTX a repair of a lost record writes
 /// it. A claim writes the record before any LTX, so epochs up to the lost
@@ -334,6 +344,20 @@ impl NodeLeaseSpec {
     /// later outputs.
     pub(crate) fn ownership_margin_ms(&self) -> u64 {
         self.ttl_ms / 3
+    }
+
+    /// How long an ownership read vouches for later outputs, on both the
+    /// monotonic and the wall clock: half the lease, half the hold of a lost
+    /// record (`lost_record.rs` says why).
+    pub(crate) fn ownership_proof_max_age_ms(&self) -> u64 {
+        self.ttl_ms / 2
+    }
+
+    /// How long a peer holds a lost record it may repair past the gap,
+    /// from the read that first found it lost: a whole lease, twice the
+    /// time an ownership read vouches for outputs (`lost_record.rs`).
+    pub(crate) fn lost_record_hold_ms(&self) -> u64 {
+        self.ttl_ms
     }
 }
 
@@ -542,6 +566,21 @@ pub enum ProofSource {
 pub enum Failure {
     Definite,
     Ambiguous,
+}
+
+/// Why an ownership read ([`Effect::VerifyOwnership`]) did not show the
+/// cell's record naming this node at the epoch asked about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unverified {
+    /// The read failed.
+    Refused(Failure),
+    /// The record names another node or epoch, or none: this residency is
+    /// over, and its epoch is never this node's to restore.
+    Superseded,
+    /// The record is missing. celld never deletes one, so something outside
+    /// the fleet did: the core writes it back if this node may restore its
+    /// epoch (`lost_record.rs`).
+    Lost,
 }
 
 /// Why a runtime's start, durability proof or stop failed. A start that
@@ -783,7 +822,7 @@ pub enum Event {
     /// event, and an `Ok` acted on after the node lease lapsed fences the node.
     OwnershipVerified {
         op: OpId,
-        result: Result<(), Failure>,
+        result: Result<(), Unverified>,
         now_mono_ms: u64,
     },
     WebSocketOpened {
@@ -842,14 +881,21 @@ pub enum Event {
         result: Result<Option<OwnerRecord>, Failure>,
     },
     /// The record a [`Effect::ReadOwner`] read is missing, but the bucket
-    /// holds LTX for the cell, the newest under epoch `newest`: something
-    /// outside the fleet deleted it. A claim at epoch one would start the
-    /// cell empty beside its chain, so the core holds the cell
-    /// ([`LOST_RECORD_HOLD_MS`]) and then repairs the record. A shell sets
-    /// `now_mono_ms` with [`Event::stamp_delivery`].
+    /// holds LTX for the cell, the newest under epoch `newest`, uploaded
+    /// last by `owner` as the `celld-owner` metadata of its largest key
+    /// says (`None` when that is missing): something outside the fleet
+    /// deleted it. A claim at epoch one would start the cell empty beside
+    /// its chain, so the core routes to that owner while its node lease is
+    /// live and repairs the record only once it is not (`lost_record.rs`).
+    /// `now_ms` is wall time when the read completed, as for `OwnerRead`,
+    /// and `now_mono_ms` monotonic time when the core takes it
+    /// (`stamp_delivery`): a peer's hold of the record runs from there, so
+    /// it never starts before the loss.
     OwnerLost {
         op: OpId,
         newest: Epoch,
+        owner: Option<NodeId>,
+        now_ms: u64,
         now_mono_ms: u64,
     },
     /// A [`Effect::RepairOwner`] completed. `Ok` whether it wrote the record
@@ -1219,13 +1265,15 @@ pub enum Effect {
         cell: CellId,
     },
     /// Repair a lost owner record (`Event::OwnerLost`): write it at `epoch`,
-    /// only if no record exists, naming the node that owned epoch `newest`
-    /// as the `celld-owner` metadata of its LTX says, or no node when the
-    /// metadata is missing or the prefix is gone. Completes with
-    /// `Event::OwnerRepaired`.
+    /// naming `owner` (no node when `None`), only if no record exists.
+    /// `newest` is the newest epoch with LTX the read that found the loss
+    /// saw; an owner restoring its own record (`own_record_lost`) read no
+    /// LTX, and sends the epoch it restores. Shells only log it. Completes
+    /// with `Event::OwnerRepaired`.
     RepairOwner {
         op: OpId,
         cell: CellId,
+        owner: Option<NodeId>,
         newest: Epoch,
         epoch: Epoch,
     },

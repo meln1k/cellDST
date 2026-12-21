@@ -189,9 +189,11 @@ fn a_restore_links_only_the_epoch_a_paged_epoch_continued() {
     // opened writes no database ever held in that order (swarm 240955).
     // Fresh output ownership reads, the core clock advancing on a late
     // ownership answer, reads released on the node lease and remote routes
-    // refreshed ahead of their lease changed older witnesses' schedules.
-    // These still exercise the source check, not just a restore.
-    for seed in [2_348, 3_197, 5_566] {
+    // refreshed ahead of their lease changed older witnesses' schedules, as
+    // did background ownership reads on lease renewals, and renewals that
+    // skip a cell whose read is young. These still
+    // exercise the source check, not just a restore.
+    for seed in [2_348, 2_389, 10_117] {
         let outcome = run(seed, &swarm_before(seed, Added::SlowStarts));
         assert!(outcome.passed(), "seed {seed}: {:?}", outcome.violations);
         assert!(outcome.stats.paged > 0, "seed {seed} paged no restore");
@@ -210,7 +212,7 @@ fn a_failed_alarm_handler_keeps_a_newer_uncovered_alarm_from_eviction() {
     // cell for later. The deadline re-arms the fired alarm; marked covered, the cell
     // was evicted with the newer alarm in its database and no wake entry
     // for it.
-    let seed = 31;
+    let seed = 47;
     let outcome = run(seed, &swarm_before(seed, Added::SlowStarts));
     assert!(outcome.passed(), "{:?}", outcome.violations);
     let rearmed = outcome.probes[celld_logic::Probe::AlarmRearmedOverUncovered as usize];
@@ -269,7 +271,7 @@ fn alarm_wakes_wait_for_an_inflight_balancing_handoff() {
     // ReadingOwner, so the real completion was dropped and its database
     // stayed open beside the cell's later epochs.
     {
-        let seed = 3_172;
+        let seed = 1_826;
         let outcome = run(seed, &swarm_before(seed, Added::SlowStarts));
         assert!(outcome.passed(), "seed {seed}: {outcome:?}");
         assert!(
@@ -290,10 +292,10 @@ fn alarm_wakes_wait_for_an_inflight_balancing_handoff() {
 #[test]
 fn a_resume_that_cannot_reuse_its_database_fails_and_restores_later() {
     // After a clean reload a node claims a cell to resume its database in
-    // place, and reusing the file fails (8: n0, c3 at epoch 3, t=12548;
-    // and 190). The core fails the resume's callers and settles the
-    // resume; the next claim restores from the bucket.
-    for seed in [8, 190] {
+    // place, and reusing the file fails (8 and 278). The core fails the
+    // resume's callers and settles the resume; the next claim restores
+    // from the bucket.
+    for seed in [8, 278] {
         let outcome = run(seed, &swarm_before(seed, Added::RecoveryLimits));
         assert!(outcome.passed(), "{seed}: {:?}", outcome.violations);
         let failed = outcome.probes[celld_logic::Probe::ResumeFailed as usize];
@@ -304,9 +306,9 @@ fn a_resume_that_cannot_reuse_its_database_fails_and_restores_later() {
 #[test]
 fn an_activation_gives_up_after_its_last_failed_log_recovery() {
     // With a low recovery limit, a dead owner's log recoveries fail as
-    // often as the limit allows (356, 470). The core gives up on the
+    // often as the limit allows (470, 593). The core gives up on the
     // activation and fails its callers, and a later request starts over.
-    for seed in [356, 470] {
+    for seed in [470, 593] {
         let outcome = run(seed, &swarm_before(seed, Added::Condemns));
         assert!(outcome.passed(), "{seed}: {:?}", outcome.violations);
         let gave_up = outcome.probes[celld_logic::Probe::LogRecoveryGaveUp as usize];
@@ -315,37 +317,48 @@ fn an_activation_gives_up_after_its_last_failed_log_recovery() {
 }
 
 #[test]
-fn a_record_lost_again_after_a_peers_repair_is_held_again() {
-    // Records of two cells are lost 20 times a minute. A node refuses a
-    // held cell without reading it, so it can hold through a peer's repair,
-    // the peer's claim past it and a second loss. Its hold has ended by
-    // then, and a hold that did not compare the newest epoch with LTX
-    // repaired at once, while the owner's last ownership read still
-    // vouched for its answers (swarm 95939): answer-after-repair.
+fn records_lost_often_route_to_a_live_owner_and_wait_out_a_dead_ones_lease() {
+    // Records of two cells are lost 20 times a minute while nodes crash
+    // twice a minute. A peer that finds one lost routes to the newest
+    // LTX's uploader while its lease is live, and that owner finds the loss
+    // on its own ownership read and repairs at its own epoch; once the
+    // lease is dead, the peer holds the record for a lease and then
+    // repairs past the gap. A repair under a live owner would let it
+    // answer on an ownership read the repair made stale:
+    // answer-after-repair. Without crashes no peer ever holds a record.
     let config = SimConfig {
         fleet: true,
         cells: 2,
         faults: Faults {
             lost_records: 20.0,
-            ..SimConfig::crashing(0.0).faults
+            ..SimConfig::crashing(2.0).faults
         },
-        ..SimConfig::crashing(0.0)
+        ..SimConfig::crashing(2.0)
     };
-    for seed in [12, 22, 100] {
+    let mut taken = [0; 5];
+    for seed in [8, 20] {
         let outcome = run(seed, &config);
         assert!(outcome.passed(), "{seed}: {:?}", outcome.violations);
-        let again = outcome.probes[celld_logic::Probe::LostRecordLostAgain as usize];
-        assert!(again > 0, "{seed} no longer loses a held record again");
+        for (count, probe) in taken.iter_mut().zip([
+            celld_logic::Probe::LostRecordRoutedToOwner,
+            celld_logic::Probe::LostRecordRepairedByOwner,
+            celld_logic::Probe::LostRecordRepaired,
+            celld_logic::Probe::LostRecordHeld,
+            celld_logic::Probe::LostRecordRefused,
+        ]) {
+            *count += outcome.probes[probe as usize];
+        }
     }
+    assert!(taken.iter().all(|&count| count > 0), "{taken:?}");
 }
 
 #[test]
 fn a_background_alarm_write_cancels_an_eviction_proof() {
     // A request's handler leaves a background task that re-arms the alarm
     // after the request ended, while the cell's eviction proves it durable
-    // (11, 70). The alarm is not covered, so the core cancels the
+    // (53, 67). The alarm is not covered, so the core cancels the
     // eviction and keeps the cell.
-    for seed in [11, 70] {
+    for seed in [53, 67] {
         let outcome = run(seed, &swarm_before(seed, Added::LostRecords));
         assert!(outcome.passed(), "{seed}: {:?}", outcome.violations);
         let cancelled = outcome.probes[celld_logic::Probe::AlarmCancelledEviction as usize];
@@ -362,7 +375,7 @@ fn a_walk_down_recuts_when_an_activating_cell_lands_after_its_cut() {
     // cell, the claimed cell's memory lands, and the next sample reads flat. The futility stop
     // took that for zero yield and held the latch for good, one eviction
     // short of the resume line, so the evicted cell was never served.
-    let seed = 39;
+    let seed = 15;
     let outcome = run(seed, &swarm_before(seed, Added::SlowStarts));
     assert!(outcome.passed(), "{:?}", outcome.violations);
     let recut = outcome.probes[celld_logic::Probe::ShedRecutAfterActivationLanded as usize];
@@ -715,7 +728,7 @@ fn every_planted_bug_is_caught_by_its_check() {
             Mutation::AlarmClockAhead => &["alarm-not-due"],
             Mutation::LostFetchRelease => &["unresolved"],
             Mutation::KeepConsumedAlarm => &["alarm-call-repeated"],
-            Mutation::RepairWithoutHold => &["answer-after-repair"],
+            Mutation::RepairUnderLiveOwner => &["answer-after-repair"],
             Mutation::CondemnedHeapsUnreported => &["condemned-heap-kept"],
             Mutation::CutWorkEarly => &["work-cut-early"],
             Mutation::StartFailureUnreported => &["kept-unreadable-base"],
@@ -873,7 +886,7 @@ fn every_planted_bug_is_caught_by_its_check() {
             // or a read released on the lease answers without reading it.
             // Clocks that agree make a release after the repair a bug, not
             // the lease's documented cost.
-            Mutation::RepairWithoutHold => SimConfig {
+            Mutation::RepairUnderLiveOwner => SimConfig {
                 fleet: true,
                 faults: Faults {
                     lost_records: 6.0,
@@ -937,7 +950,7 @@ fn every_planted_bug_is_caught_by_its_check() {
             hits.map(|v| v.kind).collect()
         };
         let mut missing: Vec<&str> = expected.to_vec();
-        for seed in 0..40 {
+        for seed in 0..80 {
             let caught: Vec<&str> = (fired(&config, seed).into_iter())
                 .filter(|kind| missing.contains(kind))
                 .collect();
@@ -953,7 +966,7 @@ fn every_planted_bug_is_caught_by_its_check() {
         }
         assert!(
             missing.is_empty(),
-            "{mutation:?}: {missing:?} never fired in 40 seeds, on a seed it passes unplanted"
+            "{mutation:?}: {missing:?} never fired in 80 seeds, on a seed it passes unplanted"
         );
     }
 }

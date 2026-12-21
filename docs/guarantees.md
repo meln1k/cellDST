@@ -103,39 +103,69 @@ stay in the bucket for the life of the cell. A missing record next to LTX under
 `cells/<cell>/ltx/` means that the record was lost, for example to a lifecycle
 rule. celld then does not acquire the cell as a new one, because a new record
 at epoch 1 would start it with an empty database. The node that finds the loss
-writes `celld ownership record lost` to stderr and refuses the cell for 10
-seconds without a bucket request. After that, the next request that must read
-the record repairs it, and writes `celld ownership record repaired`. The
-repaired record is 2^20 epochs above the numerically highest `e<epoch>` prefix
-under `cells/<cell>/ltx/`, and is written only if no record exists yet. It
-names the node that owned that epoch: each LTX object names its epoch's owner
-in its `celld-owner` metadata (`celld_owner` on Azure), and the repair reads it
-from the epoch's largest key, its newest upload. A record that was released,
-naming no node, is repaired the same way, naming the node that released it,
-which takes the cell back on its next request. No operator step is needed.
+writes `celld ownership record lost` to stderr, with the node that uploaded the
+newest LTX: each LTX object names its epoch's owner in its `celld-owner`
+metadata (`celld_owner` on Azure), read from the numerically highest
+`e<epoch>` prefix's largest key, its newest upload. It then reads that node's
+lease, as for a record that names it:
+
+- **The owner's lease is live.** The record stays lost, and the node forwards
+  the cell's requests to the owner as to any owner. The owner finds the loss
+  itself, on the background read of its cells' records each lease renewal
+  makes, or on an output's own read. If it holds the cell, it writes the
+  record back exactly as it was, naming itself at the epoch it holds, and
+  writes `celld ownership record repaired`. It does so only while its own
+  lease vouches for its ownership, as it must for a read it answers on the
+  lease, and while it is not releasing the record, and it starts no release
+  of the record before that write lands. An owner that finds its
+  record lost on a cold read repairs it the same way, and otherwise past the
+  gap below.
+- **The owner's lease has run out, or no node is named.** The node holds the
+  cell, failing its requests without reading the record again, until a whole
+  lease (`CELLD_TTL_MS`) has passed since it first found the record lost. It then repairs the record 2^20
+  epochs above the newest epoch with LTX, naming that owner, and writes
+  `celld ownership record repaired`. A record that was released, naming
+  no node, is repaired the same way, naming the node that released it, which
+  takes the cell back on its next request.
+
+Every repair is written only if no record exists yet. No operator step is
+needed. While an owner's lease is live and the newest LTX names it, only that
+owner writes its record, so the record never changes under a node that is
+still serving the cell. The hold covers a serving node the LTX does not name:
+one that claimed the cell since its newest upload and shipped nothing yet, or
+whose LTX predates celld 0.7.0, which names no node. That node answers on its
+last read of the record for at most half a lease, reads it again in the
+background within that time, finds it gone, and from then answers nothing
+without reading it, so it stops before the hold ends. A record lost with a
+dead owner waits a whole lease from its discovery, even if that owner's lease
+ran out long before. The holding node cannot tell a record that stayed lost
+from one its owner wrote back and that was lost again, since the owner's
+repair leaves the LTX as it was. So a hold ends when the node forwards the
+cell to a live owner, when any read finds a record, and when it is two leases
+old; a second loss inside one hold, after the owner wrote the record back, is
+not covered.
 
 The gap is there because a claim writes the record before any LTX: the lost
 record can name an epoch above the newest LTX, which ran without shipping
 anything yet. Each such epoch is a claim made since the cell's last upload, so
 the gap is far above any of them, and no later claim runs an epoch that ran
-before. A read that finds the record lost costs one LIST beyond the read, the
-repair one LIST, one HEAD and one PUT, and nothing changes on any other claim.
+before. A read that finds the record lost costs, beyond the read, a LIST of
+one object, a second GET, a LIST of all the cell's LTX and a HEAD, and the
+owner's lease read; a repair is one PUT. A held cell costs nothing until the
+hold ends. Nothing changes on any other claim.
 
 The name is there because the owner can hold acknowledged writes that are not
-yet in the cell's prefix, in its node log with `CELLD_DURABILITY=fleet`. The
-cell resolves as any cell owned by that node does. If the node is live, it
-claims the next epoch itself and folds its own undrained tail before it
-restores. If its lease has run out, a peer recovers its node log and then takes
-the cell over. Until then, the node's runtime at its older epoch acknowledges
-nothing more: an output gate reuses an ownership read for at most 5 seconds
-(below), half the 10-second hold, so the owner reads the record again before
-the repair lands. That read finds it missing or at another epoch, so the write
-fails and the node writes `celld output gate` to stderr. LTX written before
-celld named owners carries no name; the repair then writes a released record,
-which names no node, and a write that was only in a node log can be lost. A new
-cell can keep its first writes in a node bundle under `log/` until the tiering
-path drains them, so a loss before that drain, with no LTX yet, starts the cell
-empty.
+yet in the cell's prefix, in its node log with `CELLD_DURABILITY=fleet`. Once
+repaired, the cell resolves as any cell owned by that node does: if its lease
+has run out, a peer recovers its node log and then takes the cell over. A peer
+waits for the owner's lease before it repairs, so a lost record whose owner
+died is served again once the lease has run out (`CELLD_TTL_MS`), as a takeover
+is. LTX written before celld named owners carries no name; the repair then
+writes a released record after the hold, which names no node, and a write
+that was only in a node log can be lost. A
+new cell can keep its first writes in a node bundle under `log/` until the
+tiering path drains them, so a loss before that drain, with no LTX yet, starts
+the cell empty.
 
 The repair reads the lost record's owner and epoch from LTX, so it covers a
 record whose epoch had already shipped LTX. Two losses of a record whose epoch
@@ -144,12 +174,25 @@ every activation:
 
 - **The wrong owner.** With `CELLD_DURABILITY=fleet`, an epoch acknowledges
   writes before its LTX ships. If the cell moved to another node since its
-  newest LTX, the repair names that LTX's owner, which claims the cell as its
-  own and restores without the newer owner's undrained writes. They are lost.
+  newest LTX, a peer reads the wrong node's lease. The newer owner normally
+  finds the loss first and writes its record back, within a third of a lease
+  while it serves the cell. If it cannot, because its lease no longer
+  vouches or it is releasing the cell, the repair after the hold names the
+  LTX's owner, which claims the cell as its own and restores without the
+  newer owner's undrained writes. They are lost. The newer owner stops
+  answering on its last ownership read within half a lease, before the
+  repair, but the fleet-proven writes it acknowledged until then are not in
+  the claimant's restore.
 - **A second loss before shipping.** A record lost again before the epoch
   claimed past the first repair ships anything is repaired at the same epoch
   as the first time, below the lost one, so the next claim reuses an epoch that
-  already ran. Its runtime can then have two writers.
+  already ran. Its runtime can then have two writers. An owner's own repair
+  is the same kind of loss: it writes only while its lease vouches, but a PUT
+  delayed past the lease can land after a peer took the cell over and its
+  record was lost again, below the peer's epoch. A clock that runs behind by
+  more than the margin can do the same without a delay, if the record is
+  lost before the owner's next background read finds the peer's record and
+  stops the cell.
 
 Neither can happen unless something outside celld deletes `own.json`. No
 lifecycle rule should select anything under `cells/`.
@@ -190,19 +233,38 @@ A read-only response, one that reveals no write a proof does not cover yet, and
 a write proven by the fleet, reuse their cell's last ownership read instead of
 reading the record again. They do so only while the node lease has vouched for
 that read without a gap: the lease has not entered the last third of its
-lifetime (`CELLD_TTL_MS` / 3, 3.3 s by default), no renewal since the read
-landed inside that margin, and the read is less than 5 seconds old. The first
-such response after each activation, after a renewal that landed late, and
-every 5 seconds on a busy cell, still reads the record. The age limit covers a
-lost record, which a peer repairs without waiting for the owner's lease.
+lifetime (`CELLD_TTL_MS` / 3, 3.3 s by default), and no renewal since the read
+landed inside that margin. The read must also be younger than half the lease
+(5 s by default) on both the monotonic and the wall clock. Every lease
+renewal, a third of the lease apart, reads the record of each resident cell
+again in the background, off the request path, so a cell in use keeps a read
+that young: it answers without reading the record however long it sat idle.
+The first such response after each activation, the first after a renewal that
+landed late, and the first after a background read failed still read the
+record. A background read that finds the record naming another node or
+epoch stops the cell, as a refused response does. A node with N resident cells makes about 3N record reads per lease
+for this: a renewal skips a cell whose last read is younger than a twelfth
+of the lease, so a renewal the node log moves forward soon after another
+adds none. A renewal write and background read that together take longer
+than a sixth of the lease, or a twelfth after a skipped read, let a cell's
+read lapse until the next one lands; its outputs then read the record
+themselves.
 
 A peer takes a cell over only after it reads the owner's lease as expired on
-its own clock, so this holds while the peers' clocks agree with the owner's
-within the margin. A clock that runs ahead by more, or a VM suspend the
+its own clock, and repairs a lost record only after holding it for a whole
+lease, so this holds while the peers' clocks agree with the owner's within the
+margin, for as long as the residency lasts. A clock that runs ahead by more, or a VM suspend the
 monotonic clock does not count, breaks it: a read can return state a successor
 has already replaced, and a fleet-proven write can be acknowledged after a
 successor restored without it, and so be lost. A write proven through the
 bucket always reads the record and is not affected.
+
+A known bug narrows this further. After a renewal that landed inside the
+margin, the record read that follows can still be overtaken: a peer whose
+clock runs ahead by less than the margin may have judged the old lease
+expired before the renewal landed, and its takeover can land after that read.
+Outputs that reuse the read until it ages out, at most half a lease, can then
+return superseded state.
 
 An unfinished SQL write cursor can return rows before SQLite commits. Outside an
 explicit transaction, the application must consume those rows before output or

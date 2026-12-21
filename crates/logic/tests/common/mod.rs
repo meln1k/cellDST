@@ -1,4 +1,8 @@
-//! What the core's integration tests share.
+//! What the core's integration tests share. Each test crate uses part of it.
+
+#![allow(dead_code)]
+
+pub mod leased;
 
 use celld_logic::*;
 

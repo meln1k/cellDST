@@ -48,6 +48,17 @@ probes! {
     /// A fleet-proven write is released on an earlier ownership read the
     /// node lease still vouches for.
     GateWriteUsesLeasedOwnership,
+    /// A lease renewal read a resident cell's record again in the
+    /// background (`refresh_ownership`).
+    OwnershipRefreshIssued,
+    /// A background read named this node, and became the cell's proof.
+    OwnershipRefreshed,
+    /// A background read did not name this node, failed, or answered after
+    /// a late renewal: the cell's proof is dropped.
+    OwnershipRefreshRefused,
+    /// A background read found the record naming another node or epoch:
+    /// the cell resets, as a refused output's does.
+    OwnershipRefreshSuperseded,
     /// A node-lease renewal landed inside the prior lease's ownership
     /// margin, so earlier ownership reads stop vouching for later outputs.
     LeaseRenewedInsideMargin,
@@ -246,17 +257,21 @@ probes! {
     AdoptDeadline,
 
     // Lost owner records.
-    /// A read found a cell's owner record lost beside its LTX, and the core
-    /// began holding the cell.
+    /// A read found a cell's owner record lost, and the owner the newest
+    /// LTX names is live: the cell routes to it.
+    LostRecordRoutedToOwner,
+    /// A read found the record lost, and this node would repair it past the
+    /// gap, but holds it: a lease has not passed since it first found the
+    /// loss. The cell's requests fail.
     LostRecordHeld,
-    /// A read found the record lost again, beside other LTX than the hold
-    /// began at: a peer repaired it and the record was lost once more, so
-    /// the node holds the cell anew.
-    LostRecordLostAgain,
     /// A held cell's cold route was refused without a read.
     LostRecordRefused,
-    /// A read after the hold asked the shell to repair the record.
+    /// A read found the record lost with its owner's lease dead, or this
+    /// node its owner, and asked the shell to repair it.
     LostRecordRepaired,
+    /// An owner whose ownership read found its record missing repairs it at
+    /// the epoch it holds.
+    LostRecordRepairedByOwner,
 
     // The node lease.
     /// The first lease write failed, and the core retries it.

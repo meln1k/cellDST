@@ -4,7 +4,7 @@
 use celld_logic::log_tier::LogState;
 use celld_logic::wake::AlarmSnapshot;
 use celld_logic::{
-    CasGuard, CasOutcome, Epoch, Event, Failure, LeaseCasOutcome, NodeLeaseRecord, OpId,
+    CasGuard, CasOutcome, Epoch, Event, Failure, LeaseCasOutcome, NodeLeaseRecord, OpId, Unverified,
 };
 
 use super::alarms::{AlarmWork, Waiter};
@@ -59,10 +59,12 @@ pub(super) enum StoreReq {
         op: OpId,
         cell: String,
     },
-    /// Write a lost record at `epoch`, naming the uploader of `newest`.
+    /// Write a lost record at `epoch`, naming `owner`, if none exists.
+    /// `newest` is the newest epoch with LTX the read found.
     RepairOwner {
         op: OpId,
         cell: String,
+        owner: Option<String>,
         newest: Epoch,
         epoch: Epoch,
     },
@@ -329,7 +331,7 @@ impl World {
             }),
             StoreReq::Verify { op, .. } => core(Event::OwnershipVerified {
                 op: *op,
-                result: Err(failure),
+                result: Err(Unverified::Refused(failure)),
                 now_mono_ms: 0,
             }),
             StoreReq::Upload { cell, epoch, .. } => Work::Replica(ReplicaWork::UploadFailed {
@@ -420,10 +422,11 @@ impl World {
             StoreReq::RepairOwner {
                 op,
                 cell,
+                owner,
                 newest,
                 epoch,
             } => {
-                self.repair_owner(node, &cell, newest, epoch);
+                self.repair_owner(node, &cell, owner, newest, epoch);
                 core(Event::OwnerRepaired { op, result: Ok(()) })
             }
             StoreReq::ReadCapacityPeers { op } => core(Event::CapacityPeersRead {
@@ -474,10 +477,10 @@ impl World {
                 result: Ok(self.store.release_owner(&cell, epoch, &name)),
             }),
             StoreReq::Verify { op, cell, epoch } => {
-                let ours = self
-                    .store
-                    .read_owner(&cell)
-                    .is_some_and(|r| r.node.as_ref() == Some(&name) && r.epoch == epoch);
+                let record = self.store.read_owner(&cell);
+                let lost = record.is_none();
+                let ours =
+                    record.is_some_and(|r| r.node.as_ref() == Some(&name) && r.epoch == epoch);
                 if ours {
                     self.checker.ownership_read(self.t, &sender, &cell, epoch);
                     if self.config.mutation == Some(Mutation::ReuseOwnershipProof)
@@ -492,7 +495,13 @@ impl World {
                 }
                 core(Event::OwnershipVerified {
                     op,
-                    result: if ours { Ok(()) } else { Err(Failure::Definite) },
+                    // `VerifyOwnership` in `actor.rs`: a missing record is
+                    // lost, as celld never deletes one.
+                    result: match (ours, lost) {
+                        (true, _) => Ok(()),
+                        (false, true) => Err(Unverified::Lost),
+                        (false, false) => Err(Unverified::Superseded),
+                    },
                     now_mono_ms: 0,
                 })
             }
