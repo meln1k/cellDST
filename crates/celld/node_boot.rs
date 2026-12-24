@@ -26,6 +26,10 @@ pub struct NodeLogSpec {
     /// `CELLD_DURABILITY=fleet`: the log ships to followers.
     pub fleet: bool,
     pub eviction_policy: EvictionPolicy,
+    /// The simulator's planted bug: bundle GC downloads every bundle that
+    /// left its row index again on each pass.
+    #[cfg(all(test, celld_internal_tests))]
+    pub reread_evicted_bundles: bool,
 }
 
 /// A booted node, recovered and ready for its core to run.
@@ -105,6 +109,8 @@ fn install_node_log(
     log: NodeLogSpec,
 ) -> Arc<NodeLogManager> {
     let bucket = Arc::new(ownership.bucket_client());
+    #[cfg(all(test, celld_internal_tests))]
+    let reread_evicted_bundles = log.reread_evicted_bundles;
     let nudge = log.nudge;
     let own_log = Arc::new(OwnLog {
         ownership,
@@ -121,6 +127,10 @@ fn install_node_log(
         log.transport,
         log.eviction_policy,
     ));
+    #[cfg(all(test, celld_internal_tests))]
+    if reread_evicted_bundles {
+        manager.plant_evicted_bundle_rereads();
+    }
     *actor.node_log.lock().unwrap() = Some(manager.clone());
     manager
 }

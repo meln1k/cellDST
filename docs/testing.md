@@ -2401,11 +2401,13 @@ observed, a stall, a failed always-assertion. A `LOSS` line names each log
 epoch a node declared lost and the path that declared it (`recovery` or
 `fold`).
 
-Four planted bugs prove the enforced checks, and three more the watched
+Five planted bugs prove the enforced checks, and three more the watched
 checks of the extras below (`HideLtx`, `EagerHandoffAck`, `SilentAlarm`): `EarlyAck` (lost-write),
 `BlindCas` (one-writer, epoch-reuse), `UnverifiedAck` (ack-unowned) and
 `UngappedRepair` (one-writer after the repair of a lost record: the repair
-releases the cell at the newest epoch with LTX, with no gap). Since
+releases the cell at the newest epoch with LTX, with no gap), and
+`RereadEvictedBundles` (bundle-reread, in the scripted bundle-GC run: GC
+downloads every bundle that left the row index again). Since
 every output gate ends with a fresh owner read, `UnverifiedAck` makes that
 read stale: a node reads each owner record as it last wrote it.
 
@@ -2682,8 +2684,22 @@ The extras so far:
   Every hang outlasts the core's 15 s operation deadline, which the base
   faults' slowest request, about 300 ms, never does. Hangs stop when the
   chaos window closes, as every bucket fault does.
+- **bundles**: every node runs the bundle loop (`CELLD_LOG_FLUSH_MS`, every
+  100 ms here), so writes are tiered into their session's bundles and bundle
+  GC has work. Without it no node writes a bundle. Compaction never runs, so
+  nothing covers a bundle's rows and every bundle stays until a recovery
+  drains it. A 40 s run stays under the 512 bundles a session's row index
+  holds; the scripted bundle-GC run (`scenarios.rs`) fills n0's session past
+  them, idles through two GC passes, and finds **bundle-reread** when n0
+  read as many bytes of one of its own bundles as the bundle holds. GC
+  reads at most the footer of a bundle it never indexed, once. Bundle GC
+  downloaded every retained bundle outside the index on every 30 s pass: in
+  production (faden-prod, December 2026) each about every seven minutes,
+  up to 15 GB a day. The planted bug `RereadEvictedBundles` restores that
+  download, and the run catches it. No sweep with this extra has run yet.
 
-**All extras together, on k3s** (`CELLD_SIM_EXTRAS=all`, at `d0297af`):
+**All extras together, on k3s** (`CELLD_SIM_EXTRAS=all`, at `d0297af`,
+before the **bundles** extra existed, so `all` now runs more than this):
 200,000 seeds of each bucket configuration and 150,000 of each fleet one,
 700,000 in all, 276,289,627 acknowledged writes. An enforced property
 failed in 32 seeds, three kinds of them:
@@ -2934,7 +2950,8 @@ the **alarms** extra, and a handler that fails, retries or re-arms never),
 balancing
 moves (`Rebalance`), the preserve shutdown and clean reload
 (`BeginPreserve`), the readiness gate that reads the drain token, paged
-restore, memory pressure, deploys, HTTP itself (hyper does not replay, so
+restore, memory pressure, deploys, compaction, the bundle loop (only
+with the **bundles** extra), HTTP itself (hyper does not replay, so
 the wire carries requests in its own frame), and the ordered log stream.
 Peer handoff and the handoff shutdown run only with the **drain** extra.
 Moonpool's network and storage fault families run only with their extras.

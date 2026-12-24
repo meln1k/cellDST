@@ -22,6 +22,9 @@ pub(super) enum Mutation {
     /// The repair of a lost record releases the cell at the newest epoch
     /// with LTX, so a later claim can run an epoch that ran before.
     UngappedRepair,
+    /// Bundle GC downloads every bundle that left its node's row index
+    /// again on each pass, as it did before it kept what they carry.
+    RereadEvictedBundles,
 }
 
 /// How a node proves a write durable before it acknowledges it.
@@ -94,10 +97,13 @@ pub(super) struct Extras {
     /// Some bucket requests hang until production's client would give up
     /// (`StoreFaults::hang_per_mille`).
     pub(super) hang: bool,
+    /// Every node runs the bundle loop (`CELLD_LOG_FLUSH_MS`), so a write
+    /// is tiered into its session's bundles and bundle GC has work.
+    pub(super) bundles: bool,
 }
 
 impl Extras {
-    const NAMES: [&'static str; 7] = [
+    const NAMES: [&'static str; 8] = [
         "lost-record",
         "drain",
         "alarms",
@@ -105,6 +111,7 @@ impl Extras {
         "network",
         "storage",
         "hang",
+        "bundles",
     ];
 
     fn set(&mut self, name: &str, seed: u64) {
@@ -115,6 +122,7 @@ impl Extras {
             "network" => self.network = true,
             "storage" => self.storage = true,
             "hang" => self.hang = true,
+            "bundles" => self.bundles = true,
             // From a stream of its own.
             "grace" => {
                 use rand::{Rng as _, SeedableRng as _};
@@ -163,6 +171,7 @@ pub(super) fn from_environment() -> impl Fn(u64) -> NodeOptions {
             "eager-handoff-ack" => Mutation::EagerHandoffAck,
             "silent-alarm" => Mutation::SilentAlarm,
             "ungapped-repair" => Mutation::UngappedRepair,
+            "reread-evicted-bundles" => Mutation::RereadEvictedBundles,
             other => panic!("no mutation {other}"),
         });
     let posture = match std::env::var("CELLD_SIM_POSTURE").as_deref() {

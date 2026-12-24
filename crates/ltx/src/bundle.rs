@@ -20,16 +20,23 @@ fn malformed(what: &str) -> Error {
     Error::Other(format!("bundle: {what}").into())
 }
 
-fn split_data_and_footer(bundle: &[u8]) -> Result<(&[u8], &[u8])> {
-    if bundle.len() < 8 {
-        return Err(malformed("shorter than its trailer"));
-    }
-    let (rest, magic) = bundle.split_at(bundle.len() - 4);
-    if magic != MAGIC {
+/// The footer's length, from the trailer that ends every bundle.
+fn footer_len(trailer: &[u8]) -> Result<usize> {
+    let trailer: &[u8; TRAILER_LEN as usize] = trailer
+        .try_into()
+        .map_err(|_| malformed("trailer is not 8 bytes"))?;
+    if &trailer[4..] != MAGIC {
         return Err(malformed("bad magic"));
     }
-    let (rest, len_bytes) = rest.split_at(rest.len() - 4);
-    let len = u32::from_le_bytes(len_bytes.try_into().unwrap()) as usize;
+    Ok(u32::from_le_bytes(trailer[..4].try_into().unwrap()) as usize)
+}
+
+fn split_data_and_footer(bundle: &[u8]) -> Result<(&[u8], &[u8])> {
+    let Some(at) = bundle.len().checked_sub(TRAILER_LEN as usize) else {
+        return Err(malformed("shorter than its trailer"));
+    };
+    let (rest, trailer) = bundle.split_at(at);
+    let len = footer_len(trailer)?;
     if rest.len() < len {
         return Err(malformed("footer overruns the object"));
     }
@@ -90,7 +97,18 @@ pub fn encode(entries: &[BundleEntry]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// The rows, from a complete bundle object.
+/// The trailer that ends every bundle: the footer length and the magic.
+pub const TRAILER_LEN: u64 = 8;
+
+/// How many bytes at the end of a bundle hold its rows, the footer and the
+/// trailer, from the trailer alone. A reader that wants only the rows reads
+/// that tail instead of every L0 the bundle carries.
+pub fn rows_tail_len(trailer: &[u8]) -> Result<u64> {
+    Ok(footer_len(trailer)? as u64 + TRAILER_LEN)
+}
+
+/// The rows, from a complete bundle object or from its last
+/// [`rows_tail_len`] bytes.
 pub fn decode_rows(bundle: &[u8]) -> Result<Vec<BundleRow>> {
     let (_, mut footer) = split_data_and_footer(bundle)?;
     let mut rows = Vec::new();

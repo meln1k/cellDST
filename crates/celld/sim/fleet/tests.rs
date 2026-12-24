@@ -197,8 +197,9 @@ fn alarms_fire_and_survive_faults() {
 
 /// Each planted bug fails the check that catches it, in the configuration
 /// that reaches it, within a few seeds.
-/// `UnverifiedAck` has its scripted run (`scenarios.rs`); `UngappedRepair`
-/// is caught on two seeds a lost-record sweep with the bug found.
+/// `UnverifiedAck` and `RereadEvictedBundles` have their scripted runs
+/// (`scenarios.rs`); `UngappedRepair` is caught on two seeds a lost-record
+/// sweep with the bug found.
 #[test]
 fn every_planted_bug_is_caught() {
     use super::options::Mutation;

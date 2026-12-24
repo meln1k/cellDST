@@ -916,6 +916,22 @@ impl Bucket {
         }
     }
 
+    /// `range` of the object at `key`, or `None` when the key does not
+    /// exist.
+    pub async fn get_range(&self, key: &str, range: BlobRange) -> anyhow::Result<Option<Vec<u8>>> {
+        let BlobRead::Hit(mut blob) = self
+            .get_blob(key, range, &BlobConditions::default())
+            .await?
+        else {
+            return Ok(None);
+        };
+        let mut bytes = Vec::new();
+        while let Some(chunk) = blob.body.next().await {
+            bytes.extend_from_slice(&chunk.map_err(|error| anyhow!(error))?);
+        }
+        Ok(Some(bytes))
+    }
+
     /// Size and CAS token, or `None` when the key does not exist.
     pub async fn head(&self, key: &str) -> anyhow::Result<Option<(u64, String)>> {
         let key = self.key(key);

@@ -89,6 +89,10 @@ struct StoreState {
     /// database object carry SQLite's process-wide WAL salts, so they
     /// repeat only in a process of their own, and a `Mutation` must replay.
     bodies: Vec<Option<Bytes>>,
+    /// How many body bytes each domain read from each path. Kept apart from
+    /// `mutations`: a read changes nothing, so it is cost, not history, and
+    /// stays out of the trace.
+    read_bytes: BTreeMap<(String, String), u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -222,6 +226,12 @@ impl SimStore {
             .cloned()
             .zip(state.bodies.iter().cloned())
             .collect()
+    }
+
+    /// How many body bytes each domain read from each path, by (domain,
+    /// path).
+    pub fn read_bytes(&self) -> BTreeMap<(String, String), u64> {
+        self.inner.lock().unwrap().read_bytes.clone()
     }
 
     /// The object at `key`, read directly, outside any request.
@@ -619,11 +629,15 @@ impl ObjectStore for StoreClient {
                 } else {
                     object.data.slice(range.start as usize..range.end as usize)
                 };
+                let attributes = object.attributes.clone();
+                *(state.read_bytes)
+                    .entry((stamp.domain.clone(), location.to_string()))
+                    .or_default() += data.len() as u64;
                 Ok(GetResult {
                     payload: GetResultPayload::Stream(
                         futures_util::stream::once(std::future::ready(Ok(data))).boxed(),
                     ),
-                    attributes: object.attributes.clone(),
+                    attributes,
                     meta,
                     range,
                 })

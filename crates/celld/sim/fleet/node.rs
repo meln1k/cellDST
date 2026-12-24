@@ -208,6 +208,7 @@ impl Life {
                     Arc::new(client),
                     &vfs,
                     options.epoch_gc,
+                    options.extras.bundles,
                     &node,
                     world_ms.clone(),
                     node_seen_ms,
@@ -295,6 +296,7 @@ impl Life {
             fleet: options.posture == Posture::Fleet,
             eviction_policy: crate::node_log::eviction_policy_from_env()
                 .expect("the eviction policy parses"),
+            reread_evicted_bundles: options.planted(Mutation::RereadEvictedBundles),
         };
         let booted = crate::node_boot::boot_node(
             actor,

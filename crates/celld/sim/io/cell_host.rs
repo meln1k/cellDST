@@ -164,13 +164,18 @@ impl std::ops::DerefMut for Open {
     }
 }
 
+/// The bundle loop's interval (`CELLD_LOG_FLUSH_MS`, 2 s by default) with
+/// the fleet's **bundles** extra: a session passes the 512 bundles its row
+/// index holds within a minute. Without it no bundle is written.
+const BUNDLE_FLUSH_MS: u64 = 100;
+
 /// The world's wall clock, for what the checks time.
 pub type WorldClock = Arc<dyn Fn() -> i64 + Send + Sync>;
 
 impl SimCellHost {
     /// Start a node's host over its bucket client `store` and its disk's
-    /// SQLite VFS `vfs`, keeping cells under `data_dir` and reporting to
-    /// `observer`. Runs in the node's domain, which the replicator's loops
+    /// SQLite VFS `vfs`, keeping cells under `data_dir`, tiering writes into
+    /// bundles with `bundles`, and reporting to `observer`. Runs in the node's domain, which the replicator's loops
     /// belong to.
     #[allow(clippy::too_many_arguments)]
     pub fn start(
@@ -178,6 +183,7 @@ impl SimCellHost {
         store: Arc<dyn object_store::ObjectStore>,
         vfs: &str,
         epoch_gc: bool,
+        bundles: bool,
         node: &str,
         world_ms: WorldClock,
         node_seen_ms: WorldClock,
@@ -190,7 +196,7 @@ impl SimCellHost {
             data_dir,
             store,
             None,
-            0,
+            if bundles { BUNDLE_FLUSH_MS } else { 0 },
             vfs,
             LtxConfig {
                 // A paged restore needs a chain far larger than any

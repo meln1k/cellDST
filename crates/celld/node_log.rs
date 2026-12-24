@@ -44,7 +44,10 @@ use crate::bucket::Bucket;
 use crate::ltx_repl::ShipEntry;
 use crate::peer_auth::PeerAuth;
 
+pub(crate) mod bundles;
 mod recovery_progress;
+
+use bundles::BundleIndex;
 
 /// The one peer-POST boundary used by the node log.
 ///
@@ -307,133 +310,6 @@ const RECOVERY_GATHER_WINDOW_BYTES: u64 = 512 * 1024 * 1024;
 /// stay below a small fleet's cell count, so a close does not fan out one
 /// listing per cell at once.
 const COVERAGE_READ_CONCURRENCY: usize = 16;
-const BUNDLE_ROW_INDEX_CAPACITY: usize = 512;
-const BUNDLE_GC_EXAMINED_PER_TICK: usize = 512;
-
-struct IndexedBundle {
-    cells: BTreeSet<String>,
-    rows: Option<Vec<celld_ltx::bundle::BundleRow>>,
-}
-
-#[derive(Default)]
-struct BundleIndex {
-    bundles: BTreeMap<String, IndexedBundle>,
-    by_cell: BTreeMap<String, BTreeSet<String>>,
-    recent: std::collections::VecDeque<String>,
-    /// The highest txid whose row metadata left `recent`, per cell epoch. A
-    /// cell needs its evicted bundles only until its per-cell coverage passes
-    /// this cut, so a covered cell costs no bundle read.
-    evicted: BTreeMap<(String, u64), u64>,
-}
-
-/// One cell epoch's view of the index. The rows, the evicted bundles, and
-/// their cut come from one lock: an eviction between two reads could drop a
-/// bundle from both the rows and the evicted set.
-struct CellBundleRows {
-    located: Vec<celld_ltx::LocatedRow>,
-    evicted: Vec<String>,
-    evicted_through: Option<u64>,
-}
-
-impl BundleIndex {
-    fn insert(&mut self, key: String, rows: Vec<celld_ltx::bundle::BundleRow>) {
-        let cells: BTreeSet<String> = rows.iter().map(|row| row.cell.clone()).collect();
-        for cell in &cells {
-            self.by_cell
-                .entry(cell.clone())
-                .or_default()
-                .insert(key.clone());
-        }
-        self.recent.push_back(key.clone());
-        let previous = self.bundles.insert(
-            key.clone(),
-            IndexedBundle {
-                cells,
-                rows: Some(rows),
-            },
-        );
-        debug_assert!(
-            previous.is_none(),
-            "bundle keys are unique within a session"
-        );
-        while self.recent.len() > BUNDLE_ROW_INDEX_CAPACITY {
-            let oldest = self
-                .recent
-                .pop_front()
-                .expect("an over-capacity bundle row index is not empty");
-            let rows = self
-                .bundles
-                .get_mut(&oldest)
-                .and_then(|bundle| bundle.rows.take());
-            for row in rows.into_iter().flatten() {
-                let through = self.evicted.entry((row.cell, row.cell_epoch)).or_default();
-                *through = (*through).max(row.txid);
-            }
-        }
-    }
-
-    fn rows(&self, key: &str) -> Option<Vec<celld_ltx::bundle::BundleRow>> {
-        self.bundles.get(key).and_then(|bundle| bundle.rows.clone())
-    }
-
-    fn bundles_for(&self, cell: &str) -> Vec<(String, Option<Vec<celld_ltx::bundle::BundleRow>>)> {
-        self.by_cell.get(cell).map_or_else(Vec::new, |keys| {
-            keys.iter()
-                .filter_map(|key| {
-                    self.bundles
-                        .get(key)
-                        .map(|bundle| (key.clone(), bundle.rows.clone()))
-                })
-                .collect()
-        })
-    }
-
-    fn cell_rows(&self, cell: &str, epoch: u64) -> CellBundleRows {
-        let mut located = Vec::new();
-        let mut evicted = Vec::new();
-        for key in self.by_cell.get(cell).into_iter().flatten() {
-            let Some(bundle) = self.bundles.get(key) else {
-                continue;
-            };
-            match &bundle.rows {
-                Some(rows) => located.extend(
-                    rows.iter()
-                        .filter(|row| row.cell == cell && row.cell_epoch == epoch)
-                        .map(|row| celld_ltx::LocatedRow {
-                            source: key.clone(),
-                            row: row.clone(),
-                        }),
-                ),
-                None => evicted.push(key.clone()),
-            }
-        }
-        CellBundleRows {
-            located,
-            evicted,
-            evicted_through: self.evicted.get(&(cell.to_string(), epoch)).copied(),
-        }
-    }
-
-    fn remove(&mut self, keys: &[String]) {
-        let removed: BTreeSet<&str> = keys.iter().map(String::as_str).collect();
-        for key in &removed {
-            let Some(bundle) = self.bundles.remove(*key) else {
-                continue;
-            };
-            for cell in bundle.cells {
-                let empty = self.by_cell.get_mut(&cell).is_some_and(|cell_keys| {
-                    cell_keys.remove(*key);
-                    cell_keys.is_empty()
-                });
-                if empty {
-                    self.by_cell.remove(&cell);
-                }
-            }
-        }
-        self.recent.retain(|key| !removed.contains(key.as_str()));
-    }
-}
-
 /// A contender observes a live recovery before it tries to replace it. The
 /// node-log tail is bounded to the flush window, so thirty seconds is enough
 /// for the elected reader in normal operation and still leaves ninety seconds
@@ -3981,6 +3857,9 @@ pub struct NodeLogManager {
     /// One-slot cache for the compactor's fetches: bundles are read many
     /// rows at a time, and re-GETting per row would refund the savings.
     bundle_cache: tokio::sync::Mutex<Option<(String, Arc<Vec<u8>>)>>,
+    /// The simulator's planted bug: GC downloads evicted bundles again.
+    #[cfg(all(test, celld_internal_tests))]
+    reread_evicted_bundles: std::sync::atomic::AtomicBool,
     /// The gray-follower ledger: append timings in, eviction verdicts and
     /// the quarantine out. Outlives every shipper swap.
     health: Arc<Mutex<celld_logic::log_evict::FollowerHealth>>,
@@ -4406,6 +4285,8 @@ impl NodeLogManager {
             bundle_index: Mutex::new(BundleIndex::default()),
             bundle_gc_cursor: tokio::sync::Mutex::new(None),
             bundle_cache: tokio::sync::Mutex::new(None),
+            #[cfg(all(test, celld_internal_tests))]
+            reread_evicted_bundles: Default::default(),
             health: Arc::new(Mutex::new(celld_logic::log_evict::FollowerHealth::default())),
             policy: Arc::new(policy),
             suspect_self: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -6197,108 +6078,6 @@ impl NodeLogManager {
         Ok(())
     }
 
-    pub async fn gc_bundles(&self) -> anyhow::Result<()> {
-        // Bound both the listing and the work. Restarting at the prefix
-        // every tick starved newer, covered bundles behind an undrained
-        // prefix forever. Advance after every examination, even a failed GET,
-        // and wrap only when the page reaches the end of the session.
-        const TICK_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
-        let mut cursor = self.bundle_gc_cursor.lock().await;
-        let started = mono_ms();
-        let prefix = format!("log/{}/bundle/", self.session);
-        let page = self
-            .bucket
-            .list_page(
-                &prefix,
-                cursor.as_deref(),
-                BUNDLE_GC_EXAMINED_PER_TICK,
-                None,
-            )
-            .await?;
-        let mut covered: BTreeMap<(String, u64), u64> = BTreeMap::new();
-        let mut deletable: Vec<(String, usize)> = Vec::new();
-        let mut exhausted = true;
-        for (examined, meta) in page.objects.into_iter().enumerate() {
-            // Always examine one object so a slow listing cannot prevent
-            // progress. The budget can stop the remainder of the page.
-            if examined > 0 && mono_ms().saturating_sub(started) > TICK_BUDGET.as_millis() as u64 {
-                exhausted = false;
-                break;
-            }
-            let key = meta.key;
-            *cursor = Some(key.clone());
-            let indexed = {
-                let index = self.bundle_index.lock().unwrap();
-                index.rows(&key)
-            };
-            let rows = match indexed {
-                Some(rows) => rows,
-                None => {
-                    let Ok(Some((bytes, _))) = self.bucket.get(&key).await else {
-                        continue;
-                    };
-                    match celld_ltx::bundle::decode_rows(&bytes) {
-                        Ok(rows) => rows,
-                        Err(_) => continue,
-                    }
-                }
-            };
-            let mut paired = Vec::with_capacity(rows.len());
-            for row in &rows {
-                let cache_key = (row.cell.clone(), row.cell_epoch);
-                // A cached watermark answers only the rows it reaches; a
-                // higher row asks again, because only that question may read
-                // the retired mark.
-                let watermark = match covered.get(&cache_key) {
-                    Some(watermark) if *watermark >= row.txid => *watermark,
-                    cached => {
-                        let cached = cached.copied().unwrap_or(0);
-                        let watermark = self
-                            .ltx
-                            .covered_txid(&row.cell, row.cell_epoch, row.txid)
-                            .await
-                            .max(cached);
-                        covered.insert(cache_key, watermark);
-                        watermark
-                    }
-                };
-                paired.push((row.txid, watermark));
-                // One uncovered row retains the whole bundle. Do not pay
-                // for every other cell before reaching the same answer.
-                if !log_tier::bundle_deletable([(row.txid, watermark)]) {
-                    break;
-                }
-            }
-            if !log_tier::bundle_deletable(paired) {
-                continue;
-            }
-            deletable.push((key, rows.len()));
-        }
-        if exhausted && !page.truncated {
-            *cursor = None;
-        }
-        if deletable.is_empty() {
-            return Ok(());
-        }
-        // One DeleteObjects request instead of one DELETE per bundle: the
-        // lab priced the per-key path at 9k class A operations an hour.
-        let keys: Vec<String> = deletable.iter().map(|(key, _)| key.clone()).collect();
-        let gone = self.bucket.delete_many(&keys).await;
-        if !gone.is_empty() {
-            let rows: usize = deletable
-                .iter()
-                .filter(|(key, _)| gone.contains(key))
-                .map(|(_, rows)| rows)
-                .sum();
-            self.bundle_index.lock().unwrap().remove(&gone);
-            info!(
-                bundles = gone.len(),
-                rows, "bundle GC: drained bundles deleted in one batch"
-            );
-        }
-        Ok(())
-    }
-
     /// Eager recovery ("Recovery is one verb"): every maintenance tick,
     /// sweep `log/` for a foreign, unsealed record whose owner's lease has
     /// expired, and recover it — traffic or none. Lazy-only recovery left
@@ -6677,120 +6456,6 @@ impl NodeLogManager {
         // credit rows the scan never saw, so `closing` quiesces the sink
         // and late writes ride per-cell acks instead.
         !self.closing.load(Ordering::SeqCst) && self.inner.lock().unwrap().is_some()
-    }
-
-    /// One cell epoch's retained bundle rows, for the compaction overlay.
-    /// A slow cell can outlive the bounded row index, so a row that left the
-    /// index is read from the persisted bundles that the membership names.
-    pub(crate) async fn rows_for(
-        &self,
-        cell: &str,
-        epoch: u64,
-    ) -> anyhow::Result<Vec<celld_ltx::LocatedRow>> {
-        let CellBundleRows {
-            mut located,
-            evicted,
-            evicted_through,
-        } = self.bundle_index.lock().unwrap().cell_rows(cell, epoch);
-        // The cell is normally resident for the whole compaction, so the
-        // answer is its per-cell watermark; see `LtxRepl::covered_txid`.
-        let covered = self
-            .ltx
-            .covered_txid(cell, epoch, evicted_through.unwrap_or(0))
-            .await;
-        if evicted_through.is_some_and(|through| covered < through) {
-            // A cache is not the source of truth. A slow cell can lose its
-            // first row long before it reaches the compaction threshold.
-            // Fetch only the evicted bundles that contain the cell, with
-            // bounded concurrency. A failed read must fail the compaction;
-            // treating it as no rows would hide a gap or report false
-            // completion.
-            let fetches = evicted.into_iter().map(|key| async move {
-                let rows = match self.bucket.get(&key).await? {
-                    Some((bytes, _)) => celld_ltx::bundle::decode_rows(&bytes)?,
-                    // GC removes only rows covered by the per-cell layout.
-                    // A concurrent deletion is safe to omit.
-                    None => Vec::new(),
-                };
-                anyhow::Ok((key, rows))
-            });
-            let mut fetches =
-                futures_util::stream::iter(fetches).buffer_unordered(COVERAGE_READ_CONCURRENCY);
-            while let Some(fetched) = fetches.next().await {
-                let (key, rows) = fetched?;
-                located.extend(
-                    rows.into_iter()
-                        .filter(|row| row.cell == cell && row.cell_epoch == epoch)
-                        .map(|row| celld_ltx::LocatedRow {
-                            source: key.clone(),
-                            row,
-                        }),
-                );
-            }
-        }
-        // A folded L0 can cover several rows still in the index. The
-        // overlay deduplicates file starts, not interior transactions;
-        // returning those rows merges the same transaction twice.
-        located.retain(|located| located.row.txid > covered);
-        Ok(located)
-    }
-
-    pub(crate) async fn fetch_bundle(&self, source: &str) -> anyhow::Result<Vec<u8>> {
-        {
-            let cache = self.bundle_cache.lock().await;
-            if let Some((key, bytes)) = cache.as_ref() {
-                if key == source {
-                    return Ok(bytes.as_ref().clone());
-                }
-            }
-        }
-        let Some((bytes, _)) = self.bucket.get(source).await? else {
-            anyhow::bail!("bundle {source} vanished");
-        };
-        let bytes: Vec<u8> = bytes.to_vec();
-        *self.bundle_cache.lock().await = Some((source.to_string(), Arc::new(bytes.clone())));
-        Ok(bytes)
-    }
-
-    /// Compaction can encounter a snapshot row larger than its input budget.
-    /// Read only that row's requested bytes, without cloning or caching its
-    /// complete bundle. The compactor validates the assembled LTX checksum.
-    pub(crate) async fn fetch_bundle_range(
-        &self,
-        located: &celld_ltx::LocatedRow,
-        offset: u64,
-        len: u64,
-    ) -> anyhow::Result<Vec<u8>> {
-        use crate::bucket::{BlobConditions, BlobRange, BlobRead};
-        let len = len.min(located.row.len.saturating_sub(offset));
-        if len == 0 {
-            return Ok(Vec::new());
-        }
-        let offset = located
-            .row
-            .offset
-            .checked_add(offset)
-            .ok_or_else(|| anyhow!("bundle row range overflows"))?;
-        let BlobRead::Hit(mut blob) = self
-            .bucket
-            .get_blob(
-                &located.source,
-                BlobRange::Bounded {
-                    offset,
-                    length: len,
-                },
-                &BlobConditions::default(),
-            )
-            .await?
-        else {
-            anyhow::bail!("bundle {} vanished", located.source);
-        };
-        let mut bytes = Vec::new();
-        while let Some(chunk) = blob.body.next().await {
-            bytes.extend_from_slice(&chunk.map_err(|error| anyhow!(error))?);
-        }
-        anyhow::ensure!(bytes.len() as u64 == len, "bundle row range is short");
-        Ok(bytes)
     }
 
     /// Declare that `leader`'s log epoch `record.epoch` lost acknowledged
