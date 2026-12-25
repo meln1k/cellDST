@@ -57,6 +57,10 @@ use crate::replication::SyncWait;
 use crate::replication::{EvictionAbandon, EvictionRestoreArtifact};
 use celld_logic::durability::{proof_deadline, ProofProgress, ProofWait};
 
+mod l0_gc;
+#[cfg(all(test, celld_internal_tests))]
+pub(crate) use l0_gc::PlantedL0Gc;
+
 /// Max cells uploading concurrently across the node. Caps blocking-pool threads
 /// and in-flight object-store requests under high write fan-out.
 const SYNC_CONCURRENCY: usize = 64;
@@ -618,6 +622,17 @@ pub(crate) struct LtxConfig {
     /// (`CELLD_LTX_RETENTION_SECS`, unset or `0`). `Some(0)` is on with no
     /// grace, a value the environment cannot express.
     pub(crate) epoch_gc_grace_ms: Option<u64>,
+    /// How old an L1 object must be before L0 GC deletes the L0 objects it
+    /// covers, or `None` when L0 GC is off (`CELLD_LTX_L0_RETENTION_SECS`:
+    /// unset is [`l0_gc::L0_GC_GRACE_MS`], `0` is off).
+    ///
+    /// Unlike epoch GC, L0 GC is on by default. Epoch GC deletes the only
+    /// copy of an older epoch's history, which is the operator's decision.
+    /// L0 GC deletes only objects whose rows L1 objects of the same epoch
+    /// already hold, and a restore prefers the higher level, so no reader
+    /// loses anything it could reach; without it the bucket grows by one
+    /// object per upload forever (denoland/celld#303).
+    pub(crate) l0_gc_grace_ms: Option<u64>,
     /// Bytes per second a paged cell hydrates in the background, 0 for none
     /// (`CELLD_LTX_HYDRATE_MBPS`).
     pub(crate) hydrate_bytes_per_s: u64,
@@ -656,6 +671,11 @@ impl LtxConfig {
                 .unwrap_or(None)
                 .filter(|secs| *secs > 0)
                 .map(|secs| secs.saturating_mul(1000)),
+            l0_gc_grace_ms: match optional_u64("CELLD_LTX_L0_RETENTION_SECS").unwrap_or(None) {
+                None => Some(l0_gc::L0_GC_GRACE_MS),
+                Some(0) => None,
+                Some(secs) => Some(secs.saturating_mul(1000)),
+            },
             hydrate_bytes_per_s: optional_u64("CELLD_LTX_HYDRATE_MBPS")
                 .unwrap_or(None)
                 .unwrap_or(DEFAULT_HYDRATE_MBPS)
@@ -1382,6 +1402,11 @@ pub struct LtxRepl {
     /// turning it on is the operator's decision, not a side effect of an
     /// upgrade.
     epoch_gc_grace_ms: Option<u64>,
+    /// See [`LtxConfig::l0_gc_grace_ms`].
+    l0_gc_grace_ms: Option<u64>,
+    /// The simulator's planted L0 GC bug, if any.
+    #[cfg(all(test, celld_internal_tests))]
+    l0_gc_planted: Mutex<Option<l0_gc::PlantedL0Gc>>,
     /// The cell's TRUNCATE checkpoint threshold. Passive checkpoints never
     /// shrink the WAL FILE, so after every periodic restart the capture's
     /// tail read spans the stale high-water region — ~350 KB per sync on
@@ -1621,6 +1646,9 @@ impl LtxRepl {
             covered_by_cell: Mutex::new(BTreeMap::new()),
             retired_marks: Mutex::new(BTreeMap::new()),
             epoch_gc_grace_ms: config.epoch_gc_grace_ms,
+            l0_gc_grace_ms: config.l0_gc_grace_ms,
+            #[cfg(all(test, celld_internal_tests))]
+            l0_gc_planted: Mutex::new(None),
             truncate_pages: Some(config.truncate_pages),
         }
     }

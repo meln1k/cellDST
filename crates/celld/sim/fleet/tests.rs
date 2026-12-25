@@ -216,8 +216,19 @@ fn every_planted_bug_is_caught() {
         ..Default::default()
     });
     let plain = with(Extras::default());
+    let compaction = with(Extras {
+        compaction: true,
+        ..Default::default()
+    });
     for (mutation, options, check) in [
         (Mutation::EarlyAck, plain, "lost-write"),
+        (Mutation::KeepCoveredL0, compaction, "l0-covered"),
+        (
+            Mutation::DeleteUncoveredL0,
+            compaction,
+            "l0-deleted-uncovered",
+        ),
+        (Mutation::DeleteNewestL0, compaction, "l0-tip-deleted"),
         (Mutation::BlindCas, plain, "one-writer"),
         (Mutation::BlindCas, plain, "epoch-reuse"),
         (Mutation::HideLtx, lost_record, "claim-over-lost-record"),
@@ -231,9 +242,20 @@ fn every_planted_bug_is_caught() {
         // `HideLtx` is caught only when a peer claims before the owner
         // restores its own record, which its next ownership read does; the
         // first seed of a lost-record sweep with it to reach that is 9.
+        // `DeleteUncoveredL0` deletes data, so some seeds reach no verdict:
+        // their cells never restore and a client's workload is lost. Such a
+        // seed catches nothing; for every other bug it fails the test.
+        let loses_verdicts = mutation == Mutation::DeleteUncoveredL0;
         let caught = (0..12).find(|seed| {
-            let fleet = fleet(*seed, options);
-            (fleet.violations.iter().chain(&fleet.watched)).any(|finding| kind_of(finding) == check)
+            let fleet = if loses_verdicts {
+                run(*seed, options).fleet
+            } else {
+                Some(fleet(*seed, options))
+            };
+            fleet.is_some_and(|fleet| {
+                (fleet.violations.iter().chain(&fleet.watched))
+                    .any(|finding| kind_of(finding) == check)
+            })
         });
         eprintln!("{mutation:?}: {check} caught it at seed {caught:?}");
         assert!(
@@ -287,4 +309,31 @@ fn a_seed_replays_the_same_run_in_process() {
         assert_eq!(first, fleet(5, options).trace, "{options:?}");
         assert_ne!(first, fleet(6, options).trace, "{options:?}");
     }
+}
+
+/// Every kind of L0 GC finding (`props/l0.rs`).
+const L0_KINDS: [&str; 3] = ["l0-covered", "l0-deleted-uncovered", "l0-tip-deleted"];
+
+/// Compaction only added L1 objects, and nothing deleted the L0 objects
+/// they covered, so a cell's epoch kept one L0 object per upload for as
+/// long as it lasted (denoland/celld#303). L0 GC now deletes them, and
+/// deletes no other L0 object.
+#[test]
+fn l0_gc_deletes_the_l0_objects_an_l1_covers() {
+    let options = with(Extras {
+        compaction: true,
+        ..Default::default()
+    });
+    let mut deletes = 0;
+    for seed in 0..4 {
+        let fleet = fleet(seed, options);
+        assert_clean(seed, &fleet, &L0_KINDS);
+        // The trace's bucket lines: `bucket @<ms> <node> delete
+        // cells/<cell>/ltx/e<epoch>/0000/<min>-<max>.ltx`.
+        deletes += (fleet.trace.iter())
+            .filter(|line| line.contains(" delete cells/") && line.contains("/0000/"))
+            .count();
+    }
+    // Clean is vacuous unless a pass deleted something.
+    assert!(deletes > 0, "no L0 GC pass deleted an L0 object");
 }

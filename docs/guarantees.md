@@ -15,12 +15,13 @@ a supervisor that restarts the process.
   write.
 - Ranged reads: a read must return the requested byte range and the bytes from
   that range.
-- For epoch GC (`CELLD_LTX_RETENTION_SECS`) only, list-after-write consistency:
-  a listing after a successful write must include the written object. Amazon
-  S3, Cloudflare R2, Google Cloud Storage, and Azure Blob Storage provide it. A
-  Tigris Global or Dual-region bucket provides it only in the region of the
-  write, so do not enable epoch GC on one when fleet nodes are in more than one
-  region.
+- For epoch GC (`CELLD_LTX_RETENTION_SECS`) and L0 GC
+  (`CELLD_LTX_L0_RETENTION_SECS`, on by default) only, list-after-write
+  consistency: a listing after a successful write must include the written
+  object. Amazon S3, Cloudflare R2, Google Cloud Storage, and Azure Blob
+  Storage provide it. A Tigris Global or Dual-region bucket provides it only in
+  the region of the write, so when fleet nodes are in more than one region, do
+  not enable epoch GC on one, and set `CELLD_LTX_L0_RETENTION_SECS=0`.
 
 The qualified stores are Amazon S3, Cloudflare R2, Tigris, Google Cloud Storage,
 and Azure Blob Storage. The release tests run against R2; the S3 path uses the
@@ -207,6 +208,20 @@ many cells into a node bundle and drain each segment into its per-cell prefix
 later. A bundle is deleted only when the per-cell prefixes cover every segment
 in it. A failed compaction retries after 30 seconds, backing off to at most 300
 seconds.
+
+Compaction merges a cell's L0 objects into L1 objects of the same epoch. Once
+an L1 object is five minutes old (`CELLD_LTX_L0_RETENTION_SECS`; `0` turns
+this off), the owner deletes the L0 objects of its own epoch that L1 objects
+cover. The age lets a reader that listed the epoch before the L1 object
+landed finish downloading the L0 objects it planned. Like Litestream's L0
+retention, it keeps the newest L0 object: a replica that loses its position
+finds it again from the L0 listing alone. It lists the epoch, then reads the
+ownership record, then deletes, the order epoch GC uses, so a successor that
+continues the epoch lists every L1 object the delete relied on; this needs
+[list-after-write consistency](#what-the-bucket-must-provide). Every level
+stays contiguous, so a restore plan is unchanged.
+The L0 object that a paged epoch opens with stays, because it names the epoch
+it continues. A facet stream keeps its L0 objects.
 
 ### The acknowledgement rule (RPO=0)
 

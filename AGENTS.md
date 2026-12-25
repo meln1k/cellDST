@@ -73,8 +73,9 @@ crates/celld/sim/sweep.sh 0 24 blind-cas           # with a planted bug
 CELLD_SIM_EXTRAS=drain \
   crates/celld/sim/sweep.sh 0 400                  # with an extra: lost-record,
                                                    # drain, alarms, grace, network,
-                                                   # storage, hang, bundles, a list,
-                                                   # all or swarm
+                                                   # storage, hang, bundles,
+                                                   # compaction, a list, all
+                                                   # or swarm
 CELLD_SIM_POSTURE=fleet CELLD_SIM_SEEDS=9..10 CELLD_SIM_TRACE=1 \
   cargo test --locked -p celld --lib \
   sim::fleet::sweep::fleet_sweep -- --ignored --nocapture   # replay

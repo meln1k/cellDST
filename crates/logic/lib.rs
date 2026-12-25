@@ -22,6 +22,7 @@ pub mod gate;
 pub mod http;
 pub mod isolate;
 pub mod kv;
+pub mod l0_gc;
 #[cfg(feature = "ledger")]
 mod ledger;
 pub mod log_evict;

@@ -25,6 +25,52 @@ pub(super) enum Mutation {
     /// Bundle GC downloads every bundle that left its node's row index
     /// again on each pass, as it did before it kept what they carry.
     RereadEvictedBundles,
+    /// L0 GC deletes nothing.
+    KeepCoveredL0,
+    /// L0 GC deletes L0 objects no L1 object covers.
+    DeleteUncoveredL0,
+    /// L0 GC deletes an epoch's newest L0 object.
+    DeleteNewestL0,
+}
+
+impl Mutation {
+    /// The bug this plants in L0 GC, if it is one: how it rewrites a pass's
+    /// plan (`crate::ltx_repl::PlantedL0Gc`).
+    pub(super) fn l0_gc(self) -> Option<crate::ltx_repl::PlantedL0Gc> {
+        use celld_logic::l0_gc::{covers, is_marker, newest, spans, ListedL1, Plan};
+        fn add(mut plan: Plan, l0: &[(u64, u64)], keep: impl Fn(usize) -> bool) -> Plan {
+            plan.delete
+                .extend((0..l0.len()).filter(|&index| keep(index)));
+            plan.delete.sort_unstable_by_key(|&index| l0[index]);
+            plan.delete.dedup();
+            plan
+        }
+        fn keep_covered(mut plan: Plan, _: &[(u64, u64)], _: &[ListedL1], _: u64) -> Plan {
+            plan.delete.clear();
+            plan
+        }
+        // Every L0 object but the newest and the marker, covered or not.
+        fn delete_uncovered(plan: Plan, l0: &[(u64, u64)], _: &[ListedL1], base: u64) -> Plan {
+            let newest = newest(l0);
+            add(plan, l0, |index| {
+                Some(index) != newest && !is_marker(base, l0[index])
+            })
+        }
+        // The newest L0 object too, once an L1 covers it.
+        fn delete_newest(plan: Plan, l0: &[(u64, u64)], l1: &[ListedL1], _: u64) -> Plan {
+            let spans = spans(l1.iter().map(|f| (f.min, f.max)).collect());
+            let newest = newest(l0);
+            add(plan, l0, |index| {
+                Some(index) == newest && covers(&spans, l0[index])
+            })
+        }
+        match self {
+            Mutation::KeepCoveredL0 => Some(keep_covered),
+            Mutation::DeleteUncoveredL0 => Some(delete_uncovered),
+            Mutation::DeleteNewestL0 => Some(delete_newest),
+            _ => None,
+        }
+    }
 }
 
 /// How a node proves a write durable before it acknowledges it.
@@ -100,10 +146,12 @@ pub(super) struct Extras {
     /// Every node runs the bundle loop (`CELLD_LOG_FLUSH_MS`), so a write
     /// is tiered into its session's bundles and bundle GC has work.
     pub(super) bundles: bool,
+    /// Every node runs additive L1 compaction, and with it L0 GC.
+    pub(super) compaction: bool,
 }
 
 impl Extras {
-    const NAMES: [&'static str; 8] = [
+    const NAMES: [&'static str; 9] = [
         "lost-record",
         "drain",
         "alarms",
@@ -112,6 +160,7 @@ impl Extras {
         "storage",
         "hang",
         "bundles",
+        "compaction",
     ];
 
     fn set(&mut self, name: &str, seed: u64) {
@@ -123,6 +172,7 @@ impl Extras {
             "storage" => self.storage = true,
             "hang" => self.hang = true,
             "bundles" => self.bundles = true,
+            "compaction" => self.compaction = true,
             // From a stream of its own.
             "grace" => {
                 use rand::{Rng as _, SeedableRng as _};
@@ -172,6 +222,9 @@ pub(super) fn from_environment() -> impl Fn(u64) -> NodeOptions {
             "silent-alarm" => Mutation::SilentAlarm,
             "ungapped-repair" => Mutation::UngappedRepair,
             "reread-evicted-bundles" => Mutation::RereadEvictedBundles,
+            "keep-covered-l0" => Mutation::KeepCoveredL0,
+            "delete-uncovered-l0" => Mutation::DeleteUncoveredL0,
+            "delete-newest-l0" => Mutation::DeleteNewestL0,
             other => panic!("no mutation {other}"),
         });
     let posture = match std::env::var("CELLD_SIM_POSTURE").as_deref() {

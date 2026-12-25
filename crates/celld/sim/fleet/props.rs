@@ -14,7 +14,10 @@
 //! ([`ENFORCED`]). The others are watched: a hit prints and fails nothing,
 //! until a sweep has shown what the hits are.
 
+mod l0;
+
 use super::core_view::{Adoption, CoreView};
+use super::options::Extras;
 use crate::sim::io::store::{Mutation, OUTSIDE};
 use bytes::Bytes;
 use std::collections::{BTreeMap, BTreeSet};
@@ -79,12 +82,14 @@ pub(super) struct Judged {
 
 /// Judge one run: every change the bucket applied, every runtime each
 /// process started, and every answer a client had. `bucket_proofs` says
-/// that every acknowledgement took a bucket proof (`CELLD_DURABILITY=bucket`).
+/// that every acknowledgement took a bucket proof (`CELLD_DURABILITY=bucket`),
+/// and `extras` what the nodes ran beyond the base.
 pub(super) fn check(
     changes: &[(Mutation, Option<Bytes>)],
     cores: &[CoreView],
     answers: &[Answer],
     bucket_proofs: bool,
+    extras: Extras,
 ) -> Judged {
     let mut unowned = BTreeSet::new();
     let mut findings: Vec<Finding> = Vec::new();
@@ -100,8 +105,8 @@ pub(super) fn check(
     let mut leases: BTreeMap<String, (String, u64, serde_json::Value)> = BTreeMap::new();
     // Each time someone outside the fleet deleted a cell's record.
     let mut losses: BTreeMap<String, Vec<Loss>> = BTreeMap::new();
-    // Each cell's LTX objects in the bucket now.
-    let mut ltx: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    // Each cell's LTX objects in the bucket now, for L0 GC's checks too.
+    let mut ledger = l0::L0Ledger::default();
 
     for (change, body) in changes {
         if let Some((cell, rest)) = cell_key(&change.path) {
@@ -111,7 +116,7 @@ pub(super) fn check(
                         losses.entry(cell.to_string()).or_default().push(Loss {
                             at_ms: change.at_ms,
                             written_ms: None,
-                            beside_ltx: ltx.get(cell).is_some_and(|ltx| !ltx.is_empty()),
+                            beside_ltx: ledger.has_ltx(cell),
                         });
                         continue;
                     }
@@ -213,11 +218,8 @@ pub(super) fn check(
                 }
                 history.push(record);
             } else if let Some(epoch) = ltx_epoch(rest) {
-                let objects = ltx.entry(cell.to_string()).or_default();
                 if body.is_some() {
-                    objects.insert(change.path.clone());
-                } else {
-                    objects.remove(&change.path);
+                    ledger.put(cell, rest, change.at_ms);
                 }
                 // A claim writes the record before any LTX, and the epoch
                 // in the key is the fence: a node only ever writes under an
@@ -233,7 +235,6 @@ pub(super) fn check(
                     })
                 };
                 if body.is_none() {
-                    // Epoch GC keeps the owner's epoch and the one before.
                     let newest = claims
                         .iter()
                         .filter(|((claimed, node, _), at_ms)| {
@@ -241,7 +242,18 @@ pub(super) fn check(
                         })
                         .map(|((_, _, epoch), _)| *epoch)
                         .max();
-                    if newest.is_none_or(|newest| epoch + 1 >= newest) {
+                    // Epoch GC keeps the deleting node's epoch and the one
+                    // before. In a run with L0 GC, an L0 object of such an
+                    // epoch that the node claimed is L0 GC's to delete
+                    // (`l0.rs`), and only a bad one of those is also a
+                    // delete from a kept epoch.
+                    let kept_epoch = newest.is_some_and(|n| epoch + 1 >= n);
+                    let l0_gc_epoch = extras.compaction && own && kept_epoch;
+                    let l0_findings =
+                        ledger.delete(cell, rest, &change.domain, l0_gc_epoch, change.at_ms);
+                    let bad = l0_findings.as_ref().is_none_or(|found| !found.is_empty());
+                    findings.extend(l0_findings.into_iter().flatten());
+                    if bad && (newest.is_none() || kept_epoch) {
                         findings.push((
                             "gc-kept-epoch",
                             format!(
@@ -340,6 +352,7 @@ pub(super) fn check(
                     ));
                 }
             }
+            ledger.lease(node, &generation, change.at_ms);
             leases.insert(node.to_string(), (generation, expires_ms, wire));
         }
     }
@@ -408,6 +421,8 @@ pub(super) fn check(
             ));
         }
     }
+    let end_ms = changes.iter().map(|(c, _)| c.at_ms).max().unwrap_or(0);
+    findings.extend(ledger.leftovers(&records, &leases, extras, end_ms));
     Judged { findings, unowned }
 }
 
