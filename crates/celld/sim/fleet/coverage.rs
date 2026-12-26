@@ -63,6 +63,7 @@ const PEER_REQUESTS: &[&str] = &[
 ];
 
 /// The `hint!` labels in shipped code, where moonpool's attrition strikes.
+/// Shipped code writes them with `crate::asyncrt::hint!`, which counts each hit.
 pub(super) const HINTS: &[&str] = &[
     "ltx sync: uploaded, not credited",
     "ltx activation: restored, not installed",

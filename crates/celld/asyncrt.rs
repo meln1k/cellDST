@@ -329,6 +329,19 @@ pub(crate) fn forward_audit(facts: &[crate::core_audit::Fact]) -> bool {
     })
 }
 
+/// moonpool's `hint!` at a point where a crash is worth trying, with its hit
+/// also counted for the system DST's coverage report (`sim/fleet/coverage.rs`).
+/// Await the result as `moonpool_buggify::hint!`'s.
+macro_rules! hint {
+    ($label:literal) => {{
+        let hint = moonpool_buggify::hint!($label);
+        #[cfg(celld_internal_tests)]
+        $crate::asyncrt::record_hint($label, hint.strike());
+        hint
+    }};
+}
+pub(crate) use hint;
+
 #[cfg(celld_internal_tests)]
 pub(crate) fn record_hint(label: &'static str, strike: moonpool_buggify::hint::Strike) {
     if strike == moonpool_buggify::hint::Strike::Killed {
