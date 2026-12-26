@@ -107,6 +107,7 @@ pub(super) fn simulate(
     builder: SimulationBuilder<Bundle>,
     verdict: &Verdict,
 ) -> SeedRun {
+    tune_allocator();
     crate::disk_bridge::reset_stacks();
     // `CELLD_SIM_CHECK_DETERMINISM` runs the seed twice and reports the
     // first draw where the runs diverge (moonpool's determinism canary).
@@ -131,6 +132,24 @@ pub(super) fn simulate(
     };
     let fleet = verdict.lock().unwrap().take();
     SeedRun { fleet, moonpool }
+}
+
+/// Keep glibc from returning freed heap top to the kernel between simulated
+/// cells and from mapping/unmapping large buffers per LTX file. Test-only:
+/// production's allocator is left to glibc.
+fn tune_allocator() {
+    #[cfg(all(celld_internal_tests, target_os = "linux", target_env = "gnu"))]
+    {
+        use std::sync::Once;
+        static ONCE: Once = Once::new();
+        ONCE.call_once(|| {
+            // SAFETY: mallopt only tunes the process allocator; failure returns 0.
+            unsafe {
+                libc::mallopt(libc::M_TRIM_THRESHOLD, 512 * 1024 * 1024);
+                libc::mallopt(libc::M_MMAP_THRESHOLD, 64 * 1024 * 1024);
+            }
+        });
+    }
 }
 
 /// `CELLD_SIM_SEEDS=0..20 cargo test … fleet_sweep -- --ignored`
