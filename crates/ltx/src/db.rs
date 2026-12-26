@@ -687,9 +687,8 @@ impl Db {
         // Execute a read query to obtain the read lock. On failure, roll back.
         if let Err(e) = self
             .rtx_conn
-            .query_row("SELECT COUNT(1) FROM _litestream_seq", [], |r| {
-                r.get::<_, i64>(0)
-            })
+            .prepare_cached("SELECT COUNT(1) FROM _litestream_seq")
+            .and_then(|mut statement| statement.query_row([], |r| r.get::<_, i64>(0)))
         {
             let _ = self.rtx_conn.execute_batch("ROLLBACK");
             return Err(sql_err(e));
@@ -855,10 +854,11 @@ impl Db {
             return Ok(());
         }
         self.conn
-            .execute_batch(
+            .prepare_cached(
                 "INSERT INTO _litestream_seq (id, seq) VALUES (1, 1) \
                  ON CONFLICT (id) DO UPDATE SET seq = seq + 1",
             )
+            .and_then(|mut statement| statement.execute([]))
             .map_err(sql_err)?;
         Ok(())
     }
@@ -2060,10 +2060,11 @@ impl Db {
         // Force a write so a restarted WAL has a new header and at least one
         // frame that verify can read.
         self.conn
-            .execute_batch(
+            .prepare_cached(
                 "INSERT INTO _litestream_seq (id, seq) VALUES (1, 1) \
                  ON CONFLICT (id) DO UPDATE SET seq = seq + 1",
             )
+            .and_then(|mut statement| statement.execute([]))
             .map_err(sql_err)?;
 
         // If the WAL header is unchanged, the WAL did not restart — done.
@@ -2213,9 +2214,14 @@ impl Db {
 
     /// Runs the raw `PRAGMA wal_checkpoint(<mode>)` and reads its 3-int result.
     fn run_checkpoint_pragma(&self, mode: CheckpointMode) -> Result<CheckpointPragma> {
-        let sql = format!("PRAGMA wal_checkpoint({mode})");
+        let sql = match mode {
+            CheckpointMode::Passive => "PRAGMA wal_checkpoint(PASSIVE)",
+            CheckpointMode::Full => "PRAGMA wal_checkpoint(FULL)",
+            CheckpointMode::Restart => "PRAGMA wal_checkpoint(RESTART)",
+            CheckpointMode::Truncate => "PRAGMA wal_checkpoint(TRUNCATE)",
+        };
         self.conn
-            .prepare_cached(&sql)
+            .prepare_cached(sql)
             .map_err(sql_err)?
             .query_row([], |row| {
                 Ok(CheckpointPragma {
