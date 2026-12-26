@@ -2752,7 +2752,7 @@ The extras so far:
   **drain-stalled**, a moonpool stall). celld now resets such a cell and
   restores it from the bucket (`Event::StorageFailed`, above). A scripted
   run makes the cell's database fail every read and checks that the cell
-  is reset and served again (`scenarios.rs`, the bad-sector run); seed 62
+  is reset and served again (`scenarios.rs`, the bad-sector run); seed 44
   covers the discard of a database a start failed on, which no scripted
   fault can reach.
 

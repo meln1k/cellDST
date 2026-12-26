@@ -107,7 +107,7 @@ fn a_lost_owner_record_is_refused_until_repaired() {
 /// A database whose write fails as its runtime starts is discarded, not
 /// cleaned up: a cleanup's final upload cannot read it, and waits forever.
 /// With moonpool's network and storage faults, the start's write fails with
-/// `SQLITE_IOERR_WRITE` (778) on seed 62. A pinned seed, because moonpool
+/// `SQLITE_IOERR_WRITE` (778) on seed 44. A pinned seed, because moonpool
 /// fails only the sectors a file already has: no scripted fault lands
 /// between the restore, which reads the new database, and the start, which
 /// appends to its empty WAL. The reset of a resident cell is scripted
@@ -119,7 +119,7 @@ fn a_database_a_start_failed_on_is_discarded() {
         storage: true,
         ..Default::default()
     });
-    let seed = 62;
+    let seed = 44;
     let outcome = run(seed, options);
     assert!(
         outcome.moonpool.is_empty(),
@@ -183,7 +183,7 @@ fn alarms_fire_and_survive_faults() {
         ..Default::default()
     });
     let mut fired = 0;
-    for seed in 0..2 {
+    for seed in 2..4 {
         let fleet = fleet(seed, options);
         assert_clean(seed, &fleet, &ALARM_KINDS);
         assert!(
@@ -268,8 +268,8 @@ fn every_planted_bug_is_caught() {
     // repair of a dead owner's record, or of the repairer's own, takes the
     // gap, and only after a peer held the record for a lease, so few seeds
     // reach that; these are from a lost-record sweep with the mutation
-    // (`CELLD_SIM_MUTATION=ungapped-repair`); 5 of 1,000 seeds reached it.
-    for seed in [268, 302] {
+    // (`CELLD_SIM_MUTATION=ungapped-repair`); 2 of 600 seeds reached it.
+    for seed in [115, 159] {
         let kinds = |options: NodeOptions| {
             let fleet = fleet(seed, options);
             (fleet.violations.iter().chain(&fleet.watched))
