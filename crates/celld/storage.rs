@@ -3967,6 +3967,14 @@ pub(crate) fn alarm_generation() -> i64 {
     rand::RngCore::next_u64(&mut crate::asyncrt::rng()) as i64
 }
 
+/// The alarm statements, one text each so the connection's statement cache
+/// compiles each once: every alarm write and every fire runs one of them.
+const ALARM_ARM_SQL: &str = "INSERT INTO _cf_ALARM(scope,at_ms,retry,counted_retry,generation) \
+     VALUES(?1,?2,0,0,?3) \
+     ON CONFLICT(scope) DO UPDATE SET \
+       at_ms=excluded.at_ms, retry=0, counted_retry=0, generation=?3";
+const ALARM_CONSUME_SQL: &str = "DELETE FROM _cf_ALARM WHERE scope=?1 AND at_ms=?2";
+
 /// Arm `scope`'s alarm at `at_ms` as a new installation, `generation`.
 pub(crate) fn arm_alarm(
     c: &Connection,
@@ -3974,24 +3982,17 @@ pub(crate) fn arm_alarm(
     at_ms: i64,
     generation: i64,
 ) -> rusqlite::Result<()> {
-    c.execute(
-        "INSERT INTO _cf_ALARM(scope,at_ms,retry,counted_retry,generation) \
-         VALUES(?1,?2,0,0,?3) \
-         ON CONFLICT(scope) DO UPDATE SET \
-           at_ms=excluded.at_ms, retry=0, counted_retry=0, generation=?3",
-        rusqlite::params![scope, at_ms, generation],
-    )
-    .map(|_| ())
+    c.prepare_cached(ALARM_ARM_SQL)?
+        .execute(rusqlite::params![scope, at_ms, generation])
+        .map(|_| ())
 }
 
 /// Consume the alarm that fired at `at_ms`. One the handler re-armed for
 /// another time stays.
 pub(crate) fn consume_alarm(c: &Connection, scope: &str, at_ms: i64) -> rusqlite::Result<()> {
-    c.execute(
-        "DELETE FROM _cf_ALARM WHERE scope=?1 AND at_ms=?2",
-        rusqlite::params![scope, at_ms],
-    )
-    .map(|_| ())
+    c.prepare_cached(ALARM_CONSUME_SQL)?
+        .execute(rusqlite::params![scope, at_ms])
+        .map(|_| ())
 }
 
 pub fn get_alarm(scope: &str) -> Option<i64> {

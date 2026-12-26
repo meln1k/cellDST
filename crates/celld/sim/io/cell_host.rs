@@ -877,7 +877,7 @@ fn answer(
 /// every change this connection made, plus every commit another connection
 /// made, plus the schema version.
 fn write_position(connection: &rusqlite::Connection) -> anyhow::Result<u64> {
-    let sample = |sql: &'static str| {
+    let sample = |sql: &str| {
         connection
             .prepare_cached(sql)
             .and_then(|mut statement| statement.query_row([], |row| row.get::<_, i64>(0)))
