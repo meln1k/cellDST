@@ -457,10 +457,11 @@ impl SimCellHost {
         let (snapshot, position) = crate::asyncrt::on_disk(move || {
             let armed = (|| {
                 crate::storage::atomically(&connection, |c| {
-                    c.execute("INSERT INTO sim_log(v) VALUES (?1)", [&value])?;
+                    append_log(c, &value)?;
                     crate::storage::arm_alarm(c, &scope, at_ms, generation)?;
-                    c.execute("DELETE FROM sim_alarm", [])?;
-                    c.execute("INSERT INTO sim_alarm(token) VALUES (?1)", [&value])?;
+                    c.prepare_cached("DELETE FROM sim_alarm")?.execute([])?;
+                    c.prepare_cached("INSERT INTO sim_alarm(token) VALUES (?1)")?
+                        .execute([&value])?;
                     Ok(())
                 })?;
                 let position = write_position(&connection)?;
@@ -766,19 +767,20 @@ impl SimCellHost {
         let (wrote, fired) = crate::asyncrt::on_disk(move || {
             let fired = (|| {
                 let due: Option<(i64, String)> = connection
-                    .query_row(
+                    .prepare_cached(
                         "SELECT a.at_ms, t.token FROM _cf_ALARM a, sim_alarm t \
                      WHERE a.scope=?1 AND a.at_ms<=?2",
-                        rusqlite::params![scope, due_by],
-                        |row| Ok((row.get(0)?, row.get(1)?)),
-                    )
+                    )?
+                    .query_row(rusqlite::params![scope, due_by], |row| {
+                        Ok((row.get(0)?, row.get(1)?))
+                    })
                     .optional()?;
                 let Some((at_ms, token)) = due else {
                     return anyhow::Ok((None, None));
                 };
                 crate::storage::atomically(&connection, |c| {
                     if !silent {
-                        c.execute("INSERT INTO sim_log(v) VALUES (?1)", [format!("{token}!")])?;
+                        append_log(c, &format!("{token}!"))?;
                     }
                     Ok(crate::storage::consume_alarm(c, &scope, at_ms)?)
                 })?;
@@ -846,7 +848,7 @@ fn answer(
     match method {
         "POST" => {
             let value = String::from_utf8_lossy(body).into_owned();
-            connection.execute("INSERT INTO sim_log(v) VALUES (?1)", [&value])?;
+            append_log(connection, &value)?;
             let position = write_position(connection)?;
             if let Some(alarm) = alarm {
                 *alarm.lock().unwrap() = read_alarm(connection, cell);
@@ -855,7 +857,7 @@ fn answer(
         }
         "GET" => {
             let values: Vec<String> = connection
-                .prepare("SELECT v FROM sim_log ORDER BY rowid")?
+                .prepare_cached("SELECT v FROM sim_log ORDER BY rowid")?
                 .query_map([], |row| row.get(0))?
                 .collect::<Result<_, _>>()?;
             // A write commits before its answer names it to the output gate:
@@ -875,11 +877,21 @@ fn answer(
 /// every change this connection made, plus every commit another connection
 /// made, plus the schema version.
 fn write_position(connection: &rusqlite::Connection) -> anyhow::Result<u64> {
-    let sample = |sql: &str| connection.query_row(sql, [], |row| row.get::<_, i64>(0));
+    let sample = |sql: &str| {
+        connection
+            .prepare_cached(sql)
+            .and_then(|mut statement| statement.query_row([], |row| row.get::<_, i64>(0)))
+    };
     let position = sample("SELECT total_changes()")?
         + sample("PRAGMA data_version")?
         + sample("PRAGMA schema_version")?;
     Ok(position as u64)
+}
+
+fn append_log(connection: &rusqlite::Connection, value: &str) -> rusqlite::Result<usize> {
+    connection
+        .prepare_cached("INSERT INTO sim_log(v) VALUES (?1)")?
+        .execute([value])
 }
 
 /// The scripted host behind the Actor's cell boundary. Inherent methods
