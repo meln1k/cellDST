@@ -52,6 +52,12 @@ pub(crate) trait Exec: Send + Sync + 'static {
     /// What its process's signals do to this domain's tasks.
     #[cfg(celld_internal_tests)]
     fn gate(&self) -> &ProcessGate;
+    /// The simulation's direct core-audit sink, when this domain has one.
+    #[cfg(celld_internal_tests)]
+    fn audit_hook(&self) -> Option<&AuditHook>;
+    /// The simulation's direct hint-coverage sink, when this domain has one.
+    #[cfg(celld_internal_tests)]
+    fn hint_hook(&self) -> Option<&HintHook>;
     fn services(&self) -> Arc<HostServices>;
     fn process_tag(&self) -> u64;
     /// The Tokio runtime under this domain, where there is one: the V8 arm
@@ -307,8 +313,40 @@ pub use ops::{
 };
 pub(crate) use ops::{enqueue_io_context, enqueue_unrefed};
 #[cfg(celld_internal_tests)]
-pub(crate) use process::{current_domain, enter, try_wall_ms, InDomain, ProcessGate};
+pub(crate) type AuditHook = Arc<dyn Fn(&[crate::core_audit::Fact]) + Send + Sync>;
+
+#[cfg(celld_internal_tests)]
+pub(crate) type HintHook = Arc<dyn Fn(&'static str) + Send + Sync>;
+
+#[cfg(celld_internal_tests)]
+pub(crate) fn forward_audit(facts: &[crate::core_audit::Fact]) -> bool {
+    process::with_audit_hook(|hook| match hook {
+        Some(hook) => {
+            hook(facts);
+            true
+        }
+        None => false,
+    })
+}
+
+#[cfg(celld_internal_tests)]
+pub(crate) fn record_hint(label: &'static str, strike: moonpool_buggify::hint::Strike) {
+    if strike == moonpool_buggify::hint::Strike::Killed {
+        process::with_hint_hook(|hook| {
+            if let Some(hook) = hook {
+                hook(label);
+            }
+        });
+    }
+}
+
+#[cfg(celld_internal_tests)]
+pub(crate) use process::{
+    current_domain, direct_audit_active, enter, try_wall_ms, InDomain, ProcessGate,
+};
 pub(crate) use provider_exec::ProviderExec;
+#[cfg(all(test, celld_internal_tests))]
+pub(crate) use provider_exec::SimHooks;
 pub use timer::{
     delay_queue, interval, interval_at, sleep, sleep_until, timeout, timeout_at, DelayQueue,
     Elapsed, Interval, MissedTickBehavior, Sleep,

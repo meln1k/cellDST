@@ -100,6 +100,18 @@ impl Process<Bundle> for CelldNode {
                 std::ptr::null_mut::<rusqlite::ffi::sqlite3>(),
             );
         }
+        let audit_core = core.clone();
+        let audit_time = moonpool_sim::SimTimeProvider::new(bundle.world.clone());
+        let audit_hook: Option<asyncrt::AuditHook> = Some(Arc::new(move |facts| {
+            let at_ms = crate::sim::moonpool::clock::world_wall_ms(&audit_time);
+            for fact in facts {
+                audit_core.apply(fact, at_ms);
+            }
+        }));
+        let hint_core = core.clone();
+        let hint_hook: Option<asyncrt::HintHook> = Some(Arc::new(move |label| {
+            hint_core.tally.lock().unwrap().hint(label);
+        }));
         let exec = ProviderExec::simulated(
             bundle.providers.clone(),
             Arc::new(WorldWallClock::new(bundle.world.clone(), clock)),
@@ -107,6 +119,10 @@ impl Process<Bundle> for CelldNode {
             services.clone(),
             bundle.providers.random().random::<u64>(),
             gate.clone(),
+            asyncrt::SimHooks {
+                audit: audit_hook,
+                hint: hint_hook,
+            },
         );
         let dyn_exec: Arc<dyn Exec> = exec.clone();
         services.bind_domain(asyncrt::DomainToken::new(&dyn_exec));

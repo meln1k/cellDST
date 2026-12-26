@@ -192,6 +192,13 @@ pub fn facts(state: &State, event: &Event, effects: &[Effect]) -> Vec<Fact> {
 
 /// Emit `facts` on `celld::core_audit`, each under its own event name.
 pub fn emit(facts: &[Fact]) {
+    // A simulated node delivers the facts directly to its CoreView. Its
+    // timeline is not read when that sink is installed, so skip the
+    // tracing serialization and timeline copies for those events.
+    #[cfg(celld_internal_tests)]
+    if crate::asyncrt::forward_audit(facts) {
+        return;
+    }
     for fact in facts {
         match fact {
             Fact::ReleaseAll => tracing::info!(target: "celld::core_audit", "core_release_all"),

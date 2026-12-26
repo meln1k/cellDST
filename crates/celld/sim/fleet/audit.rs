@@ -2,6 +2,7 @@
 //! events the actor emits, read back into the facts the checks judge.
 
 use super::core_view::CoreView;
+use super::coverage::probe_names;
 use super::coverage::PHASES;
 use crate::core_audit::{Applied, Fact, EFFECTS, EVENTS, NAMES, TIMERS};
 use crate::sim::moonpool::clock::WALL_EPOCH_MS;
@@ -24,6 +25,9 @@ pub(super) struct Audit {
     faults: Cell<usize>,
     /// How far moonpool's hint strikes have been read.
     hints: Cell<usize>,
+    /// Whether core facts arrive directly from the process's domain
+    /// ([`crate::asyncrt::AuditHook`]) instead of the moonpool timeline.
+    pub(super) direct: bool,
 }
 
 impl Default for Audit {
@@ -33,6 +37,7 @@ impl Default for Audit {
             views: BTreeMap::new(),
             faults: Cell::new(0),
             hints: Cell::new(0),
+            direct: false,
         }
     }
 }
@@ -48,15 +53,22 @@ impl Audit {
     /// Apply every audit event captured since the last call, in the order
     /// the cores emitted them.
     pub(super) fn catch_up(&mut self, trace: &dyn TraceQuery) {
-        let mut events: Vec<TraceEvent> = (NAMES.iter().zip(&self.cursors))
-            .flat_map(|(name, cursor)| trace.since(name, cursor))
-            .collect();
-        events.sort_by_key(|event| event.seq);
-        for strike in trace.since(HINT_STRUCK, &self.hints) {
-            let view = (self.views.get(&strike.source))
-                .unwrap_or_else(|| panic!("a hint strike in no process: {strike:?}"));
-            let label = strike.str("label").expect("a hint strike names its label");
-            view.tally.lock().unwrap().hint(label);
+        let events: Vec<TraceEvent> = if self.direct {
+            Vec::new()
+        } else {
+            let mut events: Vec<TraceEvent> = (NAMES.iter().zip(&self.cursors))
+                .flat_map(|(name, cursor)| trace.since(name, cursor))
+                .collect();
+            events.sort_by_key(|event| event.seq);
+            events
+        };
+        if !self.direct {
+            for strike in trace.since(HINT_STRUCK, &self.hints) {
+                let view = (self.views.get(&strike.source))
+                    .unwrap_or_else(|| panic!("a hint strike in no process: {strike:?}"));
+                let label = strike.str("label").expect("a hint strike names its label");
+                view.tally.lock().unwrap().hint(label);
+            }
         }
         for event in events {
             let view = (self.views.get(&event.source))
@@ -121,7 +133,7 @@ fn parse(event: &TraceEvent) -> Option<Fact> {
                     .map(|name| named(known, name))
                     .collect()
             };
-            let probes: Vec<&'static str> = Probe::ALL.iter().map(|probe| probe.name()).collect();
+            let probes = probe_names();
             Fact::Applied(Applied {
                 event: named(EVENTS, event.str("event")?)?,
                 timer: match event.str("timer")? {
@@ -139,7 +151,7 @@ fn parse(event: &TraceEvent) -> Option<Fact> {
                 probes: (list(event.str("probes")?))
                     .map(|pair| {
                         let (probe, count) = pair.rsplit_once('=')?;
-                        Some((named(&probes, probe)?, count.parse().ok()?))
+                        Some((named(probes, probe)?, count.parse().ok()?))
                     })
                     .collect::<Option<_>>()?,
                 detail: text("detail")?,

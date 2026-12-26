@@ -121,7 +121,9 @@ impl Run {
             store.set_blind_writes(options.planted(Mutation::BlindCas));
             store.set_hide_ltx(options.planted(Mutation::HideLtx));
             store.set_stale_owner_reads(options.planted(Mutation::UnverifiedAck));
-            run.0.lock().unwrap().store = store;
+            let mut state = run.0.lock().unwrap();
+            state.store = store;
+            state.audit.direct = true;
         }
         state.publish(RUN_KEY, run.clone());
         run
@@ -252,7 +254,9 @@ impl Run {
     /// What the checks judge.
     pub(super) fn record(&self) -> Record {
         let state = self.0.lock().unwrap();
-        let history = state.history.lock().unwrap().clone();
+        // The record is taken once, after the run ends; moving the core
+        // history out avoids duplicating every event line just to judge it.
+        let history = std::mem::take(&mut *state.history.lock().unwrap());
         Record {
             violations: state.violations.clone(),
             ops: state.ops.clone(),

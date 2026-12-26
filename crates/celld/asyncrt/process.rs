@@ -28,6 +28,32 @@ pub(crate) fn current_domain() -> Option<Arc<dyn Exec>> {
     CURRENT.with(|current| current.borrow().clone())
 }
 
+/// Whether the current simulated domain has a direct core-audit sink.
+pub(crate) fn direct_audit_active() -> bool {
+    CURRENT.with(|current| {
+        current
+            .borrow()
+            .as_deref()
+            .is_some_and(|exec| exec.audit_hook().is_some())
+    })
+}
+
+/// Call `f` with the current domain's audit hook, if it has one.
+pub(crate) fn with_audit_hook<R>(f: impl FnOnce(Option<&super::AuditHook>) -> R) -> R {
+    CURRENT.with(|current| {
+        let current = current.borrow();
+        f((current.as_deref()).and_then(Exec::audit_hook))
+    })
+}
+
+/// Call `f` with the current domain's hint hook, if it has one.
+pub(crate) fn with_hint_hook<R>(f: impl FnOnce(Option<&super::HintHook>) -> R) -> R {
+    CURRENT.with(|current| {
+        let current = current.borrow();
+        f((current.as_deref()).and_then(Exec::hint_hook))
+    })
+}
+
 /// Make `exec` the current domain until the guard drops. Only a simulated
 /// backend has more than the process's one domain.
 pub(crate) fn enter(exec: Arc<dyn Exec>) -> Entered {

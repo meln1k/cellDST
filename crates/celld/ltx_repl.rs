@@ -2778,7 +2778,10 @@ impl LtxRepl {
         });
         // The database is restored on disk and no handle names it yet: a
         // crash now leaves a restored file the next activation must judge.
-        moonpool_buggify::hint!("ltx activation: restored, not installed").await;
+        let hint = moonpool_buggify::hint!("ltx activation: restored, not installed");
+        #[cfg(celld_internal_tests)]
+        crate::asyncrt::record_hint("ltx activation: restored, not installed", hint.strike());
+        hint.await;
         // Shutdown publishes stop before it takes the close gate and this map.
         // An activation that linearizes first is in shutdown's snapshot; one
         // that linearizes later closes its just-opened database and cannot
@@ -4273,7 +4276,10 @@ async fn sync_cell(handle: CellHandle) -> Option<anyhow::Result<()>> {
     if let Some(last) = last {
         // The bucket holds the upload and nothing here says so yet: a crash
         // now leaves the acks unsent and the next owner restores past them.
-        moonpool_buggify::hint!("ltx sync: uploaded, not credited").await;
+        let hint = moonpool_buggify::hint!("ltx sync: uploaded, not credited");
+        #[cfg(celld_internal_tests)]
+        crate::asyncrt::record_hint("ltx sync: uploaded, not credited", hint.strike());
+        hint.await;
         // Advance the replica's uploaded watermark; `syncing` serializes
         // passes, so nothing else moved it meanwhile.
         // A close can win after staging, so credit only a still-open replica.

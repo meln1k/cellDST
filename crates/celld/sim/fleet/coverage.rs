@@ -25,8 +25,8 @@
 
 use crate::core_audit::{Applied, EFFECTS, EVENTS, TIMERS};
 use celld_logic::Probe;
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex};
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// Every name `State::phase_census` can give. The core does not export the
 /// list, so [`Tally::observe`] panics on a name that is not here.
@@ -70,6 +70,27 @@ pub(super) const HINTS: &[&str] = &[
     "node log: epoch published, not installed",
     "recovery: rows past a hole discarded",
 ];
+
+/// The probe names in `Probe::ALL` order, built once per process.
+pub(super) fn probe_names() -> &'static [&'static str] {
+    static NAMES: OnceLock<Vec<&'static str>> = OnceLock::new();
+    NAMES.get_or_init(|| Probe::ALL.iter().map(|probe| probe.name()).collect())
+}
+
+/// The index of a probe name in `Probe::ALL`.
+fn probe_index(name: &str) -> Option<usize> {
+    static INDEX: OnceLock<BTreeMap<&'static str, usize>> = OnceLock::new();
+    INDEX
+        .get_or_init(|| {
+            (probe_names())
+                .iter()
+                .enumerate()
+                .map(|(index, name)| (*name, index))
+                .collect()
+        })
+        .get(name)
+        .copied()
+}
 
 /// Every class with a closed list of names, in report order.
 fn closed_classes() -> [(&'static str, Vec<&'static str>); 8] {
@@ -127,19 +148,26 @@ impl Tally {
         for timer in &applied.timers {
             self.count("timer-scheduled", timer);
         }
-        let phases: BTreeSet<&'static str> =
-            applied.cells.iter().map(|(_, phase)| *phase).collect();
-        for phase in phases {
-            assert!(PHASES.contains(&phase), "phase {phase} is not in PHASES");
-            self.count("phase", phase);
+        let mut seen_phases = [false; PHASES.len()];
+        for (_, phase) in &applied.cells {
+            let index = (PHASES.iter().position(|known| known == phase))
+                .unwrap_or_else(|| panic!("phase {phase} is not in PHASES"));
+            if !seen_phases[index] {
+                seen_phases[index] = true;
+                self.count("phase", PHASES[index]);
+            }
         }
-        self.probes = (Probe::ALL.iter())
-            .map(|probe| {
-                (applied.probes.iter())
-                    .find(|(name, _)| *name == probe.name())
-                    .map_or(0, |(_, count)| *count)
-            })
-            .collect();
+        self.probes.clear();
+        self.probes.resize(Probe::ALL.len(), 0);
+        let mut seen = [false; Probe::ALL.len()];
+        for (name, count) in &applied.probes {
+            if let Some(index) = probe_index(name) {
+                if !seen[index] {
+                    seen[index] = true;
+                    self.probes[index] = *count;
+                }
+            }
+        }
     }
 
     /// How many times the process's core has taken the branch `probe`.
