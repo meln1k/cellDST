@@ -24,19 +24,17 @@ cargo test --release -p celld-sim --locked
 ```
 
 A sweep runs many seeds and prints one line per failing seed (`FAIL`) and
-per watched hit (`WATCH`). Build both modes optimized, in their own target
-directories:
+per watched hit (`WATCH`). Build both modes with the `sweep` profile
+(`Cargo.toml`), in their own target directories:
 
 ```sh
 # Validation on.
-CARGO_TARGET_DIR=target/sweep CARGO_PROFILE_DEV_OPT_LEVEL=2 \
-  CARGO_PROFILE_DEV_DEBUG=0 cargo build -p celld-sim
+CARGO_TARGET_DIR=target/sweep cargo build --profile sweep -p celld-sim
 # Validation off: no debug assertions, no overflow checks.
-CARGO_TARGET_DIR=target/sweep-nodebug CARGO_PROFILE_DEV_OPT_LEVEL=2 \
-  CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_DEV_DEBUG_ASSERTIONS=false \
-  CARGO_PROFILE_DEV_OVERFLOW_CHECKS=false cargo build -p celld-sim
+CARGO_TARGET_DIR=target/sweep-nodebug CARGO_PROFILE_SWEEP_DEBUG_ASSERTIONS=false \
+  CARGO_PROFILE_SWEEP_OVERFLOW_CHECKS=false cargo build --profile sweep -p celld-sim
 
-B=target/sweep/debug/celld-sim             # or target/sweep-nodebug/...
+B=target/sweep/sweep/celld-sim             # or target/sweep-nodebug/...
 $B --swarm --seeds 0..1000                 # a quick sweep
 seq 0 31 | xargs -P32 -I{} sh -c \
   "$B --swarm --seeds \$(({}*3125))..\$((({}+1)*3125)) > q.{}.txt"  # 100k

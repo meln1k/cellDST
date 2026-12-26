@@ -74,10 +74,8 @@ jobs:
           - mode: unvalidated
             debug_assertions: "false"
     env:
-      CARGO_PROFILE_DEV_OPT_LEVEL: "2"
-      CARGO_PROFILE_DEV_DEBUG: "0"
-      CARGO_PROFILE_DEV_DEBUG_ASSERTIONS: ${{ matrix.debug_assertions }}
-      CARGO_PROFILE_DEV_OVERFLOW_CHECKS: ${{ matrix.debug_assertions }}
+      CARGO_PROFILE_SWEEP_DEBUG_ASSERTIONS: ${{ matrix.debug_assertions }}
+      CARGO_PROFILE_SWEEP_OVERFLOW_CHECKS: ${{ matrix.debug_assertions }}
     steps:
       - uses: actions/checkout@v6
 
@@ -90,5 +88,5 @@ jobs:
       - name: Sweep
         run: |
           set -euo pipefail
-          cargo build -p celld-sim --locked
-          crates/sim/sweep.sh target/debug/celld-sim 0 10000
+          cargo build --profile sweep -p celld-sim --locked
+          crates/sim/sweep.sh target/sweep/celld-sim 0 10000

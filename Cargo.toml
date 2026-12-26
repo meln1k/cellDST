@@ -30,7 +30,8 @@ opt-level = 3
 [profile.dev.package.rsa]
 opt-level = 3
 
-# System DST sweeps (crates/celld/sim/sweep.sh): the shipped shell, the core
+# DST sweeps, of the system (crates/celld/sim/sweep.sh) and of the core
+# (crates/sim/sweep.sh). For the system DST: the shipped shell, the core
 # and moonpool run for thousands of seeds, and unoptimized they spend most of
 # a seed's CPU on code the dev profile leaves at opt-level 0. This profile
 # runs a seed about six times faster and keeps dev's debug assertions and
@@ -51,6 +52,12 @@ codegen-units = 1
 opt-level = 3
 codegen-units = 1
 [profile.sweep.package.celld-ltx]
+opt-level = 3
+codegen-units = 1
+# The core DST's simulator (crates/sim/sweep.sh). A workspace member that
+# `package."*"` does not cover: without this it runs at opt-level 0, 3-5x
+# slower than the opt-level 2 dev build it replaces.
+[profile.sweep.package.celld-sim]
 opt-level = 3
 codegen-units = 1
 [profile.sweep.package.moonpool-sim]
