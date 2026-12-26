@@ -17,13 +17,20 @@ const HASH_LOG: usize = 16;
 const HASH_SIZE: usize = 1 << HASH_LOG;
 const MATCH_FIND_LIMIT: usize = 10 + MIN_MATCH;
 
-/// The reusable state for the exact upstream fast compressor.
+/// The reusable state for the exact upstream fast compressor. The 136 KiB
+/// hash tables are allocated only when block compression is actually used:
+/// the legacy LZ4 frame encoder owns one of these but never calls it.
+#[derive(Default)]
 pub(crate) struct Compressor {
+    tables: Option<Tables>,
+}
+
+struct Tables {
     table: Vec<u16>,
     in_use: Vec<u32>,
 }
 
-impl Default for Compressor {
+impl Default for Tables {
     fn default() -> Self {
         Self {
             table: vec![0; HASH_SIZE],
@@ -36,6 +43,14 @@ impl Compressor {
     /// Compresses one independent block with the algorithm used by
     /// `github.com/pierrec/lz4/v4@v4.1.23`.
     pub(crate) fn compress(&mut self, src: &[u8]) -> Vec<u8> {
+        self.tables
+            .get_or_insert_with(Tables::default)
+            .compress(src)
+    }
+}
+
+impl Tables {
+    fn compress(&mut self, src: &[u8]) -> Vec<u8> {
         self.in_use.fill(0);
 
         let mut dst = vec![0; compress_bound(src.len())];

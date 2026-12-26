@@ -165,6 +165,9 @@ pub(crate) struct Encoder<W> {
     hash: Crc64,
     index: BTreeMap<u32, (u64, u64)>,
     compressor: crate::lz4_block::Compressor,
+    /// Reused across pages in the legacy frame encoding: `try_finish` ends each
+    /// page's independent frame while keeping its 64 KiB src/dst buffers.
+    legacy_frame: Option<lz4_flex::frame::FrameEncoder<Vec<u8>>>,
     page_encoding: PageEncoding,
     bytes_written: u64,
     previous_page_number: u32,
@@ -182,6 +185,19 @@ impl<W: Write> Encoder<W> {
     }
 
     fn new(writer: W, page_encoding: PageEncoding) -> Self {
+        let legacy_frame = match page_encoding {
+            PageEncoding::LegacyFrame => {
+                let frame_info = lz4_flex::frame::FrameInfo::new()
+                    .block_size(lz4_flex::frame::BlockSize::Max64KB)
+                    .block_mode(lz4_flex::frame::BlockMode::Independent)
+                    .content_checksum(true);
+                Some(lz4_flex::frame::FrameEncoder::with_frame_info(
+                    frame_info,
+                    Vec::new(),
+                ))
+            }
+            PageEncoding::SizedBlock => None,
+        };
         Self {
             writer,
             header: Header::default(),
@@ -189,6 +205,7 @@ impl<W: Write> Encoder<W> {
             hash: Crc64::new(),
             index: BTreeMap::new(),
             compressor: crate::lz4_block::Compressor::default(),
+            legacy_frame,
             page_encoding,
             bytes_written: 0,
             previous_page_number: 0,
@@ -240,7 +257,7 @@ impl<W: Write> Encoder<W> {
         }
 
         let offset = self.bytes_written;
-        let compressed = match self.page_encoding {
+        match self.page_encoding {
             PageEncoding::LegacyFrame => {
                 if page.flags != 0 {
                     return Err(Error::LTXCorrupted);
@@ -249,14 +266,16 @@ impl<W: Write> Encoder<W> {
                 // The pre-v0.5.2 Go encoder uses independent 64 KiB blocks and
                 // writes a content checksum. Litestream's legacy decoder expects
                 // the resulting eight-byte frame trailer (end mark + checksum).
-                let frame_info = lz4_flex::frame::FrameInfo::new()
-                    .block_size(lz4_flex::frame::BlockSize::Max64KB)
-                    .block_mode(lz4_flex::frame::BlockMode::Independent)
-                    .content_checksum(true);
-                let mut encoder =
-                    lz4_flex::frame::FrameEncoder::with_frame_info(frame_info, Vec::new());
-                encoder.write_all(data)?;
-                encoder.finish().map_err(|_| Error::LTXCorrupted)?
+                let frame = self
+                    .legacy_frame
+                    .as_mut()
+                    .expect("legacy encoding has a frame encoder");
+                frame.get_mut().clear();
+                frame.write_all(data)?;
+                frame.try_finish().map_err(|_| Error::LTXCorrupted)?;
+                let bytes = frame.get_ref();
+                self.writer.write_all(bytes)?;
+                self.bytes_written += bytes.len() as u64;
             }
             PageEncoding::SizedBlock => {
                 let compressed = self.compressor.compress(data);
@@ -266,11 +285,10 @@ impl<W: Write> Encoder<W> {
                     .map_err(|_| Error::LTXCorrupted)?
                     .to_be_bytes();
                 self.write_hashed(&size)?;
-                compressed
+                self.writer.write_all(&compressed)?;
+                self.bytes_written += compressed.len() as u64;
             }
-        };
-        self.writer.write_all(&compressed)?;
-        self.bytes_written += compressed.len() as u64;
+        }
         self.hash.update(data);
 
         self.previous_page_number = page.pgno;
