@@ -359,44 +359,6 @@ impl Drop for SqlCursor {
     }
 }
 
-/// Every table [`schema`] creates and every column it leaves in each. A
-/// database that already has all of them is current, and [`schema`] skips
-/// its migrations, so a new table, a new column or a new migration below
-/// must be listed here too, or existing databases never run it.
-/// `schema_lists_every_table_and_column` fails until it is.
-const CURRENT_SCHEMA: &[(&str, &[&str])] = &[
-    (
-        "_cf_ALARM",
-        &["at_ms", "counted_retry", "generation", "retry", "scope"],
-    ),
-    ("_cf_FACETS", &["image", "path", "scope"]),
-    ("_cf_KV", &["k", "scope", "v"]),
-    ("_cf_METADATA", &["actor_name", "scope"]),
-];
-
-/// Whether the database has every table and column in [`CURRENT_SCHEMA`].
-fn schema_is_current(c: &Connection) -> rusqlite::Result<bool> {
-    let mut statement = c.prepare_cached(
-        "SELECT m.name, p.name FROM sqlite_schema AS m, pragma_table_info(m.name) AS p \
-         WHERE m.type = 'table' AND m.name GLOB '_cf_*'",
-    )?;
-    let mut rows = statement.query([])?;
-    let mut found = 0;
-    while let Some(row) = rows.next()? {
-        let (table, column) = (row.get_ref(0)?.as_str()?, row.get_ref(1)?.as_str()?);
-        if (CURRENT_SCHEMA.iter())
-            .any(|(name, columns)| *name == table && columns.contains(&column))
-        {
-            found += 1;
-        }
-    }
-    Ok(found
-        == CURRENT_SCHEMA
-            .iter()
-            .map(|(_, columns)| columns.len())
-            .sum::<usize>())
-}
-
 #[doc(hidden)]
 pub fn schema(c: &Connection) -> anyhow::Result<()> {
     // OFF while schema() runs, then NORMAL for the steady state. schema()
@@ -409,75 +371,10 @@ pub fn schema(c: &Connection) -> anyhow::Result<()> {
     // CPU while warm cells ran at 22k (engine/pathological-load.md).
     c.pragma_update(None, "synchronous", "OFF")?;
     c.pragma_update(None, "journal_mode", "WAL")?;
-    // Every reopen of an already-current database would otherwise run the
-    // migration probes, CREATE TABLE IF NOT EXISTS statements and table_info
-    // pragma below (eight SQL compilations).
-    if !schema_is_current(c)? {
-        // celld shipped these as `kv`, `alarms` and `cell_metadata` until
-        // 2026-08-06 -- names a userland table can collide with, and which a
-        // library that drops everything except `_cf_*` will happily delete
-        // (denoland/celld#122). Cloudflare's own names are `_cf_KV`, `_cf_ALARM`
-        // and `_cf_METADATA`; adopt them and carry existing cells across. The
-        // rename is a metadata-only operation, and it runs before the CREATE
-        // statements so an already-migrated cell falls straight through.
-        for (legacy, current) in [
-            ("kv", "_cf_KV"),
-            ("alarms", "_cf_ALARM"),
-            ("cell_metadata", "_cf_METADATA"),
-        ] {
-            let exists = |name: &str| -> rusqlite::Result<bool> {
-                c.query_row(
-                    "SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1",
-                    [name],
-                    |_| Ok(()),
-                )
-                .optional()
-                .map(|found| found.is_some())
-            };
-            if exists(legacy)? && !exists(current)? {
-                c.execute_batch(&format!("ALTER TABLE {legacy} RENAME TO {current}"))?;
-            }
-        }
-        c.execute(
-            "CREATE TABLE IF NOT EXISTS _cf_KV \
-             (scope TEXT, k TEXT, v TEXT, PRIMARY KEY(scope,k))",
-            [],
-        )?;
-        c.execute(
-            "CREATE TABLE IF NOT EXISTS _cf_ALARM \
-             (scope TEXT PRIMARY KEY, at_ms INTEGER, retry INTEGER DEFAULT 0, \
-              counted_retry INTEGER NOT NULL DEFAULT 0, \
-              generation INTEGER NOT NULL DEFAULT 0)",
-            [],
-        )?;
-        c.execute(
-            "CREATE TABLE IF NOT EXISTS _cf_METADATA \
-             (scope TEXT PRIMARY KEY, actor_name TEXT)",
-            [],
-        )?;
-        c.execute(
-            "CREATE TABLE IF NOT EXISTS _cf_FACETS \
-             (scope TEXT NOT NULL, path TEXT NOT NULL, image BLOB NOT NULL, \
-              PRIMARY KEY(scope,path)) WITHOUT ROWID",
-            [],
-        )?;
-        let alarm_columns = {
-            let mut statement = c.prepare("PRAGMA table_info(_cf_ALARM)")?;
-            let columns = statement.query_map([], |row| row.get::<_, String>(1))?;
-            columns.collect::<rusqlite::Result<Vec<_>>>()?
-        };
-        if !alarm_columns.iter().any(|column| column == "generation") {
-            c.execute(
-                "ALTER TABLE _cf_ALARM ADD COLUMN generation INTEGER NOT NULL DEFAULT 0",
-                [],
-            )?;
-        }
-        if !alarm_columns.iter().any(|column| column == "counted_retry") {
-            c.execute(
-                "ALTER TABLE _cf_ALARM ADD COLUMN counted_retry INTEGER NOT NULL DEFAULT 0",
-                [],
-            )?;
-        }
+    let version: i64 = c.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if version < SCHEMA_VERSION {
+        migrate(c)?;
+        c.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     }
     // NORMAL, not the FULL default: with WAL, commits then skip the
     // per-commit WAL fsync (measured 1.4ms -> 19us per put on cloud
@@ -487,6 +384,84 @@ pub fn schema(c: &Connection) -> anyhow::Result<()> {
     // loss is LTX replication either way, and replicated-WAL setups
     // conventionally run NORMAL.
     c.pragma_update(None, "synchronous", "NORMAL")?;
+    Ok(())
+}
+
+/// The version `migrate` brings a cell database to, kept in its
+/// `PRAGMA user_version`; application SQL cannot set that pragma
+/// (`allowed_sql_pragma`). A database below it, such as a new one, one from
+/// before the version existed, or one `delete_all_with_alarm` reset, runs
+/// `migrate`; a current one skips it. Every step of `migrate` is idempotent,
+/// so a new step goes at its end and raises this number.
+const SCHEMA_VERSION: i64 = 1;
+
+/// Create and upgrade celld's own `_cf_*` tables.
+fn migrate(c: &Connection) -> anyhow::Result<()> {
+    // celld shipped these as `kv`, `alarms` and `cell_metadata` until
+    // 2026-08-06 -- names a userland table can collide with, and which a
+    // library that drops everything except `_cf_*` will happily delete
+    // (denoland/celld#122). Cloudflare's own names are `_cf_KV`, `_cf_ALARM`
+    // and `_cf_METADATA`; adopt them and carry existing cells across. The
+    // rename is a metadata-only operation, and it runs before the CREATE
+    // statements so an already-migrated cell falls straight through.
+    for (legacy, current) in [
+        ("kv", "_cf_KV"),
+        ("alarms", "_cf_ALARM"),
+        ("cell_metadata", "_cf_METADATA"),
+    ] {
+        let exists = |name: &str| -> rusqlite::Result<bool> {
+            c.query_row(
+                "SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1",
+                [name],
+                |_| Ok(()),
+            )
+            .optional()
+            .map(|found| found.is_some())
+        };
+        if exists(legacy)? && !exists(current)? {
+            c.execute_batch(&format!("ALTER TABLE {legacy} RENAME TO {current}"))?;
+        }
+    }
+    c.execute(
+        "CREATE TABLE IF NOT EXISTS _cf_KV \
+         (scope TEXT, k TEXT, v TEXT, PRIMARY KEY(scope,k))",
+        [],
+    )?;
+    c.execute(
+        "CREATE TABLE IF NOT EXISTS _cf_ALARM \
+         (scope TEXT PRIMARY KEY, at_ms INTEGER, retry INTEGER DEFAULT 0, \
+          counted_retry INTEGER NOT NULL DEFAULT 0, \
+          generation INTEGER NOT NULL DEFAULT 0)",
+        [],
+    )?;
+    c.execute(
+        "CREATE TABLE IF NOT EXISTS _cf_METADATA \
+         (scope TEXT PRIMARY KEY, actor_name TEXT)",
+        [],
+    )?;
+    c.execute(
+        "CREATE TABLE IF NOT EXISTS _cf_FACETS \
+         (scope TEXT NOT NULL, path TEXT NOT NULL, image BLOB NOT NULL, \
+          PRIMARY KEY(scope,path)) WITHOUT ROWID",
+        [],
+    )?;
+    let alarm_columns = {
+        let mut statement = c.prepare("PRAGMA table_info(_cf_ALARM)")?;
+        let columns = statement.query_map([], |row| row.get::<_, String>(1))?;
+        columns.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    if !alarm_columns.iter().any(|column| column == "generation") {
+        c.execute(
+            "ALTER TABLE _cf_ALARM ADD COLUMN generation INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    if !alarm_columns.iter().any(|column| column == "counted_retry") {
+        c.execute(
+            "ALTER TABLE _cf_ALARM ADD COLUMN counted_retry INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
     Ok(())
 }
 
@@ -3969,7 +3944,9 @@ pub fn delete_all_with_alarm(scope: &str, delete_alarm: bool) -> anyhow::Result<
                 if delete_alarm {
                     c.execute("DELETE FROM _cf_ALARM WHERE scope=?1", [scope])?;
                 }
-                c.execute_batch("COMMIT;")?;
+                // The sweep dropped `_cf_KV` and `_cf_FACETS`: the database
+                // is no longer at SCHEMA_VERSION, and `schema` must rebuild it.
+                c.execute_batch("PRAGMA user_version = 0; COMMIT;")?;
                 schema(c)?;
                 Ok(())
             })();
