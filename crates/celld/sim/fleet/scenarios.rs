@@ -86,7 +86,6 @@ fn config(options: NodeOptions) -> Config {
     Config {
         options,
         store: StoreFaults::default(),
-        timeline_audit: false,
     }
 }
 

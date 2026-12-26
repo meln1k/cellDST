@@ -23,31 +23,23 @@ pub(super) struct SeedRun {
 
 /// Run seed `seed` of the fleet with nodes configured by `options`.
 pub(super) fn run(seed: u64, options: NodeOptions) -> SeedRun {
-    run_config(seed, Config::fleet(options))
-}
-
-/// Run seed `seed` of the fleet as `config` sets it up.
-pub(super) fn run_config(seed: u64, config: Config) -> SeedRun {
-    let options = config.options;
-    let timeline_audit = config.timeline_audit;
-    let (nodes, clients, faults) = (config.clone(), config.clone(), config);
     let verdict = Verdict::default();
     let judged = verdict.clone();
     let builder = SimulationBuilder::with_providers(Bundle::from_env)
         .processes(NODES.len(), move || {
             Box::new(CelldNode {
-                config: nodes.clone(),
+                config: Config::fleet(options),
             })
         })
         .workload_factory(move || {
             Box::new(Clients {
-                config: clients.clone(),
+                config: Config::fleet(options),
                 verdict: judged.clone(),
             })
         })
         .fault_factory(move || {
             Box::new(Faults {
-                config: faults.clone(),
+                config: Config::fleet(options),
             })
         })
         .enable_chaos(chaos(options))
@@ -60,12 +52,11 @@ pub(super) fn run_config(seed: u64, config: Config) -> SeedRun {
                 .without(StorageFault::DiskFailure),
         )
         .chaos_duration(Duration::from_millis(RUN_MS));
-    // Core facts and hint strikes go straight to their CoreViews, and sim
-    // faults come from the runner's own record. A sweep reads no timeline,
-    // so drop captures and disable tracing. A trace replay keeps the normal
-    // floor so the shipped code's logs remain available to debug it, and a
-    // run that reads its audit from the timeline needs both.
-    let builder = if timeline_audit || std::env::var_os("CELLD_SIM_TRACE").is_some() {
+    // The cores' facts and hint strikes reach the checks through each
+    // process's observer, and moonpool's kills through its own record, so a
+    // sweep captures no timeline and turns tracing off. A trace replay keeps
+    // both, so the shipped code's logs remain there to debug it.
+    let builder = if std::env::var_os("CELLD_SIM_TRACE").is_some() {
         builder
     } else {
         builder

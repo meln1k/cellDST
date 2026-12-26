@@ -56,6 +56,27 @@ pub(super) async fn waker(app: AppHandle, shutdown: Shutdown, node: String) {
 
 /// One celld node. The runner boots it again after every kill, and its
 /// supervisor, the restart wrapper in [`Process::run`], after every exit.
+/// A process's core as the checks watch it: each fact its actor emits goes
+/// to its view at the world's wall time, and each `hint!` that strikes it
+/// to its coverage tally.
+pub(super) struct Watch {
+    core: CoreView,
+    time: moonpool_sim::SimTimeProvider,
+}
+
+impl asyncrt::CoreObserver for Watch {
+    fn facts(&self, facts: &[crate::core_audit::Fact]) {
+        let at_ms = crate::sim::moonpool::clock::world_wall_ms(&self.time);
+        for fact in facts {
+            self.core.apply(fact, at_ms);
+        }
+    }
+
+    fn hint(&self, label: &'static str) {
+        self.core.tally.lock().unwrap().hint(label);
+    }
+}
+
 pub(super) struct CelldNode {
     pub(super) config: Config,
 }
@@ -100,25 +121,6 @@ impl Process<Bundle> for CelldNode {
                 std::ptr::null_mut::<rusqlite::ffi::sqlite3>(),
             );
         }
-        // The checks read the core through these hooks, unless the run reads
-        // the shipped audit events back from the timeline instead.
-        let (audit_hook, hint_hook) = if self.config.timeline_audit {
-            (None, None)
-        } else {
-            let audit_core = core.clone();
-            let audit_time = moonpool_sim::SimTimeProvider::new(bundle.world.clone());
-            let audit_hook: Option<asyncrt::AuditHook> = Some(Arc::new(move |facts| {
-                let at_ms = crate::sim::moonpool::clock::world_wall_ms(&audit_time);
-                for fact in facts {
-                    audit_core.apply(fact, at_ms);
-                }
-            }));
-            let hint_core = core.clone();
-            let hint_hook: Option<asyncrt::HintHook> = Some(Arc::new(move |label| {
-                hint_core.tally.lock().unwrap().hint(label);
-            }));
-            (audit_hook, hint_hook)
-        };
         let exec = ProviderExec::simulated(
             bundle.providers.clone(),
             Arc::new(WorldWallClock::new(bundle.world.clone(), clock)),
@@ -126,10 +128,10 @@ impl Process<Bundle> for CelldNode {
             services.clone(),
             bundle.providers.random().random::<u64>(),
             gate.clone(),
-            asyncrt::SimHooks {
-                audit: audit_hook,
-                hint: hint_hook,
-            },
+            Arc::new(Watch {
+                core: core.clone(),
+                time: moonpool_sim::SimTimeProvider::new(bundle.world.clone()),
+            }),
         );
         let dyn_exec: Arc<dyn Exec> = exec.clone();
         services.bind_domain(asyncrt::DomainToken::new(&dyn_exec));
@@ -301,7 +303,6 @@ impl Life {
         )
         .await
         .expect("the actor builds");
-        run.audit_boot(&trace, &ip, core.clone());
         let shutdown = Shutdown {
             bucket: bucket.clone(),
             ownership,

@@ -42,10 +42,6 @@ pub(super) struct Config {
     pub(super) options: NodeOptions,
     /// How the run's bucket answers.
     pub(super) store: StoreFaults,
-    /// Read core facts and hint hits back from moonpool's timeline, through
-    /// the `celld::core_audit` events the shipped code emits, instead of the
-    /// direct hooks every other run installs.
-    pub(super) timeline_audit: bool,
 }
 
 impl Config {
@@ -61,7 +57,6 @@ impl Config {
                 slow_per_mille: 20,
                 hang_per_mille: if options.extras.hang { 2 } else { 0 },
             },
-            timeline_audit: false,
         }
     }
 }
@@ -93,8 +88,8 @@ struct RunState {
     /// Cancelled when the clients are done: the shutdown every process
     /// sees next is the run's end, not a SIGTERM.
     over: CancellationToken,
-    /// What has been read of the cores' audit events.
-    audit: audit::Audit,
+    /// How far moonpool's kills have been read.
+    kills: audit::Kills,
 }
 
 impl RunState {
@@ -126,9 +121,7 @@ impl Run {
             store.set_blind_writes(options.planted(Mutation::BlindCas));
             store.set_hide_ltx(options.planted(Mutation::HideLtx));
             store.set_stale_owner_reads(options.planted(Mutation::UnverifiedAck));
-            let mut state = run.0.lock().unwrap();
-            state.store = store;
-            state.audit.direct = !config.timeline_audit;
+            run.0.lock().unwrap().store = store;
         }
         state.publish(RUN_KEY, run.clone());
         run
@@ -138,17 +131,14 @@ impl Run {
         self.0.lock().unwrap().store.clone()
     }
 
-    /// A process booted at `ip` whose core `view` follows from now on.
-    pub(super) fn audit_boot(&self, trace: &dyn TraceQuery, ip: &str, view: CoreView) {
-        self.0.lock().unwrap().audit.boot(trace, ip, view);
-    }
-
-    /// Read every core's audit up to now, and note moonpool's kills, before
-    /// a check judges them.
+    /// Note moonpool's kills up to now, before a check judges them. The
+    /// cores' facts need no catching up: each process's [`Watch`] applies
+    /// them as its core emits them.
+    ///
+    /// [`Watch`]: super::node::Watch
     pub(super) fn catch_up(&self, trace: &dyn TraceQuery) {
         let mut state = self.0.lock().unwrap();
-        state.audit.catch_up(trace);
-        for (ip, cause, at_ms) in state.audit.kills(trace) {
+        for (ip, cause, at_ms) in state.kills.since(trace) {
             let node = state.node_at(&ip).unwrap_or(ip);
             // Read late, so the note says when the kill came.
             (state.faults).push(format!("moonpool kills {node} at {at_ms} ms: {cause}"));

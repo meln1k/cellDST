@@ -3216,10 +3216,6 @@ impl Actor {
             {
                 self.eviction_abandons.remove(op);
             }
-            #[cfg(celld_internal_tests)]
-            let audited = (crate::core_audit::enabled() || crate::asyncrt::direct_audit_active())
-                .then(|| event.clone());
-            #[cfg(not(celld_internal_tests))]
             let audited = crate::core_audit::enabled().then(|| event.clone());
             let effects = on_event(&mut self.state, event);
             if let Some(event) = audited {

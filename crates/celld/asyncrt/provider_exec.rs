@@ -5,15 +5,6 @@
 //! the system simulator builds it from a moonpool process's bundle, with no
 //! Tokio runtime under it.
 
-#[cfg(celld_internal_tests)]
-use super::{AuditHook, HintHook};
-
-/// The simulation's direct observation sinks for a process.
-#[cfg(all(test, celld_internal_tests))]
-pub(crate) struct SimHooks {
-    pub(crate) audit: Option<AuditHook>,
-    pub(crate) hint: Option<HintHook>,
-}
 use super::{BoxTask, Exec, Sleep, WallClock};
 use crate::host_services::HostServices;
 use moonpool_core::TimeProvider as _;
@@ -37,12 +28,9 @@ pub(crate) struct ProviderExec<P: Providers> {
     /// What a simulated process's signals do to its tasks.
     #[cfg(celld_internal_tests)]
     gate: Arc<super::ProcessGate>,
-    /// The simulation's direct core-audit sink for this process.
+    /// What the system DST learns from this process's core.
     #[cfg(celld_internal_tests)]
-    audit_hook: Option<AuditHook>,
-    /// The simulation's direct hint-coverage sink for this process.
-    #[cfg(celld_internal_tests)]
-    hint_hook: Option<HintHook>,
+    observer: Option<Arc<dyn super::CoreObserver>>,
     wall: Arc<dyn WallClock>,
     filesystem: Arc<dyn celld_ltx::FileSystem>,
     services: Arc<HostServices>,
@@ -63,9 +51,7 @@ impl<P: Providers> ProviderExec<P> {
             #[cfg(celld_internal_tests)]
             gate: Arc::default(),
             #[cfg(celld_internal_tests)]
-            audit_hook: None,
-            #[cfg(celld_internal_tests)]
-            hint_hook: None,
+            observer: None,
             providers,
             tokio: Some(tokio),
             wall,
@@ -85,12 +71,11 @@ impl<P: Providers> ProviderExec<P> {
         services: Arc<HostServices>,
         process_tag: u64,
         gate: Arc<super::ProcessGate>,
-        hooks: SimHooks,
+        observer: Arc<dyn super::CoreObserver>,
     ) -> Arc<Self> {
         Arc::new(Self {
             gate,
-            audit_hook: hooks.audit,
-            hint_hook: hooks.hint,
+            observer: Some(observer),
             providers,
             tokio: None,
             wall,
@@ -171,13 +156,8 @@ impl<P: Providers> Exec for ProviderExec<P> {
     }
 
     #[cfg(celld_internal_tests)]
-    fn audit_hook(&self) -> Option<&AuditHook> {
-        self.audit_hook.as_ref()
-    }
-
-    #[cfg(celld_internal_tests)]
-    fn hint_hook(&self) -> Option<&HintHook> {
-        self.hint_hook.as_ref()
+    fn observer(&self) -> Option<&Arc<dyn super::CoreObserver>> {
+        self.observer.as_ref()
     }
 
     /// Production runs the job in place, on the task's own thread. On a

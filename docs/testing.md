@@ -2416,8 +2416,9 @@ serves them with the shipped `peer_routes`, as `main`'s router does. The
 nodes share one simulated bucket (`SimStore`, `sim/io/store.rs`) at
 celld's object-store boundary, and a node's wall clock is world time plus
 an offset a fault steps. A scripted cell host stands in for V8. The checks
-read the core through the audit events the actor emits on
-`celld::core_audit` (`sim/fleet/audit.rs`), off in production by default.
+read the core through the facts the actor emits on `celld::core_audit`
+(off in production by default), which each simulated process hands them
+directly through its observer (`Watch` in `sim/fleet/node.rs`).
 
 A fleet run (`sim/fleet/sweep.rs`) is three nodes, six cells and eight
 clients for 40 s under faults, then 60 s healed. Moonpool's attrition
