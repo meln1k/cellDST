@@ -100,18 +100,25 @@ impl Process<Bundle> for CelldNode {
                 std::ptr::null_mut::<rusqlite::ffi::sqlite3>(),
             );
         }
-        let audit_core = core.clone();
-        let audit_time = moonpool_sim::SimTimeProvider::new(bundle.world.clone());
-        let audit_hook: Option<asyncrt::AuditHook> = Some(Arc::new(move |facts| {
-            let at_ms = crate::sim::moonpool::clock::world_wall_ms(&audit_time);
-            for fact in facts {
-                audit_core.apply(fact, at_ms);
-            }
-        }));
-        let hint_core = core.clone();
-        let hint_hook: Option<asyncrt::HintHook> = Some(Arc::new(move |label| {
-            hint_core.tally.lock().unwrap().hint(label);
-        }));
+        // The checks read the core through these hooks, unless the run reads
+        // the shipped audit events back from the timeline instead.
+        let (audit_hook, hint_hook) = if self.config.timeline_audit {
+            (None, None)
+        } else {
+            let audit_core = core.clone();
+            let audit_time = moonpool_sim::SimTimeProvider::new(bundle.world.clone());
+            let audit_hook: Option<asyncrt::AuditHook> = Some(Arc::new(move |facts| {
+                let at_ms = crate::sim::moonpool::clock::world_wall_ms(&audit_time);
+                for fact in facts {
+                    audit_core.apply(fact, at_ms);
+                }
+            }));
+            let hint_core = core.clone();
+            let hint_hook: Option<asyncrt::HintHook> = Some(Arc::new(move |label| {
+                hint_core.tally.lock().unwrap().hint(label);
+            }));
+            (audit_hook, hint_hook)
+        };
         let exec = ProviderExec::simulated(
             bundle.providers.clone(),
             Arc::new(WorldWallClock::new(bundle.world.clone(), clock)),

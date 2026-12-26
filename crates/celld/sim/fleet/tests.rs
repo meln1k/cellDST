@@ -4,7 +4,8 @@
 
 use super::judge::{kind_of, FleetRun};
 use super::options::{Extras, NodeOptions, Posture};
-use super::sweep::run;
+use super::run::Config;
+use super::sweep::{run, run_config};
 
 /// The fleet's verdict for `seed`, which every run reaches.
 fn fleet(seed: u64, options: NodeOptions) -> FleetRun {
@@ -308,6 +309,48 @@ fn a_seed_replays_the_same_run_in_process() {
         assert!(first.len() > 1_000, "the fleet ran {} lines", first.len());
         assert_eq!(first, fleet(5, options).trace, "{options:?}");
         assert_ne!(first, fleet(6, options).trace, "{options:?}");
+    }
+}
+
+/// Every run gives the checks the core's audit facts and hint hits through
+/// direct hooks. The shipped code also emits them as `celld::core_audit`
+/// events, which operators read with RUST_LOG and which `audit::parse`
+/// reads back from moonpool's timeline. Both paths must hand the checks the
+/// same run.
+#[test]
+fn audit_read_back_from_the_timeline_matches_the_direct_hooks() {
+    for (seed, options) in [
+        (3, Posture::Bucket.into()),
+        (
+            1,
+            NodeOptions {
+                extras: Extras::parse("all", 1),
+                ..Posture::Fleet.into()
+            },
+        ),
+    ] {
+        let direct = fleet(seed, options);
+        let outcome = run_config(
+            seed,
+            Config {
+                timeline_audit: true,
+                ..Config::fleet(options)
+            },
+        );
+        let timeline = (outcome.fleet)
+            .unwrap_or_else(|| panic!("seed {seed} reached no verdict: {:?}", outcome.moonpool));
+        assert!(
+            direct.trace.len() > 1_000,
+            "seed {seed} ran {} lines",
+            direct.trace.len()
+        );
+        assert_eq!(direct.trace, timeline.trace, "seed {seed}: {options:?}");
+        assert_eq!(
+            direct.coverage, timeline.coverage,
+            "seed {seed}: {options:?}"
+        );
+        assert_eq!(direct.violations, timeline.violations, "seed {seed}");
+        assert_eq!(direct.watched, timeline.watched, "seed {seed}");
     }
 }
 

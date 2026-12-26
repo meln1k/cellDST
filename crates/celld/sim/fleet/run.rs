@@ -42,6 +42,10 @@ pub(super) struct Config {
     pub(super) options: NodeOptions,
     /// How the run's bucket answers.
     pub(super) store: StoreFaults,
+    /// Read core facts and hint hits back from moonpool's timeline, through
+    /// the `celld::core_audit` events the shipped code emits, instead of the
+    /// direct hooks every other run installs.
+    pub(super) timeline_audit: bool,
 }
 
 impl Config {
@@ -57,6 +61,7 @@ impl Config {
                 slow_per_mille: 20,
                 hang_per_mille: if options.extras.hang { 2 } else { 0 },
             },
+            timeline_audit: false,
         }
     }
 }
@@ -123,7 +128,7 @@ impl Run {
             store.set_stale_owner_reads(options.planted(Mutation::UnverifiedAck));
             let mut state = run.0.lock().unwrap();
             state.store = store;
-            state.audit.direct = true;
+            state.audit.direct = !config.timeline_audit;
         }
         state.publish(RUN_KEY, run.clone());
         run

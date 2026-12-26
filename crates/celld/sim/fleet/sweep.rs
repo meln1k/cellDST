@@ -23,23 +23,31 @@ pub(super) struct SeedRun {
 
 /// Run seed `seed` of the fleet with nodes configured by `options`.
 pub(super) fn run(seed: u64, options: NodeOptions) -> SeedRun {
+    run_config(seed, Config::fleet(options))
+}
+
+/// Run seed `seed` of the fleet as `config` sets it up.
+pub(super) fn run_config(seed: u64, config: Config) -> SeedRun {
+    let options = config.options;
+    let timeline_audit = config.timeline_audit;
+    let (nodes, clients, faults) = (config.clone(), config.clone(), config);
     let verdict = Verdict::default();
     let judged = verdict.clone();
     let builder = SimulationBuilder::with_providers(Bundle::from_env)
         .processes(NODES.len(), move || {
             Box::new(CelldNode {
-                config: Config::fleet(options),
+                config: nodes.clone(),
             })
         })
         .workload_factory(move || {
             Box::new(Clients {
-                config: Config::fleet(options),
+                config: clients.clone(),
                 verdict: judged.clone(),
             })
         })
         .fault_factory(move || {
             Box::new(Faults {
-                config: Config::fleet(options),
+                config: faults.clone(),
             })
         })
         .enable_chaos(chaos(options))
@@ -55,8 +63,9 @@ pub(super) fn run(seed: u64, options: NodeOptions) -> SeedRun {
     // Core facts and hint strikes go straight to their CoreViews, and sim
     // faults come from the runner's own record. A sweep reads no timeline,
     // so drop captures and disable tracing. A trace replay keeps the normal
-    // floor so the shipped code's logs remain available to debug it.
-    let builder = if std::env::var_os("CELLD_SIM_TRACE").is_some() {
+    // floor so the shipped code's logs remain available to debug it, and a
+    // run that reads its audit from the timeline needs both.
+    let builder = if timeline_audit || std::env::var_os("CELLD_SIM_TRACE").is_some() {
         builder
     } else {
         builder
