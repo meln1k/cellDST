@@ -10,13 +10,15 @@
 # first, as COVER<tab>class<tab>name<tab>seeds<tab>times. Replay one seed
 # with its whole trace:
 #
-#   CELLD_SIM_SEEDS=N..N+1 CELLD_SIM_TRACE=1 cargo test -p celld --lib \
-#     sim::fleet::sweep::fleet_sweep -- --ignored --nocapture
+#   CELLD_SIM_SEEDS=N..N+1 CELLD_SIM_TRACE=1 cargo test --profile sweep \
+#     -p celld --lib sim::fleet::sweep::fleet_sweep -- --ignored --nocapture
+#
+# It builds with the sweep profile (Cargo.toml): optimized, with debug
+# assertions on, so a seed gives the trace hash it gives in the dev suite.
 set -euo pipefail
 from=$1 to=$2 mutation=${3:-}
 export RUSTFLAGS='--cfg celld_internal_tests' CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-target/internal}
-export CARGO_PROFILE_DEV_DEBUG=0
-binary=$(cargo test --locked -p celld --lib --no-run --message-format=json 2>/dev/null |
+binary=$(cargo test --locked --profile sweep -p celld --lib --no-run --message-format=json 2>/dev/null |
   jq -r 'select(.profile.test == true and .target.name == "celld") | .executable' | tail -1)
 jobs=$(nproc)
 out=$(mktemp -d)

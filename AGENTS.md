@@ -77,9 +77,15 @@ CELLD_SIM_EXTRAS=drain \
                                                    # compaction, a list, all
                                                    # or swarm
 CELLD_SIM_POSTURE=fleet CELLD_SIM_SEEDS=9..10 CELLD_SIM_TRACE=1 \
-  cargo test --locked -p celld --lib \
+  cargo test --locked --profile sweep -p celld --lib \
   sim::fleet::sweep::fleet_sweep -- --ignored --nocapture   # replay
 ```
+
+Sweeps and replays build with the `sweep` profile (`Cargo.toml`): it
+optimizes the simulation's whole path and keeps debug assertions on, so a
+seed gives the same trace hash as in the dev suite, about six times faster.
+It costs a slower cold build and slower rebuilds of `celld`, which is why
+the dev profile does not carry it.
 
 A sweep prints `WATCH` per finding and `LOSS` per log epoch a node
 declared lost, with the path that declared it (`recovery` or `fold`);
