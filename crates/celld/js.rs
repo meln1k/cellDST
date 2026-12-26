@@ -6853,6 +6853,11 @@ pub fn loader_registry() -> &'static std::sync::Mutex<LoaderRegistry> {
     LOADER_REGISTRY.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()))
 }
 
+/// The Worker Loader workers the registry holds, for `/state`.
+pub(crate) fn loaded_worker_count() -> usize {
+    loader_registry().lock().unwrap().len()
+}
+
 /// Remove the registry references for every child of `owner`. The caller
 /// chooses when to drop the returned states, because they can own V8 isolates
 /// and no other isolate can be entered on that thread at destruction time.

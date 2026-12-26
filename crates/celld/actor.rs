@@ -1880,6 +1880,9 @@ impl AppHandle {
                 // nothing -- the residual GCE measured at about 160 KB per
                 // hibernated cell (measured 2026-09-03).
                 "isolates": generation.isolate_census(),
+                // Worker Loader isolates are outside every pool, so the
+                // census above does not count them.
+                "loadedWorkers": crate::js::loaded_worker_count(),
                 // Resident cells moving to the current generation right now,
                 // and the generation each resident cell runs: the two numbers
                 // an operator watches while a deployment converges.
