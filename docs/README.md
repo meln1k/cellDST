@@ -620,6 +620,14 @@ release, so keep operator tooling and celld releases together.
   the v0.7.6 peer has already replaced, so finish the roll promptly. Each
   node now reads every resident cell's ownership record about three times
   per lease ([guarantees](guarantees.md)).
+- **v0.7.7 to v0.8.0: rolling.** The bucket layout, node lease and peer
+  protocol are unchanged. A rollback can also roll: v0.7.7 restores and
+  compacts from L1 objects and never reads the L0 objects L1 objects cover.
+  v0.8.0 turns on L0 GC: five minutes after an L1 object lands, the owner
+  deletes the L0 objects of its epoch that L1 objects cover. L0 GC needs
+  list-after-write consistency; on a Tigris Global or Dual-region bucket
+  with nodes in more than one region, set `CELLD_LTX_L0_RETENTION_SECS=0`
+  ([guarantees](guarantees.md#what-the-bucket-must-provide)).
 
 ## Diagnose a fleet
 
