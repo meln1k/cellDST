@@ -464,9 +464,17 @@ impl CellObserver {
 
     /// An alarm a cell starts with or a turn moved, apart from the one an
     /// activity's end carries. The wake entry's coverage is the core's to
-    /// learn later.
+    /// learn later, from the next activity or from `alarm_covered`.
     pub fn alarm_moved(&self, cell: String, alarm: celld_logic::wake::AlarmSnapshot) {
-        let covered = false;
+        self.alarm(cell, alarm, false);
+    }
+
+    /// The alarm a cell holds, now that its wake entry covers it.
+    pub fn alarm_covered(&self, cell: String, alarm: celld_logic::wake::AlarmSnapshot) {
+        self.alarm(cell, alarm, true);
+    }
+
+    fn alarm(&self, cell: String, alarm: celld_logic::wake::AlarmSnapshot, covered: bool) {
         let _ = self.0.send(Message::AlarmObserved {
             cell,
             alarm,
@@ -2388,6 +2396,20 @@ impl Actor {
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => tracing::warn!(%cell, %error, "wake maintenance deferred"),
                 Err(_) => tracing::warn!(%cell, "wake maintenance timed out; a later scan retries"),
+            }
+            // Tell the core once the entry covers the alarm: a cell that takes
+            // no more requests, such as one restored with an alarm due later,
+            // learns it from nothing else, and the core does not evict a
+            // cell whose alarm it holds uncovered. A retirement can fail
+            // after the entry landed, so read the coverage, not the outcome,
+            // under the host's alarm lock, so the report cannot overtake a
+            // newer move.
+            if let Some(observer) = host.alarm_observer() {
+                host.with_alarm(&cell, |alarm, covered| {
+                    if covered && alarm.at_ms().is_some() {
+                        observer.alarm_covered(cell.clone(), alarm);
+                    }
+                });
             }
         })
         .detach();

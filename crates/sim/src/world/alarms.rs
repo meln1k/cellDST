@@ -44,6 +44,8 @@ use crate::{Mutation, WriteId};
 
 /// How far ahead a handler sets an alarm.
 const ALARM_AHEAD_MS: (u64, u64) = (50, 3_000);
+/// How far ahead a handler sets a far alarm (`SimConfig::far_alarms`).
+const FAR_ALARM_AHEAD_MS: u64 = 30 * 60_000;
 /// How long after a request a background task of its handler writes.
 const BACKGROUND_LAG_MS: (u64, u64) = (1, 3_000);
 /// How long an alarm handler runs.
@@ -85,6 +87,18 @@ pub(super) enum Waiter {
     Alarm(OpId),
 }
 
+/// What the core hears once a wake entry write lands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Report {
+    /// Nothing: an arm gate's reply carries the coverage.
+    Silent,
+    /// The cell's alarm and its coverage, as a handoff's refresh does.
+    Always,
+    /// The cell's alarm if the entry covers it, as wake maintenance does
+    /// after a reconciliation (`schedule_wake_maintenance`).
+    IfCovered,
+}
+
 /// The alarm work of one process.
 pub(super) enum AlarmWork {
     /// An alarm handler finishes.
@@ -93,7 +107,7 @@ pub(super) enum AlarmWork {
     Maintained {
         cell: String,
         alarm: AlarmSnapshot,
-        report: bool,
+        report: Report,
         gate: Option<Waiter>,
         /// It raised the cell's retirement certificate: delete the entries
         /// the certificate retires.
@@ -101,6 +115,10 @@ pub(super) enum AlarmWork {
     },
     /// The wake entry write an arm gate waits on failed.
     GateFailed { waiter: Waiter },
+    /// A reconciliation's wake entry write failed. An earlier entry may
+    /// still cover the alarm, and wake maintenance reads the coverage, not
+    /// the outcome (`schedule_wake_maintenance`).
+    ReconcileFailed { cell: String },
     /// A background task a request's handler left behind (a timer, or
     /// `waitUntil` work) sets or clears the cell's alarm.
     Background { cell: String, epoch: Epoch },
@@ -127,6 +145,9 @@ impl World {
                 }
             }
             AlarmWork::GateFailed { waiter } => self.arm_gate_settled(node, waiter, false),
+            AlarmWork::ReconcileFailed { cell } => {
+                self.report_coverage(node, &cell, Report::IfCovered)
+            }
             AlarmWork::Background { cell, epoch } => self.background_alarm(node, cell, epoch),
         }
     }
@@ -173,7 +194,7 @@ impl World {
         let alarm = self.alarm_of(content, epoch);
         let gated = at_ms.is_some() && gate.is_some();
         if at_ms.is_some() {
-            self.publish_wake(node, cell, alarm, false, gate);
+            self.publish_wake(node, cell, alarm, Report::Silent, gate);
         }
         (alarm, gated)
     }
@@ -193,7 +214,15 @@ impl World {
             return None;
         }
         let (lo, hi) = ALARM_AHEAD_MS;
-        Some((!self.work_rng.chance(0.2)).then(|| self.work_rng.range(lo, hi)))
+        let ahead = (!self.work_rng.chance(0.2)).then(|| self.work_rng.range(lo, hi));
+        // Drawn only when on, so a seed without far alarms runs as before.
+        if ahead.is_some()
+            && self.config.far_alarms > 0.0
+            && self.work_rng.chance(self.config.far_alarms)
+        {
+            return Some(Some(FAR_ALARM_AHEAD_MS));
+        }
+        Some(ahead)
     }
 
     /// The host's view of the cell's alarm: from its open database, and
@@ -331,15 +360,15 @@ impl World {
         self.deliver(node, 0, observed(&cell, alarm, false));
     }
 
-    /// Write the wake entry for an alarm. When `report` is set, tell the
-    /// core the coverage once it lands, as a handoff's refresh does. When
-    /// `gate` is set, its reply waits for the write.
+    /// Write the wake entry for an alarm, and tell the core what `report`
+    /// says once it lands. When `gate` is set, its reply waits for the
+    /// write.
     pub(super) fn publish_wake(
         &mut self,
         node: usize,
         cell: &str,
         alarm: AlarmSnapshot,
-        report: bool,
+        report: Report,
         gate: Option<Waiter>,
     ) {
         let req = StoreReq::Wake {
@@ -353,12 +382,13 @@ impl World {
     }
 
     /// `ReconcileWakeEntry`: write the alarm's wake entry, then retire the
-    /// entries it makes obsolete, if this owner can prove it may.
+    /// entries it makes obsolete, if this owner can prove it may, and report
+    /// the alarm once the entry covers it.
     pub(super) fn reconcile_wake(&mut self, node: usize, cell: &str, alarm: AlarmSnapshot) {
         let req = StoreReq::Wake {
             cell: cell.to_string(),
             alarm,
-            report: false,
+            report: Report::IfCovered,
             retire: true,
             gate: None,
         };
@@ -402,16 +432,27 @@ impl World {
         node: usize,
         cell: String,
         alarm: AlarmSnapshot,
-        report: bool,
+        report: Report,
     ) {
         if let (Some(_), Some(source)) = (alarm.at_ms(), alarm.source()) {
             let p = self.machines[node].proc_mut();
             p.alarms.covered.insert((cell.clone(), source.id));
         }
-        if report {
-            if let Some((alarm, covered)) = self.observation(node, &cell) {
-                self.drive(node, observed(&cell, alarm, covered));
-            }
+        self.report_coverage(node, &cell, report);
+    }
+
+    /// Tell the core the cell's alarm and its coverage, as `report` says.
+    fn report_coverage(&mut self, node: usize, cell: &str, report: Report) {
+        let Some((alarm, covered)) = self.observation(node, cell) else {
+            return;
+        };
+        let send = match report {
+            Report::Silent => false,
+            Report::Always => true,
+            Report::IfCovered => covered && alarm.at_ms().is_some(),
+        };
+        if send {
+            self.drive(node, observed(cell, alarm, covered));
         }
     }
 
@@ -429,7 +470,7 @@ impl World {
         if covered || alarm.at_ms().is_none() {
             immediate.push_back(observed(cell, alarm, covered));
         } else {
-            self.publish_wake(node, cell, alarm, true, None);
+            self.publish_wake(node, cell, alarm, Report::Always, None);
         }
     }
 

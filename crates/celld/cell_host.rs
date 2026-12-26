@@ -56,8 +56,10 @@ pub(crate) trait HostedCells: Send + Sync + 'static {
         cell: &str,
         f: Box<dyn FnOnce(celld_logic::wake::AlarmSnapshot, bool) + '_>,
     );
-    /// Whether the host reports alarms through the activity path.
-    fn observes_activity_alarms(&self) -> bool;
+    /// Where the host reports alarms outside an activity's end, if it runs
+    /// alarms. A host that runs none reports none through the activity path
+    /// either.
+    fn alarm_observer(&self) -> Option<crate::actor::CellObserver>;
     async fn fire_alarm(
         &self,
         op: celld_logic::OpId,
@@ -224,8 +226,18 @@ impl CellHost {
         match self {
             Self::Engine(_) => Some(self.with_alarm(cell, |alarm, covered| (alarm, covered))),
             Self::Hosted(host) => host
-                .observes_activity_alarms()
+                .alarm_observer()
+                .is_some()
                 .then(|| self.with_alarm(cell, |alarm, covered| (alarm, covered))),
+        }
+    }
+
+    /// Where the host reports alarms outside an activity's end, if it runs
+    /// alarms.
+    pub(crate) fn alarm_observer(&self) -> Option<crate::actor::CellObserver> {
+        match self {
+            Self::Engine(runtime) => Some(runtime.observer.clone()),
+            Self::Hosted(host) => host.alarm_observer(),
         }
     }
 
@@ -238,7 +250,7 @@ impl CellHost {
         cell: &str,
         alarm: celld_logic::wake::AlarmSnapshot,
     ) -> Option<(celld_logic::wake::AlarmSnapshot, bool)> {
-        if matches!(self, Self::Hosted(host) if !host.observes_activity_alarms()) {
+        if matches!(self, Self::Hosted(host) if host.alarm_observer().is_none()) {
             return None;
         }
         if crate::js::publish_observed_wake_entry(cell, alarm)

@@ -7,7 +7,7 @@ use celld_logic::{
     CasGuard, CasOutcome, Epoch, Event, Failure, LeaseCasOutcome, NodeLeaseRecord, OpId, Unverified,
 };
 
-use super::alarms::{AlarmWork, Waiter};
+use super::alarms::{AlarmWork, Report, Waiter};
 use super::drain::DrainReq;
 use super::faults::Partition;
 use super::gc::GcReq;
@@ -157,7 +157,7 @@ pub(super) enum StoreReq {
     Wake {
         cell: String,
         alarm: AlarmSnapshot,
-        report: bool,
+        report: Report,
         retire: bool,
         /// The reply that waits for this write (the arm gate).
         gate: Option<Waiter>,
@@ -350,6 +350,14 @@ impl World {
             StoreReq::Wake {
                 gate: Some(waiter), ..
             } => Work::Alarm(AlarmWork::GateFailed { waiter: *waiter }),
+            // Wake maintenance still reports an alarm an earlier entry
+            // covers.
+            StoreReq::Wake {
+                gate: None,
+                report: Report::IfCovered,
+                cell,
+                ..
+            } => Work::Alarm(AlarmWork::ReconcileFailed { cell: cell.clone() }),
             // Logged and left for a later scan or reconcile.
             StoreReq::Wake { gate: None, .. } => Work::Nothing,
             // The pass ends; the next tick starts another.

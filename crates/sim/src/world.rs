@@ -995,10 +995,7 @@ fn core_config(config: &SimConfig) -> Config {
         operation_deadline_ms: Some(OPERATION_DEADLINE_MS),
         owner_log_recovery_backoff_ms: 1_000,
         owner_log_recovery_attempts: config.log_recovery_attempts,
-        // Production keeps a cell resident for an alarm due within the hour
-        // (`CELLD_ALARM_RESIDENT_MS`). One second lets most alarms here be
-        // evicted behind a wake entry, so a scan must find them.
-        alarm_resident_ms: 1_000,
+        alarm_resident_ms: config.alarm_resident_ms,
         idle_evict_ms: config.idle_evict_ms,
         pressure: pressure::PressureConfig::from_limits(config.memory.map(|m| m.total), None),
     }

@@ -72,6 +72,13 @@ pub struct SimConfig {
     pub sticky_eviction: bool,
     /// Give back a cell nobody has used for this long.
     pub idle_evict_ms: Option<u64>,
+    /// A cell whose alarm is due within this window stays resident rather
+    /// than being evicted behind a wake entry (`CELLD_ALARM_RESIDENT_MS`,
+    /// an hour by default).
+    pub alarm_resident_ms: u64,
+    /// Share of the alarms a handler sets that fall due half an hour ahead,
+    /// past the end of the run, as a reminder does.
+    pub far_alarms: f64,
     /// How long a drain lets work already running on a cell it hands off
     /// finish before cancelling it (`CELLD_DRAIN_GRACE_S`). Zero cancels at
     /// nomination.
@@ -484,6 +491,11 @@ pub struct Faults {
 }
 
 impl SimConfig {
+    /// The alarm residency of a seed that does not draw production's: one
+    /// second lets most alarms be evicted behind a wake entry, so a scan
+    /// must find them.
+    pub const QUICK_ALARM_RESIDENT_MS: u64 = 1_000;
+
     pub fn calm() -> Self {
         Self {
             nodes: 3,
@@ -516,6 +528,8 @@ impl SimConfig {
             max_activations: 4,
             sticky_eviction: false,
             idle_evict_ms: None,
+            alarm_resident_ms: Self::QUICK_ALARM_RESIDENT_MS,
+            far_alarms: 0.0,
             drain_grace_ms: 0,
             log_recovery_attempts: 240,
             background_alarms: 0.0,
@@ -651,6 +665,18 @@ impl SimConfig {
         let background_alarms = drawn(seed, 0x4241_434b_0000_0000).map_or(0.0, |mut background| {
             *background.pick(&[0.05, 0.2]).unwrap()
         });
+        // Production's alarm residency, with alarms set far ahead: a cell
+        // armed for later in the window stays resident, and idle eviction
+        // must pass over it to the cells that are not.
+        let (alarm_resident_ms, far_alarms) = drawn(seed, 0x414c_4152_4d00_0000).map_or(
+            (Self::QUICK_ALARM_RESIDENT_MS, 0.0),
+            |mut window| {
+                (
+                    *window.pick(&[60_000, 3_600_000]).unwrap(),
+                    *window.pick(&[0.2, 0.5]).unwrap(),
+                )
+            },
+        );
         // Paging.
         let paged = drawn(seed, 0x5041_4745_0000_0000)
             .map_or(0.0, |mut paging| *paging.pick(&[0.3, 1.0]).unwrap());
@@ -665,6 +691,8 @@ impl SimConfig {
             max_activations: r.range(1, 4) as usize,
             sticky_eviction: r.chance(0.5),
             idle_evict_ms: r.chance(0.3).then(|| r.range(500, 5_000)),
+            alarm_resident_ms,
+            far_alarms,
             drain_grace_ms,
             log_recovery_attempts,
             background_alarms,

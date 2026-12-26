@@ -143,6 +143,7 @@ enum Added {
     Condemns,
     DrainGrace,
     StorageFailures,
+    AlarmResidency,
 }
 
 /// A swarm seed's configuration as it was before `added`: without it and
@@ -178,6 +179,10 @@ fn swarm_before(seed: u64, added: Added) -> SimConfig {
     if added <= Added::StorageFailures {
         config.faults.storage_failures = 0.0;
     }
+    if added <= Added::AlarmResidency {
+        config.alarm_resident_ms = SimConfig::QUICK_ALARM_RESIDENT_MS;
+        config.far_alarms = 0.0;
+    }
     config
 }
 
@@ -193,7 +198,9 @@ fn a_restore_links_only_the_epoch_a_paged_epoch_continued() {
     // did background ownership reads on lease renewals, and renewals that
     // skip a cell whose read is young. These still
     // exercise the source check, not just a restore.
-    for seed in [2_348, 2_389, 10_117] {
+    // 2389 took the path too until wake maintenance reported covered
+    // alarms.
+    for seed in [2_348, 10_117] {
         let outcome = run(seed, &swarm_before(seed, Added::SlowStarts));
         assert!(outcome.passed(), "seed {seed}: {:?}", outcome.violations);
         assert!(outcome.stats.paged > 0, "seed {seed} paged no restore");
@@ -271,7 +278,9 @@ fn alarm_wakes_wait_for_an_inflight_balancing_handoff() {
     // ReadingOwner, so the real completion was dropped and its database
     // stayed open beside the cell's later epochs.
     {
-        let seed = 1_826;
+        // 1826 took this path until wake maintenance reported covered
+        // alarms; 548 takes it now.
+        let seed = 548;
         let outcome = run(seed, &swarm_before(seed, Added::SlowStarts));
         assert!(outcome.passed(), "seed {seed}: {outcome:?}");
         assert!(
@@ -353,12 +362,27 @@ fn records_lost_often_route_to_a_live_owner_and_wait_out_a_dead_ones_lease() {
 }
 
 #[test]
+fn a_covered_report_of_the_held_alarm_keeps_an_eviction_proof() {
+    // Wake maintenance reports the alarm a cell already holds once its
+    // entry covers it, and that report can land while the cell's eviction
+    // proves it durable (147, 433). It is no new demand, so the eviction
+    // goes on (`AlarmConfirmedEviction`).
+    for seed in [147, 433] {
+        let outcome = run(seed, &SimConfig::swarm(seed));
+        assert!(outcome.passed(), "{seed}: {:?}", outcome.violations);
+        let confirmed = outcome.probes[celld_logic::Probe::AlarmConfirmedEviction as usize];
+        assert!(confirmed > 0, "{seed} no longer confirms an eviction");
+    }
+}
+
+#[test]
 fn a_background_alarm_write_cancels_an_eviction_proof() {
     // A request's handler leaves a background task that re-arms the alarm
     // after the request ended, while the cell's eviction proves it durable
-    // (53, 67). The alarm is not covered, so the core cancels the
-    // eviction and keeps the cell.
-    for seed in [53, 67] {
+    // (53, 90; 67 until wake maintenance reported covered alarms). The
+    // alarm is not covered, so the core cancels the eviction and keeps the
+    // cell.
+    for seed in [53, 90] {
         let outcome = run(seed, &swarm_before(seed, Added::LostRecords));
         assert!(outcome.passed(), "{seed}: {:?}", outcome.violations);
         let cancelled = outcome.probes[celld_logic::Probe::AlarmCancelledEviction as usize];

@@ -738,10 +738,6 @@ impl SimCellHost {
         f(*alarm, self.covered(cell, *alarm))
     }
 
-    pub(crate) fn observes_activity_alarms(&self) -> bool {
-        self.alarms()
-    }
-
     /// The alarm handler: it runs if the cell's alarm is due by
     /// `scheduled_ms` or now, appends `<value>!` for the write that armed
     /// it, and consumes the alarm, as `finish_alarm_handler` does for a
@@ -964,8 +960,8 @@ impl crate::cell_host::HostedCells for SimCellHost {
         SimCellHost::with_alarm(self, cell, f)
     }
 
-    fn observes_activity_alarms(&self) -> bool {
-        SimCellHost::observes_activity_alarms(self)
+    fn alarm_observer(&self) -> Option<crate::actor::CellObserver> {
+        SimCellHost::alarm_observer(self)
     }
 
     async fn fire_alarm(

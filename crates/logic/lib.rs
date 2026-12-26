@@ -3301,9 +3301,22 @@ impl State {
             // alarm) is therefore confirmation, not new demand. Cancelling
             // here re-emits EnsureDurable forever while the cell has no pin.
             let safe_drain_refresh = self.draining && (at_ms.is_none() || covered);
+            // Nor is the installation the cell already holds, reported
+            // covered, as wake maintenance reports it once its entry lands.
+            let same_installation = covered
+                && source.is_some()
+                && cell.alarm_source == source
+                && matches!(
+                    cell.alarm,
+                    Some(AlarmState::Armed { at_ms: held, .. }) if Some(held) == at_ms
+                );
             if !safe_drain_refresh {
-                self.probe(Probe::AlarmCancelledEviction);
-                self.cancel_eviction(id, &mut cell, epoch, EvictCancellation::Alarm, effects);
+                if same_installation {
+                    self.probe(Probe::AlarmConfirmedEviction);
+                } else {
+                    self.probe(Probe::AlarmCancelledEviction);
+                    self.cancel_eviction(id, &mut cell, epoch, EvictCancellation::Alarm, effects);
+                }
             }
         }
         // Runtime observations can arrive before `AlarmFinished`. The alarm
@@ -6294,6 +6307,47 @@ impl State {
         }
     }
 
+    /// Whether a cell is kept resident for its imminent alarm. Only while
+    /// there is room to spare. Holding a cell to save a wake is worth it on
+    /// an idle node and indefensible on a full one: the window defaults to
+    /// an hour, so on an alarm-driven workload this would hold most of the
+    /// node and pin it at its ceiling -- trading a real admission failure
+    /// for a saved activation. Under memory pressure, during a drain and
+    /// while a cell waits for a slot, the node takes the wake: a waiter must
+    /// not wait out its deadline behind residents whose alarms are an hour
+    /// away.
+    fn kept_for_alarm(&self, cell: &Cell) -> bool {
+        self.alarm_is_imminent(cell)
+            && !self.shedding
+            && !self.draining
+            && self.capacity_waiters.is_empty()
+    }
+
+    /// Why `begin_eviction` would refuse this cell, from its state alone:
+    /// the refusals that do not depend on how many evictions are in flight.
+    /// `shed_candidate_where` takes only cells this admits, so a candidate
+    /// is never refused on every pass while the cells behind it stay
+    /// resident.
+    fn eviction_refusal(&self, id: &str, cell: &Cell) -> Option<EvictRefusal> {
+        if self.kept_for_alarm(cell) {
+            return Some(EvictRefusal::AlarmImminent);
+        }
+        if self.is_active(id) {
+            return Some(EvictRefusal::CellActive);
+        }
+        if !matches!(cell.phase, Phase::Resident { .. }) {
+            return Some(EvictRefusal::CellTransitioning);
+        }
+        if !cell
+            .alarm
+            .as_ref()
+            .is_none_or(|alarm| matches!(alarm, AlarmState::Armed { covered: true, .. }))
+        {
+            return Some(EvictRefusal::AlarmUncovered);
+        }
+        None
+    }
+
     fn begin_eviction(
         &mut self,
         id: &str,
@@ -6303,28 +6357,12 @@ impl State {
         let Some(cell) = self.cells.get(id) else {
             return Err(EvictRefusal::CellTransitioning);
         };
-        // Only while there is room to spare. Holding a cell to save a wake is
-        // worth it on an idle node and indefensible on a full one: the window
-        // defaults to an hour, so on an alarm-driven workload this would hold
-        // most of the node and pin it at its ceiling -- trading a real
-        // admission failure for a saved activation. Under pressure the node
-        // takes the wake.
-        if self.alarm_is_imminent(cell) && !self.shedding && !self.draining {
-            return Err(EvictRefusal::AlarmImminent);
-        }
-        if self.is_active(id) {
-            return Err(EvictRefusal::CellActive);
+        if let Some(refusal) = self.eviction_refusal(id, cell) {
+            return Err(refusal);
         }
         let Phase::Resident { epoch } = cell.phase else {
-            return Err(EvictRefusal::CellTransitioning);
+            unreachable!("eviction_refusal admits only a resident cell");
         };
-        if !cell
-            .alarm
-            .as_ref()
-            .is_none_or(|alarm| matches!(alarm, AlarmState::Armed { covered: true, .. }))
-        {
-            return Err(EvictRefusal::AlarmUncovered);
-        }
         // The permit is taken here, so the ceiling holds here. A balancing
         // batch reserves more cells than permits, and the pump promotes
         // them as permits return.
@@ -6377,11 +6415,7 @@ impl State {
             return;
         }
         if let Some(victim) = self.shed_candidate() {
-            if self.begin_eviction(&victim, self.rebalances(), effects)
-                == Err(EvictRefusal::AlarmImminent)
-            {
-                self.probe(Probe::CapacityShedAlarmImminent);
-            }
+            let _ = self.begin_eviction(&victim, self.rebalances(), effects);
         } else {
             self.probe(Probe::CapacityShedNoCandidate);
         }
@@ -6494,14 +6528,8 @@ impl State {
     /// emptiest isolate is the single candidate every sample, and idle
     /// eviction stalls while cold cells sit in fuller isolates.
     fn shed_candidate_where(&self, keep: impl Fn(&Cell) -> bool) -> Option<CellId> {
-        let evictable = |id: &CellId, cell: &Cell| {
-            self.is_hibernatable(id)
-                && keep(cell)
-                && cell
-                    .alarm
-                    .as_ref()
-                    .is_none_or(|alarm| matches!(alarm, AlarmState::Armed { covered: true, .. }))
-        };
+        let evictable =
+            |id: &CellId, cell: &Cell| keep(cell) && self.eviction_refusal(id, cell).is_none();
         // How many cells each isolate still holds. The victim comes from the
         // one closest to empty, because only the cut that takes an isolate's
         // last cell gives the heap back -- and the heap is where the memory

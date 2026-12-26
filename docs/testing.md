@@ -1751,6 +1751,95 @@ with the extra (about 1,050 and 800 of 2,000 seeds), and
 the extra): no fleet seed tests the background read that finds another
 owner.
 
+#### Alarms due later hold cells resident (2026-12-25)
+
+A `celld dev` node serving an application's end-to-end tests kept growing
+until the kernel killed it: two passes of two test files took it from
+188 MB to 1,365 MB, and 363 cells stayed resident although idle eviction
+was 60 s. Many of its Durable Objects arm an alarm about 27 minutes ahead, inside the hour `CELLD_ALARM_RESIDENT_MS`
+keeps a cell for, so `begin_eviction` refused each with `AlarmImminent`.
+`evict_idle` chose such a cell, was refused, and returned; the next sample
+chose the same cell, and no other idle cell was ever evicted. The core DST
+could not see it: `alarm_resident_ms` was 1 s, and every alarm a handler set
+came due within 3 s, before the quiet period **idle-not-evicted** judges.
+
+Half the swarm seeds now draw production's residency window, 60 s or an
+hour, and a share of alarms set half an hour ahead, past the end of the run
+(`SimConfig::alarm_resident_ms` and `far_alarms`), from a stream of their
+own, so the draw alone leaves a seed that does not take it as it was: of
+seeds 0..60, the 32 that do not draw it kept their trace hash and 19 of the
+28 that do changed. Before the fix, **idle-not-evicted** fired in 33 of
+seeds 0..2000 against 3 without the draw. `begin_eviction` and
+`shed_candidate_where` now share the refusals that depend on a cell's state
+alone (`eviction_refusal`), so idle eviction never picks a cell it would be
+refused, and the count went back to 2, both seeds that hit it before the
+draw (270 and 837). **idle-not-evicted** passes over a cell that holds an
+alarm, so it shows only that the cells behind a held one are evicted again.
+On that application, the same two passes on 4 CPUs and 8 GB, 150 s idle
+after each, ended at 978 MB with 79 resident cells against 1,557 MB with
+372 on 0.7.7. A cell whose alarm re-arms 27 minutes ahead on every firing
+still stays resident while the node has room, as the hour window intends.
+
+The draw found two more core bugs, both as **liveness** failures. A node at
+its residency cap whose residents all held alarms due within the hour
+refused every capacity eviction for them, so a cell waiting for a slot was
+refused until its deadline (swarm 41: c1 on n3, 202 refusals). A cell now
+stays for its imminent alarm only while no cell waits for a slot
+(`kept_for_alarm`), and the probe `CapacityShedAlarmImminent`, which counted
+those refusals, is gone. A cell restored with an armed alarm reports it
+uncovered, and nothing told the core that the wake entry
+`ReconcileWakeEntry` wrote covered it, so such a cell, with no more
+requests, could never be evicted. Wake maintenance now reports the alarm
+whenever an entry covers it once the write ends, landed or failed, since
+an earlier entry may cover it still; the simulator's `Report::IfCovered`
+and `AlarmWork::ReconcileFailed` do the same. An unchanged covered report
+during an eviction proof leaves the eviction running
+(`AlarmConfirmedEviction`, taken by swarm 147 and 433 and in 13 of seeds
+0..2000).
+
+In seeds 0..10000, `known-failures.txt` changed for 7 seeds with
+validation compiled out, each to or from the known **uncovered-alarm**:
+3706, 7524 and 8378 draw the window and no longer fail; 6439 and 8148 draw
+it and fail; 1298 and 3124 do not draw it and fail, first diverging at the
+new coverage report (1298: n0 reports c3 covered at 4.761 s). Each new
+failure is the known race of an eviction with a background alarm write:
+the alarm's report arrives in the step that stops the runtime (3124: c7 on
+n0 at 37.701 s). With validation on, 148 lines went and 140 came, on 272
+seeds, every one a panic `KNOWN_CORE_PANICS` already names or one of the
+same **uncovered-alarm** seeds; no seed failed a new way. Each was traced
+against the build before the fix to the first step where the two part:
+186 seeds draw the window, 85 that do not first part at a covered report
+of wake maintenance, and 4445 parts where a node with a cell waiting for a
+slot evicts a resident whose alarm is due in 170 ms, which it refused
+before (c7 on n2 at 1.431 s). The report also moved three witness seeds of
+the scripted suite off their paths, and each test now names a seed that
+takes the path today: 548 for a wake during a handoff (was 1826), 90 for a
+background write cancelling an eviction (was 67), and 2348 and 10117 alone
+pass an epoch by its source (2389 no longer does, and no seed below 9000
+replaces it).
+
+A 100k swarm sweep in both modes, before and after the fix, failed in the
+same kinds. It ran before the simulator reported coverage after a failed
+write, which moves the trace of 126 of seeds 0..400; the 10k list above
+is from the simulator as it stands. With validation off, 23 seeds failed before and 26 after:
+**uncovered-alarm** in 20 and 24, **liveness** in 2 and 1, and
+**epoch-reused** in 94425 in both. All three liveness seeds are a node
+latched over its memory ceiling whose walk down stops short of its last
+heap (**memory-not-relieved**). With validation on, 3,477 seeds panicked
+before and 3,512 after, in the same five messages. **idle-not-evicted**
+stayed level, since most seeds do not draw the window. **alarm-not-due**
+rose from 2,553 to 3,585 hits in the same core race as before: a firing
+keeps an older runtime observation (`AlarmState::Firing::observed`) and
+re-arms it once its own result is durable, so the alarm fires early or
+after it was cleared (10668: c0 on n1 at 39.449 s).
+
+The system DST, 400 seeds before and after: the bucket posture found
+nothing in either. The fleet posture with epoch GC found the same 36 seeds
+line for line (48 **declared-loss**, 32 **lease-expiry-regress**, 2
+**declared-fork**). With the alarms extra, 16 seeds had
+**lease-tombstoned-live** in both, though not the same 16 (16 hits before,
+24 after, 9 of them in seed 205), and the fleet takes
+`AlarmConfirmedEviction`.
 
 ### Historical pinned-main failures
 

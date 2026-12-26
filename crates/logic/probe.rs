@@ -118,6 +118,9 @@ probes! {
     AlarmObservationStale,
     /// An alarm change cancelled the cell's eviction.
     AlarmCancelledEviction,
+    /// A covered report of the alarm an evicting cell already holds left
+    /// the eviction running.
+    AlarmConfirmedEviction,
     /// A restore reported no alarm while the core held one armed, so the
     /// armed one stays.
     RestoreKeepsArmedAlarm,
@@ -182,9 +185,6 @@ probes! {
     CapacityPeersExhausted,
     /// Demand needs a slot, but no idle resident is safe to shed.
     CapacityShedNoCandidate,
-    /// Demand selected an idle resident, but its imminent alarm refused
-    /// the eviction even though another cell is waiting for room.
-    CapacityShedAlarmImminent,
     /// A queued cell's deadline refused its requests, but an alarm wake or a
     /// record confirmation keeps the cell parked behind the gate.
     QueuedKeptParked,
