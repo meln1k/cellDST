@@ -36,3 +36,85 @@ fn is_io_failure_counts_only_device_errors_on_the_database() {
     let fetch = celld_ltx::paged_vfs::SQLITE_IOERR_FETCH;
     assert!(!super::is_io_failure(&sqlite(fetch)));
 }
+
+/// The tables and columns of a database, as `(table, columns)` sorted by
+/// name, for celld's own `_cf_*` tables.
+fn cf_tables(c: &rusqlite::Connection) -> Vec<(String, Vec<String>)> {
+    let mut statement = c
+        .prepare(
+            "SELECT m.name, p.name FROM sqlite_schema AS m, pragma_table_info(m.name) AS p \
+             WHERE m.type = 'table' AND m.name GLOB '_cf_*' ORDER BY m.name, p.name",
+        )
+        .unwrap();
+    let mut tables: Vec<(String, Vec<String>)> = Vec::new();
+    for row in statement
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .unwrap()
+    {
+        let (table, column) = row.unwrap();
+        match tables.last_mut() {
+            Some((last, columns)) if *last == table => columns.push(column),
+            _ => tables.push((table, vec![column])),
+        }
+    }
+    tables
+}
+
+/// `schema` skips its migrations for a database that has everything in
+/// `CURRENT_SCHEMA`, so the list must name exactly what a new database gets.
+#[test]
+fn schema_lists_every_table_and_column() {
+    let c = rusqlite::Connection::open_in_memory().unwrap();
+    super::schema(&c).unwrap();
+    let listed: Vec<(String, Vec<String>)> = (super::CURRENT_SCHEMA.iter())
+        .map(|(table, columns)| {
+            let mut columns: Vec<String> = columns.iter().map(|c| c.to_string()).collect();
+            columns.sort();
+            (table.to_string(), columns)
+        })
+        .collect();
+    assert_eq!(cf_tables(&c), listed);
+    assert!(super::schema_is_current(&c).unwrap());
+}
+
+/// A database from before the `_cf_*` names, and one missing a migrated
+/// alarm column, are not current: opening them runs the migrations, and
+/// their rows survive.
+#[test]
+fn schema_migrates_databases_that_are_not_current() {
+    let legacy = rusqlite::Connection::open_in_memory().unwrap();
+    legacy
+        .execute_batch(
+            "CREATE TABLE kv (scope TEXT, k TEXT, v TEXT, PRIMARY KEY(scope,k));
+             CREATE TABLE alarms (scope TEXT PRIMARY KEY, at_ms INTEGER, retry INTEGER DEFAULT 0);
+             CREATE TABLE cell_metadata (scope TEXT PRIMARY KEY, actor_name TEXT);
+             INSERT INTO kv VALUES ('s', 'k', 'v');
+             INSERT INTO alarms (scope, at_ms) VALUES ('s', 7);",
+        )
+        .unwrap();
+    assert!(!super::schema_is_current(&legacy).unwrap());
+    super::schema(&legacy).unwrap();
+    assert!(super::schema_is_current(&legacy).unwrap());
+    let value: String =
+        (legacy.query_row("SELECT v FROM _cf_KV WHERE k = 'k'", [], |r| r.get(0))).unwrap();
+    assert_eq!(value, "v");
+    let alarm: (i64, i64, i64) = legacy
+        .query_row(
+            "SELECT at_ms, generation, counted_retry FROM _cf_ALARM WHERE scope = 's'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(alarm, (7, 0, 0));
+
+    let partial = rusqlite::Connection::open_in_memory().unwrap();
+    super::schema(&partial).unwrap();
+    partial
+        .execute_batch("ALTER TABLE _cf_ALARM DROP COLUMN counted_retry")
+        .unwrap();
+    assert!(!super::schema_is_current(&partial).unwrap());
+    super::schema(&partial).unwrap();
+    assert!(super::schema_is_current(&partial).unwrap());
+}
