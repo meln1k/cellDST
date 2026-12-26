@@ -30,6 +30,34 @@ opt-level = 3
 [profile.dev.package.rsa]
 opt-level = 3
 
+# System DST sweeps (crates/celld/sim/sweep.sh): the shipped shell, the core
+# and moonpool run for thousands of seeds, and unoptimized they spend most of
+# a seed's CPU on code the dev profile leaves at opt-level 0. This profile
+# runs a seed about six times faster and keeps dev's debug assertions and
+# overflow checks, so a sweep checks what the suite checks. Its cost stays
+# with sweeps: a cold build takes about 2.5x as long as dev's, and with thin
+# LTO a rebuild after an edit in celld takes about 16 s instead of 4 s.
+[profile.sweep]
+inherits = "dev"
+debug = false
+lto = "thin"
+[profile.sweep.package."*"]
+opt-level = 3
+# One codegen unit lets the per-event code inline across each crate.
+[profile.sweep.package.celld]
+opt-level = 3
+codegen-units = 1
+[profile.sweep.package.celld-logic]
+opt-level = 3
+codegen-units = 1
+[profile.sweep.package.celld-ltx]
+opt-level = 3
+codegen-units = 1
+[profile.sweep.package.moonpool-sim]
+codegen-units = 1
+[profile.sweep.package.moonpool-core]
+codegen-units = 1
+
 # Every direct dependency lives here so the crates can never drift onto two
 # versions of the same crate; members add their own features.
 [workspace.dependencies]
