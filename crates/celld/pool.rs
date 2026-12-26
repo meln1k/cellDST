@@ -117,6 +117,10 @@ pub struct Slot {
     // Reservations can adopt out of order; only completed adoptions count
     // toward the collection boundary. Residency drop retires both counts.
     adopted_cells: AtomicUsize,
+    /// A cell left since the last maintenance pass, and what it held is garbage
+    /// in this heap. Nothing else collects it: an isolate collects as it
+    /// allocates, and one whose cells went quiet does not allocate.
+    released: AtomicBool,
     retiring: AtomicBool,
     /// Retired by [`Slot::condemn`] rather than by maintenance or a
     /// generation swap: its heap failed, so the core must move its cells.
@@ -252,6 +256,7 @@ impl Slot {
             loaded_worker,
             cells: AtomicUsize::new(0),
             adopted_cells: AtomicUsize::new(0),
+            released: AtomicBool::new(false),
             retiring: AtomicBool::new(false),
             condemned: AtomicBool::new(false),
             heap: None,
@@ -279,6 +284,7 @@ impl Slot {
             loaded_worker: false,
             cells: AtomicUsize::new(0),
             adopted_cells: AtomicUsize::new(0),
+            released: AtomicBool::new(false),
             retiring: AtomicBool::new(false),
             condemned: AtomicBool::new(false),
             heap: None,
@@ -424,6 +430,7 @@ impl Drop for Residency {
     fn drop(&mut self) {
         if self.adopted {
             self.slot.adopted_cells.fetch_sub(1, Ordering::Relaxed);
+            self.slot.released.store(true, Ordering::Relaxed);
         }
         self.slot.cells.fetch_sub(1, Ordering::Relaxed);
     }
@@ -529,6 +536,7 @@ impl Pool {
             loaded_worker: false,
             cells: AtomicUsize::new(0),
             adopted_cells: AtomicUsize::new(0),
+            released: AtomicBool::new(false),
             retiring: AtomicBool::new(self.retired.load(Ordering::Relaxed)),
             condemned: AtomicBool::new(false),
             heap,
@@ -683,7 +691,8 @@ impl Pool {
         true
     }
 
-    /// Retire every empty isolate. Cell pools use this after eviction because
+    /// Retire every empty isolate, and collect each other one that a cell
+    /// left since the last pass. Cell pools use this after eviction because
     /// an empty cell heap carries no warm request capacity worth preserving.
     pub fn reap_empty(&self) {
         let Ok(_maintenance) = self.maintenance.try_write() else {
@@ -695,6 +704,20 @@ impl Pool {
         };
         while self.retire_one(0) {}
         self.free_retired();
+        for slot in self.slots.read().expect("pool poisoned").iter() {
+            if !slot.is_retiring() && slot.released.swap(false, Ordering::Relaxed) {
+                // Claimed under the maintenance guard, before the task waits
+                // for the isolate: `free_retired` runs under the same guard,
+                // so it cannot free the isolate first. The affiliation serves
+                // only as that guard; no request runs here, and placement
+                // reads it as one for the moment the collection takes.
+                let claim = slot.affiliate();
+                crate::asyncrt::spawn(async move {
+                    claim.slot().turn(|worker| worker.settle_heap()).await;
+                })
+                .detach();
+            }
+        }
     }
 
     /// Retire every isolate, housed or not: the pool belongs to a superseded

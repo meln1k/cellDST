@@ -5787,7 +5787,8 @@ impl Worker {
 
     /// Collect objects left by cell adoption after an isolate becomes full.
     /// The pool calls this when completed adoptions reach the resident limit,
-    /// because collecting after every adoption slows activation.
+    /// because collecting after every adoption slows activation, and on its
+    /// maintenance pass after cells left the isolate.
     pub(crate) fn settle_heap(&mut self) {
         let (mut locker, _cells) = self.lock();
         settle_isolate_heap(&mut locker);
