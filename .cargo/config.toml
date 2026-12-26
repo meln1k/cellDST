@@ -1,0 +1,7 @@
+[env]
+# jemalloc fixes its page size when it is built and aborts at startup on a
+# kernel whose pages are larger ("Unsupported system page size"). The default
+# is the build host's page, 4 KiB on the release runners, but aarch64 Linux
+# kernels also use 16 KiB (Raspberry Pi 5, Asahi) and 64 KiB pages. 2^16 runs
+# on all three. Only aarch64-unknown-linux-gnu reads this name.
+AARCH64_UNKNOWN_LINUX_GNU_JEMALLOC_SYS_WITH_LG_PAGE = "16"
