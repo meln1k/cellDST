@@ -629,6 +629,8 @@ release, so keep operator tooling and celld releases together.
   list-after-write consistency; on a Tigris Global or Dual-region bucket
   with nodes in more than one region, set `CELLD_LTX_L0_RETENTION_SECS=0`
   ([guarantees](guarantees.md#what-the-bucket-must-provide)).
+- **v0.8.0 to v0.8.1: rolling.** Nothing on the wire or in the bucket
+  changed; v0.8.1 only adds `CELLD_WAIT_UNTIL_HOLD_MS`.
 
 ## Diagnose a fleet
 
