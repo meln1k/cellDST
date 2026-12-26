@@ -80,18 +80,28 @@ fn key_value(out: &mut Vec<u8>, field: u64, name: &str, value: Vec<u8>) {
     field_bytes(out, field, &kv);
 }
 
+/// The resource keys celld sets for itself. The node's facts replace an
+/// operator attribute of the same name, since a fleet-wide value would be
+/// false on every node, and celld's own version keeps a key of its own so
+/// `service.version` stays the application's.
+const CELLD_KEYS: [&str; 3] = ["service.instance.id", "celld.region", "celld.version"];
+
 /// resource.v1.Resource: attributes=1.
-fn resource(node: &str, region: &str, service: &str) -> Vec<u8> {
+fn resource(node: &str, region: &str, attributes: &[(String, String)]) -> Vec<u8> {
     let mut out = Vec::new();
-    key_value(&mut out, 1, "service.name", any_string(service));
+    for (name, value) in attributes {
+        if !CELLD_KEYS.contains(&name.as_str()) {
+            key_value(&mut out, 1, name, any_string(value));
+        }
+    }
+    key_value(&mut out, 1, "service.instance.id", any_string(node));
+    key_value(&mut out, 1, "celld.region", any_string(region));
     key_value(
         &mut out,
         1,
-        "service.version",
+        "celld.version",
         any_string(env!("CARGO_PKG_VERSION")),
     );
-    key_value(&mut out, 1, "service.instance.id", any_string(node));
-    key_value(&mut out, 1, "celld.region", any_string(region));
     out
 }
 
@@ -163,14 +173,19 @@ fn span_message(span: &Span) -> Vec<u8> {
 
 /// collector.v1.ExportTraceServiceRequest: resource_spans=1, holding one
 /// ResourceSpans{resource=1, scope_spans=2{scope=1, spans=2}}.
-pub fn traces_request(spans: &[Span], node: &str, region: &str, service: &str) -> Vec<u8> {
+pub fn traces_request(
+    spans: &[Span],
+    node: &str,
+    region: &str,
+    attributes: &[(String, String)],
+) -> Vec<u8> {
     let mut scope_spans = Vec::new();
     field_bytes(&mut scope_spans, 1, &scope());
     for span in spans {
         field_bytes(&mut scope_spans, 2, &span_message(span));
     }
     let mut resource_spans = Vec::new();
-    field_bytes(&mut resource_spans, 1, &resource(node, region, service));
+    field_bytes(&mut resource_spans, 1, &resource(node, region, attributes));
     field_bytes(&mut resource_spans, 2, &scope_spans);
     let mut out = Vec::new();
     field_bytes(&mut out, 1, &resource_spans);
@@ -198,14 +213,19 @@ fn log_message(log: &Log) -> Vec<u8> {
 
 /// collector.v1.ExportLogsServiceRequest: resource_logs=1, holding one
 /// ResourceLogs{resource=1, scope_logs=2{scope=1, log_records=2}}.
-pub fn logs_request(logs: &[Log], node: &str, region: &str, service: &str) -> Vec<u8> {
+pub fn logs_request(
+    logs: &[Log],
+    node: &str,
+    region: &str,
+    attributes: &[(String, String)],
+) -> Vec<u8> {
     let mut scope_logs = Vec::new();
     field_bytes(&mut scope_logs, 1, &scope());
     for log in logs {
         field_bytes(&mut scope_logs, 2, &log_message(log));
     }
     let mut resource_logs = Vec::new();
-    field_bytes(&mut resource_logs, 1, &resource(node, region, service));
+    field_bytes(&mut resource_logs, 1, &resource(node, region, attributes));
     field_bytes(&mut resource_logs, 2, &scope_logs);
     let mut out = Vec::new();
     field_bytes(&mut out, 1, &resource_logs);

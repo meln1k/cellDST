@@ -80,7 +80,7 @@ fn scrypt_derives_the_key_node_derives() {
     let project = tempfile::tempdir().expect("a project directory");
     std::fs::write(project.path().join("wrangler.jsonc"), WRANGLER).expect("wrangler.jsonc");
     std::fs::write(project.path().join("worker.js"), WORKER).expect("worker.js");
-    let server = DevServer::start(project.path(), 128);
+    let server = DevServer::start(project.path(), 128, &[]);
     let response = server
         .request("/", b"Connection: close\r\n")
         .expect("celld still listens");
@@ -106,7 +106,7 @@ fn scrypt_holds_inputs_scratch_and_output_to_the_isolate_budget() {
     let project = tempfile::tempdir().expect("a project directory");
     std::fs::write(project.path().join("wrangler.jsonc"), WRANGLER).expect("wrangler.jsonc");
     std::fs::write(project.path().join("worker.js"), WORKER).expect("worker.js");
-    let server = DevServer::start(project.path(), 16);
+    let server = DevServer::start(project.path(), 16, &[]);
     let response = server
         .request("/budget", b"Connection: close\r\n")
         .expect("celld still listens");
