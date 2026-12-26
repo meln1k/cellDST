@@ -66,33 +66,6 @@ macro_rules! note {
     }};
 }
 
-/// An error line on stderr, formatted into a reusable buffer and written in
-/// one syscall. Panics if stderr cannot be written, matching `eprintln!`.
-#[doc(hidden)]
-pub fn stderr_line(arguments: std::fmt::Arguments<'_>) {
-    use std::fmt::Write as _;
-    thread_local! {
-        static LINE: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
-    }
-    LINE.with(|line| {
-        let mut line = line.borrow_mut();
-        line.clear();
-        let _ = line.write_fmt(arguments);
-        line.push('\n');
-        if let Err(error) = std::io::stderr().lock().write_all(line.as_bytes()) {
-            panic!("failed printing to stderr: {error}");
-        }
-    });
-}
-
-/// Format an error line like `eprintln!`, with one stderr write per line.
-#[macro_export]
-macro_rules! error_line {
-    ($($arg:tt)*) => {
-        $crate::cli_output::stderr_line(format_args!($($arg)*))
-    };
-}
-
 struct Sink<W> {
     data: W,
     closed: bool,

@@ -192,7 +192,7 @@ pub enum Ownership {
 }
 
 fn ownership_read_failed(error: anyhow::Error) -> Failure {
-    crate::error_line!("celld ownership read failed: {error:#}");
+    tracing::warn!("celld ownership read failed: {error:#}");
     Failure::Definite
 }
 
@@ -232,9 +232,7 @@ impl Ownership {
             Self::Memory(_) => Ok(()),
             Self::Bucket(bucket) => (bucket.repair_lost_record(cell, owner, newest, epoch).await)
                 .map_err(|error| {
-                    crate::error_line!(
-                        "celld ownership record repair failed for {cell}: {error:#}"
-                    );
+                    tracing::warn!("celld ownership record repair failed for {cell}: {error:#}");
                     Failure::Definite
                 }),
         }
@@ -244,7 +242,7 @@ impl Ownership {
         match self {
             Self::Memory(memory) => Ok(memory.lock().await.leases.get(owner).cloned()),
             Self::Bucket(bucket) => bucket.read_node_lease(owner).await.map_err(|error| {
-                crate::error_line!("celld node lease read failed: {error:#}");
+                tracing::warn!("celld node lease read failed: {error:#}");
                 Failure::Definite
             }),
         }
@@ -256,7 +254,7 @@ impl Ownership {
             // no external membership enumeration to offer.
             Self::Memory(_) => Ok(Vec::new()),
             Self::Bucket(bucket) => bucket.read_capacity_peers().await.map_err(|error| {
-                crate::error_line!("celld capacity peer read failed: {error:#}");
+                tracing::warn!("celld capacity peer read failed: {error:#}");
                 Failure::Definite
             }),
         }
@@ -267,7 +265,7 @@ impl Ownership {
         match self {
             Self::Memory(_) => Ok((now_ms(), Vec::new())),
             Self::Bucket(bucket) => bucket.read_shared_capacity_view().await.map_err(|error| {
-                crate::error_line!("celld capacity view read failed: {error:#}");
+                tracing::warn!("celld capacity view read failed: {error:#}");
                 Failure::Definite
             }),
         }
@@ -277,7 +275,7 @@ impl Ownership {
         match self {
             Self::Memory(memory) => Ok(memory.lock().await.leases.get(node).cloned()),
             Self::Bucket(bucket) => bucket.read_self_node_lease(node).await.map_err(|error| {
-                crate::error_line!("celld self node lease read failed: {error:#}");
+                tracing::warn!("celld self node lease read failed: {error:#}");
                 Failure::Definite
             }),
         }
@@ -327,11 +325,11 @@ impl Ownership {
                 // read the record again, and that read refuses the claim.
                 if matches!(guard, CasGuard::Absent) {
                     let shipped = bucket.ltx_exists(cell).await.map_err(|error| {
-                        crate::error_line!("celld ownership claim check failed: {error:#}");
+                        tracing::warn!("celld ownership claim check failed: {error:#}");
                         Failure::Definite
                     })?;
                     if shipped {
-                        crate::error_line!(
+                        tracing::warn!(
                             "celld ownership record lost: cells/{cell}/own.json is missing at \
                              claim time, but the bucket holds LTX under cells/{cell}/ltx/; \
                              refusing to claim {cell} as a new cell"
@@ -343,7 +341,7 @@ impl Ownership {
                     // Any transport or 5xx failure may have happened after the
                     // store committed. The core reconciles by reading the owner
                     // again.
-                    crate::error_line!("celld ownership CAS ambiguous: {error:#}");
+                    tracing::warn!("celld ownership CAS ambiguous: {error:#}");
                     Failure::Ambiguous
                 })
             }
@@ -381,7 +379,7 @@ impl Ownership {
             // next eviction releases it again, or it does not, and the cell is
             // already free. Either way nothing is owed.
             Self::Bucket(bucket) => bucket.release_owner(cell, epoch).await.map_err(|error| {
-                crate::error_line!("celld ownership release failed: {error:#}");
+                tracing::warn!("celld ownership release failed: {error:#}");
                 Failure::Definite
             }),
         }
@@ -423,11 +421,11 @@ impl Ownership {
                     // renewal window is exactly what a store blip is
                     // eating.
                     LeaseCasError::NotCommitted(error) => {
-                        crate::error_line!("celld node-lease CAS did not commit: {error:#}");
+                        tracing::warn!("celld node-lease CAS did not commit: {error:#}");
                         Failure::Definite
                     }
                     LeaseCasError::Ambiguous(error) => {
-                        crate::error_line!("celld node-lease CAS ambiguous: {error:#}");
+                        tracing::warn!("celld node-lease CAS ambiguous: {error:#}");
                         Failure::Ambiguous
                     }
                 }),
@@ -3297,7 +3295,7 @@ impl Actor {
                         // pool on the core's current-thread runtime.
                         Some(runtime) => crate::asyncrt::blocking(move || {
                             runtime.local_reload_cells().map_err(|error| {
-                                crate::error_line!("celld local reload scan failed: {error:#}");
+                                tracing::warn!("celld local reload scan failed: {error:#}");
                                 Failure::Definite
                             })
                         })
@@ -3389,7 +3387,7 @@ impl Actor {
                             .ensure_recovered(Some(&owner))
                             .await
                             .map_err(|error| {
-                                crate::error_line!(
+                                tracing::warn!(
                                     "celld node-log recovery for takeover of {cell} failed: {error:#}"
                                 );
                                 Failure::Ambiguous
@@ -3749,7 +3747,7 @@ impl Actor {
                     out.spawn_detached(async move {
                         let started = crate::asyncrt::mono_ms();
                         let result = runtime.restore_cell(&cell, &spec).await.map_err(|error| {
-                            crate::error_line!("celld restore failed for {cell}: {error:#}");
+                            tracing::warn!("celld restore failed for {cell}: {error:#}");
                             Failure::Definite
                         });
                         CompletedEffect::timed(
@@ -3791,9 +3789,7 @@ impl Actor {
                             .start_cell(cell.clone(), epoch, fresh)
                             .await
                             .map_err(|error| {
-                                crate::error_line!(
-                                    "celld runtime start failed for {cell}: {error:#}"
-                                );
+                                tracing::warn!("celld runtime start failed for {cell}: {error:#}");
                                 match crate::storage::is_io_failure(&error) {
                                     true => RuntimeFailure::Storage,
                                     false => RuntimeFailure::Failed,
@@ -3842,7 +3838,7 @@ impl Actor {
                         .as_ref()
                         .map_or(Ok(()), |runtime| runtime.publish_cell(&cell, epoch))
                         .map_err(|error| {
-                            crate::error_line!(
+                            tracing::warn!(
                                 "celld runtime publication failed for {cell}: {error:#}"
                             );
                             Failure::Definite
@@ -3908,7 +3904,7 @@ impl Actor {
                         // failed on it, or an idle cell would retry its
                         // eviction forever.
                         let result = proved.map_err(|error| {
-                            crate::error_line!(
+                            tracing::warn!(
                                 "celld durability proof failed for {cell} epoch {epoch}: {error:#}"
                             );
                             match crate::storage::is_io_failure(&error) {
@@ -3942,7 +3938,7 @@ impl Actor {
                             match runtime.await_durable(&cell, epoch, position).await {
                                 Ok((durable, source)) => (Ok(durable), source),
                                 Err(error) => {
-                                    crate::error_line!(
+                                    tracing::warn!(
                                         "celld output-gate durability proof failed for {cell} \
                                          epoch {epoch}: {error:#}"
                                     );
@@ -3990,14 +3986,14 @@ impl Actor {
                             Ok(())
                         }
                         Ok(None) => {
-                            crate::error_line!(
+                            tracing::warn!(
                                 "celld output gate: {cell}'s owner record is lost at epoch \
                                  {epoch}; refusing output until it is restored"
                             );
                             Err(Unverified::Lost)
                         }
                         Ok(record) => {
-                            crate::error_line!(
+                            tracing::warn!(
                                 "celld output gate: {cell} epoch {epoch} is no longer ours \
                                  (record: {record:?}); refusing output from an orphaned epoch"
                             );
@@ -4201,7 +4197,7 @@ impl Actor {
                             .fire_alarm(op, cell.clone(), scheduled_ms)
                             .await
                             .map_err(|error| {
-                                crate::error_line!("celld alarm dispatch failed: {error:#}");
+                                tracing::warn!("celld alarm dispatch failed: {error:#}");
                                 Failure::Definite
                             });
                         CompletedEffect::plain(Event::AlarmFinished {
@@ -4276,7 +4272,7 @@ impl Actor {
                 // attached its output sender yet. Unregistering here loses
                 // that close; the later transport could then live forever.
                 // The transport (or rejected upgrade) unregisters on exit.
-                crate::error_line!(
+                tracing::warn!(
                     "celld closed a WebSocket for {cell}: the runtime is unavailable \
                      or the node's outbound pin budget is spent"
                 );

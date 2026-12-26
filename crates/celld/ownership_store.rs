@@ -619,7 +619,7 @@ impl BucketOwnership {
             .head_with_meta(&key, crate::ltx_repl::OWNER_METADATA)
             .await?
             .and_then(|(_, owner)| owner.filter(|owner| !owner.is_empty()));
-        crate::error_line!(
+        eprintln!(
             "celld ownership record lost: cells/{cell}/own.json is missing, but the bucket \
              holds LTX under cells/{cell}/ltx/ up to epoch {newest}, last uploaded by {}.",
             owner.as_deref().unwrap_or("no named node")
@@ -663,7 +663,7 @@ impl BucketOwnership {
             epoch,
         })?;
         if self.bucket.put_cas(&record, body, None).await?.is_some() {
-            crate::error_line!(
+            eprintln!(
                 "celld ownership record repaired: wrote {record} naming {} at epoch {epoch} \
                  (LTX up to epoch {newest})",
                 owner.unwrap_or("no node")
