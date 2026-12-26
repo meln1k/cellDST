@@ -17,10 +17,29 @@ enum DecoderState {
     Closed,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// How the encoder compresses each page, with the state that encoding reuses
+/// from page to page.
 enum PageEncoding {
-    LegacyFrame,
-    SizedBlock,
+    /// An independent LZ4 frame per page, as the pre-v0.5.2 Go encoder wrote.
+    /// One frame encoder serves every page of the file: the next `write` after
+    /// `try_finish` starts a new frame from a cleared state (lz4_flex resets
+    /// its offsets, hasher and hash table), so each page's bytes equal a fresh
+    /// encoder's while its 64 KiB buffers are kept. The test
+    /// `a_reused_legacy_frame_encoder_writes_each_page_as_a_fresh_one_would`
+    /// pins that.
+    LegacyFrame(Box<lz4_flex::frame::FrameEncoder<Vec<u8>>>),
+    /// A size-prefixed LZ4 block per page, byte-exact with LTX v0.5.2.
+    SizedBlock(crate::lz4_block::Compressor),
+}
+
+/// The pre-v0.5.2 Go encoder uses independent 64 KiB blocks and writes a
+/// content checksum. Litestream's legacy decoder expects the resulting
+/// eight-byte frame trailer (end mark + checksum).
+fn legacy_frame_info() -> lz4_flex::frame::FrameInfo {
+    lz4_flex::frame::FrameInfo::new()
+        .block_size(lz4_flex::frame::BlockSize::Max64KB)
+        .block_mode(lz4_flex::frame::BlockMode::Independent)
+        .content_checksum(true)
 }
 
 pub(crate) struct Decoder<R> {
@@ -164,10 +183,6 @@ pub(crate) struct Encoder<W> {
     pub(crate) trailer: Trailer,
     hash: Crc64,
     index: BTreeMap<u32, (u64, u64)>,
-    compressor: crate::lz4_block::Compressor,
-    /// Reused across pages in the legacy frame encoding: `try_finish` ends each
-    /// page's independent frame while keeping its 64 KiB src/dst buffers.
-    legacy_frame: Option<lz4_flex::frame::FrameEncoder<Vec<u8>>>,
     page_encoding: PageEncoding,
     bytes_written: u64,
     previous_page_number: u32,
@@ -177,35 +192,21 @@ pub(crate) struct Encoder<W> {
 
 impl<W: Write> Encoder<W> {
     pub(crate) fn new_legacy(writer: W) -> Self {
-        Self::new(writer, PageEncoding::LegacyFrame)
+        let frame = lz4_flex::frame::FrameEncoder::with_frame_info(legacy_frame_info(), Vec::new());
+        Self::new(writer, PageEncoding::LegacyFrame(Box::new(frame)))
     }
 
     pub(crate) fn new_block(writer: W) -> Self {
-        Self::new(writer, PageEncoding::SizedBlock)
+        Self::new(writer, PageEncoding::SizedBlock(Default::default()))
     }
 
     fn new(writer: W, page_encoding: PageEncoding) -> Self {
-        let legacy_frame = match page_encoding {
-            PageEncoding::LegacyFrame => {
-                let frame_info = lz4_flex::frame::FrameInfo::new()
-                    .block_size(lz4_flex::frame::BlockSize::Max64KB)
-                    .block_mode(lz4_flex::frame::BlockMode::Independent)
-                    .content_checksum(true);
-                Some(lz4_flex::frame::FrameEncoder::with_frame_info(
-                    frame_info,
-                    Vec::new(),
-                ))
-            }
-            PageEncoding::SizedBlock => None,
-        };
         Self {
             writer,
             header: Header::default(),
             trailer: Trailer::default(),
             hash: Crc64::new(),
             index: BTreeMap::new(),
-            compressor: crate::lz4_block::Compressor::default(),
-            legacy_frame,
             page_encoding,
             bytes_written: 0,
             previous_page_number: 0,
@@ -257,38 +258,30 @@ impl<W: Write> Encoder<W> {
         }
 
         let offset = self.bytes_written;
-        match self.page_encoding {
-            PageEncoding::LegacyFrame => {
+        let compressed = match &mut self.page_encoding {
+            PageEncoding::LegacyFrame(frame) => {
                 if page.flags != 0 {
                     return Err(Error::LTXCorrupted);
                 }
-                self.write_hashed(&page.marshal())?;
-                // The pre-v0.5.2 Go encoder uses independent 64 KiB blocks and
-                // writes a content checksum. Litestream's legacy decoder expects
-                // the resulting eight-byte frame trailer (end mark + checksum).
-                let frame = self
-                    .legacy_frame
-                    .as_mut()
-                    .expect("legacy encoding has a frame encoder");
-                frame.get_mut().clear();
                 frame.write_all(data)?;
                 frame.try_finish().map_err(|_| Error::LTXCorrupted)?;
-                let bytes = frame.get_ref();
-                self.writer.write_all(bytes)?;
-                self.bytes_written += bytes.len() as u64;
+                let compressed = std::mem::take(frame.get_mut());
+                self.write_hashed(&page.marshal())?;
+                compressed
             }
-            PageEncoding::SizedBlock => {
-                let compressed = self.compressor.compress(data);
+            PageEncoding::SizedBlock(compressor) => {
+                let compressed = compressor.compress(data);
                 page.flags |= PAGE_HEADER_FLAG_SIZE;
                 self.write_hashed(&page.marshal())?;
                 let size = u32::try_from(compressed.len())
                     .map_err(|_| Error::LTXCorrupted)?
                     .to_be_bytes();
                 self.write_hashed(&size)?;
-                self.writer.write_all(&compressed)?;
-                self.bytes_written += compressed.len() as u64;
+                compressed
             }
-        }
+        };
+        self.writer.write_all(&compressed)?;
+        self.bytes_written += compressed.len() as u64;
         self.hash.update(data);
 
         self.previous_page_number = page.pgno;
@@ -438,4 +431,46 @@ fn write_uvarint(bytes: &mut Vec<u8>, mut value: u64) {
         value >>= 7;
     }
     bytes.push(value as u8);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ltx::{HEADER_FLAG_NO_CHECKSUM, VERSION};
+    use crate::TXID;
+
+    #[test]
+    fn a_reused_legacy_frame_encoder_writes_each_page_as_a_fresh_one_would() {
+        let page_size = 4096;
+        let page = |seed: u8| -> Vec<u8> {
+            (0..page_size)
+                .map(|i| (i as u8).wrapping_mul(seed) ^ (i / 7) as u8)
+                .collect()
+        };
+        // The third page repeats the first, so a hash table carried over from
+        // an earlier page would find matches a fresh encoder cannot.
+        let pages = [page(3), page(5), page(3)];
+        let mut encoder = Encoder::new_legacy(Vec::new());
+        (encoder.encode_header(Header {
+            version: VERSION,
+            flags: HEADER_FLAG_NO_CHECKSUM,
+            page_size,
+            commit: 3,
+            min_txid: TXID(1),
+            max_txid: TXID(1),
+            ..Header::default()
+        }))
+        .unwrap();
+        for (pgno, data) in (1..).zip(&pages) {
+            let start = encoder.writer.len();
+            let header = PageHeader { pgno, flags: 0 };
+            encoder.encode_page(header, data).unwrap();
+            let mut fresh =
+                lz4_flex::frame::FrameEncoder::with_frame_info(legacy_frame_info(), Vec::new());
+            fresh.write_all(data).unwrap();
+            let mut expected = header.marshal().to_vec();
+            expected.extend(fresh.finish().unwrap());
+            assert_eq!(encoder.writer[start..], expected[..], "page {pgno}");
+        }
+    }
 }
