@@ -10,6 +10,8 @@
   const _hmacVerify = $$hmacVerify;
   const _aesEncrypt = $$aesEncrypt;
   const _aesDecrypt = $$aesDecrypt;
+  const _aesWrapKey = $$aesWrapKey;
+  const _aesUnwrapKey = $$aesUnwrapKey;
 
   // MD5 is not in the Web Crypto spec; Cloudflare accepts it for `digest`
   // and DigestStream, and the host op has always implemented it.
@@ -18,7 +20,7 @@
     "SHA-1", "SHA-256", "SHA-384", "SHA-512", "MD5",
   ]);
   const _SECRET_KEY_ALGS = new Set(
-    ["HMAC", "AES-GCM", "AES-CBC", "AES-CTR"],
+    ["HMAC", "AES-GCM", "AES-CBC", "AES-CTR", "AES-KW"],
   );
   // Cloudflare accepts its own pre-standard curve spellings beside the
   // standard ones.
@@ -210,6 +212,30 @@
       throw _operationError(
         name + (encrypting ? " encrypt failed" : " decrypt failed"),
       );
+    }
+    return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength);
+  }
+
+  // AES-KW (RFC 3394) is a wrapKey/unwrapKey algorithm only: encrypt and
+  // decrypt refuse it, as Web Crypto specifies. It works in 64-bit blocks and
+  // needs at least two of them, and a wrapped key carries one more for the
+  // integrity check, so the lengths are checked here, by name. The host
+  // reports a key of the wrong size or a failed integrity check by returning
+  // nothing, as AES-GCM does.
+  function _aesKw(key, data, wrapping) {
+    const bytes = _toBuf(data);
+    const min = wrapping ? 16 : 24;
+    if (bytes.byteLength % 8 !== 0 || bytes.byteLength < min) {
+      throw _operationError(
+        (wrapping ? "AES-KW input" : "AES-KW wrapped key") +
+          ` must be a multiple of 8 bytes and at least ${min} bytes`,
+      );
+    }
+    const out = (wrapping ? _aesWrapKey : _aesUnwrapKey)(
+      key.__celldMaterial.bytes, bytes);
+    if (!out) {
+      throw _operationError(
+        wrapping ? "AES-KW key wrapping failed." : "AES-KW key unwrapping failed.");
     }
     return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength);
   }
@@ -450,7 +476,8 @@
       // An HMAC key with no stated length defaults to its hash's block
       // size, which is what the spec's getKeyLength returns.
       const length = derived?.length ??
-        (name === "AES-GCM" || name === "AES-CBC" || name === "AES-CTR"
+        (name === "AES-GCM" || name === "AES-CBC" || name === "AES-CTR" ||
+            name === "AES-KW"
           ? 256
           : name === "HMAC"
             ? ({ "SHA-384": 1024, "SHA-512": 1024 }[
@@ -489,7 +516,7 @@
         }
         byteLength = Number(algorithm?.length || 256) / 8;
         if (byteLength !== 16 && byteLength !== 32) {
-          throw new DOMException("AES-GCM length must be 128 or 256", "OperationError");
+          throw _operationError(name + " length must be 128 or 256");
         }
         const raw = new Uint8Array(byteLength);
         crypto.getRandomValues(raw);
@@ -686,13 +713,17 @@
     }
 
     // wrapKey and unwrapKey compose the primitives exactly the way the
-    // spec defines them: export + encrypt, and decrypt + import. A
+    // spec defines them: export + encrypt, and decrypt + import, where
+    // AES-KW, which has no encrypt, wraps and unwraps instead. A
     // jwk-format key crosses as its JSON bytes.
     async wrapKey(format, key, wrappingKey, wrapAlgorithm) {
       const exported = await this.exportKey(format, key);
       const raw = format === "jwk"
         ? new TextEncoder().encode(JSON.stringify(exported))
         : exported;
+      if (_algorithmName(wrapAlgorithm) === "AES-KW") {
+        return _aesKw(wrappingKey, raw, true);
+      }
       return this.encrypt(wrapAlgorithm, wrappingKey, raw);
     }
 
@@ -700,7 +731,9 @@
       format, wrapped, unwrappingKey, unwrapAlgorithm,
       algorithm, extractable, usages,
     ) {
-      const raw = await this.decrypt(unwrapAlgorithm, unwrappingKey, wrapped);
+      const raw = _algorithmName(unwrapAlgorithm) === "AES-KW"
+        ? _aesKw(unwrappingKey, wrapped, false)
+        : await this.decrypt(unwrapAlgorithm, unwrappingKey, wrapped);
       const keyData = format === "jwk"
         ? JSON.parse(new TextDecoder().decode(raw))
         : raw;
