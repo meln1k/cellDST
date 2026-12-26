@@ -277,6 +277,7 @@ pub fn validate() -> anyhow::Result<()> {
         "CELLD_RELEASES",
         "CELLD_TOKIO_THREADS",
         "CELLD_TTL_MS",
+        "CELLD_WAIT_UNTIL_HOLD_MS",
         "CELLD_WAKER_TICK_MS",
     ] {
         positive::<u64>(name)?;

@@ -1028,10 +1028,18 @@ pub struct ActivityGuard {
 }
 
 /// The longest an activity holds its cell for `waitUntil` work after its
-/// answer, as long as an outbound fetch may last
+/// answer: by default as long as an outbound fetch may last
 /// (`CELLD_FETCH_TOTAL_TIMEOUT_S`'s default). A promise that never settles
-/// then cannot keep its cell from moving forever.
-const WAIT_UNTIL_HOLD_MS: u64 = 30 * 60 * 1000;
+/// then cannot keep its cell from moving forever. A held cell also keeps
+/// the isolate it runs in, so a host where clients leave unsettled work
+/// behind sets `CELLD_WAIT_UNTIL_HOLD_MS` lower to free those isolates.
+fn wait_until_hold_ms() -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        crate::env_vars::with_default("CELLD_WAIT_UNTIL_HOLD_MS", 30 * 60 * 1000)
+            .expect("validated CELLD_WAIT_UNTIL_HOLD_MS")
+    })
+}
 
 impl ActivityGuard {
     /// Do not hold the cell for this activity's event. A socket's event
@@ -1041,7 +1049,7 @@ impl ActivityGuard {
     }
 
     /// Keep the cell active, past this guard's drop, until `ended`
-    /// resolves or `WAIT_UNTIL_HOLD_MS` passes. Work a handler leaves
+    /// resolves or `wait_until_hold_ms` passes. Work a handler leaves
     /// running after its answer, such as a turn that streams a model's
     /// reply into storage, is then what an eviction, a swap or a drain
     /// waits for, instead of being cut once the answer or its body ended.
@@ -1052,7 +1060,7 @@ impl ActivityGuard {
         self.drain_pins.waiting_until(self.request);
         // A closed domain drops the task, and with it this guard.
         let _ = domain.spawn_detached("activity wait_until hold", async move {
-            let deadline = crate::asyncrt::mono_ms().saturating_add(WAIT_UNTIL_HOLD_MS);
+            let deadline = crate::asyncrt::mono_ms().saturating_add(wait_until_hold_ms());
             let _ = crate::asyncrt::timeout_at(deadline, ended).await;
             drop(self);
         });

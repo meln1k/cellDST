@@ -468,7 +468,8 @@ already running on it, a request with its `waitUntil` work or an alarm
 handler, finishes first, for up to `CELLD_DRAIN_GRACE_S` (default 900 seconds) after
 the stop signal, so a request that streams a model's answer is not cut
 and paid for twice. `waitUntil` work a Durable Object RPC method starts
-counts as running work until it settles, or for at most 30 minutes, so an
+counts as running work until it settles, or for at most
+`CELLD_WAIT_UNTIL_HOLD_MS` (default 30 minutes), so an
 eviction or a deploy waits for it too. Past the grace, celld cancels it
 (the successor retries an alarm). The node then proves the data durable, publishes a final
 snapshot, and releases each ownership record to a peer. The peer keeps the cell dormant until a request arrives. A
@@ -744,6 +745,7 @@ unset variable selects its default. A Boolean variable accepts only `0` or
 | `CELLD_FETCH_TOTAL_TIMEOUT_S` | Seconds a whole outbound `fetch()` exchange may take, body included (default: 1800) |
 | `CELLD_MAX_RESIDENT_CELLS` | The hard limit for resident cells, enforced at admission |
 | `CELLD_IDLE_EVICT_S` | Seconds after which an idle cell leaves memory and hibernates (unset: only pressure or the residency cap removes an idle cell) |
+| `CELLD_WAIT_UNTIL_HOLD_MS` | Milliseconds a cell stays resident for `waitUntil` work after it answered (default: 1800000). Unsettled work keeps the cell, and the isolate it runs in, in memory until then. A host whose clients leave such work behind, such as a test run against a fake model, can set it lower to get that memory back sooner |
 | `CELLD_PLACEMENT_WEIGHT` | The ownership share of this node, relative to the other nodes (default: the CPU count) |
 | `CELLD_REBALANCE_INTERVAL_MS` | The fleet sample interval and maximum age (default: 5000; 0 disables balancing) |
 | `CELLD_MAX_RSS_MB` | The memory threshold for pressure shedding, on the greater of the allocator-adjusted RSS and the active cgroup working set (default: 80% of the available memory; 0 disables the threshold and the absolute cap) |
