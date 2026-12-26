@@ -20,12 +20,17 @@ binary=$(cargo test --locked -p celld --lib --no-run --message-format=json 2>/de
   jq -r 'select(.profile.test == true and .target.name == "celld") | .executable' | tail -1)
 jobs=$(nproc)
 out=$(mktemp -d)
+# The lib test binary has no #[global_allocator], so every Rust allocation
+# goes through glibc (production links jemalloc). Keep glibc from trimming
+# the heap top and from mapping large buffers on each use; a seed's run
+# allocates and frees the same sizes over and over.
+tunables=glibc.malloc.trim_threshold=536870912:glibc.malloc.mmap_threshold=67108864
 step=$(( (to - from + jobs - 1) / jobs ))
 for job in $(seq 0 $((jobs - 1))); do
   lo=$((from + job * step)) hi=$((from + (job + 1) * step))
   ((hi > to)) && hi=$to
   ((lo >= hi)) && continue
-  env CELLD_SIM_SEEDS="$lo..$hi" CELLD_SIM_COVERAGE=1 ${mutation:+CELLD_SIM_MUTATION=$mutation} \
+  env GLIBC_TUNABLES=$tunables CELLD_SIM_SEEDS="$lo..$hi" CELLD_SIM_COVERAGE=1 ${mutation:+CELLD_SIM_MUTATION=$mutation} \
     "$binary" --ignored --exact sim::fleet::sweep::fleet_sweep --nocapture \
     >"$out/$job.txt" 2>&1 &
 done
