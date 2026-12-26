@@ -56,6 +56,27 @@ pub(super) async fn waker(app: AppHandle, shutdown: Shutdown, node: String) {
 
 /// One celld node. The runner boots it again after every kill, and its
 /// supervisor, the restart wrapper in [`Process::run`], after every exit.
+/// A process's core as the checks watch it: each fact its actor emits goes
+/// to its view at the world's wall time, and each `hint!` that strikes it
+/// to its coverage tally.
+pub(super) struct Watch {
+    core: CoreView,
+    time: moonpool_sim::SimTimeProvider,
+}
+
+impl asyncrt::CoreObserver for Watch {
+    fn facts(&self, facts: &[crate::core_audit::Fact]) {
+        let at_ms = crate::sim::moonpool::clock::world_wall_ms(&self.time);
+        for fact in facts {
+            self.core.apply(fact, at_ms);
+        }
+    }
+
+    fn hint(&self, label: &'static str) {
+        self.core.tally.lock().unwrap().hint(label);
+    }
+}
+
 pub(super) struct CelldNode {
     pub(super) config: Config,
 }
@@ -107,6 +128,10 @@ impl Process<Bundle> for CelldNode {
             services.clone(),
             bundle.providers.random().random::<u64>(),
             gate.clone(),
+            Arc::new(Watch {
+                core: core.clone(),
+                time: moonpool_sim::SimTimeProvider::new(bundle.world.clone()),
+            }),
         );
         let dyn_exec: Arc<dyn Exec> = exec.clone();
         services.bind_domain(asyncrt::DomainToken::new(&dyn_exec));
@@ -278,7 +303,6 @@ impl Life {
         )
         .await
         .expect("the actor builds");
-        run.audit_boot(&trace, &ip, core.clone());
         let shutdown = Shutdown {
             bucket: bucket.clone(),
             ownership,

@@ -52,6 +52,9 @@ pub(crate) trait Exec: Send + Sync + 'static {
     /// What its process's signals do to this domain's tasks.
     #[cfg(celld_internal_tests)]
     fn gate(&self) -> &ProcessGate;
+    /// What the system DST learns from this domain's core, when it watches.
+    #[cfg(celld_internal_tests)]
+    fn observer(&self) -> Option<&Arc<dyn CoreObserver>>;
     fn services(&self) -> Arc<HostServices>;
     fn process_tag(&self) -> u64;
     /// The Tokio runtime under this domain, where there is one: the V8 arm
@@ -306,8 +309,25 @@ pub use ops::{
     OpLifetime, OpOut,
 };
 pub(crate) use ops::{enqueue_io_context, enqueue_unrefed};
+/// moonpool's `hint!` at a point where a crash is worth trying, with its hit
+/// also counted for the system DST's coverage report (`sim/fleet/coverage.rs`).
+/// Await the result as `moonpool_buggify::hint!`'s. A label written with
+/// moonpool's macro directly goes uncounted, and its `HINTS` entry shows on a
+/// sweep's NEVER line.
+macro_rules! hint {
+    ($label:literal) => {{
+        let hint = moonpool_buggify::hint!($label);
+        #[cfg(celld_internal_tests)]
+        $crate::asyncrt::record_hint($label, hint.strike());
+        hint
+    }};
+}
+pub(crate) use hint;
+
 #[cfg(celld_internal_tests)]
-pub(crate) use process::{current_domain, enter, try_wall_ms, InDomain, ProcessGate};
+pub(crate) use process::{
+    current_domain, enter, observer, record_hint, try_wall_ms, CoreObserver, InDomain, ProcessGate,
+};
 pub(crate) use provider_exec::ProviderExec;
 pub use timer::{
     delay_queue, interval, interval_at, sleep, sleep_until, timeout, timeout_at, DelayQueue,

@@ -1907,7 +1907,7 @@ impl FollowerStore {
         if commit_ok {
             // The batch is durable here and the leader has no answer yet: a
             // crash now leaves the leader to retry against a durable copy.
-            moonpool_buggify::hint!("follower append: batch synced, not answered").await;
+            crate::asyncrt::hint!("follower append: batch synced, not answered").await;
         }
         let handle_ms = mono_us().saturating_sub(_emit.handled) / 1000;
         let persist_ms = mono_ms().saturating_sub(persist_started);
@@ -5598,7 +5598,7 @@ impl NodeLogManager {
         transition.write(Some(log_to_wire(&record, false))).await?;
         // The bucket names the new epoch and this node has not installed
         // it: a crash now leaves a published ensemble no shipper serves.
-        moonpool_buggify::hint!("node log: epoch published, not installed").await;
+        crate::asyncrt::hint!("node log: epoch published, not installed").await;
         info!(
             epoch = record.epoch,
             members = ?record.ensemble,
@@ -6426,7 +6426,7 @@ impl NodeLogManager {
             hole.discarded,
             hole.next,
         );
-        moonpool_buggify::hint!("recovery: rows past a hole discarded").await;
+        crate::asyncrt::hint!("recovery: rows past a hole discarded").await;
         tracing::error!(
             session,
             cell,

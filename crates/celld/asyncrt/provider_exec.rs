@@ -28,6 +28,9 @@ pub(crate) struct ProviderExec<P: Providers> {
     /// What a simulated process's signals do to its tasks.
     #[cfg(celld_internal_tests)]
     gate: Arc<super::ProcessGate>,
+    /// What the system DST learns from this process's core.
+    #[cfg(celld_internal_tests)]
+    observer: Option<Arc<dyn super::CoreObserver>>,
     wall: Arc<dyn WallClock>,
     filesystem: Arc<dyn celld_ltx::FileSystem>,
     services: Arc<HostServices>,
@@ -47,6 +50,8 @@ impl<P: Providers> ProviderExec<P> {
         Arc::new(Self {
             #[cfg(celld_internal_tests)]
             gate: Arc::default(),
+            #[cfg(celld_internal_tests)]
+            observer: None,
             providers,
             tokio: Some(tokio),
             wall,
@@ -66,9 +71,11 @@ impl<P: Providers> ProviderExec<P> {
         services: Arc<HostServices>,
         process_tag: u64,
         gate: Arc<super::ProcessGate>,
+        observer: Arc<dyn super::CoreObserver>,
     ) -> Arc<Self> {
         Arc::new(Self {
             gate,
+            observer: Some(observer),
             providers,
             tokio: None,
             wall,
@@ -146,6 +153,11 @@ impl<P: Providers> Exec for ProviderExec<P> {
     #[cfg(celld_internal_tests)]
     fn gate(&self) -> &super::ProcessGate {
         &self.gate
+    }
+
+    #[cfg(celld_internal_tests)]
+    fn observer(&self) -> Option<&Arc<dyn super::CoreObserver>> {
+        self.observer.as_ref()
     }
 
     /// Production runs the job in place, on the task's own thread. On a

@@ -18,9 +18,10 @@
 //! wall-clock step, plus the operator's extras. Then every fault heals, and
 //! every node must serve every cell.
 //!
-//! The cores' audit events (`core_audit`) come back from moonpool's
-//! timeline ([`audit`]) into what the checks judge ([`judge`], [`props`])
-//! and the coverage tally ([`coverage`]). Each `Mutation` plants a bug that
+//! Each process's core hands its facts (`core_audit`) to the checks as it
+//! applies events, through its observer (`node::Watch`), into what the
+//! checks judge ([`judge`], [`props`]) and the coverage tally
+//! ([`coverage`]); moonpool's kills come back from its timeline ([`audit`]). Each `Mutation` plants a bug that
 //! one check must catch. `sweep.rs` runs a seed and sweeps many.
 
 mod audit;

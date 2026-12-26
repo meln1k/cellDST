@@ -1,6 +1,7 @@
 //! A simulated node's process, as its tasks see it: the domain current
-//! while one of its tasks runs, and the gate its signals (SIGSTOP, a kill)
-//! close on them. Only a simulated build has more than one process.
+//! while one of its tasks runs, the gate its signals (SIGSTOP, a kill)
+//! close on them, and the observer the system DST watches its core through.
+//! Only a simulated build has more than one process.
 
 use super::{with_domain, Exec};
 use std::cell::RefCell;
@@ -26,6 +27,28 @@ impl Drop for Entered {
 /// The current domain, owned.
 pub(crate) fn current_domain() -> Option<Arc<dyn Exec>> {
     CURRENT.with(|current| current.borrow().clone())
+}
+
+/// What the system DST learns from a simulated process's core as it runs:
+/// the facts of each event it applies (`core_audit`) and each `hint!` that
+/// struck it.
+pub(crate) trait CoreObserver: Send + Sync {
+    fn facts(&self, facts: &[crate::core_audit::Fact]);
+    fn hint(&self, label: &'static str);
+}
+
+/// The current domain's observer, if the simulation watches it.
+pub(crate) fn observer() -> Option<Arc<dyn CoreObserver>> {
+    CURRENT.with(|current| (current.borrow().as_deref()?.observer()).cloned())
+}
+
+/// Count a `hint!` that struck the current process (`asyncrt::hint!`).
+pub(crate) fn record_hint(label: &'static str, strike: moonpool_buggify::hint::Strike) {
+    if strike == moonpool_buggify::hint::Strike::Killed {
+        if let Some(observer) = observer() {
+            observer.hint(label);
+        }
+    }
 }
 
 /// Make `exec` the current domain until the guard drops. Only a simulated

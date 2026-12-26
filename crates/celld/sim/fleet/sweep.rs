@@ -52,6 +52,17 @@ pub(super) fn run(seed: u64, options: NodeOptions) -> SeedRun {
                 .without(StorageFault::DiskFailure),
         )
         .chaos_duration(Duration::from_millis(RUN_MS));
+    // The cores' facts and hint strikes reach the checks through each
+    // process's observer, and moonpool's kills through its own record, so a
+    // sweep captures no timeline and turns tracing off. A trace replay keeps
+    // both, so the shipped code's logs remain there to debug it.
+    let builder = if std::env::var_os("CELLD_SIM_TRACE").is_some() {
+        builder
+    } else {
+        builder
+            .capture_timeline(false)
+            .trace_level(tracing::level_filters::LevelFilter::OFF)
+    };
     simulate(seed, builder, &verdict)
 }
 

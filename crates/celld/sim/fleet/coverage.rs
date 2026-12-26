@@ -25,7 +25,7 @@
 
 use crate::core_audit::{Applied, EFFECTS, EVENTS, TIMERS};
 use celld_logic::Probe;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 /// Every name `State::phase_census` can give. The core does not export the
@@ -63,6 +63,7 @@ const PEER_REQUESTS: &[&str] = &[
 ];
 
 /// The `hint!` labels in shipped code, where moonpool's attrition strikes.
+/// Shipped code writes them with `crate::asyncrt::hint!`, which counts each hit.
 pub(super) const HINTS: &[&str] = &[
     "ltx sync: uploaded, not credited",
     "ltx activation: restored, not installed",
@@ -127,19 +128,20 @@ impl Tally {
         for timer in &applied.timers {
             self.count("timer-scheduled", timer);
         }
-        let phases: BTreeSet<&'static str> =
-            applied.cells.iter().map(|(_, phase)| *phase).collect();
-        for phase in phases {
-            assert!(PHASES.contains(&phase), "phase {phase} is not in PHASES");
-            self.count("phase", phase);
+        let mut seen_phases = [false; PHASES.len()];
+        for (_, phase) in &applied.cells {
+            let index = (PHASES.iter().position(|known| known == phase))
+                .unwrap_or_else(|| panic!("phase {phase} is not in PHASES"));
+            if !seen_phases[index] {
+                seen_phases[index] = true;
+                self.count("phase", PHASES[index]);
+            }
         }
-        self.probes = (Probe::ALL.iter())
-            .map(|probe| {
-                (applied.probes.iter())
-                    .find(|(name, _)| *name == probe.name())
-                    .map_or(0, |(_, count)| *count)
-            })
-            .collect();
+        self.probes.clear();
+        self.probes.resize(Probe::COUNT, 0);
+        for (probe, count) in &applied.probes {
+            self.probes[*probe as usize] = *count;
+        }
     }
 
     /// How many times the process's core has taken the branch `probe`.

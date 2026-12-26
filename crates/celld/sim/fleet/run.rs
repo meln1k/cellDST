@@ -88,8 +88,8 @@ struct RunState {
     /// Cancelled when the clients are done: the shutdown every process
     /// sees next is the run's end, not a SIGTERM.
     over: CancellationToken,
-    /// What has been read of the cores' audit events.
-    audit: audit::Audit,
+    /// How far moonpool's kills have been read.
+    kills: audit::Kills,
 }
 
 impl RunState {
@@ -131,17 +131,14 @@ impl Run {
         self.0.lock().unwrap().store.clone()
     }
 
-    /// A process booted at `ip` whose core `view` follows from now on.
-    pub(super) fn audit_boot(&self, trace: &dyn TraceQuery, ip: &str, view: CoreView) {
-        self.0.lock().unwrap().audit.boot(trace, ip, view);
-    }
-
-    /// Read every core's audit up to now, and note moonpool's kills, before
-    /// a check judges them.
+    /// Note moonpool's kills up to now, before a check judges them. The
+    /// cores' facts need no catching up: each process's [`Watch`] applies
+    /// them as its core emits them.
+    ///
+    /// [`Watch`]: super::node::Watch
     pub(super) fn catch_up(&self, trace: &dyn TraceQuery) {
         let mut state = self.0.lock().unwrap();
-        state.audit.catch_up(trace);
-        for (ip, cause, at_ms) in state.audit.kills(trace) {
+        for (ip, cause, at_ms) in state.kills.since(trace) {
             let node = state.node_at(&ip).unwrap_or(ip);
             // Read late, so the note says when the kill came.
             (state.faults).push(format!("moonpool kills {node} at {at_ms} ms: {cause}"));
@@ -252,7 +249,9 @@ impl Run {
     /// What the checks judge.
     pub(super) fn record(&self) -> Record {
         let state = self.0.lock().unwrap();
-        let history = state.history.lock().unwrap().clone();
+        // The record is taken once, after the run ends; moving the core
+        // history out avoids duplicating every event line just to judge it.
+        let history = std::mem::take(&mut *state.history.lock().unwrap());
         Record {
             violations: state.violations.clone(),
             ops: state.ops.clone(),

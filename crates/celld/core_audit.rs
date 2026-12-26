@@ -5,8 +5,9 @@
 //! start), then one `core_event` that names the event and its effects and
 //! gives every cell's phase. `main` turns the target off unless `RUST_LOG`
 //! names it, so a node pays one callsite check per event; an operator who
-//! turns it on reads what the core decided and why. The simulator's checks
-//! read these same events.
+//! turns it on reads what the core decided and why. The system DST's checks
+//! receive the same facts directly, from the process's
+//! [`CoreObserver`](crate::asyncrt::CoreObserver).
 
 use celld_logic::{Effect, Event, State, Timer};
 use std::fmt;
@@ -105,13 +106,17 @@ pub struct Applied {
     /// Every cell the core holds, with its phase's reported name.
     pub cells: Vec<(String, &'static str)>,
     /// Each probed branch taken since the core started, with its count.
-    pub probes: Vec<(&'static str, u64)>,
+    pub probes: Vec<(celld_logic::Probe, u64)>,
     /// The event and the effects, as `{event:?} => {effects:?}`.
     pub detail: String,
 }
 
 /// Whether the audit is on: the actor clones an event for it only then.
 pub fn enabled() -> bool {
+    #[cfg(celld_internal_tests)]
+    if crate::asyncrt::observer().is_some() {
+        return true;
+    }
     tracing::enabled!(target: "celld::core_audit", tracing::Level::INFO)
 }
 
@@ -181,17 +186,19 @@ pub fn facts(state: &State, event: &Event, effects: &[Effect]) -> Vec<Fact> {
         cells: (state.cell_phases())
             .map(|(cell, phase)| (cell.to_string(), phase))
             .collect(),
-        probes: (state.probes())
-            .filter(|(_, count)| *count > 0)
-            .map(|(probe, count)| (probe.name(), count))
-            .collect(),
+        probes: (state.probes()).filter(|(_, count)| *count > 0).collect(),
         detail: format!("{event:?} => {effects:?}"),
     }));
     facts
 }
 
-/// Emit `facts` on `celld::core_audit`, each under its own event name.
+/// Emit `facts` on `celld::core_audit`, each under its own event name, and
+/// hand them to the system DST's observer when it watches this process.
 pub fn emit(facts: &[Fact]) {
+    #[cfg(celld_internal_tests)]
+    if let Some(observer) = crate::asyncrt::observer() {
+        observer.facts(facts);
+    }
     for fact in facts {
         match fact {
             Fact::ReleaseAll => tracing::info!(target: "celld::core_audit", "core_release_all"),
@@ -235,7 +242,7 @@ pub fn emit(facts: &[Fact]) {
                 effects = %Joined(applied.effects.iter().copied()),
                 timers = %Joined(applied.timers.iter().copied()),
                 cells = %Joined((applied.cells.iter()).map(|(cell, phase)| Pair(cell, phase))),
-                probes = %Joined((applied.probes.iter()).map(|(probe, count)| Pair(probe, count))),
+                probes = %Joined((applied.probes.iter()).map(|(probe, count)| Pair(probe.name(), count))),
                 detail = %applied.detail,
                 "core_event"
             ),
