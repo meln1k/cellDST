@@ -3410,7 +3410,7 @@ impl InFlight {
         // Closing the mailbox both yields those ops and refuses every later
         // hand-off, which is what bounds this to one place instead of a race
         // the driver would have to keep re-checking on its way out.
-        let handed = self.context.close_handed_ops();
+        let handed = self.context.mailbox.close();
         if self.ops.is_empty() && handed.is_empty() {
             return;
         }
@@ -3472,10 +3472,10 @@ impl InFlight {
     pub(crate) fn take_handed_ops(&mut self) -> Vec<Op> {
         // The common answer is "none", and reaching it without the queue's
         // lock is why the count exists.
-        if !self.context.has_handed_ops() {
+        if !self.context.mailbox.has_ops() {
             return Vec::new();
         }
-        let handed = self.context.take_handed_ops();
+        let handed = self.context.mailbox.take();
         let mut ops = Vec::with_capacity(handed.len());
         for (id, future, lifetime) in handed {
             self.own_op(id, lifetime);
@@ -9170,7 +9170,7 @@ fn op_io_context_id(
         operation_continuation_id(scope).filter(|id| {
             actor_runtime_state(scope)
                 .io_context(*id)
-                .is_some_and(|context| context.accepts_handed_ops())
+                .is_some_and(|context| context.mailbox.is_open())
         })
     } else {
         current_reaction_io_context(scope).and_then(|context| context.continuation_id())
@@ -9234,7 +9234,7 @@ fn op_gate_may_ride(
 ) {
     let driver = operation_continuation_id(scope)
         .and_then(|id| actor_runtime_state(scope).io_context(id))
-        .filter(|driver| driver.accepts_handed_ops());
+        .filter(|driver| driver.mailbox.is_open());
     let may = driver.is_some_and(|driver| {
         current_reaction_io_context(scope).is_some_and(|context| {
             Arc::ptr_eq(&context, &driver) || context.accepts_cross_entry_gates()
@@ -9635,6 +9635,7 @@ mod container;
 mod crypto;
 mod html_rewriter;
 mod instances;
+mod mailbox;
 mod tcp;
 mod zlib;
 
@@ -10392,27 +10393,11 @@ pub struct IoContext {
     /// nothing.
     egress: Mutex<Vec<EgressFrame>>,
     /// Ops another event's turn enqueued for this event, waiting for this
-    /// event's driver to take them. See `adopt`: a continuation that resumes
-    /// inside a foreign turn still enqueues through that turn, and only the
-    /// driver of the event it belongs to may poll and cancel its work.
-    ///
-    /// `None` once this event retired: the mailbox is closed, and a hand-off
-    /// that arrives after that is refused rather than parked. A parked op no
-    /// driver will ever take is a `Global<PromiseResolver>` held for the life
-    /// of the isolate, which is the leak `InFlight::abandon` exists to
-    /// prevent; refusing lets the handing turn drop the resolver instead,
-    /// while it still owns the isolate.
-    handed: Mutex<Option<Vec<HandedOp>>>,
-    /// How many ops `handed` holds, readable without taking its lock.
-    ///
-    /// Every pass of a driver's wake loop asks whether a foreign turn left it
-    /// an op, and for all but a few passes in a cell's life the answer is no.
-    /// The lock is uncontended, so this saves only the lock itself, but it
-    /// pays that back on a loop that turns once per operation the event
-    /// completes.
-    handed_len: AtomicUsize,
-    /// Wakes this event's driver when `handed` grows or a pending entrypoint
-    /// starts. Both changes can make the driver's current wait obsolete.
+    /// event's driver to take them (`mailbox`).
+    mailbox: mailbox::Mailbox,
+    /// Wakes this event's driver when its mailbox grows, a pending
+    /// entrypoint starts or its instance ends. Each can make the driver's
+    /// current wait obsolete.
     handed_wake: tokio::sync::Notify,
     /// Set when the Durable Object instance this event runs for ends, until
     /// its driver takes it and fails the event (`instances::end`).
@@ -10437,10 +10422,6 @@ pub struct IoContext {
     tail_reporting: bool,
     tail_logs: Mutex<TailLogCapture>,
 }
-
-/// An op enqueued by one event's continuation during another event's turn: the
-/// promise id, the work, and its complete lifetime classification.
-type HandedOp = (u64, asyncrt::OpFuture, asyncrt::OpLifetime);
 
 impl IoContext {
     fn record_tail_log(&self, level: &str, body: &str) {
@@ -10639,8 +10620,7 @@ impl IoContext {
             body_streams: Mutex::new(BTreeMap::new()),
             ws_capture: Mutex::new(Vec::new()),
             egress: Mutex::new(Vec::new()),
-            handed: Mutex::new(Some(Vec::new())),
-            handed_len: AtomicUsize::new(0),
+            mailbox: mailbox::Mailbox::new(),
             handed_wake: tokio::sync::Notify::new(),
             instance_ended: AtomicBool::new(false),
             pending_events: Mutex::new(BTreeSet::new()),
@@ -10669,41 +10649,18 @@ impl IoContext {
             .is_some_and(|state| state.instances.lock().unwrap().end_request(*id))
     }
 
-    /// Take an op that another event's turn enqueued for this event.
-    ///
-    /// A closed mailbox refuses and returns the op: this event will not poll
-    /// it.
+    /// Take an op that another event's turn enqueued for this event, and
+    /// wake its driver. A closed mailbox refuses and returns the op: this
+    /// event will not poll it.
     fn hand_op(
         &self,
         id: u64,
         future: asyncrt::OpFuture,
         lifetime: asyncrt::OpLifetime,
     ) -> Result<(), asyncrt::OpFuture> {
-        let mut handed = self.handed.lock().unwrap();
-        let Some(queue) = handed.as_mut() else {
-            return Err(future);
-        };
-        queue.push((id, future, lifetime));
-        // Published under the lock, so a reader that sees this count can take
-        // the lock and find the op there.
-        self.handed_len.store(queue.len(), Ordering::Release);
-        drop(handed);
+        self.mailbox.hand(id, future, lifetime)?;
         self.handed_wake.notify_one();
         Ok(())
-    }
-
-    /// Whether a foreign turn has left this event an op, without locking.
-    ///
-    /// A `false` answer is authoritative for the driver that asks it. Only
-    /// that driver empties the queue, so nothing it must see can appear and
-    /// vanish behind this read; a hand-off that lands immediately after it
-    /// wakes the driver through `handed_ready` instead.
-    fn has_handed_ops(&self) -> bool {
-        self.handed_len.load(Ordering::Acquire) != 0
-    }
-
-    fn accepts_handed_ops(&self) -> bool {
-        self.handed.lock().unwrap().is_some()
     }
 
     fn register_pending_event(&self, id: u64) {
@@ -10734,7 +10691,7 @@ impl IoContext {
     /// This can also resolve with nothing to take, and a caller must treat
     /// an empty queue as ordinary. `notify_one` stores a permit when no
     /// driver is parked, and the driver takes the op on its next pass
-    /// through `has_handed_ops` before it waits again, so the permit
+    /// through `Mailbox::has_ops` before it waits again, so the permit
     /// outlives the op it announced and releases one later wait early. That
     /// wait costs one atomic read and parks again, which is why the permit
     /// is left alone: cancelling it needs a second piece of state, and that
@@ -10753,36 +10710,6 @@ impl IoContext {
     /// Whether this event's Durable Object instance ended since the last ask.
     pub(crate) fn take_instance_ended(&self) -> bool {
         self.instance_ended.swap(false, Ordering::AcqRel)
-    }
-
-    /// Hand this event's driver everything a foreign turn left for it.
-    fn take_handed_ops(&self) -> Vec<HandedOp> {
-        let mut handed = self.handed.lock().unwrap();
-        self.handed_len.store(0, Ordering::Release);
-        handed.as_mut().map(std::mem::take).unwrap_or_default()
-    }
-
-    /// Check for a last hand-off and refuse later ones under the same lock
-    /// as `hand_op`, so the sending turn takes over once polling stops.
-    fn close_handed_ops_if_empty(&self) -> bool {
-        let mut handed = self.handed.lock().unwrap();
-        if handed.as_ref().is_some_and(|queue| !queue.is_empty()) {
-            return false;
-        }
-        *handed = None;
-        true
-    }
-
-    /// Close the mailbox and return whatever no driver took.
-    ///
-    /// Called when the event retires. The caller drops the resolvers of the
-    /// ops that come back, and every later hand-off is refused at the source,
-    /// so no op can sit here waiting for a driver that will never run again.
-    #[must_use]
-    fn close_handed_ops(&self) -> Vec<HandedOp> {
-        let mut handed = self.handed.lock().unwrap();
-        self.handed_len.store(0, Ordering::Release);
-        handed.take().unwrap_or_default()
     }
 
     fn begin_event(&self) {
