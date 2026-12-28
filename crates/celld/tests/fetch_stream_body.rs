@@ -93,6 +93,12 @@ fn source_chunk(index: usize) -> Vec<u8> {
         .collect()
 }
 
+fn encoded_body() -> Vec<u8> {
+    let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    gzip.write_all(b"abcde").unwrap();
+    gzip.finish().unwrap()
+}
+
 fn serve_source(mut stream: TcpStream, upstream: &Upstream) {
     let head = format!(
         "HTTP/1.1 200 OK\r\ncontent-type: application/octet-stream\r\n\
@@ -219,9 +225,54 @@ fn start_upstream(upstream: Arc<Upstream>) -> u16 {
                 let Some((request_line, headers)) = read_head(&mut reader) else {
                     return;
                 };
-                if request_line.starts_with("GET /source") {
+                if request_line.contains(" /framing-") {
+                    let encoded = request_line.contains("/framing-encoded");
+                    let payload = if encoded {
+                        encoded_body()
+                    } else {
+                        b"abcde".to_vec()
+                    };
+                    let chunked = request_line.contains("/framing-chunked");
+                    // A 304 states the length of a body it never sends.
+                    let not_modified = request_line.contains("/framing-304");
+                    let _ = write!(
+                        reader.get_mut(),
+                        "HTTP/1.1 {}\r\n{}{}connection: close\r\n\r\n",
+                        if not_modified {
+                            "304 Not Modified"
+                        } else {
+                            "200 OK"
+                        },
+                        if chunked {
+                            "transfer-encoding: chunked\r\n".to_string()
+                        } else {
+                            let length = if request_line.contains("/framing-origin-short") {
+                                7
+                            } else if request_line.contains("/framing-origin-over") {
+                                3
+                            } else {
+                                payload.len()
+                            };
+                            format!("content-length: {length}\r\n")
+                        },
+                        if encoded {
+                            "content-encoding: gzip\r\n"
+                        } else {
+                            ""
+                        },
+                    );
+                    if chunked {
+                        let _ = reader.get_mut().write_all(b"5\r\nabcde\r\n0\r\n\r\n");
+                    } else if !request_line.starts_with("HEAD ") && !not_modified {
+                        let _ = reader.get_mut().write_all(&payload);
+                    }
+                } else if request_line.starts_with("GET /source") {
                     serve_source(reader.into_inner(), &upstream);
                 } else if request_line.starts_with("POST /sink") {
+                    reader
+                        .get_mut()
+                        .set_read_timeout(Some(Duration::from_secs(3)))
+                        .unwrap();
                     serve_sink(reader, &headers, &upstream);
                 }
             });
@@ -250,6 +301,7 @@ fn request(port: u16, path: &str) -> Option<String> {
 }
 
 const WORKER: &str = r#"
+import { WorkerEntrypoint } from "cloudflare:workers";
 const encoder = new TextEncoder();
 const REFUSED = `
 export default {
@@ -296,9 +348,91 @@ function concat(parts) {
   });
 }
 
+export class Broker extends WorkerEntrypoint {
+  async fetch(request) {
+    return Response.json({contentLength: request.headers.get("content-length"),
+      body: await request.text()});
+  }
+}
+
 export default {
   async fetch(request, env) {
     const mode = new URL(request.url).searchParams.get("mode");
+    // Framing and error cases from denoland/celld#324 and cello#331.
+    if (mode?.startsWith("edge-")) {
+      const kind = mode.slice(5);
+      const send = async (body, headers) => {
+        const reply = await fetch(`${env.UPSTREAM}/sink`, {method: "POST", body, headers});
+        return reply.json();
+      };
+      try {
+        if (kind.startsWith("broker")) {
+          // A Worker header must not reach the broker as the body's framing,
+          // and a body ends at its length even when the producer never closes.
+          const headers = kind === "broker-headers" ? `{"Content-Length": "2"}` : "undefined";
+          const close = kind === "broker-open" ? "" : "c.close();";
+          return env.LOADER.get(kind, () => ({
+            compatibilityDate: "2026-01-01", mainModule: "index.js",
+            globalOutbound: env.BROKER,
+            modules: {"index.js": `export default {
+              fetch() { return fetch("http://broker.invalid/", {method: "POST",
+                headers: ${headers}, body: new ReadableStream({expectedLength: 3,
+                  start(c) { c.enqueue(new Uint8Array([97, 98, 99])); ${close} }
+                })}); }
+            };`}
+          })).getEntrypoint().fetch(request);
+        }
+        if (["plain", "encoded", "head", "304", "chunked", "origin-short", "origin-over"].includes(kind)) {
+          const source = await fetch(`${env.UPSTREAM}/framing-${kind}`, {
+            method: kind === "head" ? "HEAD" : "GET"
+          });
+          return Response.json(await send(source.body));
+        }
+        if (kind === "bytes-headers" || kind === "empty-headers") {
+          return Response.json(await send(
+            encoder.encode(kind === "empty-headers" ? "" : "abcde"),
+            {"Content-Length": "99", "Transfer-Encoding": "gzip"}));
+        }
+        if (kind === "short-fixed") {
+          const fixed = new FixedLengthStream(5);
+          const writing = (async () => {
+            const writer = fixed.writable.getWriter();
+            await writer.write(encoder.encode("abc"));
+            await writer.close();
+          })();
+          writing.catch(() => {});
+          return Response.json(await send(fixed.readable));
+        }
+        let pulls = 0;
+        const body = new ReadableStream({
+          ...(kind === "over" || kind === "known-headers" ? {expectedLength: 3}
+            : kind === "over-multi" ? {expectedLength: 65537}
+            : kind === "short" ? {expectedLength: 7}
+            : kind === "error-known" ? {expectedLength: 7}
+            : kind === "zero" ? {expectedLength: 0}
+            : kind === "fractional" ? {expectedLength: 1.5} : {}),
+          pull(c) {
+            if (pulls++ > 0) {
+              if (kind === "error" || kind === "error-known") throw new Error("producer failed");
+              if (kind === "invalid-after") c.enqueue(42);
+              c.close();
+              return;
+            }
+            c.enqueue(kind === "invalid" ? 42 : kind === "string" ? "abcde"
+              : kind === "view" ? new Uint8Array([99, 97, 98, 100]).subarray(1, 3)
+              : kind === "over-multi" ? Uint8Array.from({length: 65540}, (_, i) => i % 251)
+              : encoder.encode("abcde"));
+          }
+        }, {highWaterMark: 0});
+        return Response.json(await send(body,
+          kind === "headers" || kind === "known-headers"
+            ? {"Content-Length": "2", "Transfer-Encoding": "chunked"}
+            : kind === "header-length" ? {"Content-Length": "2"}
+            : kind === "header-transfer" ? {"Transfer-Encoding": "gzip"} : undefined));
+      } catch (error) {
+        return Response.json({rejected: true});
+      }
+    }
     if (mode === "buffer-limits") {
       const limit = Number(new URL(request.url).searchParams.get("limit") || 8 * 1024 * 1024);
       let checks = 0;
@@ -363,6 +497,15 @@ export default {
       return new Response(new ReadableStream({
         start(c) { c.enqueue(encoder.encode(text)); c.close(); }
       }));
+    }
+    if (mode === "response-error") {
+      let pulls = 0;
+      return new Response(new ReadableStream({
+        pull(c) {
+          if (pulls++ === 0) c.enqueue(encoder.encode("abcde"));
+          else throw new Error("response producer failed");
+        }
+      }, {highWaterMark: 0}));
     }
     if (mode === "aborted") {
       let cancelled = false;
@@ -453,6 +596,7 @@ fn fetch_streams_a_stream_request_body() {
             r#"{{ "name": "fetch-stream-body", "main": "index.js",
                  "compatibility_date": "2026-01-01",
                  "worker_loaders": [{{ "binding": "LOADER" }}],
+                 "services": [{{ "binding": "BROKER", "service": "fetch-stream-body", "entrypoint": "Broker" }}],
                  "vars": {{ "UPSTREAM": "http://127.0.0.1:{upstream_port}" }} }}"#
         ),
     )
@@ -464,6 +608,70 @@ fn fetch_streams_a_stream_request_body() {
         response.starts_with("HTTP/1.1 200") && response.contains("streamed response"),
         "{response}"
     );
+
+    // Framing/error expectations were also probed against workerd 1.20261210.1.
+    // The encoded case checks lossless forwarding and framing, not decoding.
+    let encoded = encoded_body();
+    let multi: Vec<u8> = (0..65537).map(|i| (i % 251) as u8).collect();
+    for mode in ["broker", "broker-headers", "broker-open"] {
+        let response = request(port, &format!("/?mode=edge-{mode}")).unwrap();
+        let broker: serde_json::Value =
+            serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(
+            broker,
+            serde_json::json!({"contentLength": "3", "body": "abc"}),
+            "{mode}"
+        );
+    }
+    let mut edge_failures = Vec::new();
+    for (mode, length, chunked, payload) in [
+        ("plain", Some("5"), false, Some(&b"abcde"[..])),
+        ("head", Some("0"), false, Some(&b""[..])),
+        ("304", Some("0"), false, Some(&b""[..])),
+        ("encoded", None, true, Some(encoded.as_slice())),
+        ("chunked", None, true, Some(&b"abcde"[..])),
+        ("origin-short", None, false, None),
+        ("origin-over", Some("3"), false, Some(&b"abc"[..])),
+        ("headers", None, true, Some(&b"abcde"[..])),
+        ("header-length", None, true, Some(&b"abcde"[..])),
+        ("header-transfer", None, true, Some(&b"abcde"[..])),
+        ("bytes-headers", Some("5"), false, Some(&b"abcde"[..])),
+        ("empty-headers", Some("0"), false, Some(&b""[..])),
+        ("known-headers", Some("3"), false, Some(&b"abc"[..])),
+        ("fractional", Some("1"), false, Some(&b"a"[..])),
+        ("over", Some("3"), false, Some(&b"abc"[..])),
+        ("over-multi", Some("65537"), false, Some(multi.as_slice())),
+        ("zero", Some("0"), false, Some(&b""[..])),
+        ("short", None, false, None),
+        ("short-fixed", None, false, None),
+        ("error-known", None, false, None),
+        ("invalid", None, true, Some(&b""[..])),
+        ("invalid-after", None, true, Some(&b"abcde"[..])),
+        ("error", None, true, Some(&b"abcde"[..])),
+        ("string", None, true, Some(&b"abcde"[..])),
+        ("view", None, true, Some(&b"ab"[..])),
+    ] {
+        upstream.sink_received.store(0, Ordering::SeqCst);
+        let response = request(port, &format!("/?mode=edge-{mode}")).unwrap();
+        let json: serde_json::Value =
+            serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+        let correct =
+            if mode.starts_with("short") || mode == "error-known" || mode == "origin-short" {
+                json["rejected"] == true
+            } else {
+                json["complete"] == true
+                    && json["contentLength"] == serde_json::json!(length)
+                    && json["chunked"] == chunked
+                    && payload.is_none_or(|bytes| {
+                        json["received"] == bytes.len()
+                            && json["sha256"] == format!("{:x}", Sha256::digest(bytes))
+                    })
+            };
+        if !correct {
+            edge_failures.push(format!("{mode}: {json}"));
+        }
+    }
+    assert!(edge_failures.is_empty(), "{}", edge_failures.join("\n"));
 
     for mode in ["multipart", "passthrough"] {
         upstream.sink_received.store(0, Ordering::SeqCst);
@@ -540,6 +748,19 @@ fn fetch_streams_a_stream_request_body() {
         .enable_all()
         .build()
         .expect("HTTP client runtime");
+    // Upload source errors truncate cleanly, but response errors must still
+    // reach the client as an incomplete body, not a successful short response.
+    let broken_response = client_runtime.block_on(async {
+        reqwest::Client::new()
+            .get(format!("http://127.0.0.1:{port}/?mode=response-error"))
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await?
+            .error_for_status()?
+            .bytes()
+            .await
+    });
+    assert!(broken_response.is_err(), "{broken_response:?}");
     for cap in [None, Some(64 * 1024), Some(16 * 1024 * 1024)] {
         let (_server, port) = start_server(project.path(), cap);
         let path = cap.map_or_else(

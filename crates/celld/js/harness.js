@@ -604,10 +604,16 @@ globalThis.console = {
 // async-op shims: outbound fetch + timers, driven by the host event loop.
 // One bounded pump for JS upload and response bodies. The caller chooses
 // its egress writer and owns cancellation until the consumer takes over.
-const __pumpBody = (body, write, onCancel) => {
+const __pumpBody = (body, write, {
+  onCancel, expectedLength, sourceError = String,
+} = {}) => {
   const reader = body.getReader();
   const streamId = __response_stream_create();
   let cancelled = false;
+  let sent = 0;
+  const finish = (error = "") => __response_stream_close(streamId,
+    expectedLength !== undefined && sent < expectedLength
+      ? "fetch: the request body ended before its advertised length" : error);
   const cancel = (reason) => {
     if (cancelled) return;
     cancelled = true;
@@ -624,22 +630,50 @@ const __pumpBody = (body, write, onCancel) => {
         : new Promise(() => {}));
     try {
       for (;;) {
-        const result = await Promise.race([
-          reader.read().then((read) => ({ read })),
-          consumerClosed,
-        ]);
+        if (sent === expectedLength) {
+          // The advertised body is complete. End the upload now rather than
+          // waiting for a producer that may never close; leave any extra
+          // bytes unread instead of cancelling an exact-length writer.
+          await finish();
+          reader.releaseLock();
+          return;
+        }
+        let result;
+        try {
+          result = await Promise.race([
+            // Stream chunks are bytes (or workerd's string extension), not
+            // arbitrary BodyInit values that stringify into wire payload.
+            reader.read().then(({ done, value }) => ({
+              done,
+              bytes: done ? undefined : typeof value === "string"
+                ? new TextEncoder().encode(value)
+                : __chunkBytes(value),
+            })),
+            consumerClosed,
+          ]);
+        } catch (error) {
+          // Only source failures reach here; host failures fail the body below.
+          if (cancelled) return;
+          reader.cancel(error).catch(() => {});
+          await finish(sourceError(error));
+          return;
+        }
         if (cancelled) return;
         if (result.consumerClosed) {
           cancel(new Error("The client has disconnected"));
           return;
         }
-        if (result.read.done) {
-          await __response_stream_close(streamId, "");
+        if (result.done) {
+          await finish();
           return;
         }
-        const bytes = __bodyBytes(result.read.value);
-        for (let offset = 0; offset < bytes.byteLength; offset += 64 * 1024) {
-          await write(streamId, bytes.subarray(offset, offset + 64 * 1024));
+        const { bytes } = result;
+        for (let offset = 0; offset < bytes.byteLength && sent !== expectedLength;
+          offset += 64 * 1024) {
+          const remaining = expectedLength === undefined ? Infinity : expectedLength - sent;
+          const piece = bytes.subarray(offset, offset + Math.min(64 * 1024, remaining));
+          await write(streamId, piece);
+          sent += piece.byteLength;
         }
       }
     } catch (error) {
@@ -741,29 +775,32 @@ globalThis.fetch = async (input, init) => {
   let raw;
   try {
     let body;
+    const length = Math.trunc(req.body?._expectedLength);
+    const expectedLength = Number.isSafeInteger(length) && length >= 0
+      ? length : undefined;
     const absent = ["GET", "HEAD"].includes(req.method);
     if (!absent && req._bodyBytes === null && req.body.__celldStreamId === undefined) {
       // Unlike the other subrequest seams, fetch pumps JS streams instead
       // of collecting them (denoland/celld#324). Keep the disposer until
       // dispatch succeeds, including synchronous permission/limit refusals.
-      upload = __pumpBody(req.body, __fetch_stream_write);
+      upload = __pumpBody(req.body, __fetch_stream_write, {
+        expectedLength,
+        // Workerd ends an unknown-length upload cleanly on a source error.
+        // Length shortfalls and host write/gate failures must still fail.
+        sourceError: () => "",
+      });
       req.bodyUsed = true;
       body = new Uint8Array();
       streamId = upload.streamId;
     } else {
       ({ body, streamId } = await __subrequestBody(req, absent));
     }
-    // A FixedLengthStream carries its length; other streams are chunked.
-    if (streamId !== undefined && req.body._expectedLength !== undefined &&
-        !req.headers.has("content-length") &&
-        !req.headers.has("transfer-encoding"))
-      req.headers.set("content-length", String(req.body._expectedLength));
     // The header list preserves casing and repeated fields; the iterator
     // would sort, lower-case and combine them.
     const dispatch = __op_fetch(
       req.method, req.url, body,
       JSON.stringify(req.headers.__celldHeaderList), req.redirect,
-      streamId, signal != null,
+      streamId, signal != null, expectedLength,
     );
     if (signal) {
       // An abort and the response can cross, leaving a body stream nobody
@@ -800,6 +837,18 @@ globalThis.fetch = async (input, init) => {
     responseBody,
     { status: r.status, headers: r.headers },
   );
+  if (r.streamId !== undefined) {
+    // Only an uncoded response length describes the forwarded bytes. A HEAD,
+    // 204, 205 or 304 Content-Length describes another representation, while
+    // the actual body is empty (#324).
+    const stated = response.headers.get("content-length");
+    if (req.method === "HEAD" || [204, 205, 304].includes(r.status))
+      responseBody._expectedLength = 0;
+    else if (!response.headers.has("content-encoding") &&
+        stated !== null && /^(0|[1-9][0-9]*)$/.test(stated) &&
+        Number.isSafeInteger(Number(stated)))
+      responseBody._expectedLength = Number(stated);
+  }
   response.url = req.url;
   return response;
 };
@@ -11628,10 +11677,12 @@ __celld.__readResponse = (r) => {
       : __pumpBody(
         r.body,
         __response_stream_write,
-        (reason) => {
-          for (const controller of r.__celldRequestControllers || []) {
-            if (!controller.signal.aborted) controller.abort(reason);
-          }
+        {
+          onCancel: (reason) => {
+            for (const controller of r.__celldRequestControllers || []) {
+              if (!controller.signal.aborted) controller.abort(reason);
+            }
+          },
         },
       ).streamId
     : 0;

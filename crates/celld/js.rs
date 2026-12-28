@@ -8653,6 +8653,13 @@ fn op_fetch(
     // An absent argument is `false`, so a direct caller gets the uncancellable
     // request it asked for.
     let cancellable = args.get(6).boolean_value(scope);
+    // Framing comes from validated stream metadata, never a Worker header.
+    let expected_length = args.get(7).number_value(scope).and_then(|length| {
+        (length.is_finite()
+            && (0.0..=9_007_199_254_740_991.0).contains(&length)
+            && length.fract() == 0.0)
+            .then_some(length as u64)
+    });
     // A stream the request does not own, such as another fetch's response
     // body or a JavaScript stream the harness bridged, has no owner to move
     // from. Claim it here, so it streams with the same guard instead of
@@ -8673,6 +8680,17 @@ fn op_fetch(
     match redirect.as_str() {
         "follow" | "manual" | "error" => {}
         other => return loader_throw(scope, &format!("fetch: unknown redirect mode {other}")),
+    }
+    // A forwarded header may describe a different body (#324). Like workerd,
+    // frame the upload from the body itself, for a broker and the network
+    // alike: a stream of known length gets Content-Length, any other stream
+    // goes chunked, and bytes are framed by their length.
+    headers.retain(|(name, _)| {
+        !name.eq_ignore_ascii_case("content-length")
+            && !name.eq_ignore_ascii_case("transfer-encoding")
+    });
+    if let (Some(RequestBody::Stream(_)), Some(length)) = (&body, expected_length) {
+        headers.push(("content-length".into(), length.to_string()));
     }
     if let EgressPolicy::Broker(broker) = egress {
         let (request_id, cancel, cancel_guard) = if cancellable {
@@ -8813,15 +8831,10 @@ fn op_fetch(
         let mut rb = client.request(m, &url);
         // reqwest omits Content-Length for an empty Vec, which collapses the
         // wire representation of `Some([])` into the representation of
-        // `None`. Install the zero length here unless the Worker supplied a
-        // framing header, so the body distinction survives the HTTP client.
+        // `None`. Install zero so the distinction survives the HTTP client.
         let empty_body_needs_length = body
             .as_ref()
-            .is_some_and(|body| matches!(body, RequestBody::Bytes(bytes) if bytes.is_empty()))
-            && !headers.iter().any(|(name, _)| {
-                name.eq_ignore_ascii_case("content-length")
-                    || name.eq_ignore_ascii_case("transfer-encoding")
-            });
+            .is_some_and(|body| matches!(body, RequestBody::Bytes(bytes) if bytes.is_empty()));
         for (name, value) in headers {
             rb = rb.header(name, value);
         }
