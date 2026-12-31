@@ -219,6 +219,16 @@ pub fn worker_compat(metadata: &serde_json::Value) -> js::Compat {
             "disable_request_signal",
             "2026-11-17",
         ),
+        // workerd's populateProcessEnv: implied by `nodejs_compat` (the flag,
+        // or its 2026-08-04 date) from 2025-04-01. `disallow_importable_env`
+        // leaves the Worker env unset, so `process.env` stays empty too.
+        populate_process_env: switch("nodejs_compat", "no_nodejs_compat", "2026-08-04")
+            && switch(
+                "nodejs_compat_populate_process_env",
+                "nodejs_compat_do_not_populate_process_env",
+                "2025-04-01",
+            )
+            && !has_flag("disallow_importable_env"),
     }
 }
 
@@ -241,5 +251,35 @@ mod tests {
         assert!(on("2026-11-17", &[]));
         assert!(on("2026-11-16", &["enable_request_signal"]));
         assert!(!on("2026-11-17", &["disable_request_signal"]));
+    }
+
+    /// workerd's compatibility-date.capnp: populateProcessEnv is implied by
+    /// nodeJsCompat from 2025-04-01, and nodeJsCompat by the date from
+    /// 2026-08-04. `nodejs_compat_v2` alone implies neither.
+    #[test]
+    fn process_env_follows_nodejs_compat_from_2025_04_01() {
+        let on = |date: &str, flags: &[&str]| {
+            super::worker_compat(&json!({
+                "compatibility_date": date,
+                "compatibility_flags": flags,
+            }))
+            .populate_process_env
+        };
+        assert!(!on("2025-03-31", &["nodejs_compat"]));
+        assert!(on("2025-04-01", &["nodejs_compat"]));
+        assert!(on(
+            "2025-03-31",
+            &["nodejs_compat", "nodejs_compat_populate_process_env"]
+        ));
+        assert!(!on("2026-01-01", &[]));
+        assert!(!on("2026-01-01", &["nodejs_compat_v2"]));
+        assert!(on("2026-08-04", &[]));
+        assert!(!on("2026-08-04", &["no_nodejs_compat"]));
+        let off = ["nodejs_compat", "nodejs_compat_do_not_populate_process_env"];
+        assert!(!on("2026-01-01", &off));
+        assert!(!on(
+            "2026-01-01",
+            &["nodejs_compat", "disallow_importable_env"]
+        ));
     }
 }

@@ -11272,6 +11272,31 @@ globalThis.process.exit = (code = 0) => {
 };
 globalThis.process.getBuiltinModule =
   (id) => __builtin_module(String(id));
+__celld.__process = globalThis.process;
+// What workerd's getInitialEnv() copies from a Worker's env onto
+// process.env: a string as is, a plain JSON value stringified, and nothing
+// else, so a binding never shows up as "{}". A Worker Loader env arrives
+// still serialized, with its bindings as route markers, which are not JSON.
+const __processEnvJson = (value, seen = new Set()) => {
+  if (value === null || typeof value === "boolean" ||
+      typeof value === "number" || typeof value === "string")
+    return true;
+  if (typeof value !== "object" || seen.has(value)) return false;
+  seen.add(value);
+  const proto = Object.getPrototypeOf(value);
+  if (proto === Array.prototype)
+    return value.every((item) => __processEnvJson(item, seen));
+  return proto === Object.prototype &&
+    !Object.hasOwn(value, __loaderServiceMarker) &&
+    Object.values(value).every((item) => __processEnvJson(item, seen));
+};
+__celld.__installProcessEnv = (env) => {
+  for (const [name, value] of Object.entries(env)) {
+    if (typeof value === "string") __celld.__process.env[name] = value;
+    else if (__processEnvJson(value))
+      __celld.__process.env[name] = JSON.stringify(value);
+  }
+};
 if (!globalThis.global) globalThis.global = globalThis;
 // Events belong to the request, and the host owns the request. `__event_*`
 // and `__wait_until` operate on whichever context the host has made current
