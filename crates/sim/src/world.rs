@@ -538,6 +538,12 @@ pub struct World {
     lost_rng: Rng,
     /// When, where and which heap the shell condemns.
     condemn_rng: Rng,
+    /// A forward's connection to its ingress breaks once its handler runs
+    /// (`Faults::ambiguous_forwards`).
+    forward_breaks: faults::Chance,
+    /// An applied release is reported as failed
+    /// (`Faults::misreported_releases`).
+    release_misreports: faults::Chance,
     checker: Checker,
     stats: Stats,
     hash: Fnv,
@@ -589,6 +595,10 @@ impl World {
         let condemn_rng = master.fork();
         // Forked after every other stream, so it shifts none of them.
         let storage_failure = faults::Chance::new(config.faults.storage_failures, &mut master);
+        // Each forked after the one before it, so it shifts none of them.
+        let forward_breaks = faults::Chance::new(config.faults.ambiguous_forwards, &mut master);
+        let release_misreports =
+            faults::Chance::new(config.faults.misreported_releases, &mut master);
         let skew = config.faults.max_skew_ms;
         let machines = (0..config.nodes)
             .map(|index| Machine::new(index, fault_rng.range(0, 2 * skew) as i64 - skew as i64))
@@ -596,7 +606,10 @@ impl World {
         let core = core_config(&config);
         let store = Store::new(config.mutation);
         let cell_names = (0..config.cells).map(|c| format!("c{c}")).collect();
-        let checker = Checker::new(config.faults.clocks_can_disagree(config.ttl_ms));
+        // A mixed fleet's clocks disagree past the shortest lease's margin.
+        let shortest_ttl = (0..config.nodes).map(|node| config.ttl_of(node)).min();
+        let shortest_ttl = shortest_ttl.unwrap_or(config.ttl_ms);
+        let checker = Checker::new(config.faults.clocks_can_disagree(shortest_ttl));
         Self {
             seed,
             config,
@@ -629,6 +642,8 @@ impl World {
             background_rng,
             lost_rng,
             condemn_rng,
+            forward_breaks,
+            release_misreports,
             checker,
             stats: Stats::default(),
             coverage: Coverage::new(),

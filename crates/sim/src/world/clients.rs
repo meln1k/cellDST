@@ -69,6 +69,9 @@ pub(super) enum Bounce {
     Stale,
     /// No process was listening: the connection was never established.
     Unreachable,
+    /// The connection broke after the peer admitted the request: its
+    /// handler may have run (`Faults::ambiguous_forwards`).
+    Ambiguous,
 }
 
 /// How a request reached the node it is on.
@@ -141,7 +144,7 @@ impl RouteRetry {
     /// to wait before resolving again, or `None` to give up. Production's
     /// `RemoteRouteRetry::failed` and `wait`, plus the capacity refusal
     /// that `dispatch_do_call` handles before them.
-    fn failed(&mut self, why: Bounce, now: Time) -> Option<u64> {
+    fn failed(&mut self, why: Bounce, now: Time, mutation: Option<Mutation>) -> Option<u64> {
         let (_, epoch) = self.generation.as_ref().expect("a route was tried");
         match (why, Via::forward(*epoch)) {
             // A capacity candidate's refusal spends no budget and has no
@@ -156,11 +159,18 @@ impl RouteRetry {
                 self.blocked = true;
                 self.wait(now)
             }
-            // Nobody listened, so nothing ran: one retry, at once.
+            // Nobody listened, so nothing ran: one retry, at once. The
+            // planted bug takes a broken forward for one.
+            (Bounce::Ambiguous, _) if mutation == Some(Mutation::RetryAmbiguousForward) => self
+                .dispatcher
+                .redispatch(Attempt::NeverConnected)
+                .then_some(0),
             (Bounce::Unreachable, _) => self
                 .dispatcher
                 .redispatch(Attempt::NeverConnected)
                 .then_some(0),
+            // It may have run: never again.
+            (Bounce::Ambiguous, _) => self.dispatcher.redispatch(Attempt::Ambiguous).then_some(0),
         }
     }
 
@@ -540,7 +550,7 @@ impl World {
         let Some(entry) = self.ops.get_mut(&op) else {
             return;
         };
-        match entry.retry.failed(why, t) {
+        match entry.retry.failed(why, t, self.config.mutation) {
             Some(wait) => self.redispatch_after(op, wait),
             None => self.settle(op, false),
         }
@@ -604,7 +614,13 @@ impl World {
             }
             let routed = req.epoch.is_some();
             let req = p.take_client(request).unwrap();
-            self.settle(req.op, false);
+            // The planted bug answers the ingress of a forward whose
+            // handler runs `409 stale route`.
+            let stale = self.config.mutation == Some(Mutation::AbortBouncesStale);
+            match routed && stale && req.via != Via::Client {
+                true => self.bounce(req.op, Bounce::Stale),
+                false => self.settle(req.op, false),
+            }
             let delay = self.net_rng.range(0, 3);
             if routed {
                 let cell = req.cell;
@@ -682,6 +698,9 @@ impl World {
         let t = self.t;
         let req = self.machines[node].proc_mut().client_mut(request).unwrap();
         (req.epoch, req.admitted) = (Some(epoch), t);
+        let via = req.via;
+        let who = self.who(node);
+        self.checker.handler_admitted(t, op, &who);
         let commit = self.work_rng.range(0, 10);
         let end = commit + self.work_rng.range(1, 30);
         if write {
@@ -708,6 +727,13 @@ impl World {
                 .error = true;
         }
         self.work(node, end, Work::Client(ClientWork::End { request }));
+        // The connection back to the ingress breaks while the handler runs.
+        let chaos = self.in_chaos();
+        if via != Via::Client && self.forward_breaks.fires(chaos) {
+            self.stats.ambiguous_forwards += 1;
+            let at = self.forward_breaks.rng.range(0, end - 1);
+            self.bounce_after(op, Bounce::Ambiguous, at);
+        }
     }
 
     /// The handler's write goes into the open database, and the replicator

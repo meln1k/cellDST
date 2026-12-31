@@ -161,6 +161,8 @@ pub struct Checker {
     /// Writes acknowledged on the node lease in such a run: (cell, write).
     /// A takeover by a peer whose clock ran ahead can lose them.
     leased_acked: BTreeSet<(String, WriteId)>,
+    /// The process that first admitted each client operation to a handler.
+    admitted: BTreeMap<u64, String>,
 }
 
 impl Checker {
@@ -970,6 +972,50 @@ impl Checker {
             format!("{cell}/{epoch}"),
             format!("{who} found no chain to the first position for {cell} at epoch {epoch}"),
         );
+    }
+
+    /// Watched: **a restore sees the bucket-proven tip**
+    /// (`restore-sees-proven-tip`). A restore at `epoch` listed a chain of
+    /// `listed` writes below it while the bucket held `held`: its listing
+    /// lagged an upload. Watched even where `lost-write` is silent, since
+    /// the writes it missed may be unacknowledged, which a restore may lose.
+    pub fn restore_listing_behind(
+        &mut self,
+        t: u64,
+        who: &str,
+        cell: &str,
+        epoch: Epoch,
+        listed: usize,
+        held: usize,
+    ) {
+        self.watch(
+            t,
+            "restore-listing-behind",
+            format!("{cell}/{epoch}"),
+            format!(
+                "{who}'s restore of {cell} at epoch {epoch} listed {listed} writes below it, \
+                 the bucket held {held}"
+            ),
+        );
+    }
+
+    /// Watched: **a client request runs its handler at most once**
+    /// (`forward-runs-once`). Client operation `op` was admitted to a
+    /// handler on process `who`: a second admission, on it or any other
+    /// process, ran it twice. The ingress may send a forward again only if
+    /// the first attempt provably never started. A client's own retry is a
+    /// new operation.
+    pub fn handler_admitted(&mut self, t: u64, op: u64, who: &str) {
+        if let Some(first) = self.admitted.get(&op).cloned() {
+            self.watch(
+                t,
+                "handler-ran-twice",
+                op.to_string(),
+                format!("request {op} ran its handler on {first}, then again on {who}"),
+            );
+        } else {
+            self.admitted.insert(op, who.to_string());
+        }
     }
 
     /// An upload landed in the prefix of `cell` epoch `epoch`: the other

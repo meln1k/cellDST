@@ -416,6 +416,7 @@ impl World {
                 cell,
                 epoch,
                 fold,
+                took_over: spec.took_over,
             };
             self.store_call(node, req);
         }

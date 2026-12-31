@@ -46,7 +46,7 @@ impl World {
             peer_protocol: PEER_PROTOCOL,
             generation: shutdown::generation(node, inc),
             resume_generation,
-            ttl_ms: self.config.ttl_ms,
+            ttl_ms: self.config.ttl_of(node),
         };
         // Production folds a sample before the first lease, so the lease
         // reports the node's memory headroom (`State::memory_headroom`).

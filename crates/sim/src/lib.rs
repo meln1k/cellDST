@@ -111,6 +111,20 @@ pub struct SimConfig {
     /// (`CELLD_LTX_PAGED`): the epoch continues the chain below it from the
     /// restored position instead of opening at the first one.
     pub paged: f64,
+    /// How far a node's listing of the bucket's LTX lags uploads made from
+    /// other nodes, as a multi-region bucket's LIST may (`docs/guarantees.md`):
+    /// a listing at t sees each prefix as other nodes' uploads left it at
+    /// t − lag, and its own node's at once. Only the shell's listings lag:
+    /// a restore's chain, the lost-record read and the first-claim re-list,
+    /// never epoch GC's nor the oracle's. Zero lags nothing. Opt-in
+    /// (`--list-lag`), never drawn by `swarm`: it breaks enforced
+    /// properties today.
+    pub list_lag_ms: u64,
+    /// Each node's own lease TTL (`CELLD_TTL_MS`), by node index, for a
+    /// fleet whose nodes disagree; empty when every node uses `ttl_ms`.
+    /// Opt-in (`--mixed-ttl`, `SimConfig::mixed_ttl`), never drawn by
+    /// `swarm`.
+    pub node_ttl_ms: Vec<u64>,
     /// A bug planted in the simulated shell or bucket.
     pub mutation: Option<Mutation>,
     /// Keep a human-readable line for every event and effect.
@@ -338,10 +352,25 @@ pub enum Mutation {
     /// write that applies, so renewals follow one another as fast as the
     /// bucket answers. Caught by `bucket-ops-over-budget`.
     LeaseNudgeEcho,
+    /// The lost-record read and the first-claim re-list find no LTX, as
+    /// one LIST that missed every object would (the system DST's
+    /// `HideLtx`): a missing record beside LTX reads as never owned, and a
+    /// first claim lands at epoch 1 over it. Caught by `epoch-reused` and
+    /// `two-writers`.
+    HideLtx,
+    /// The ingress takes a forward that failed after the peer admitted it
+    /// for one that never connected, as a mis-classified error would
+    /// (`classify_remote_attempt`), and sends it again. Caught by
+    /// `handler-ran-twice`.
+    RetryAmbiguousForward,
+    /// A handoff's abort of a forwarded request whose handler already runs
+    /// answers the ingress `409 stale route`, so it dispatches the request
+    /// again. Caught by `handler-ran-twice`.
+    AbortBouncesStale,
 }
 
 impl Mutation {
-    pub const ALL: [Mutation; 47] = [
+    pub const ALL: [Mutation; 50] = [
         Mutation::IgnoreCasGuard,
         Mutation::PhantomClaim,
         Mutation::SkipPublish,
@@ -389,6 +418,9 @@ impl Mutation {
         Mutation::OwnerRepairUnwritten,
         Mutation::RetainedOnClose,
         Mutation::LeaseNudgeEcho,
+        Mutation::HideLtx,
+        Mutation::RetryAmbiguousForward,
+        Mutation::AbortBouncesStale,
     ];
 }
 
@@ -512,6 +544,17 @@ pub struct Faults {
     /// full collection. It takes no new cell and frees once its last cell
     /// has left. Only in the chaos window.
     pub condemns: f64,
+    /// Chance per forward the peer admits: the connection back to the
+    /// ingress breaks after the handler started, so the ingress hears an
+    /// error it cannot place (`Attempt::Ambiguous`) while the handler runs
+    /// on. Only in the chaos window.
+    pub ambiguous_forwards: f64,
+    /// Chance per release of an owner record the bucket applied: its
+    /// response is lost, and the shell reports `Err(Definite)`, as
+    /// production maps every release error (`ReleaseOwner` in `actor.rs`).
+    /// Only in the chaos window. Opt-in (`--misreported-releases`), never
+    /// drawn by `swarm`: it moves seeds the known failures list.
+    pub misreported_releases: f64,
 }
 
 impl SimConfig {
@@ -562,6 +605,8 @@ impl SimConfig {
             memory: None,
             epoch_gc_grace_ms: None,
             paged: 0.0,
+            list_lag_ms: 0,
+            node_ttl_ms: Vec::new(),
             mutation: None,
             trace: false,
         }
@@ -679,6 +724,10 @@ impl SimConfig {
         if let Some(mut condemning) = drawn(seed, 0x4845_4150_0000_0000) {
             faults.condemns = *condemning.pick(&[2.0, 6.0]).unwrap();
         }
+        // Forwards that fail after the peer admitted them.
+        if let Some(mut breaking) = drawn(seed, 0x414d_4249_4700_0000) {
+            faults.ambiguous_forwards = *breaking.pick(&[0.02, 0.1]).unwrap();
+        }
         // A drain grace: an operator's setting.
         let drain_grace_ms = drawn(seed, 0x4752_4143_4500_0000)
             .map_or(0, |mut grace| *grace.pick(&[2_000, 10_000]).unwrap());
@@ -737,6 +786,37 @@ impl SimConfig {
             // The same 20 s of faults and 25 s of calm as `crashing`.
             ..Self::crashing(0.0)
         }
+    }
+}
+
+impl SimConfig {
+    /// This configuration with a TTL of its own for each node: node 0 a
+    /// long one, node 1 a short one, and every other node either, drawn
+    /// from `seed`'s own stream, so the draw moves nothing else. A finder
+    /// with the short TTL holds a lost record for less than half the long
+    /// one's vouching (`mixed-ttl-fleet-safe`). Judges' windows and
+    /// restarts use the longest TTL, clock excuses the shortest.
+    pub fn mixed_ttl(self, seed: u64) -> Self {
+        let mut r = Rng::new(seed ^ 0x4d49_5854_544c_0000);
+        let long = *r.pick(&[5_000, 10_000]).unwrap();
+        let short = *r.pick(&[2_000, 3_000]).unwrap();
+        let node_ttl_ms = (0..self.nodes)
+            .map(|node| match node {
+                0 => long,
+                1 => short,
+                _ => *r.pick(&[long, short]).unwrap(),
+            })
+            .collect();
+        Self {
+            ttl_ms: long,
+            node_ttl_ms,
+            ..self
+        }
+    }
+
+    /// The lease TTL node `node` runs with.
+    pub fn ttl_of(&self, node: usize) -> u64 {
+        self.node_ttl_ms.get(node).copied().unwrap_or(self.ttl_ms)
     }
 }
 
@@ -807,6 +887,8 @@ impl Faults {
             storage_failures: 0.0,
             lost_records: 0.0,
             condemns: 0.0,
+            ambiguous_forwards: 0.0,
+            misreported_releases: 0.0,
         }
     }
 }
@@ -943,6 +1025,22 @@ pub struct Stats {
     pub quiet_windows_judged: u64,
     /// Latched walk-downs judged after settle (`walkdown-wedged`).
     pub walkdowns_judged: u64,
+    /// The shell's listings of LTX while the list lag is on
+    /// (`SimConfig::list_lag_ms`), and of those (`restore-under-list-lag`):
+    /// restores over a released record, and takeover restores, whose
+    /// chain was shorter than the bucket held; and lost-record reads or
+    /// first-claim re-lists that saw no LTX while the bucket held some, or
+    /// an older newest epoch than it held.
+    pub lagged_listings: u64,
+    pub short_restores: u64,
+    pub short_takeover_restores: u64,
+    pub ltx_unlisted: u64,
+    pub ltx_listed_stale: u64,
+    /// Admissions of forwarded requests whose connection back to the
+    /// ingress then broke (`Faults::ambiguous_forwards`), and applied
+    /// releases reported as failed (`Faults::misreported_releases`).
+    pub ambiguous_forwards: u64,
+    pub misreported_releases: u64,
 }
 
 /// What a run produced.

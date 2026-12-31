@@ -144,6 +144,7 @@ enum Added {
     DrainGrace,
     StorageFailures,
     AlarmResidency,
+    AmbiguousForwards,
 }
 
 /// A swarm seed's configuration as it was before `added`: without it and
@@ -182,6 +183,9 @@ fn swarm_before(seed: u64, added: Added) -> SimConfig {
     if added <= Added::AlarmResidency {
         config.alarm_resident_ms = SimConfig::QUICK_ALARM_RESIDENT_MS;
         config.far_alarms = 0.0;
+    }
+    if added <= Added::AmbiguousForwards {
+        config.faults.ambiguous_forwards = 0.0;
     }
     config
 }
@@ -761,6 +765,8 @@ fn every_planted_bug_is_caught_by_its_check() {
             Mutation::OwnerRepairUnwritten => &["lost-record-unrepaired"],
             Mutation::RetainedOnClose => &["walkdown-wedged"],
             Mutation::LeaseNudgeEcho => &["bucket-ops-over-budget"],
+            Mutation::HideLtx => &["epoch-reused", "two-writers"],
+            Mutation::RetryAmbiguousForward | Mutation::AbortBouncesStale => &["handler-ran-twice"],
         };
         let base = match mutation {
             // Only a drain closes a socket and then evicts its cell.
@@ -979,6 +985,33 @@ fn every_planted_bug_is_caught_by_its_check() {
                     ..SimConfig::crashing(0.0).faults
                 },
                 ..SimConfig::crashing(0.0)
+            },
+            // Only a lost record beside LTX has a listing to hide.
+            Mutation::HideLtx => SimConfig {
+                faults: Faults {
+                    lost_records: 6.0,
+                    ..SimConfig::crashing(0.0).faults
+                },
+                ..SimConfig::crashing(0.0)
+            },
+            // Only a forward that breaks after its peer admitted it is
+            // ambiguous.
+            Mutation::RetryAmbiguousForward => SimConfig {
+                faults: Faults {
+                    ambiguous_forwards: 0.1,
+                    ..crashing_and_pausing().faults
+                },
+                ..crashing_and_pausing()
+            },
+            // Only a handoff aborts work: drains and rebalances hand cells
+            // off while forwards run on them.
+            Mutation::AbortBouncesStale => SimConfig {
+                operator: Operator {
+                    drains: 6.0,
+                    rebalances: 14.0,
+                    ..crashing_and_pausing().operator
+                },
+                ..crashing_and_pausing()
             },
             // Only a node over its memory ceiling sheds: a swarm draw with the
             // memory model, ten cells and room for few of them.

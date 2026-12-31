@@ -15,7 +15,7 @@ use super::node_log::{Flushed, LogWork};
 use super::replicator::ReplicaWork;
 use super::waker::WakerReq;
 use super::{Item, Work, World, WALL_EPOCH_MS};
-use crate::store::{Chain, Load, NoBase, Row};
+use crate::store::{Chain, Listing, Load, NoBase, Row};
 use crate::{Mutation, WriteId};
 
 /// The bucket client's timeout for one attempt (`crates/celld/bucket.rs`).
@@ -117,6 +117,8 @@ pub(super) enum StoreReq {
         cell: String,
         epoch: Epoch,
         fold: bool,
+        /// The claim it restores for took the cell over (`RestoreSpec`).
+        took_over: bool,
     },
     /// One flush of a session's bundle loop, at a log epoch.
     Bundle {
@@ -228,10 +230,24 @@ impl World {
         epoch: Epoch,
         content: &[WriteId],
     ) {
+        let region = World::node_of(writer).to_string();
+        self.land_upload_from(&region, writer, cell, epoch, content);
+    }
+
+    /// `land_upload`, sent from node `region`'s region: a recovery uploads
+    /// a dead writer's database from its own.
+    pub(super) fn land_upload_from(
+        &mut self,
+        region: &str,
+        writer: &str,
+        cell: &str,
+        epoch: Epoch,
+        content: &[WriteId],
+    ) {
         self.checker.upload_applied(self.t, writer, cell, epoch);
         let at_ms = WALL_EPOCH_MS + self.t;
         let owner = World::node_of(writer);
-        self.store.put(cell, epoch, content, at_ms, owner);
+        (self.store).put_from(region, cell, epoch, content, at_ms, owner);
         self.checker.bucket_holds(self.t, cell, epoch, content);
         self.judge_discoverable(cell);
     }
@@ -388,6 +404,36 @@ impl World {
         }
     }
 
+    /// How `node`'s shell lists the bucket's LTX now: lagging other nodes'
+    /// uploads by `SimConfig::list_lag_ms`. `None` when nothing lags.
+    pub(super) fn listing(&self, node: usize) -> Option<Listing> {
+        (self.config.list_lag_ms > 0).then(|| Listing {
+            at_ms: WALL_EPOCH_MS + self.t,
+            lag_ms: self.config.list_lag_ms,
+            viewer: self.machines[node].name.clone(),
+        })
+    }
+
+    /// A restore at `epoch` lists the chain below it: judge whether the
+    /// listing lagged a write the bucket proved (`restore-listing-behind`).
+    fn listed_chain(
+        &mut self,
+        who: &str,
+        cell: &str,
+        epoch: Epoch,
+        took_over: bool,
+        listing: &Listing,
+    ) {
+        self.stats.lagged_listings += 1;
+        if let Some((listed, held)) = self.store.listed_behind(cell, epoch, listing) {
+            match took_over {
+                true => self.stats.short_takeover_restores += 1,
+                false => self.stats.short_restores += 1,
+            }
+            (self.checker).restore_listing_behind(self.t, who, cell, epoch, listed, held);
+        }
+    }
+
     pub(in crate::world) fn latency(&mut self) -> u64 {
         let (lo, hi) = self.config.store_latency_ms;
         self.net_rng.range(lo, hi)
@@ -486,7 +532,7 @@ impl World {
                     .store
                     .bucket_owner(&cell)
                     .and_then(|(owner, _)| owner.map(str::to_string));
-                let outcome = match self.claims_over_lost_record(&cell, &guard) {
+                let outcome = match self.claims_over_lost_record(node, &cell, &guard) {
                     true => CasOutcome::Rejected,
                     false => self.store.cas_owner(&cell, &guard, epoch, &name),
                 };
@@ -512,6 +558,15 @@ impl World {
                     CasOutcome::Applied
                         if self.config.mutation == Some(Mutation::DropReleaseReply) =>
                     {
+                        Err(Failure::Definite)
+                    }
+                    // Its response is lost, and the shell maps the error to
+                    // a definite failure, as production's `ReleaseOwner`
+                    // maps every one.
+                    CasOutcome::Applied
+                        if self.release_misreports.fires(self.t < self.config.chaos_ms) =>
+                    {
+                        self.stats.misreported_releases += 1;
                         Err(Failure::Definite)
                     }
                     outcome => Ok(outcome),
@@ -583,6 +638,7 @@ impl World {
                 cell,
                 epoch,
                 fold,
+                took_over,
             } => match fold.then(|| self.fold_tail(node, inc, &cell)) {
                 Some(Err(failure)) => core(Event::RestoreCompleted {
                     op,
@@ -593,12 +649,20 @@ impl World {
                 // claim was superseded before its restore got here.
                 _ => Work::Replica(ReplicaWork::ChainRead {
                     op,
-                    chain: match self.store.used_since(&cell, epoch) {
+                    chain: match self
+                        .store
+                        .used_since(&cell, epoch, self.listing(node).as_ref())
+                    {
                         true => Err(Failure::Definite),
                         false => {
+                            let listing = self.listing(node);
+                            if let Some(listing) = &listing {
+                                self.listed_chain(&sender, &cell, epoch, took_over, listing);
+                            }
+                            let listing = listing.as_ref();
                             self.stats.passed_by_source +=
-                                self.store.passed_by_source(&cell, epoch);
-                            self.store.read_chain(&cell, epoch)
+                                self.store.passed_by_source(&cell, epoch, listing);
+                            self.store.read_chain(&cell, epoch, listing)
                         }
                         .map_err(|NoBase| {
                             // The restore fails. Production builds such a

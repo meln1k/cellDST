@@ -745,6 +745,57 @@ core, not to the simulator or to the property itself.
 - **released-open**: the core released a cell's owner record while its
   process still had a database of the cell open. A preserving process is
   exempt, as for **dormant-replica-open**.
+- **handler-ran-twice**: a client request was admitted to a handler a
+  second time, on any process. The ingress may send a forward again only
+  if the first attempt provably never started (`routing::Dispatcher`). The
+  swarm draws `Faults::ambiguous_forwards` in half its seeds: the
+  connection back to the ingress breaks once the peer has admitted the
+  forward, the ingress hears `Attempt::Ambiguous` and fails the client, and
+  the handler runs on. The planted bugs `RetryAmbiguousForward` (the
+  ingress takes the break for a connection never made) and
+  `AbortBouncesStale` (a handoff's abort of a running forward answers
+  `409 stale route`) are caught by it. It judges only the core DST's copy
+  of the retry policy: production's `peer_tunnel::send_inner` re-sends
+  below it, and no simulator runs that code.
+- **restore-listing-behind**: a restore listed a shorter chain below its
+  epoch than the bucket held, because its listing lagged an upload. Only
+  the opt-in list lag (below) reaches it, and it stays watched because a
+  restore may lose an unacknowledged write; **lost-write** and
+  **stale-read** judge the acknowledged ones.
+
+Three faults are opt-in and never drawn by `--swarm`, because each breaks
+enforced properties of the core today or moves seeds off their lines in
+`known-failures.txt`, which does not list runs under them:
+
+- `--misreported-releases RATE` (`Faults::misreported_releases`): that
+  share of the owner record releases the bucket applied answer
+  `Err(Definite)`, as production's `ReleaseOwner` maps every error, so the
+  core keeps the cell dormant over a record that no longer names it
+  (**held-cell-unrecorded**). Without it the core DST answers an applied
+  release only with `Err(Ambiguous)`. In the swarm it moved swarm 942
+  onto the known `handoffs 3 exceeds release ceiling 2` panic and swarm 110
+  off it.
+
+- `--list-lag MS` (`SimConfig::list_lag_ms`): a node's listings of LTX see
+  other nodes' uploads `MS` after they land, and its own at once, as a
+  multi-region bucket's LIST may. It lags the restore's chain and its
+  check for a later epoch, the lost-record read and the first-claim
+  re-list, never epoch GC or the oracle. Swarm 0..200 at 250 ms fails
+  **lost-write** in seeds 11, 152, 163, 173 and 194 and **stale-read** in
+  188 (seed 152: n1's takeover restore of c1 at epoch 5 listed 42 of the 51
+  writes the bucket held and opened without 7 acknowledged ones). The
+  `REACH` lines `restore-listed-short`, `takeover-restore-listed-short`,
+  `lost-record-ltx-unlisted` and `lost-record-ltx-listed-stale` count, among
+  the seeds run with the lag, those whose listings hid a proven upload on
+  each path. The planted bug `HideLtx`, the system DST's twin, hides every
+  LTX from the lost-record read and the re-list without any lag, and
+  **epoch-reused** and **two-writers** catch it.
+- `--mixed-ttl` (`SimConfig::mixed_ttl`): each node runs a lease TTL of its
+  own, node 0 a long one (5 or 10 s) and node 1 a short one (2 or 3 s), so
+  that a short-lease finder can repair a lost record past the gap while a
+  long-lease owner still vouches on an earlier read
+  (`mixed-ttl-fleet-safe`). Judges' windows use the longest TTL, and clock
+  excuses the shortest.
 
 The next properties judge the core alone, at every step of every process:
 `Checker::core_asked` takes the event before the core does, and
@@ -2513,6 +2564,59 @@ it left:
   `THIN fault` names a kind the configuration enables that fired in fewer
   than half its seeds) and each situation these checks judge
   (`situation`).
+- Watched, once the run is over, over a copy of the final bucket's LTX
+  objects in an `object_store` `InMemory` store, restored by the shipped
+  code on a thread and a Tokio runtime of their own, so they draw nothing
+  from the run (`sim/fleet/judge/restore.rs`): **bucket-lost-ack** (a
+  restore of a cell from the bucket alone, of the chain production
+  restores, `EpochChain::build` over every non-empty epoch, lacks a value a
+  client saw acknowledged; excused as `lost-write` is; not judged with the
+  **bundles** extra, where an acknowledged row can live only in its
+  session's bundles; planted bug `CompactionDropsLast`),
+  **bucket-unrestorable** (the chain of a cell with an acknowledged write
+  does not build or restore) and **paged-diverged** (the paged reader's
+  page map over the same plan, `build_page_map` and `PageMap::read_page`,
+  serves a page, a page count or a page size the full restore does not;
+  planted bug `PagedDropsTop`, which drops the top page from the judge's
+  page map as `p < header.commit` in `build_page_map` would, a stand-in in
+  the judge since `celld_ltx` carries no planted bugs). Paged restore
+  itself stays off in the nodes. **opened-without-ack** (watched): a
+  runtime started at epoch E on a database without a write acknowledged at
+  an epoch below E before the start; excused as `lost-write` is. The host
+  learns what a runtime opened on from the runtime's first read, less what
+  it appended since, because a read in the step that opens the database
+  takes storage calls of its own and moves the trace; a runtime that
+  served no read is not judged. A reused local snapshot is counted at the
+  `hint!` "ltx activation: reused local snapshot"; the fleet runs no
+  eviction or rebalance, so no seed reuses one yet, and the check's planted
+  bugs (a preserved image after a failed close, a release without its final
+  durability barrier) need one. **wake-entry-uncollected** (watched): a wake
+  entry alive at the end that its cell's retirement record had retired, and
+  that was put, at least `ceil(N / LIST_PAGE_KEYS) + 2` waker ticks before
+  the end, with N the most entries alive at once: the collector
+  (`wake::Collector::pass`), one page of `objects_page` per tick, is the
+  backstop for the entries an epoch change orphans. Excused while a hung
+  request lasted into that window. Planted bug `CollectorExactOnly` (the
+  collector deletes only the exact identity a record names).
+- **The simulated bucket pages** (a simulator change): `SimStore` serves
+  `PaginatedListStore` (`Bucket::with_stores` takes it; the sim is that
+  constructor's only caller), at most `LIST_PAGE_KEYS` (3) keys a page with
+  an opaque token, so a node's paginated listings run as production's do.
+  Before, `with_stores` installed a store that refused every paginated
+  listing, so every wake cleanup pass failed and no collector ran. Of the
+  node's paginated callers only the wake collector runs in the fleet, with
+  the **alarms** extra; each page is one bucket request, so the trace
+  hashes of runs with **alarms** changed, and no others (seeds 0..6:
+  unchanged in the bucket and fleet configurations; fleet with epoch GC
+  and swarm, seeds 1, 2, 4 and 5; every seed of `all`). `wake_format`'s
+  boot check, which `main` runs and also pages, is not run at a fleet
+  node's boot yet.
+- moonpool kills every process still in its graceful reboot's grace when
+  the chaos window closes (`cut_pending_graces`), as a crash, so a stop the
+  **drain** extra draws late is cut there before its own deadline and no
+  stop check judges it. The coverage report counts those as the situation
+  `stop-cut-by-chaos-end`, and a stop killed after its own deadline as
+  `stop-killed-past-deadline`.
 
 Until a 100k sweep on moonpool is clean, the sweep prints every finding as
 `WATCH`, the enforced ones too, and so are moonpool's own: a panic no task
@@ -2732,7 +2836,23 @@ The extras so far:
   so each node passes its grace to `env_vars::shutdown_timing_with_grace_ms`
   rather than through the variable. With **drain**, it
   reaches `Timer::DrainGrace` and the shutdown path's grace, which the
-  default of 900 s, longer than a run, never did.
+  default of 900 s, longer than a run, never did. With it an append leaves
+  `waitUntil` work running after its answer: 1 s, shorter than the
+  shortest grace, or in one append of four a length drawn up to 15 s,
+  longer than the longest, so a grace can end with work running and the
+  core cancels it (`end_drain_grace`; the situation `grace-cut-long-work`).
+  The draw is a simulator change: it moved the trace hashes of runs with
+  the extra (seeds 0..6: fleet with epoch GC and swarm, seeds 2, 3 and 5;
+  every seed of `all`). **grace-work-cut** now also judges longer work: it
+  may be cut only once the grace is over. A work item is cut by the first
+  stop of the runtime it ran on, or a cancel of its cell before that; a
+  runtime the core reset (a refused ownership read, as a partition that
+  lapses the lease gives, or a failed database) is excused. Over seeds
+  0..40 of fleet with epoch GC and swarm, `all`, and fleet with epoch GC
+  and `drain,grace,dup,compaction`, the core cancelled long work after
+  its grace in 3, 17 and 14 seeds (it never did before the draw), and the
+  four hits the check first gave were runtimes reset after a partition,
+  or work of an earlier epoch's runtime.
 
 - **network**: moonpool's network faults on the peer network
   (`Chaos::Network`, swarm-sampled per seed): clogs, partitions, random
@@ -2821,6 +2941,17 @@ The extras so far:
   production (faden-prod, December 2026) each about every seven minutes,
   up to 15 GB a day. The planted bug `RereadEvictedBundles` restores that
   download, and the run catches it. No sweep with this extra has run yet.
+- **dup** (only by name, not in `all` or `swarm`): an unconditional PUT or
+  DELETE whose response is lost lands again 0 to 30 s later
+  (`StoreFaults::duplicate_late`), as a request that a client's retry
+  overtook lands late with `object_store`'s retries (`bucket.rs`). The copy
+  lands when the next request reaches the bucket after it is due, under
+  its domain, and is noted as a `duplicate` request. It draws its delay
+  only when it fires, so a run without it keeps its trace. A late copy of
+  a lease delete or of an LTX put is what **lease-deleted-live** and the
+  LTX lineage checks judge; the coverage report counts `dup-landed` and
+  `dup-over-newer-write` (a copy landed after another domain wrote its
+  key).
 
 - **compaction**: every node runs additive L1 compaction, with a trigger of
   4 txids in place of production's 256, and L0 GC with no grace. Watched,

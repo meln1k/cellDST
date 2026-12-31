@@ -97,6 +97,21 @@ struct Prefix {
     /// two writers shared, which a reused epoch is. The sim writes no
     /// object without the name, as celld before it named owners did.
     owner: String,
+    /// Every upload that grew the prefix, oldest first: when it landed,
+    /// true wall clock ms, how long the prefix was after it, and the node
+    /// whose region it was written from. What a lagging listing sees.
+    history: Vec<(u64, usize, String)>,
+}
+
+/// A listing by the shell of `viewer`, at `at_ms` true wall clock ms, that
+/// sees other nodes' uploads only `lag_ms` after they land and its own at
+/// once (`SimConfig::list_lag_ms`). `None` lists what the bucket holds: the
+/// oracle's view, and every listing when nothing lags.
+#[derive(Clone, Debug)]
+pub struct Listing {
+    pub at_ms: u64,
+    pub lag_ms: u64,
+    pub viewer: String,
 }
 
 /// A paged epoch's marker (`seed_continuation`): the epoch it continued,
@@ -139,8 +154,26 @@ impl Prefix {
 
     /// Whether a listing finds objects in the prefix: its marker, or a
     /// position above its cut.
-    fn listed(&self) -> bool {
-        self.marker || self.writes.len() > self.cut
+    fn listed(&self, listing: Option<&Listing>) -> bool {
+        let (len, marker) = self.seen(listing);
+        marker || len > self.cut
+    }
+
+    /// How long the prefix is, and whether its marker is there, as
+    /// `listing` sees it: as the newest upload it sees left the prefix.
+    /// One it sees none of shows nothing above its cut, and no marker. A
+    /// deleted prefix is seen deleted at once.
+    fn seen(&self, listing: Option<&Listing>) -> (usize, bool) {
+        let Some(listing) = listing.filter(|listing| listing.lag_ms > 0) else {
+            return (self.writes.len(), self.marker);
+        };
+        let cutoff = listing.at_ms.saturating_sub(listing.lag_ms);
+        let seen = (self.history.iter().rev())
+            .find(|(at_ms, _, region)| *at_ms <= cutoff || *region == listing.viewer);
+        match seen {
+            None => (self.cut, false),
+            Some((_, len, _)) => ((*len).max(self.cut).min(self.writes.len()), self.marker),
+        }
     }
 }
 
@@ -491,30 +524,29 @@ impl Store {
             .or_else(|| (self.lost.get(cell)).map(|(node, epoch)| (node.as_deref(), *epoch)))
     }
 
-    /// Whether a listing of `cell`'s LTX finds any object.
-    pub fn has_ltx(&self, cell: &str) -> bool {
-        self.newest_ltx(cell).is_some()
-    }
-
-    /// The newest epoch of `cell` a listing of its LTX finds objects in.
+    /// The newest epoch of `cell` the bucket holds objects in.
     pub fn newest_ltx_epoch(&self, cell: &str) -> Option<Epoch> {
-        self.newest_ltx(cell).map(|(epoch, _)| *epoch)
+        self.newest_ltx(cell, None).map(|(epoch, _)| *epoch)
     }
 
     /// The newest epoch of `cell` a listing finds objects in.
-    fn newest_ltx(&self, cell: &str) -> Option<(&Epoch, &Prefix)> {
+    fn newest_ltx(&self, cell: &str, listing: Option<&Listing>) -> Option<(&Epoch, &Prefix)> {
         let cell_range = (cell.to_string(), 0)..=(cell.to_string(), Epoch::MAX);
         (self.prefixes.range(cell_range))
             .rev()
-            .find(|(_, prefix)| prefix.listed())
+            .find(|(_, prefix)| prefix.listed(listing))
             .map(|((_, epoch), prefix)| (epoch, prefix))
     }
 
     /// The newest epoch of `cell` a listing finds objects in, and the node
     /// that uploaded into it last, as `read_owner_for_core` in
     /// `ownership_store.rs` finds them.
-    pub fn newest_ltx_owner(&self, cell: &str) -> Option<(Epoch, String)> {
-        self.newest_ltx(cell)
+    pub fn newest_ltx_owner(
+        &self,
+        cell: &str,
+        listing: Option<&Listing>,
+    ) -> Option<(Epoch, String)> {
+        self.newest_ltx(cell, listing)
             .map(|(epoch, prefix)| (*epoch, prefix.owner.clone()))
     }
 
@@ -547,15 +579,31 @@ impl Store {
         CasOutcome::Applied
     }
 
-    /// Upload the whole database of one epoch into its prefix.
-    /// A late upload into a deleted prefix recreates it with what it carries.
+    /// Upload the whole database of one epoch into its prefix, from
+    /// `region`'s node. A late upload into a deleted prefix recreates it
+    /// with what it carries.
     pub fn put(&mut self, cell: &str, epoch: Epoch, content: &[WriteId], at_ms: u64, owner: &str) {
+        self.put_from(owner, cell, epoch, content, at_ms, owner);
+    }
+
+    /// `put`, from the region of node `region`, which a recovery's upload
+    /// of a dead owner's writes is not the owner's.
+    pub fn put_from(
+        &mut self,
+        region: &str,
+        cell: &str,
+        epoch: Epoch,
+        content: &[WriteId],
+        at_ms: u64,
+        owner: &str,
+    ) {
         let key = (cell.to_string(), epoch);
         self.uploaded_ms.insert(key.clone(), at_ms);
         let prefix = self.prefixes.entry(key).or_default();
         prefix.owner = owner.to_string();
         if content.len() > prefix.writes.len() {
             prefix.writes = content.to_vec();
+            (prefix.history).push((at_ms, content.len(), region.to_string()));
         }
     }
 
@@ -628,22 +676,22 @@ impl Store {
         rows
     }
 
-    /// Whether a prefix at `epoch` or above holds objects.
-    pub fn used_since(&self, cell: &str, epoch: Epoch) -> bool {
+    /// Whether a listing finds a prefix at `epoch` or above with objects.
+    pub fn used_since(&self, cell: &str, epoch: Epoch, listing: Option<&Listing>) -> bool {
         let range = (cell.to_string(), epoch)..=(cell.to_string(), Epoch::MAX);
-        (self.prefixes.range(range)).any(|(_, prefix)| prefix.listed())
+        (self.prefixes.range(range)).any(|(_, prefix)| prefix.listed(listing))
     }
 
     /// `scan_epochs`: the restore chain's epochs, oldest first, and every
     /// epoch that holds objects, with its newest upload's time.
     pub fn list_epochs(&self, cell: &str) -> (Vec<Epoch>, Vec<ListedEpoch>) {
-        let chain = match self.spans(cell, Epoch::MAX) {
+        let chain = match self.spans(cell, Epoch::MAX, None) {
             Ok(spans) => spans.iter().rev().map(|span| span.epoch).collect(),
             Err(NoBase) => Vec::new(),
         };
         let cell_range = (cell.to_string(), 0)..=(cell.to_string(), Epoch::MAX);
         let listed = (self.prefixes.range(cell_range))
-            .filter(|(_, prefix)| prefix.listed())
+            .filter(|(_, prefix)| prefix.listed(None))
             .map(|(key, _)| ListedEpoch {
                 epoch: key.1,
                 newest_ms: self.uploaded_ms[key],
@@ -678,17 +726,27 @@ impl Store {
         self.put(cell, epoch, &chain.writes, at_ms, owner);
     }
 
-    /// What a restore at `epoch` reads: the chain below it. `None` when no
-    /// epoch below holds objects.
-    pub fn read_chain(&mut self, cell: &str, epoch: Epoch) -> Result<Option<Chain>, NoBase> {
-        let chain = self.chain(cell, epoch)?;
+    /// What a restore at `epoch` reads: the chain below it, as `listing`
+    /// finds it. `None` when no epoch below holds objects.
+    pub fn read_chain(
+        &mut self,
+        cell: &str,
+        epoch: Epoch,
+        listing: Option<&Listing>,
+    ) -> Result<Option<Chain>, NoBase> {
+        let chain = self.chain(cell, epoch, listing)?;
         let len = chain.as_ref().map_or(0, |chain| chain.writes.len());
         let base = self.bases.entry((cell.to_string(), epoch)).or_default();
         *base = (*base).max(len);
         Ok(chain)
     }
 
-    fn chain(&self, cell: &str, epoch: Epoch) -> Result<Option<Chain>, NoBase> {
+    fn chain(
+        &self,
+        cell: &str,
+        epoch: Epoch,
+        listing: Option<&Listing>,
+    ) -> Result<Option<Chain>, NoBase> {
         let epoch = match self.mutation {
             // The planted bug skips the previous epoch's prefix, the usual
             // source.
@@ -707,7 +765,7 @@ impl Store {
             }
             _ => epoch,
         };
-        let chain = self.chain_below(cell, epoch)?;
+        let chain = self.chain_below(cell, epoch, listing)?;
         Ok(match (self.mutation, chain) {
             // The planted bug drops the chain's first write; the marker of an
             // epoch paged from it still follows the chain's head.
@@ -719,11 +777,16 @@ impl Store {
         })
     }
 
-    /// The database the chain below `epoch` restores, as the bucket truly
-    /// holds it. The oracle reads this, so a planted bug never bends its
-    /// view.
-    fn chain_below(&self, cell: &str, epoch: Epoch) -> Result<Option<Chain>, NoBase> {
-        let spans = self.spans(cell, epoch)?;
+    /// The database the chain below `epoch` restores, as `listing` finds
+    /// it; with `None`, as the bucket truly holds it. The oracle reads
+    /// that, so a planted bug never bends its view.
+    fn chain_below(
+        &self,
+        cell: &str,
+        epoch: Epoch,
+        listing: Option<&Listing>,
+    ) -> Result<Option<Chain>, NoBase> {
+        let spans = self.spans(cell, epoch, listing)?;
         Ok(spans.first().map(|head| Chain {
             writes: self.assemble(cell, &spans),
             newest: head.epoch,
@@ -740,18 +803,45 @@ impl Store {
     /// span opens at the first position: production builds that chain and
     /// fails later, when its restore plan finds no first position
     /// (`calc_restore_plan`).
-    fn spans(&self, cell: &str, below: Epoch) -> Result<Vec<Span>, NoBase> {
-        self.walk(cell, below).map(|(spans, _)| spans)
+    fn spans(
+        &self,
+        cell: &str,
+        below: Epoch,
+        listing: Option<&Listing>,
+    ) -> Result<Vec<Span>, NoBase> {
+        self.walk(cell, below, listing).map(|(spans, _)| spans)
     }
 
     /// How many epochs below `below` that hold objects the chain walk passed
     /// over because a marker named an older source.
-    pub fn passed_by_source(&self, cell: &str, below: Epoch) -> u64 {
-        self.walk(cell, below).map_or(0, |(_, passed)| passed)
+    pub fn passed_by_source(&self, cell: &str, below: Epoch, listing: Option<&Listing>) -> u64 {
+        self.walk(cell, below, listing)
+            .map_or(0, |(_, passed)| passed)
+    }
+
+    /// How long a chain below `epoch` `listing` finds, and how long the
+    /// bucket holds, when the listing's is the shorter: a listing that
+    /// lagged an upload the bucket proved. A broken chain counts as empty.
+    pub fn listed_behind(
+        &self,
+        cell: &str,
+        epoch: Epoch,
+        listing: &Listing,
+    ) -> Option<(usize, usize)> {
+        let len = |listing| {
+            (self.chain_below(cell, epoch, listing).ok().flatten()).map_or(0, |c| c.writes.len())
+        };
+        let (listed, held) = (len(Some(listing)), len(None));
+        (listed < held).then_some((listed, held))
     }
 
     /// `spans`, and how many listed epochs the walk passed.
-    fn walk(&self, cell: &str, below: Epoch) -> Result<(Vec<Span>, u64), NoBase> {
+    fn walk(
+        &self,
+        cell: &str,
+        below: Epoch,
+        listing: Option<&Listing>,
+    ) -> Result<(Vec<Span>, u64), NoBase> {
         let mut spans: Vec<Span> = Vec::new();
         let mut passed = 0;
         let mut walk = Walk::new();
@@ -760,19 +850,19 @@ impl Store {
             match walk.wants(key.1) {
                 Wants::List => {}
                 Wants::Pass => {
-                    passed += u64::from(prefix.listed());
+                    passed += u64::from(prefix.listed(listing));
                     continue;
                 }
                 Wants::Done => break,
             }
-            if !prefix.listed() {
+            if !prefix.listed(listing) {
                 continue;
             }
+            let (len, marker) = prefix.seen(listing);
             // One object per write above the cut, and the marker at its own
             // txid.
-            let writes =
-                (prefix.cut + 1..=prefix.writes.len()).map(|position| prefix.txid(position));
-            let continues = prefix.continues.filter(|_| prefix.marker);
+            let writes = (prefix.cut + 1..=len).map(|position| prefix.txid(position));
+            let continues = prefix.continues.filter(|_| marker);
             let marker = continues.map(|marker| marker.txid);
             let files = writes.chain(marker).map(|txid| (txid, txid));
             let Step::Link {
@@ -850,7 +940,7 @@ impl Store {
     /// chain holds it. `None` when nothing is listed, `NoBase` when the
     /// chain is broken.
     pub fn newest(&self, cell: &str) -> Result<Option<Vec<WriteId>>, NoBase> {
-        let chain = self.chain_below(cell, Epoch::MAX)?;
+        let chain = self.chain_below(cell, Epoch::MAX, None)?;
         Ok(chain.map(|chain| chain.writes))
     }
 

@@ -1,6 +1,6 @@
 //! `celld-sim [--seed N | --seeds A..B] [--crashes PER_MINUTE | --chaos | --swarm]
-//! [--fleet] [--memory ROOM] [--mutation NAME] [--coverage] [--trace]
-//! [--known FILE | --record]`
+//! [--fleet] [--memory ROOM] [--mutation NAME] [--list-lag MS] [--mixed-ttl]
+//! [--misreported-releases RATE] [--coverage] [--trace] [--known FILE | --record]`
 //!
 //! One seed prints what happened. A range prints one line per failing seed,
 //! with its first violation or panic, and one line per watched property a
@@ -8,6 +8,13 @@
 //! seed's configuration from the seed itself. `--mutation` plants a known
 //! bug, named as in `Mutation`, to watch a check catch it. `--memory` gives
 //! each node a memory ceiling that about `ROOM` cells fit under.
+//! `--list-lag` makes each node's listings of LTX lag other nodes' uploads
+//! by `MS` (`SimConfig::list_lag_ms`), and `--mixed-ttl` gives each node a
+//! lease TTL of its own (`SimConfig::mixed_ttl`), and
+//! `--misreported-releases` reports that share of applied releases as
+//! failed (`Faults::misreported_releases`). None is ever drawn by
+//! `--swarm`: each moves runs off the known failures, so a seed's listed
+//! failures do not hold under them.
 //! `--coverage` prints every phase transition a range took, and every code
 //! probe of the core (`celld_logic::Probe`), with how many seeds took it. A
 //! range always ends with the phases and probes none of its seeds reached.
@@ -32,6 +39,8 @@ fn main() {
     let mut mutation = None;
     let mut coverage = false;
     let mut memory = None;
+    let (mut list_lag_ms, mut mixed_ttl) = (0, false);
+    let mut misreported_releases = 0.0;
     let (mut known, mut record) = (None, false);
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -71,6 +80,15 @@ fn main() {
                 known = Some(KnownFailures::parse(&text).unwrap_or_else(|e| panic!("{path}: {e}")));
             }
             "--record" => record = true,
+            "--list-lag" => {
+                let lag = args.next().and_then(|s| s.parse().ok());
+                list_lag_ms = lag.expect("--list-lag MS");
+            }
+            "--mixed-ttl" => mixed_ttl = true,
+            "--misreported-releases" => {
+                let rate = args.next().and_then(|s| s.parse().ok());
+                misreported_releases = rate.expect("--misreported-releases RATE");
+            }
             "--chaos" => config = SimConfig::chaos(),
             "--crashes" => {
                 let rate = args.next().and_then(|s| s.parse().ok());
@@ -85,11 +103,19 @@ fn main() {
         } else {
             config.clone()
         };
+        let mut base = match mixed_ttl {
+            true => base.mixed_ttl(seed),
+            false => base,
+        };
+        if misreported_releases > 0.0 {
+            base.faults.misreported_releases = misreported_releases;
+        }
         SimConfig {
             trace,
             mutation,
             fleet: base.fleet || fleet,
             memory: memory.or(base.memory),
+            list_lag_ms,
             ..base
         }
     };
@@ -108,7 +134,7 @@ fn main() {
         // Per code probe: the seeds that took it, and how often in all.
         let mut probed = [(0u64, 0u64); celld_logic::Probe::COUNT];
         // Per judged situation (`reach.rs`): the seeds that reached it.
-        let mut reached = [0u64; celld_sim::reach::SITUATIONS.len()];
+        let mut reached = [(0u64, 0u64); celld_sim::reach::SITUATIONS.len()];
         for seed in seeds {
             let outcome = run(seed, &config_for(seed));
             for (transition, times) in &outcome.coverage {
@@ -121,7 +147,10 @@ fn main() {
                 seen.1 += times;
             }
             for (seeds, situation) in reached.iter_mut().zip(celld_sim::reach::SITUATIONS) {
-                *seeds += u64::from((situation.reached)(&outcome));
+                if (situation.among)(&outcome) {
+                    seeds.0 += u64::from((situation.reached)(&outcome));
+                    seeds.1 += 1;
+                }
             }
             let mut kinds = std::collections::BTreeSet::new();
             for w in &outcome.watched {
@@ -182,8 +211,8 @@ fn main() {
             .map(|(probe, _)| probe.name())
             .collect();
         println!("probes never taken: {unprobed:?}");
-        for (situation, seeds) in celld_sim::reach::SITUATIONS.iter().zip(reached) {
-            println!("{}", situation.line(seeds, total));
+        for (situation, (seeds, among)) in celld_sim::reach::SITUATIONS.iter().zip(reached) {
+            println!("{}", situation.line(seeds, among));
         }
         println!("{failed} of {total} seeds failed");
         if known.is_some() {
@@ -269,6 +298,18 @@ fn main() {
         stats.compactions,
         stats.bundles_deleted,
         stats.shedding_samples
+    );
+    println!(
+        "forwards broken after admission {}, applied releases reported failed {}\n\
+         lagged listings {}: short restores {} ({} takeovers), lost-record listings \
+         without LTX {}, with a stale newest epoch {}",
+        stats.ambiguous_forwards,
+        stats.misreported_releases,
+        stats.lagged_listings,
+        stats.short_restores,
+        stats.short_takeover_restores,
+        stats.ltx_unlisted,
+        stats.ltx_listed_stale
     );
     for w in &outcome.watched {
         println!("WATCH t={} {}: {}", w.at_ms, w.kind, w.detail);

@@ -144,7 +144,7 @@ impl World {
     /// excuse nothing; a VM suspend the monotonic clock does not count is
     /// what breaks it today.
     pub(super) fn judge_authority(&mut self, node: usize, effect: &Effect) {
-        let ttl = self.config.ttl_ms;
+        let ttl = self.config.ttl_of(node);
         let (kind, cell, margin) = match effect {
             Effect::Complete {
                 result: Ok(Route::Local),
@@ -779,8 +779,10 @@ impl World {
     /// The probe starts: judge every process's quiet window
     /// (`mark_quiet`).
     pub(super) fn judge_bucket_budget(&mut self) {
-        let (t, ttl) = (self.t, self.config.ttl_ms);
+        let t = self.t;
         for node in 0..self.machines.len() {
+            // Each node renews on its own lease.
+            let ttl = self.config.ttl_of(node);
             let Some(p) = self.machines[node].proc.as_ref() else {
                 continue;
             };
