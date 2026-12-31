@@ -264,7 +264,7 @@ pub struct ParentContext {
 
 /// Parse a W3C `traceparent` value. Anything malformed is `None`, and the
 /// request becomes an ordinary root, exactly as if the header were absent.
-pub fn parse_traceparent(value: &str) -> Option<ParentContext> {
+fn parse_traceparent(value: &str) -> Option<ParentContext> {
     let value = value.trim().as_bytes();
     if value.len() < 55 || value[2] != b'-' || value[35] != b'-' || value[52] != b'-' {
         return None;
@@ -289,6 +289,34 @@ pub fn parse_traceparent(value: &str) -> Option<ParentContext> {
         span_id,
         sampled: flags & 1 == 1,
     })
+}
+
+fn is_traceparent(name: &str) -> bool {
+    name.eq_ignore_ascii_case("traceparent")
+}
+
+/// The caller's context, from the `traceparent` among a request's headers.
+pub fn parent_in(headers: &[(String, String)]) -> Option<ParentContext> {
+    headers
+        .iter()
+        .find(|(name, _)| is_traceparent(name))
+        .and_then(|(_, value)| parse_traceparent(value))
+}
+
+/// Send `context` on an outbound request, unless the application set its
+/// own `traceparent`, which wins.
+pub fn add_traceparent(headers: &mut Vec<(String, String)>, context: &TraceContext) {
+    if !headers.iter().any(|(name, _)| is_traceparent(name)) {
+        headers.push(("traceparent".into(), traceparent(context)));
+    }
+}
+
+/// Point a handler's incoming request at `context`, the span celld runs the
+/// handler in, as a tracing proxy would (denoland/celld#313). Read the
+/// caller's context with [`parent_in`] first: this replaces it.
+pub fn replace_traceparent(headers: &mut Vec<(String, String)>, context: &TraceContext) {
+    headers.retain(|(name, _)| !is_traceparent(name));
+    headers.push(("traceparent".into(), traceparent(context)));
 }
 
 /// The header for an outbound request made inside a propagated context.

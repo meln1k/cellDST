@@ -3835,7 +3835,7 @@ impl Worker {
             declared_ms.map(|milliseconds| Duration::from_millis(u64::from(milliseconds))),
             declared_ms,
         );
-        let begun = begin(tc, realm.fetch, job, request);
+        let begun = begin(tc, realm.fetch, job, request, trace.as_ref());
         drop(cpu_watchdog);
         let out = match begun {
             Begun::Running(mut entry) => {
@@ -4177,6 +4177,7 @@ fn begin<'s>(
     fetch: v8::Local<'s, v8::Function>,
     job: crate::WorkerJob,
     context: Arc<IoContext>,
+    trace: Option<&crate::telemetry::TraceContext>,
 ) -> Begun {
     let job = match job {
         crate::WorkerJob::Rpc {
@@ -4198,7 +4199,7 @@ fn begin<'s>(
         url,
         method,
         body,
-        headers,
+        mut headers,
         request_id,
         tail_report,
         reply,
@@ -4217,6 +4218,10 @@ fn begin<'s>(
         Some(entrypoint) => FetchTarget::Entrypoint(entrypoint),
         None => FetchTarget::Default(fetch),
     };
+    // The handler reads its own span from its Request (denoland/celld#313).
+    if let Some(trace) = trace {
+        crate::telemetry::replace_traceparent(&mut headers, trace);
+    }
     let started = start_fetch(tc, target, &url, &method, body, &headers, request_id);
     let tail_headers = tail_request_headers(&headers);
     let mut tail_report = tail_report.map(|reply| TailReportState {
@@ -4885,7 +4890,12 @@ fn settling(settled: Option<EventSettled>, begun: Begun) -> Begun {
 /// serviced other cells' events inside *that* — each is now an entry a tokio
 /// task drives, so two events of one cell interleave by suspending rather
 /// than by nesting.
-fn begin_cell(tc: &mut v8::PinScope, job: CellJob, event_time: i64) -> Begun {
+fn begin_cell(
+    tc: &mut v8::PinScope,
+    job: CellJob,
+    event_time: i64,
+    trace: Option<&crate::telemetry::TraceContext>,
+) -> Begun {
     match job {
         CellJob::Fetch {
             request_id,
@@ -4894,7 +4904,7 @@ fn begin_cell(tc: &mut v8::PinScope, job: CellJob, event_time: i64) -> Begun {
             url,
             method,
             body,
-            headers,
+            mut headers,
             reply,
             order: _,
             settled,
@@ -4902,6 +4912,11 @@ fn begin_cell(tc: &mut v8::PinScope, job: CellJob, event_time: i64) -> Begun {
             if let Err(error) = register_actor_name(tc, &scope, name.as_deref()) {
                 let _ = reply.send(Err(error));
                 return Begun::Nothing;
+            }
+            // The handler reads its own span from its Request
+            // (denoland/celld#313).
+            if let Some(trace) = trace {
+                crate::telemetry::replace_traceparent(&mut headers, trace);
             }
             let body_stream_id = body.stream_id();
             settling(
@@ -5903,7 +5918,7 @@ impl Worker {
                 .resource_limits
                 .and_then(|limits| limits.cpu_ms),
         );
-        let begun = begin_cell(tc, job, event_time);
+        let begun = begin_cell(tc, job, event_time, trace.as_ref());
         drop(cpu_watchdog);
         let out = match begun {
             Begun::Running(mut entry) => {
@@ -8737,12 +8752,7 @@ fn op_fetch(
     // join the trace celld is part of.
     let child = trace.as_ref().map(crate::telemetry::child_context);
     if let Some(child) = child.as_ref() {
-        if !headers
-            .iter()
-            .any(|(name, _)| name.eq_ignore_ascii_case("traceparent"))
-        {
-            headers.push(("traceparent".into(), crate::telemetry::traceparent(child)));
-        }
+        crate::telemetry::add_traceparent(&mut headers, child);
     }
     let recording = trace.and_then(crate::telemetry::TraceContext::recording_ids);
     let child_recording = child.and_then(crate::telemetry::TraceContext::recording_ids);
