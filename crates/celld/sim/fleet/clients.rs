@@ -96,9 +96,43 @@ impl Client {
         }
     }
 
-    /// Liveness: once the faults heal, each node serves each cell.
+    /// The scale extra: 5 to 20 s in, one node leaves for good (moonpool
+    /// retires its process), and 10 to 30 s later a node of a new name
+    /// joins (moonpool spawns one, `n3`). Only a workload changes the
+    /// deployment. A node that is down when its time comes is tried again
+    /// a second later.
+    async fn scale(&self, ctx: &SimContext<Bundle>) {
+        self.sleep_ms(self.random.random_range(5_000..20_000)).await;
+        let departed = loop {
+            let node = NODES[self.random.random_range(0..NODES.len())];
+            let ip = (self.run.addr_of(node))
+                .and_then(|addr| addr.split(':').next().map(str::to_string));
+            if let Some(ip) = ip {
+                if ctx.deployment().retire(&ip).is_ok() {
+                    break node;
+                }
+            }
+            self.sleep_ms(1_000).await;
+        };
+        self.run.depart(departed, self.wall_ms());
+        self.sleep_ms(self.random.random_range(10_000..30_000))
+            .await;
+        match ctx.deployment().spawn("celld") {
+            Ok(ip) => {
+                self.run.note(format!("scale: a new node joins at {ip}"));
+                self.run.tally_fault("join");
+            }
+            Err(error) => self.run.note(format!("scale: no node joins: {error}")),
+        }
+    }
+
+    /// Liveness: once the faults heal, each node serves each cell; a node
+    /// that left for good is not asked.
     async fn check_liveness(&self) {
         for node in NODES {
+            if self.run.departed(node) {
+                continue;
+            }
             for cell in CELLS {
                 let start_ms = self.wall_ms();
                 let deadline = start_ms + 20_000;
@@ -148,7 +182,12 @@ impl Workload<Bundle> for Clients {
             client.sleep_ms(RUN_MS).await;
             stop.store(true, Ordering::SeqCst);
         };
-        futures_util::future::join(futures_util::future::join_all(clients), timer).await;
+        let scale = async {
+            if self.config.options.extras.scale {
+                client.scale(ctx).await;
+            }
+        };
+        futures_util::future::join3(futures_util::future::join_all(clients), timer, scale).await;
         // The faults heal as the chaos window closes, at `RUN_MS`, and the
         // fleet runs healed until `RUN_MS + heal_ms()`, as the old one does.
         let now_ms = client.world.now().as_millis() as u64;

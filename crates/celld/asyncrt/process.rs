@@ -35,11 +35,65 @@ pub(crate) fn current_domain() -> Option<Arc<dyn Exec>> {
 pub(crate) trait CoreObserver: Send + Sync {
     fn facts(&self, facts: &[crate::core_audit::Fact]);
     fn hint(&self, label: &'static str);
+    /// A decision the shell made outside the core ([`ShellNote`]).
+    fn shell(&self, _note: ShellNote) {}
+}
+
+/// What the shell decided outside its core, for the system DST's checks:
+/// each note says what happened, and draws nothing, so a note changes no
+/// run.
+#[derive(Clone, Debug)]
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "only the system DST reads the notes")
+)]
+pub(crate) enum ShellNote {
+    /// The node-log maintenance ticker starts a pass.
+    MaintenancePass,
+    /// A maintenance phase returned after `took_ms`.
+    MaintenancePhase { took_ms: u64 },
+    /// A maintenance phase has not returned within its 60 s watchdog.
+    MaintenanceStuck { phase: &'static str, stuck_ms: u64 },
+    /// An `OwnLog::write` returned after `took_ms`: `None` once a lease
+    /// write carried it, or its error.
+    OwnLogWrite { took_ms: u64, error: Option<String> },
+    /// A predecessor-recovery attempt of the boot ladder failed.
+    BootRecoveryFailed { attempt: u32, error: String },
+    /// The boot ladder ended after `attempts`, recovered or not.
+    BootRecoveryEnded { attempts: u32, recovered: bool },
+    /// A fresh follower store read `leader`'s fragment from its disk.
+    FollowerLoaded {
+        leader: String,
+        fragment_epoch: u64,
+        base: u64,
+        end: u64,
+    },
+    /// A leader credited a fleet acknowledgement through `last` on the
+    /// ensemble `members` of its log epoch `epoch`.
+    FleetCredit {
+        leader: String,
+        epoch: u64,
+        members: Vec<String>,
+        last: u64,
+    },
+    /// `storage::is_io_failure` judged `error`.
+    StorageJudged {
+        failure: bool,
+        lost_frames: bool,
+        error: String,
+    },
 }
 
 /// The current domain's observer, if the simulation watches it.
 pub(crate) fn observer() -> Option<Arc<dyn CoreObserver>> {
     CURRENT.with(|current| (current.borrow().as_deref()?.observer()).cloned())
+}
+
+/// Tell the current domain's observer, if any, what the shell decided.
+pub(crate) fn shell_note(note: impl FnOnce() -> ShellNote) {
+    if let Some(observer) = observer() {
+        observer.shell(note());
+    }
 }
 
 /// Count a `hint!` that struck the current process (`asyncrt::hint!`).

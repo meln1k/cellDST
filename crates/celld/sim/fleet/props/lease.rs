@@ -28,7 +28,6 @@
 //! stamp keeps the expiry, and dead-node GC writes 0.
 
 use super::super::core_view::CoreView;
-use super::super::node::LEASE_TTL_MS;
 use super::super::timeline::Timeline;
 use super::Finding;
 use crate::sim::io::store::{Failed, Mutation};
@@ -64,6 +63,7 @@ pub(in super::super) fn check(
     cores: &[CoreView],
     timeline: &Timeline,
     failed: &[Failed],
+    ttl_ms: &dyn Fn(&str) -> u64,
 ) -> Leases {
     let mut judged = Leases::default();
     let mut versions: BTreeMap<String, Vec<Version>> = BTreeMap::new();
@@ -130,7 +130,7 @@ pub(in super::super) fn check(
             }
             owner.push(version);
             if owner.len() >= 2 {
-                renewal(node, &owner, timeline, failed, &mut judged);
+                renewal(node, &owner, timeline, failed, ttl_ms(node), &mut judged);
             }
         }
     }
@@ -146,6 +146,7 @@ fn renewal(
     owner: &[&Version],
     timeline: &Timeline,
     failed: &[Failed],
+    ttl_ms: u64,
     judged: &mut Leases,
 ) {
     let n = owner.len();
@@ -157,6 +158,7 @@ fn renewal(
         owner[n - 1],
         timeline,
         failed,
+        ttl_ms,
         judged,
     );
 }
@@ -168,6 +170,7 @@ fn renewal_with(
     version: &Version,
     timeline: &Timeline,
     failed: &[Failed],
+    ttl_ms: u64,
     judged: &mut Leases,
 ) {
     let (from, to) = (previous.at_ms, version.at_ms);
@@ -191,7 +194,7 @@ fn renewal_with(
     }
     // **renewal-late**: the node's own clock when it landed, against the
     // previous version's margin.
-    let margin_ms = previous.expires_ms - (LEASE_TTL_MS / 3) as i64;
+    let margin_ms = previous.expires_ms - (ttl_ms / 3) as i64;
     let seen_ms = to + timeline.offset_at(node, to);
     let faulted = (failed.iter()).any(|failed| {
         failed.domain == node

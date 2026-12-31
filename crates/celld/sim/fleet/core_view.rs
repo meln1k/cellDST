@@ -95,6 +95,8 @@ pub(super) struct Started {
     pub(super) epoch: u64,
     /// A restart in place (`Fact::StartRuntime::in_place`).
     pub(super) in_place: bool,
+    /// When the core started it, on the world's wall clock.
+    pub(super) at_ms: i64,
 }
 
 /// One conditional write of the node's lease the core issued
@@ -173,6 +175,62 @@ pub(super) struct CoreView {
     /// with `cause: Reset`), as (cell, epoch): a refused ownership or a
     /// failed database, never a drain.
     pub(super) resets: Arc<Mutex<Vec<(String, u64)>>>,
+    /// What the shell decided outside the core (`asyncrt::ShellNote`), on
+    /// the world's wall clock.
+    pub(super) shell: Arc<Mutex<Vec<(i64, crate::asyncrt::ShellNote)>>>,
+    /// Each peer request this process's listener answered.
+    pub(super) heard: Arc<Mutex<Vec<HeardPeer>>>,
+}
+
+/// One peer request a process's listener answered (`wire::Heard`).
+#[derive(Clone, Debug)]
+pub(super) struct HeardPeer {
+    pub(super) at_ms: i64,
+    pub(super) path: String,
+    pub(super) source: Option<String>,
+    pub(super) status: u16,
+    /// The answer's text, for a refusal.
+    pub(super) answer: String,
+    /// Whether the process had recovered its predecessor's log.
+    pub(super) recovered: bool,
+    /// For an append: the leader session, its log epoch and the end this
+    /// follower confirmed durable, if it confirmed one.
+    pub(super) confirmed: Option<(String, u64, u64)>,
+}
+
+impl HeardPeer {
+    /// Read what `heard` says at `at_ms`, by a process `recovered` or not.
+    pub(super) fn of(
+        heard: &crate::sim::moonpool::wire::Heard<'_>,
+        at_ms: i64,
+        recovered: bool,
+    ) -> Self {
+        let confirmed = (heard.path == crate::node_log::APPEND_PATH && heard.status.is_success())
+            .then(|| {
+                let request = crate::node_log::decode_append(heard.body).ok()?;
+                let answer: crate::node_log::AppendResp =
+                    serde_json::from_slice(heard.answer).ok()?;
+                // An answer confirms its end at the request's epoch: a refusal
+                // whose echo matches the request's epoch confirms it too.
+                let at_epoch = answer.ok || answer.epoch == Some(request.epoch);
+                at_epoch.then_some((request.leader, request.epoch, answer.end))
+            })
+            .flatten();
+        let refused = !heard.status.is_success();
+        Self {
+            at_ms,
+            path: heard.path.to_string(),
+            source: heard.source.map(str::to_string),
+            status: heard.status.as_u16(),
+            answer: if refused {
+                String::from_utf8_lossy(&heard.answer[..heard.answer.len().min(200)]).into()
+            } else {
+                String::new()
+            },
+            recovered,
+            confirmed,
+        }
+    }
 }
 
 impl CoreView {
@@ -188,6 +246,7 @@ impl CoreView {
                 cell: cell.clone(),
                 epoch: *epoch,
                 in_place: *in_place,
+                at_ms,
             }),
             Fact::Applied(applied) => {
                 self.tally.lock().unwrap().observe(applied);

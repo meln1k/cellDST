@@ -100,6 +100,8 @@ struct RunState {
     timeline: Timeline,
     /// Each fault kind's injections (`coverage.rs`'s `fault` class).
     tally: BTreeMap<String, u64>,
+    /// The nodes whose next SIGTERM preserves (the preserve extra).
+    preserving: std::collections::BTreeSet<String>,
 }
 
 impl RunState {
@@ -212,6 +214,54 @@ impl Run {
         });
     }
 
+    /// `node`'s next SIGTERM preserves it, as `main.rs`'s
+    /// `ShutdownMode::Preserve` (the preserve extra).
+    pub(super) fn preserve_next(&self, node: &str) {
+        (self.0.lock().unwrap().preserving).insert(node.to_string());
+    }
+
+    /// Whether `node`'s SIGTERM now preserves it; it is taken.
+    pub(super) fn take_preserve(&self, node: &str) -> bool {
+        self.0.lock().unwrap().preserving.remove(node)
+    }
+
+    /// A process's preserve stop came to `stop`.
+    pub(super) fn preserved(&self, stop: super::timeline::PreserveStop) {
+        let mut state = self.0.lock().unwrap();
+        state.faults.push(format!(
+            "{} preserved: {:?}",
+            stop.process, stop.preserved.marker
+        ));
+        state.timeline.preserves.push(stop);
+    }
+
+    /// `process` booted with the preserve extra, from a marker or not.
+    pub(super) fn resumed(&self, process: &str, from_marker: bool) {
+        (self.0.lock().unwrap().timeline.resumed).push((process.to_string(), from_marker));
+    }
+
+    /// `node` left the fleet for good at `at_ms` (the scale extra).
+    pub(super) fn depart(&self, node: &str, at_ms: i64) {
+        let mut state = self.0.lock().unwrap();
+        state.timeline.departures.push((node.to_string(), at_ms));
+        // moonpool's retirement is no kill its timeline reports: the
+        // process alive on the node ends here.
+        let alive = (state.timeline.incarnations.iter().rev())
+            .find(|life| life.node == node && life.end_ms.is_none())
+            .map(|life| life.process.clone());
+        if let Some(process) = alive {
+            state.timeline.end(&process, at_ms, "departed");
+        }
+        state.faults.push(format!("scale: {node} leaves for good"));
+        *state.tally.entry("departure".to_string()).or_default() += 1;
+    }
+
+    /// Whether `node` left the fleet for good.
+    pub(super) fn departed(&self, node: &str) -> bool {
+        let state = self.0.lock().unwrap();
+        (state.timeline.departures.iter()).any(|(departed, _)| departed == node)
+    }
+
     /// A drained process left `left` naming its node.
     pub(super) fn left_record(&self, left: LeftRecord) {
         self.0.lock().unwrap().timeline.left.push(left);
@@ -282,6 +332,8 @@ impl Run {
             leases: Default::default(),
             cancels: Default::default(),
             resets: Default::default(),
+            shell: Default::default(),
+            heard: Default::default(),
         };
         state.cores.push(core.clone());
         let process = core.process.clone();

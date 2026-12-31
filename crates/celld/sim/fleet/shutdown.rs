@@ -424,3 +424,158 @@ pub(super) fn grace_kills(timeline: &super::timeline::Timeline, grace_ms: u64) -
     }
     (cut, past)
 }
+
+/// What a preserve stop came to (the preserve extra).
+#[derive(Clone, Debug)]
+pub(super) struct Preserved {
+    /// Whether the core reported nothing activating or evicting before
+    /// the stall deadline.
+    pub(super) drained: bool,
+    /// Whether the node log sealed.
+    pub(super) sealed: bool,
+    /// The resident cells the stop closed for the replacement.
+    pub(super) kept: Vec<(String, u64)>,
+    /// Eviction snapshots and live databases on disk as the stop began
+    /// preparing (`LtxRepl::local_cells`).
+    pub(super) local: Vec<celld_logic::LocalCell>,
+    /// `Ok` once the clean-reload marker is written, else why not, as
+    /// `main.rs` logs `clean_reload_abandoned`.
+    pub(super) marker: Result<(), String>,
+}
+
+/// What `main.rs` does on SIGTERM in `ShutdownMode::Preserve`, in its
+/// order: `BeginPreserve` and `drain.preserve()`, with no token claim; poll
+/// until nothing activates or evicts; release the token; seal the node
+/// log (`quiesce_and_seal_within`, before the prepare); prepare the clean
+/// reload (`Runtime::prepare_clean_reload`'s steps on the simulated host:
+/// `close_activations_for_reload`, then each resident cell swapped out and
+/// closed for reload, then `prune_stale_live`); check `app.healthy()`;
+/// write the clean-reload marker; and `shutdown_local_within`. Without
+/// `main`'s listeners, connections and containers.
+pub(super) async fn preserve_and_seal(
+    app: &AppHandle,
+    shutdown: &Shutdown,
+    host: &crate::sim::io::cell_host::SimCellHost,
+    name: &str,
+    generation: &str,
+) -> Preserved {
+    use std::time::Duration;
+    let timing = crate::env_vars::shutdown_timing_with_grace_ms(shutdown.drain_grace_ms)
+        .expect("the default shutdown timing");
+    let mut drain = ShutdownDrain::new(
+        &timing,
+        Some(TokenClaim {
+            ownership: shutdown.ownership.clone(),
+            node: name.to_string(),
+        }),
+    );
+    app.draining
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let _ = app.tx.send(crate::actor::Message::BeginPreserve);
+    drain.preserve();
+    let drained = loop {
+        let status = drain.status(app).await;
+        if !drain.renew_token().await {
+            break false;
+        }
+        if status.is_some_and(|status| status.activating == 0 && status.evicting == 0) {
+            break true;
+        }
+        let (now, stall) = (asyncrt::mono_ms(), drain.stall_deadline_ms());
+        if now >= stall {
+            break false;
+        }
+        asyncrt::sleep(Duration::from_millis(50.min(stall - now))).await;
+    };
+    drain.release_token().await;
+    let process_deadline = drain.process_deadline_ms();
+    let remaining = || Duration::from_millis(process_deadline.saturating_sub(asyncrt::mono_ms()));
+    let mut durability = shutdown.durability.lock().unwrap().take();
+    let sealed = match &mut durability {
+        Some(owner) if remaining().is_zero() => {
+            owner.stop_local_now();
+            false
+        }
+        Some(owner) => owner.quiesce_and_seal_within(remaining()).await,
+        None => true,
+    };
+    // `main`'s storage calls are synchronous; a simulated node makes each
+    // in a storage job.
+    let ltx = host.ltx();
+    let local = asyncrt::on_disk(move || ltx.local_cells()).await;
+    let mut kept = Vec::new();
+    let marker = if !(sealed && drained) {
+        Err(format!("ineligible: sealed {sealed}, drained {drained}"))
+    } else {
+        let within = |future| asyncrt::timeout(remaining(), future);
+        match within(app.presence()).await {
+            Err(_) => Err("the shutdown deadline cut the presence read".to_string()),
+            Ok(None) => Err("clean reload requires a resident snapshot".to_string()),
+            Ok(Some(presence)) => {
+                kept = (presence.cells.iter())
+                    .map(|cell| (cell.id.to_string(), cell.epoch))
+                    .collect();
+                let prepared =
+                    asyncrt::timeout(remaining(), prepare_clean_reload(host, &presence.cells))
+                        .await;
+                match prepared {
+                    Err(_) => Err("preparation exceeded the shutdown deadline".to_string()),
+                    Ok(Err(error)) => Err(format!("preparation failed: {error:#}")),
+                    Ok(Ok(_pruned)) => match asyncrt::timeout(remaining(), app.healthy()).await {
+                        Err(_) => Err("the deadline skipped the authority check".to_string()),
+                        Ok(false) => Err("node authority was lost".to_string()),
+                        Ok(true) => {
+                            let (name, generation) = (name.to_string(), generation.to_string());
+                            asyncrt::on_disk(move || {
+                                crate::runtime::write_clean_reload_marker(
+                                    std::path::Path::new("/data"),
+                                    &name,
+                                    &generation,
+                                )
+                            })
+                            .await
+                            .map_err(|error| format!("marker write failed: {error:#}"))
+                        }
+                    },
+                }
+            }
+        }
+    };
+    if let Some(mut owner) = durability {
+        if remaining().is_zero() {
+            owner.stop_local_now();
+        } else {
+            let _ = owner.shutdown_local_within(remaining()).await;
+        }
+    }
+    Preserved {
+        drained,
+        sealed,
+        kept,
+        local,
+        marker,
+    }
+}
+
+/// `Runtime::prepare_clean_reload` on the simulated host: let every
+/// activation end and refuse later ones, swap each resident cell out and
+/// close it for reload, and prune every other live database.
+async fn prepare_clean_reload(
+    host: &crate::sim::io::cell_host::SimCellHost,
+    cells: &[celld_logic::PresenceCell],
+) -> anyhow::Result<usize> {
+    let replication = host.ltx();
+    let keep: std::collections::BTreeSet<_> = (cells.iter())
+        .map(|cell| (cell.id.to_string(), cell.epoch))
+        .collect();
+    anyhow::ensure!(
+        keep.len() == cells.len(),
+        "clean reload resident inventory contains duplicates"
+    );
+    replication.close_activations_for_reload().await;
+    for cell in cells {
+        host.swap_out_cell(&cell.id, cell.epoch).await?;
+        replication.close_for_reload(&cell.id, cell.epoch).await?;
+    }
+    asyncrt::on_disk(move || replication.prune_stale_live(&keep)).await
+}

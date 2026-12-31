@@ -133,6 +133,51 @@ pub(super) const SITUATIONS: &[&str] = &[
     // The dup extra: a late copy landed, and one landed over a newer write.
     "dup-landed",
     "dup-over-newer-write",
+    // follower-ack-survives-crash: a follower's reload judged against what
+    // its machine confirmed.
+    "follower-reload-judged",
+    // fleet-ack-backed-by-ensemble: a fleet credit judged, and one on two
+    // members.
+    "fleet-credit-judged",
+    "fleet-credit-two-members",
+    // maintenance-phases-return: passes started, a phase that ran over
+    // 15 s and returned, and one past its watchdog.
+    "maintenance-pass",
+    "maintenance-phase-near-miss",
+    "maintenance-phase-stuck",
+    // own-log-publish-lands-when-healthy: writes, writes over 5 s, and
+    // writes judged once healed.
+    "own-log-write",
+    "own-log-write-near-miss",
+    "own-log-write-healed",
+    // boot-recovery-within-bound: boots judged, boots over a live
+    // predecessor lease, and the recovery ladder's refusals of one.
+    "boot-judged",
+    "boot-against-live-predecessor",
+    "boot-recovery-attempt-failed",
+    "boot-refused-live-predecessor",
+    // recovery-surface-stale and peer-auth-no-member-refused.
+    "peer-refused-recovering",
+    "peer-auth-refused",
+    // storage-fault-classified.
+    "storage-judged",
+    "storage-judged-failure",
+    "storage-lost-frames",
+    // departed-member-released (the scale extra).
+    "departure-judged",
+    "departure-unjudged",
+    // mixed-ttl-fleet-safe (the mixed-ttl extra).
+    "mixed-ttl-run",
+    // preserve-keeps-clean-reload and preserve-resume-after-claim (the
+    // preserve extra).
+    "preserve-stop",
+    "preserve-with-snapshot",
+    "preserve-ineligible",
+    "preserve-abandoned",
+    "preserve-abandoned-excused",
+    "preserve-marker-written",
+    "preserve-resumed",
+    "preserve-resume-judged",
 ];
 
 /// Every class with a closed list of names, in report order.
@@ -250,6 +295,15 @@ pub(super) fn enabled_faults(options: super::options::NodeOptions) -> Vec<&'stat
     }
     if extras.dup {
         kinds.push("store-duplicate");
+    }
+    if extras.stall {
+        kinds.extend(["bucket-stall", "long-pause"]);
+    }
+    if extras.preserve {
+        kinds.push("preserve-stop");
+    }
+    if extras.scale {
+        kinds.extend(["departure", "join"]);
     }
     kinds
 }

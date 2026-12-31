@@ -37,8 +37,15 @@ enum Due {
     Reconnect(String),
     /// The drain extra: an operator sends a node SIGTERM.
     Stop,
+    /// The preserve extra: an operator preserves a node.
+    Preserve,
     /// The lost-record extra: someone outside the fleet deletes a record.
     Lose,
+    /// The stall extra: one node's next bucket listing is held for 70 s.
+    Stall,
+    /// The stall extra: one node pauses for this long, past the 30 s
+    /// recovery-claim TTL.
+    LongPause(u64),
 }
 
 /// What is due when, in order; ties in the order they were added.
@@ -101,7 +108,7 @@ impl Faults {
                 run.store().set_partitioned(node, false);
                 run.fault_heals(FaultKind::Partition, node, wall_ms);
             }
-            Due::Stop | Due::Lose => {}
+            Due::Stop | Due::Preserve | Due::Lose | Due::Stall | Due::LongPause(_) => {}
         }
     }
 
@@ -166,6 +173,46 @@ impl Faults {
         if extras.lost_record {
             agenda.add(random.random_range(5_000..25_000_u64), Due::Lose);
         }
+        if extras.preserve {
+            // One to three preserves while the clients run.
+            for _ in 0..random.random_range(1..4_u64) {
+                agenda.add(random.random_range(4_000..RUN_MS - 6_000), Due::Preserve);
+            }
+        }
+        if extras.stall {
+            agenda.add(random.random_range(3_000..30_000_u64), Due::Stall);
+            let lasts = random.random_range(31_000..40_000_u64);
+            // Early enough that the chaos window's close, which heals every
+            // fault, does not cut it under 30 s.
+            agenda.add(random.random_range(2_000..8_000_u64), Due::LongPause(lasts));
+        }
+    }
+
+    /// The stall extra's faults: hold one node's next bucket listing past
+    /// the 60 s maintenance watchdog, or pause one node past the 30 s
+    /// recovery-claim TTL.
+    fn stall(run: &Run, ctx: &FaultContext, due: &Due, agenda: &mut Agenda) {
+        let Some((node, ip)) = pick_target(run, ctx) else {
+            return;
+        };
+        let wall_ms = world_wall_ms(ctx.time());
+        match due {
+            Due::Stall => {
+                run.store().stall_next(&node, 70_000);
+                run.note(format!("stall {node}'s next bucket listing for 70000 ms"));
+                run.tally_fault("bucket-stall");
+            }
+            Due::LongPause(lasts) => {
+                let Some(gate) = run.gate(&node).filter(|_| !ctx.is_dead(&ip)) else {
+                    return;
+                };
+                gate.set(true);
+                run.note(format!("pause {node} for {lasts} ms"));
+                run.fault_begins(FaultKind::Pause, &node, wall_ms, "long-pause");
+                agenda.add(now_ms(ctx) + lasts, Due::Resume(node));
+            }
+            _ => {}
+        }
     }
 
     /// Send SIGTERM to a node. moonpool's graceful reboot cancels the
@@ -178,7 +225,7 @@ impl Faults {
     /// late enough is cut there before its own deadline, and no stop check
     /// judges it. The judge counts those as `stop-cut-by-chaos-end`
     /// (`shutdown::grace_kills`).
-    fn stop(&self, run: &Run, ctx: &FaultContext) -> SimulationResult<()> {
+    fn stop(&self, run: &Run, ctx: &FaultContext, preserve: bool) -> SimulationResult<()> {
         let Some((node, ip)) = pick_target(run, ctx) else {
             return Ok(());
         };
@@ -187,6 +234,9 @@ impl Faults {
                 "operator: {node} is down or stopping, nothing to stop"
             ));
             return Ok(());
+        }
+        if preserve {
+            run.preserve_next(&node);
         }
         let restart = ctx.random().random_range(500..3_000_usize);
         let deadline_ms = crate::env_vars::shutdown_timing_with_grace_ms(
@@ -208,7 +258,11 @@ impl Faults {
             FaultKind::Stop,
             &node,
             world_wall_ms(ctx.time()),
-            "drain-stop",
+            if preserve {
+                "preserve-stop"
+            } else {
+                "drain-stop"
+            },
         );
         Ok(())
     }
@@ -256,8 +310,10 @@ impl FaultInjector for Faults {
             let now = now_ms(ctx);
             while let Some(due) = agenda.take(now) {
                 match due {
-                    Due::Stop => self.stop(&run, ctx)?,
+                    Due::Stop => self.stop(&run, ctx, false)?,
+                    Due::Preserve => self.stop(&run, ctx, true)?,
                     Due::Lose => Self::lose(&run, ctx, &mut agenda),
+                    Due::Stall | Due::LongPause(_) => Self::stall(&run, ctx, &due, &mut agenda),
                     heal => Self::heal(&run, &heal, world_wall_ms(ctx.time())),
                 }
             }

@@ -27,6 +27,14 @@ const REPLAY_RETENTION_MS: u64 = CLOCK_WINDOW_MS * 2;
 const _: () = assert!(REPLAY_RETENTION_MS >= CLOCK_WINDOW_MS);
 const MAX_REPLAY_ENTRIES: usize = 1_000_000;
 
+#[cfg(all(test, celld_internal_tests))]
+thread_local! {
+    /// A planted bug for the system DST: a 1 s clock window, so machines
+    /// stepped more than 1 s apart refuse each other.
+    pub(crate) static NARROW_CLOCK_WINDOW: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
 const HEADER_SOURCE: &str = "x-cells-peer-source";
 const HEADER_TARGET: &str = "x-cells-peer-target";
 const HEADER_TIMESTAMP: &str = "x-cells-peer-timestamp";
@@ -201,7 +209,15 @@ impl PeerAuth {
             .and_then(|value| value.parse::<u64>().ok())
             .ok_or(VerifyError::Unauthorized)?;
         let now = now_ms().map_err(|_| VerifyError::Unauthorized)?;
-        if !celld_logic::peer::within_clock_window(now, timestamp, CLOCK_WINDOW_MS) {
+        #[cfg(all(test, celld_internal_tests))]
+        let clock_window_ms = if NARROW_CLOCK_WINDOW.get() {
+            1_000
+        } else {
+            CLOCK_WINDOW_MS
+        };
+        #[cfg(not(all(test, celld_internal_tests)))]
+        let clock_window_ms = CLOCK_WINDOW_MS;
+        if !celld_logic::peer::within_clock_window(now, timestamp, clock_window_ms) {
             return Err(VerifyError::Unauthorized);
         }
         let nonce_text = header(headers, HEADER_NONCE).ok_or(VerifyError::Unauthorized)?;

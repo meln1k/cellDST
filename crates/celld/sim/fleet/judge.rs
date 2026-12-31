@@ -3,6 +3,7 @@
 
 mod checks;
 mod restore;
+mod shell;
 
 use super::core_view::CoreView;
 use super::coverage::{self, Coverage, SharedTally};
@@ -202,7 +203,8 @@ pub(super) fn judge(record: Record, options: NodeOptions) -> FleetRun {
     // Once the faults heal, a fleet node's log is open over an ensemble
     // again; one that is not acknowledges at the bucket's latency.
     if options.posture == Posture::Fleet {
-        for name in NODES {
+        let departed = |name: &str| (timeline.departures.iter()).any(|(node, _)| node == name);
+        for name in NODES.into_iter().filter(|name| !departed(name)) {
             let lease = store.object(&format!("nodes/{name}.json"));
             let log = lease
                 .and_then(|lease| serde_json::from_slice::<serde_json::Value>(&lease).ok())
@@ -239,7 +241,9 @@ pub(super) fn judge(record: Record, options: NodeOptions) -> FleetRun {
     // The checks over the run's records of time (`timeline.rs`) and of
     // faulted requests, all watched.
     let mut situations: BTreeMap<&'static str, u64> = BTreeMap::new();
-    let leases = props::lease::check(&changes, &cores, &timeline, &failed);
+    let leases = props::lease::check(&changes, &cores, &timeline, &failed, &|node| {
+        super::node::ttl_of(&options, node)
+    });
     situations.insert("lease-delete", leases.deletes);
     situations.insert("renewal-judged", leases.renewals_judged);
     situations.insert("renewal-after-back-step", leases.after_back_step);
@@ -285,6 +289,21 @@ pub(super) fn judge(record: Record, options: NodeOptions) -> FleetRun {
     watched.extend(
         (collected.findings.into_iter()).map(|(kind, finding)| format!("{kind}: {finding}")),
     );
+    // What the shell decided outside its core, and what its listeners
+    // answered (`shell.rs`).
+    let shell = shell::check(&shell::Input {
+        cores: &cores,
+        timeline: &timeline,
+        changes: &changes,
+        failed: &failed,
+        options,
+        healed_ms: wall(RUN_MS),
+        end_ms: run_end_ms,
+    });
+    for (kind, finding) in shell.findings {
+        watched.push(format!("{kind}: {finding}"));
+    }
+    situations.extend(shell.situations);
     let moonpool_chaos = options.extras.network || options.extras.storage;
     let (bounds, healed) = op_bounds(
         &ops,
@@ -307,6 +326,28 @@ pub(super) fn judge(record: Record, options: NodeOptions) -> FleetRun {
         shutdown::grace_kills(&timeline, options.extras.drain_grace_ms);
     situations.insert("stop-cut-by-chaos-end", cut_at_end);
     situations.insert("stop-killed-past-deadline", past_deadline);
+    // The mixed-ttl extra: a loss in a run whose nodes' TTLs differ is the
+    // arithmetic of mixed TTLs (`mixed-ttl-fleet-safe`).
+    let ttls: BTreeSet<u64> = NODES
+        .iter()
+        .map(|node| super::node::ttl_of(&options, node))
+        .collect();
+    if ttls.len() > 1 {
+        situations.insert("mixed-ttl-run", 1);
+        let unsafe_kinds = [
+            "lost-write",
+            "stale-read",
+            "one-writer",
+            "answer-after-repair",
+            "bucket-unrestorable",
+            "bucket-lost-ack",
+        ];
+        let mixed: Vec<String> = (violations.iter().chain(&watched))
+            .filter(|finding| unsafe_kinds.contains(&kind_of(finding)))
+            .map(|finding| format!("mixed-ttl-unsafe: ttls {ttls:?}: {finding}"))
+            .collect();
+        watched.extend(mixed);
+    }
     let tallies: Vec<SharedTally> = cores.iter().map(|core| core.tally.clone()).collect();
     let mut coverage = coverage::of_run(
         &tallies,
@@ -320,6 +361,7 @@ pub(super) fn judge(record: Record, options: NodeOptions) -> FleetRun {
             "slow" => "store-slow",
             "lost-response" => "store-lost-response",
             "duplicate" => "store-duplicate",
+            "stall" => "store-stall",
             _ => "store-unavailable",
         };
         *faults_seen.entry(kind.to_string()).or_default() += 1;

@@ -4068,13 +4068,24 @@ impl LtxRepl {
             asyncrt::on_disk(move || close_replica_for_reload(&handle, &cell, epoch)).await?;
         }
         let path = self.db_path(cell, epoch);
-        anyhow::ensure!(
-            self.ltx_host
-                .metadata(&path)
-                .is_ok_and(|metadata| metadata.is_file),
-            "resident database is missing: {}",
-            path.display()
-        );
+        #[cfg(not(all(test, celld_internal_tests)))]
+        let present = self
+            .ltx_host
+            .metadata(&path)
+            .is_ok_and(|metadata| metadata.is_file);
+        // The system DST's disk answers only inside a storage job: the same
+        // check, made in one.
+        #[cfg(all(test, celld_internal_tests))]
+        let present = {
+            let (this, path) = (self.clone(), path.clone());
+            asyncrt::on_disk(move || {
+                this.ltx_host
+                    .metadata(&path)
+                    .is_ok_and(|metadata| metadata.is_file)
+            })
+            .await
+        };
+        anyhow::ensure!(present, "resident database is missing: {}", path.display());
         Ok(())
     }
 

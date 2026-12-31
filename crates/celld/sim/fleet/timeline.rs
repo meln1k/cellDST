@@ -86,6 +86,23 @@ pub(super) struct Timeline {
     pub(super) outstanding: BTreeMap<usize, Outstanding>,
     /// The node each recorded operation asked first, in `ops` order.
     pub(super) asked: Vec<String>,
+    /// The scale extra's nodes that left for good, and when.
+    pub(super) departures: Vec<(String, i64)>,
+    /// The preserve extra's stops, as each process's stop came to them.
+    pub(super) preserves: Vec<PreserveStop>,
+    /// The processes that booted with the preserve extra on, and whether
+    /// each found a clean-reload marker naming a predecessor generation.
+    pub(super) resumed: Vec<(String, bool)>,
+}
+
+/// One preserve stop of a process.
+#[derive(Clone, Debug)]
+pub(super) struct PreserveStop {
+    pub(super) process: String,
+    pub(super) node: String,
+    pub(super) sigterm_ms: i64,
+    pub(super) exit_ms: i64,
+    pub(super) preserved: super::shutdown::Preserved,
 }
 
 impl Timeline {

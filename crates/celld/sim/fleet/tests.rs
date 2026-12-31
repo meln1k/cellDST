@@ -225,6 +225,17 @@ fn every_planted_bug_is_caught() {
         drain_grace_ms: 10_000,
         ..Default::default()
     });
+    let fleet_posture = NodeOptions {
+        epoch_gc: true,
+        ..Posture::Fleet.into()
+    };
+    let scale = NodeOptions {
+        extras: Extras {
+            scale: true,
+            ..Default::default()
+        },
+        ..fleet_posture
+    };
     for (mutation, options, check) in [
         (Mutation::EarlyAck, plain, "lost-write"),
         (Mutation::KeepCoveredL0, compaction, "l0-covered"),
@@ -262,6 +273,31 @@ fn every_planted_bug_is_caught() {
             "wake-entry-uncollected",
         ),
         (Mutation::PagedDropsTop, plain, "paged-diverged"),
+        (
+            Mutation::CreditAnyMember,
+            fleet_posture,
+            "fleet-ack-unbacked",
+        ),
+        (
+            Mutation::OwnLogLaterSeq,
+            fleet_posture,
+            "own-log-publish-failed",
+        ),
+        (
+            Mutation::NarrowClockWindow,
+            fleet_posture,
+            "peer-auth-refused",
+        ),
+        (
+            Mutation::MemberNeverLongDead,
+            scale,
+            "boot-recovery-gave-up",
+        ),
+        (
+            Mutation::OwnPredecessorLive,
+            fleet_posture,
+            "boot-recovery-slow",
+        ),
     ] {
         let options = NodeOptions {
             planted: Some(mutation),
@@ -276,7 +312,11 @@ fn every_planted_bug_is_caught() {
         // catches nothing; for every other bug it fails the test.
         let loses_verdicts = matches!(
             mutation,
-            Mutation::DeleteUncoveredL0 | Mutation::CompactionDropsLast | Mutation::StuckProof
+            Mutation::DeleteUncoveredL0
+                | Mutation::CompactionDropsLast
+                | Mutation::StuckProof
+                | Mutation::MemberNeverLongDead
+                | Mutation::OwnPredecessorLive
         );
         let caught = (0..12).find(|seed| {
             let fleet = if loses_verdicts {

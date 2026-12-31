@@ -52,6 +52,27 @@ pub(super) enum Mutation {
     /// A drain's grace ends where its handoff begins, so the core cancels
     /// running work at once.
     GraceFromHandOff,
+    /// `OwnLog::write` waits for a later publication than its own
+    /// (`node_log::OWN_LOG_LATER_SEQ`), so every own-log write times out.
+    OwnLogLaterSeq,
+    /// Recovery's member-fate test never reads a lapsed member as long
+    /// dead (`node_log::MEMBER_NEVER_LONG_DEAD`).
+    MemberNeverLongDead,
+    /// A fleet acknowledgement credits once any ensemble member confirmed
+    /// (`node_log::CREDIT_ANY_MEMBER`).
+    CreditAnyMember,
+    /// The boot's fence recheck reads the node's own predecessor session as
+    /// live (`node_log::OWN_PREDECESSOR_LIVE`), so every attempt fails.
+    OwnPredecessorLive,
+    /// `is_io_failure` has no `LostFrames` arm
+    /// (`storage::IGNORE_LOST_FRAMES`).
+    IgnoreLostFrames,
+    /// Peer authentication's clock window is 1 s
+    /// (`peer_auth::NARROW_CLOCK_WINDOW`).
+    NarrowClockWindow,
+    /// The recovery listener refuses seal and tail too (a harness plant:
+    /// `Serving::no_recovery_seal_tail`).
+    NoRecoverySealTail,
     /// Compaction writes an L1 object without its last page (planted in
     /// the store).
     CompactionDropsLast,
@@ -184,6 +205,21 @@ pub(super) struct Extras {
     /// 0 to 30 s later (`StoreFaults::duplicate_late`). Only by name: not
     /// in `all` or `swarm`, so their seeds keep their traces.
     pub(super) dup: bool,
+    /// The `stall` extra: once, one bucket request of one node is held for
+    /// 70 s, past the 60 s maintenance watchdog, as a call without its
+    /// timeout would be; and once, one node pauses for 31 to 40 s, past the
+    /// 30 s recovery-claim TTL. Only by name.
+    pub(super) stall: bool,
+    /// The `preserve` extra: an operator preserves nodes (`main.rs`'s
+    /// `ShutdownMode::Preserve`), and each replacement boots from the
+    /// clean-reload marker its predecessor wrote. Only by name.
+    pub(super) preserve: bool,
+    /// The `scale` extra: one node leaves for good mid-run (moonpool
+    /// retires it), and later a node of a new name joins. Only by name.
+    pub(super) scale: bool,
+    /// The `mixed-ttl` extra: each node's lease TTL (`CELLD_TTL_MS`), from
+    /// a stream of its own; 0 is the default. Only by name.
+    pub(super) ttl_ms: [u64; 3],
 }
 
 impl Extras {
@@ -210,13 +246,28 @@ impl Extras {
             "bundles" => self.bundles = true,
             "compaction" => self.compaction = true,
             "dup" => self.dup = true,
+            "stall" => self.stall = true,
+            "preserve" => self.preserve = true,
+            "scale" => self.scale = true,
+            // From a stream of its own: TTLs from 2 to 30 s, so some
+            // finders hold for less than a third of an owner's TTL.
+            "mixed-ttl" => {
+                use rand::{Rng as _, SeedableRng as _};
+                let mut rng = rand::rngs::StdRng::seed_from_u64(seed ^ 0x7711_5eed);
+                for ttl in &mut self.ttl_ms {
+                    *ttl = [2_000, 5_000, 10_000, 30_000][rng.gen_range(0..4)];
+                }
+            }
             // From a stream of its own.
             "grace" => {
                 use rand::{Rng as _, SeedableRng as _};
                 let mut rng = rand::rngs::StdRng::seed_from_u64(seed ^ 0x6ace_d4a1);
                 self.drain_grace_ms = if rng.gen_bool(0.5) { 2_000 } else { 10_000 };
             }
-            other => panic!("no extra {other}; there are {:?} and dup", Self::NAMES),
+            other => panic!(
+                "no extra {other}; there are {:?}, dup, stall, preserve, scale and mixed-ttl",
+                Self::NAMES
+            ),
         }
     }
 
@@ -272,6 +323,13 @@ pub(super) fn from_environment() -> impl Fn(u64) -> NodeOptions {
             "compaction-drops-last" => Mutation::CompactionDropsLast,
             "collector-exact-only" => Mutation::CollectorExactOnly,
             "paged-drops-top" => Mutation::PagedDropsTop,
+            "own-log-later-seq" => Mutation::OwnLogLaterSeq,
+            "member-never-long-dead" => Mutation::MemberNeverLongDead,
+            "credit-any-member" => Mutation::CreditAnyMember,
+            "own-predecessor-live" => Mutation::OwnPredecessorLive,
+            "ignore-lost-frames" => Mutation::IgnoreLostFrames,
+            "narrow-clock-window" => Mutation::NarrowClockWindow,
+            "no-recovery-seal-tail" => Mutation::NoRecoverySealTail,
             other => panic!("no mutation {other}"),
         });
     let posture = match std::env::var("CELLD_SIM_POSTURE").as_deref() {

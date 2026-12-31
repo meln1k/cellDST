@@ -1,10 +1,9 @@
 //! A celld node as a moonpool process.
 
-use super::core_view::CoreView;
-use super::coverage::SharedTally;
+use super::core_view::{CoreView, HeardPeer};
 use super::options::{Mutation, NodeOptions, Posture};
 use super::run::{Bundle, Config, Run};
-use super::shutdown::{drain_and_seal, judge_stop, Shutdown};
+use super::shutdown::{drain_and_seal, judge_stop, preserve_and_seal, Shutdown};
 use crate::accept_backoff::AcceptBackoff;
 use crate::actor::{
     Actor, ActorHostServices, ActorIdentity, ActorServices, AdmissionLimits, AppHandle,
@@ -75,6 +74,23 @@ impl asyncrt::CoreObserver for Watch {
     fn hint(&self, label: &'static str) {
         self.core.tally.lock().unwrap().hint(label);
     }
+
+    fn shell(&self, note: asyncrt::ShellNote) {
+        let at_ms = crate::sim::moonpool::clock::world_wall_ms(&self.time);
+        self.core.shell.lock().unwrap().push((at_ms, note));
+    }
+}
+
+/// The lease TTL of `node` in a run of `options`: the mixed-ttl extra's
+/// draw, or [`LEASE_TTL_MS`].
+pub(super) fn ttl_of(options: &NodeOptions, node: &str) -> u64 {
+    let index = node
+        .strip_prefix('n')
+        .and_then(|index| index.parse::<usize>().ok());
+    index
+        .and_then(|index| options.extras.ttl_ms.get(index).copied())
+        .filter(|ttl| *ttl > 0)
+        .unwrap_or(LEASE_TTL_MS)
 }
 
 pub(super) struct CelldNode {
@@ -97,8 +113,16 @@ impl Process<Bundle> for CelldNode {
         }
         let run = Run::shared(ctx.state(), &self.config);
         let ip = ctx.my_ip().to_string();
-        // Process `k` of the group is the node `nk`.
-        let node = format!("n{}", ctx.client_id());
+        // Process `k` of the group is the node `nk`. With the scale extra
+        // a spawned process takes the next rank of a group a retirement
+        // shrank, which can be a live node's: there the node is named by
+        // its host, `10.0.1.(k+1)`, which moonpool never reuses.
+        let node = match ctx.my_ip().to_string().rsplit_once('.') {
+            Some((_, host)) if self.config.options.extras.scale => {
+                format!("n{}", host.parse::<usize>().unwrap_or(1) - 1)
+            }
+            _ => format!("n{}", ctx.client_id()),
+        };
         let bundle = ctx.providers().clone();
         let gate = Arc::new(ProcessGate::default());
         let world = moonpool_sim::SimTimeProvider::new(bundle.world.clone());
@@ -275,6 +299,29 @@ impl Life {
             });
         }
         run.hosted(&node, &host);
+        // The planted bugs that live in the shell's thread-local flags:
+        // each boot sets every one, so no run inherits another's.
+        crate::node_log::OWN_LOG_LATER_SEQ.set(options.planted(Mutation::OwnLogLaterSeq));
+        crate::node_log::MEMBER_NEVER_LONG_DEAD.set(options.planted(Mutation::MemberNeverLongDead));
+        crate::node_log::CREDIT_ANY_MEMBER.set(options.planted(Mutation::CreditAnyMember));
+        crate::node_log::OWN_PREDECESSOR_LIVE.set(options.planted(Mutation::OwnPredecessorLive));
+        crate::storage::IGNORE_LOST_FRAMES.set(options.planted(Mutation::IgnoreLostFrames));
+        crate::peer_auth::NARROW_CLOCK_WINDOW.set(options.planted(Mutation::NarrowClockWindow));
+        let ttl_ms = ttl_of(&options, &node);
+        // `main` reads the clean-reload marker its predecessor's preserve
+        // left before it builds the actor; only the preserve extra writes
+        // one, and a run without it reads nothing.
+        let resume_generation = if options.extras.preserve {
+            let node = node.clone();
+            let resume = asyncrt::on_disk(move || {
+                crate::runtime::take_clean_reload_generation(std::path::Path::new("/data"), &node)
+            })
+            .await;
+            run.resumed(&core.process, resume.is_some());
+            resume
+        } else {
+            None
+        };
         let generation = crate::machine::random_process_generation();
         let mut ownership = crate::ownership_store::BucketOwnership::new(
             bucket.clone(),
@@ -282,7 +329,7 @@ impl Life {
             node.clone(),
             generation,
         )
-        .with_lease_ttl_ms(LEASE_TTL_MS);
+        .with_lease_ttl_ms(ttl_ms);
         if options.planted(Mutation::UngappedRepair) {
             ownership = ownership.with_lost_record_epoch_gap(0);
         }
@@ -291,7 +338,7 @@ impl Life {
         let (fence, mut fenced) = mpsc::unbounded_channel();
         let peer_auth = Arc::new(crate::peer_auth::PeerAuth::new([0; 32], &node).unwrap());
         let drain_pins = DrainPinRegistry::default();
-        let actor = Actor::from_environment_with_services(
+        let mut actor = Actor::from_environment_with_services(
             AdmissionLimits {
                 resident: 4,
                 activations: 2,
@@ -315,10 +362,14 @@ impl Life {
                 advertise: advertise.clone(),
                 region: "sim".into(),
             },
-            None,
+            resume_generation,
         )
         .await
         .expect("the actor builds");
+        // `CELLD_TTL_MS` is the process's environment, which every node of
+        // a run shares: the mixed-ttl extra sets each node's here.
+        actor.lease_spec.ttl_ms = ttl_ms;
+        let actor_generation = actor.lease_spec.generation.clone();
         let shutdown = Shutdown {
             bucket: bucket.clone(),
             ownership,
@@ -331,6 +382,7 @@ impl Life {
         let serving = Serving {
             recovering: false,
             eager_handoff_ack: options.planted(Mutation::EagerHandoffAck),
+            no_recovery_seal_tail: options.planted(Mutation::NoRecoverySealTail),
         };
         let log = crate::node_boot::NodeLogSpec {
             ltx: host.ltx(),
@@ -386,7 +438,8 @@ impl Life {
                     app,
                     serving,
                     recovered.clone(),
-                    core.tally.clone(),
+                    core.clone(),
+                    world_ms.clone(),
                 ))
                 .detach();
                 // `main` takes SIGTERM only once it has recovered its
@@ -422,6 +475,19 @@ impl Life {
                 sigterm_ms,
                 options.extras.drain_grace_ms,
             );
+            if run.take_preserve(&node) {
+                let generation = actor_generation.clone();
+                let preserved = preserve_and_seal(&app, &shutdown, &host, &node, &generation).await;
+                let reason = format!("preserved: {:?}", preserved.marker);
+                run.preserved(super::timeline::PreserveStop {
+                    process: core.process.clone(),
+                    node: node.clone(),
+                    sigterm_ms,
+                    exit_ms: world_ms(),
+                    preserved,
+                });
+                return reason;
+            }
             let stop = drain_and_seal(&app, &shutdown, &node).await;
             let now_ms = bundle.providers.time().now().as_millis() as u64;
             run.catch_up(&trace);
@@ -445,14 +511,15 @@ impl Life {
 }
 
 /// Serve every connection to `listener` as `main`'s internal listener does,
-/// answering only seal and tail until `recovered`, and count each peer
-/// request in `tally`.
+/// answering only seal and tail until `recovered`, count each peer request
+/// in `core`'s tally and keep each answer in its `heard`.
 async fn serve(
     listener: impl TcpListenerTrait,
     app: AppHandle,
     serving: Serving,
     recovered: Arc<AtomicBool>,
-    tally: SharedTally,
+    core: CoreView,
+    world_ms: crate::sim::io::cell_host::WorldClock,
 ) {
     let mut backoff = AcceptBackoff::new("internal", "accept_failed");
     loop {
@@ -469,14 +536,19 @@ async fn serve(
             recovering: !recovered.load(Ordering::SeqCst),
             ..serving
         };
-        let (app, tally) = (app.clone(), tally.clone());
+        let (app, core, recovered) = (app.clone(), core.clone(), recovered.clone());
+        let world_ms = world_ms.clone();
         asyncrt::spawn(async move {
             let seen = |path: &str| {
                 if path.starts_with("/peer/") {
-                    tally.lock().unwrap().peer_request(path);
+                    core.tally.lock().unwrap().peer_request(path);
                 }
             };
-            wire::serve_connection(&app, serving, &seen, stream).await;
+            let heard = |heard: wire::Heard<'_>| {
+                let heard = HeardPeer::of(&heard, world_ms(), recovered.load(Ordering::SeqCst));
+                core.heard.lock().unwrap().push(heard);
+            };
+            wire::serve_connection(&app, serving, &seen, &heard, stream).await;
         })
         .detach();
     }

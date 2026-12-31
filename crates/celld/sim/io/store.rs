@@ -86,8 +86,9 @@ pub struct Failed {
     /// The key, or the listed prefix.
     pub path: String,
     /// `unavailable`, `partitioned`, `hang-timeout`, `hang-late`, `slow`,
-    /// `lost-response`, `partitioned-response`, or `duplicate` for the late
-    /// copy of a lost-response request that the `dup` extra applied.
+    /// `lost-response`, `partitioned-response`, `duplicate` for the late
+    /// copy of a lost-response request that the `dup` extra applied, or
+    /// `stall` for the `stall` extra's held request.
     pub fate: &'static str,
     /// Whether the store applied it.
     pub applied: bool,
@@ -145,6 +146,9 @@ struct StoreState {
     /// The `dup` extra's late copies, waiting to land
     /// (`StoreFaults::duplicate_late`).
     duplicates: Vec<Duplicate>,
+    /// The `stall` extra: the domain whose next listing is held this long
+    /// before it fails, as a call without its client's timeout would be.
+    stall: Option<(String, u64)>,
 }
 
 /// A late copy of a request whose response was lost: what it does, and
@@ -289,6 +293,12 @@ impl SimStore {
     }
 
     /// Cut `domain` off from the store, or reconnect it.
+    /// Hold `domain`'s next listing for `ms` before it fails (the `stall`
+    /// extra): the node-log maintenance phases list. It draws nothing.
+    pub fn stall_next(&self, domain: &str, ms: u64) {
+        self.inner.lock().unwrap().stall = Some((domain.to_string(), ms));
+    }
+
     pub fn set_partitioned(&self, domain: &str, partitioned: bool) {
         let mut state = self.inner.lock().unwrap();
         if partitioned {
@@ -515,6 +525,18 @@ impl StoreClient {
             });
         };
         let timed_out = || unreachable_error(op, "the request timed out");
+        let stall = {
+            let mut state = store.inner.lock().unwrap();
+            match &state.stall {
+                Some((stalled, _)) if *stalled == domain && op == "list" => state.stall.take(),
+                _ => None,
+            }
+        };
+        if let Some((_, ms)) = stall {
+            link.sleep(Duration::from_millis(ms)).await;
+            failed(&mut store.inner.lock().unwrap(), "stall", false);
+            return Err(timed_out());
+        }
         link.sleep(Duration::from_millis(trip.latency_ms / 2)).await;
         if let Some(hang) = trip.hang.filter(|hang| !hang.applied) {
             link.sleep(Duration::from_millis(hang.ms)).await;

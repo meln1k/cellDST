@@ -963,24 +963,54 @@ unsafe fn keep_io_failure_of(database: *mut rusqlite::ffi::sqlite3, failed: bool
 /// A full disk, an `EIO` from any other file, or any other refusal is not
 /// one: it may pass on the next call, or it is not this database's.
 pub(crate) fn is_io_failure(error: &anyhow::Error) -> bool {
+    let failure = judge_io_failure(error);
+    #[cfg(celld_internal_tests)]
+    crate::asyncrt::shell_note(|| crate::asyncrt::ShellNote::StorageJudged {
+        failure,
+        lost_frames: error.chain().any(|cause| {
+            matches!(
+                cause.downcast_ref::<celld_ltx::Error>(),
+                Some(celld_ltx::Error::LostFrames)
+            )
+        }),
+        error: format!("{error:#}"),
+    });
+    failure
+}
+
+#[cfg(all(test, celld_internal_tests))]
+thread_local! {
+    /// A planted bug for the system DST: `is_io_failure` has no
+    /// `LostFrames` arm.
+    pub(crate) static IGNORE_LOST_FRAMES: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+fn judge_io_failure(error: &anyhow::Error) -> bool {
+    #[cfg(all(test, celld_internal_tests))]
+    let lost_frames_arm = !IGNORE_LOST_FRAMES.get();
+    #[cfg(not(all(test, celld_internal_tests)))]
+    let lost_frames_arm = true;
     // A context, as `release` adds it, is found by `downcast_ref`, not in
     // the chain.
     let marked = error
         .downcast_ref::<crate::replication::DatabaseUnreadable>()
         .is_some();
-    marked
-        || error.chain().any(|cause| {
-            matches!(
+    marked || error.chain().any(|cause| {
+        (lost_frames_arm
+            && matches!(
                 cause.downcast_ref::<celld_ltx::Error>(),
                 Some(celld_ltx::Error::LostFrames)
-            ) || matches!(
+            ))
+            || matches!(
                 cause.downcast_ref::<celld_ltx::Error>(),
                 Some(celld_ltx::Error::Io(error)) if error.raw_os_error() == Some(libc::EIO)
-            ) || matches!(
+            )
+            || matches!(
                 cause.downcast_ref::<rusqlite::Error>(),
                 Some(rusqlite::Error::SqliteFailure(failure, _)) if io_code(failure.extended_code)
             )
-        })
+    })
 }
 
 /// Whether a SQLite extended result code reports a failed I/O call on the
