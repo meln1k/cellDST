@@ -169,6 +169,10 @@ pub(super) struct CoreView {
     /// (`Effect::CancelCellActivity` with requests), and when, on the
     /// world's wall clock.
     pub(super) cancels: Arc<Mutex<Vec<(String, i64)>>>,
+    /// Each runtime the core stopped to reset it (`Effect::StopRuntime`
+    /// with `cause: Reset`), as (cell, epoch): a refused ownership or a
+    /// failed database, never a drain.
+    pub(super) resets: Arc<Mutex<Vec<(String, u64)>>>,
 }
 
 impl CoreView {
@@ -198,6 +202,22 @@ impl CoreView {
                     let cut = |rest: &str| !rest.starts_with(", requests: [],");
                     if let Some((cell, _)) = rest.split_once('"').filter(|(_, r)| cut(r)) {
                         (self.cancels.lock().unwrap()).push((cell.to_string(), at_ms));
+                    }
+                }
+                const STOP: &str = "StopRuntime { op: ";
+                for (at, _) in applied.detail.match_indices(STOP) {
+                    let rest = &applied.detail[at + STOP.len()..];
+                    let field = |name: &str| {
+                        let (_, value) = rest.split_once(name)?;
+                        Some(value.split([',', '"']).next()?.trim().to_string())
+                    };
+                    let cell = (rest.split_once("cell: \""))
+                        .and_then(|(_, rest)| rest.split_once('"'))
+                        .map(|(cell, _)| cell.to_string());
+                    let epoch = field("epoch: ").and_then(|epoch| epoch.parse().ok());
+                    let reset = field("cause: ").is_some_and(|cause| cause == "Reset");
+                    if let (Some(cell), Some(epoch), true) = (cell, epoch, reset) {
+                        self.resets.lock().unwrap().push((cell, epoch));
                     }
                 }
                 (self.history.lock().unwrap()).push(format!("{}: {}", self.node, applied.detail));

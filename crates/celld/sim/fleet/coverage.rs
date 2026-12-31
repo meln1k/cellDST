@@ -81,6 +81,7 @@ pub(super) const HINTS: &[&str] = &[
     "follower append: batch synced, not answered",
     "node log: epoch published, not installed",
     "recovery: rows past a hole discarded",
+    "ltx activation: reused local snapshot",
 ];
 
 /// The situations the checks judge, each named for what it feeds.
@@ -110,8 +111,28 @@ pub(super) const SITUATIONS: &[&str] = &[
     // drain-token-released-by-stop: a stop moonpool cut at the chaos end,
     // which no stop check judges.
     "stop-cut-by-chaos-end",
-    // grace-work-not-cut: a grace that ended with pre-SIGTERM work running.
+    // grace-work-not-cut: a grace that ended with pre-SIGTERM work running,
+    // and work the core cut once the grace was over.
     "grace-ended-with-work",
+    "grace-cut-long-work",
+    // A stop moonpool killed after its own deadline.
+    "stop-killed-past-deadline",
+    // wake-obsolete-entries-collected: a delete of an entry retired for two
+    // ticks or more, and an obsolete entry judged at the end.
+    "wake-obsolete-collected",
+    "wake-entry-judged-at-end",
+    // bucket-restore-holds-acks: a cell restored from the final bucket and
+    // judged, and one whose LTX lost an object after an ack.
+    "bucket-restore-judged",
+    "bucket-restore-after-gc",
+    // paged-restore-matches-full: a page map that takes a page from an
+    // object before the plan's last.
+    "paged-page-from-earlier-object",
+    // opened-db-holds-acked: a runtime start judged against acks.
+    "start-judged-against-acks",
+    // The dup extra: a late copy landed, and one landed over a newer write.
+    "dup-landed",
+    "dup-over-newer-write",
 ];
 
 /// Every class with a closed list of names, in report order.
@@ -226,6 +247,9 @@ pub(super) fn enabled_faults(options: super::options::NodeOptions) -> Vec<&'stat
     }
     if extras.hang {
         kinds.push("store-hang");
+    }
+    if extras.dup {
+        kinds.push("store-duplicate");
     }
     kinds
 }

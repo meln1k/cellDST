@@ -171,8 +171,13 @@ impl Faults {
     /// Send SIGTERM to a node. moonpool's graceful reboot cancels the
     /// process's shutdown token; the node exits and its supervisor restarts
     /// it (`CelldNode::run`). The grace outlasts celld's own process
-    /// deadline, so only a drain that overruns that deadline is cut off,
-    /// and moonpool restarts that one.
+    /// deadline, so within the chaos window only a drain that overruns that
+    /// deadline is cut off, and moonpool restarts that one. But moonpool
+    /// also kills every process still in its grace when the chaos window
+    /// closes, at `RUN_MS` (`cut_pending_graces`), as a crash: a stop drawn
+    /// late enough is cut there before its own deadline, and no stop check
+    /// judges it. The judge counts those as `stop-cut-by-chaos-end`
+    /// (`shutdown::grace_kills`).
     fn stop(&self, run: &Run, ctx: &FaultContext) -> SimulationResult<()> {
         let Some((node, ip)) = pick_target(run, ctx) else {
             return Ok(());

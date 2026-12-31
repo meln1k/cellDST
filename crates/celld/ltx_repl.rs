@@ -2423,6 +2423,9 @@ impl LtxRepl {
             })
             .await?
         };
+        if reused {
+            crate::asyncrt::hint!("ltx activation: reused local snapshot").await;
+        }
         let mut restored = reused;
         let mut remote_restore = None;
         let mut paged_vfs_name: Option<String> = None;

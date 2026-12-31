@@ -286,3 +286,47 @@ pub(super) fn op_bounds(
     }
     (findings, healed)
 }
+
+/// **opened-without-ack** (watched): a runtime started for a cell at epoch
+/// E on a database that lacks a write a client saw acknowledged, at an
+/// epoch below E, before the start. Judged at every start, a reused local
+/// snapshot's too, where `lost-write` judges only a later read. Excused as
+/// `lost-write` is: a loss record the acknowledging node declared after the
+/// ack, or an answer from a node the owner record did not name. Returns the
+/// findings and how many starts it judged against at least one ack.
+pub(super) fn opened_without_ack(
+    ops: &[Op],
+    hosted: &[(String, HostView)],
+    declared: &[(String, i64)],
+    unowned: &BTreeSet<usize>,
+) -> (Vec<String>, u64) {
+    let mut findings = Vec::new();
+    let mut judged = 0;
+    for (process, host) in hosted {
+        for (cell, epoch, started_ms, log) in host.lifecycle().starts {
+            let held: BTreeSet<&str> = log.iter().map(String::as_str).collect();
+            let acked = (ops.iter().enumerate())
+                .filter(|(index, op)| op.cell == cell && !unowned.contains(index))
+                .filter(|(_, op)| op.result.is_ok() && op.end_ms <= started_ms)
+                .filter(|(_, op)| op.served.as_ref().is_some_and(|(_, at)| *at < epoch))
+                .filter(|(_, op)| {
+                    let node = op.served.as_ref().map(|(node, _)| node.as_str());
+                    !(declared.iter())
+                        .any(|(leader, at_ms)| Some(leader.as_str()) == node && op.end_ms < *at_ms)
+                })
+                .filter_map(|(_, op)| Some((op.write.as_deref()?, op.end_ms)));
+            let mut any = false;
+            for (value, acked_ms) in acked {
+                any = true;
+                if !held.contains(value) {
+                    findings.push(format!(
+                        "opened-without-ack: {process} started {cell} at epoch {epoch} at \
+                         {started_ms} on a database without {value}, acknowledged at {acked_ms}"
+                    ));
+                }
+            }
+            judged += u64::from(any);
+        }
+    }
+    (findings, judged)
+}

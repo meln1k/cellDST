@@ -39,6 +39,11 @@ pub struct StoreFaults {
     pub slow_per_mille: u32,
     /// Requests per thousand that meet a stalled endpoint ([`Hang`]).
     pub hang_per_mille: u32,
+    /// The `dup` extra: an unconditional PUT or DELETE whose response is
+    /// lost applies again 0 to 30 s later, as a request a client's retry
+    /// overtook lands late (`object_store`'s retries, `bucket.rs`). It
+    /// draws its delay only when it fires.
+    pub duplicate_late: bool,
 }
 
 impl Default for StoreFaults {
@@ -49,6 +54,7 @@ impl Default for StoreFaults {
             lost_response_per_mille: 0,
             slow_per_mille: 0,
             hang_per_mille: 0,
+            duplicate_late: false,
         }
     }
 }
@@ -80,7 +86,8 @@ pub struct Failed {
     /// The key, or the listed prefix.
     pub path: String,
     /// `unavailable`, `partitioned`, `hang-timeout`, `hang-late`, `slow`,
-    /// `lost-response` or `partitioned-response`.
+    /// `lost-response`, `partitioned-response`, or `duplicate` for the late
+    /// copy of a lost-response request that the `dup` extra applied.
     pub fate: &'static str,
     /// Whether the store applied it.
     pub applied: bool,
@@ -135,6 +142,30 @@ struct StoreState {
     /// trace, like `read_bytes`.
     failed: Vec<Failed>,
     plants: StorePlants,
+    /// The `dup` extra's late copies, waiting to land
+    /// (`StoreFaults::duplicate_late`).
+    duplicates: Vec<Duplicate>,
+}
+
+/// A late copy of a request whose response was lost: what it does, and
+/// when and for whom it lands.
+struct Duplicate {
+    sent_ms: i64,
+    due_ms: i64,
+    domain: String,
+    op: &'static str,
+    path: String,
+    apply: Again,
+}
+
+impl std::fmt::Debug for Duplicate {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "{} {} {} due {}",
+            self.domain, self.op, self.path, self.due_ms
+        )
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -178,6 +209,10 @@ fn outside(op: &'static str, at_ms: i64) -> Stamp {
 
 /// What a request does once it reaches the store.
 type Apply<T> = Box<dyn FnOnce(&mut StoreState, &Stamp) -> object_store::Result<T> + Send>;
+
+/// What an unconditional PUT or DELETE does again when its late copy lands
+/// (`StoreFaults::duplicate_late`).
+type Again = Arc<dyn Fn(&mut StoreState, &Stamp) + Send + Sync>;
 
 fn unreachable_error(op: &str, why: &str) -> object_store::Error {
     object_store::Error::Generic {
@@ -452,12 +487,14 @@ impl std::fmt::Display for StoreClient {
 impl StoreClient {
     /// One request over the node's link: travel, apply, travel back.
     /// `retried` says whether production's client retries it: all but a
-    /// conditional write.
+    /// conditional write. `again`, for an unconditional PUT or DELETE, is
+    /// what a late copy of it does.
     async fn request<T: Send + 'static>(
         &self,
         op: &'static str,
         path: String,
         retried: bool,
+        again: Option<Again>,
         apply: Apply<T>,
     ) -> object_store::Result<T> {
         let (link, store) = (&self.link, &self.store);
@@ -497,6 +534,7 @@ impl StoreClient {
                 failed(&mut state, fate, false);
                 return Err(unreachable_error(op, "the store was unreachable"));
             }
+            state.land_duplicates(link.world_wall_ms());
             let first_mutation = state.mutations.len();
             let stamp = Stamp {
                 at_ms: link.world_wall_ms(),
@@ -520,6 +558,19 @@ impl StoreClient {
                 "partitioned-response"
             };
             failed(&mut state, fate, true);
+            if let Some(again) = again.filter(|_| state.faults.duplicate_late && applied.is_ok()) {
+                // Drawn only here, so a run without the extra keeps its
+                // trace.
+                let delay_ms: i64 = moonpool_sim::sim_random_range_or_default(0..30_000);
+                state.duplicates.push(Duplicate {
+                    sent_ms,
+                    due_ms: link.world_wall_ms() + delay_ms,
+                    domain: domain.clone(),
+                    op,
+                    path: path.clone(),
+                    apply: again,
+                });
+            }
             let lease = op == "put" && !retried && path.starts_with("nodes/");
             if lease && state.plants.lost_lease_as_rejected && applied.is_ok() {
                 return Err(object_store::Error::Precondition {
@@ -548,6 +599,29 @@ impl StoreClient {
 }
 
 impl StoreState {
+    /// Land every late copy due by `now_ms`, as its domain's request, in
+    /// the order they were lost; each is noted as a `duplicate` request.
+    fn land_duplicates(&mut self, now_ms: i64) {
+        while let Some(index) = (self.duplicates.iter()).position(|dup| dup.due_ms <= now_ms) {
+            let dup = self.duplicates.remove(index);
+            let stamp = Stamp {
+                at_ms: now_ms,
+                domain: dup.domain.clone(),
+                op: dup.op,
+            };
+            (dup.apply)(self, &stamp);
+            self.failed.push(Failed {
+                sent_ms: dup.sent_ms,
+                at_ms: now_ms,
+                domain: dup.domain,
+                op: dup.op,
+                path: dup.path,
+                fate: "duplicate",
+                applied: true,
+            });
+        }
+    }
+
     fn get(&self, location: &Path) -> object_store::Result<&Object> {
         self.objects
             .get(location)
@@ -669,10 +743,18 @@ impl ObjectStore for StoreClient {
         let location = location.clone();
         let data = planted_l1(&self.store, &location, Bytes::from(payload));
         let conditional = !matches!(opts.mode, PutMode::Overwrite);
+        let again = (!conditional).then(|| {
+            let (location, data, attributes) =
+                (location.clone(), data.clone(), opts.attributes.clone());
+            Arc::new(move |state: &mut StoreState, stamp: &Stamp| {
+                state.put(&location, data.clone(), attributes.clone(), stamp);
+            }) as Again
+        });
         self.request(
             "put",
             location.to_string(),
             !conditional,
+            again,
             Box::new(move |state, stamp| {
                 if state.plants.gc_skips_tombstone && is_lease_tombstone(&location, &data) {
                     state.next_etag += 1;
@@ -717,6 +799,7 @@ impl ObjectStore for StoreClient {
             "get",
             location.to_string(),
             true,
+            None,
             Box::new(move |state, stamp| {
                 let cached = (state.stale_owner_reads.as_ref())
                     .and_then(|cache| cache.get(&(stamp.domain.clone(), location.clone())));
@@ -758,15 +841,21 @@ impl ObjectStore for StoreClient {
     }
 
     async fn delete(&self, location: &Path) -> object_store::Result<()> {
+        let path = location.to_string();
         let location = location.clone();
+        let delete = Arc::new(move |state: &mut StoreState, stamp: &Stamp| {
+            if state.objects.remove(&location).is_some() {
+                state.record(stamp, &location, None);
+            }
+        });
+        let again = delete.clone() as Again;
         self.request(
             "delete",
-            location.to_string(),
+            path,
             true,
+            Some(again),
             Box::new(move |state, stamp| {
-                if state.objects.remove(&location).is_some() {
-                    state.record(stamp, &location, None);
-                }
+                delete(state, stamp);
                 Ok(())
             }),
         )
@@ -782,6 +871,7 @@ impl ObjectStore for StoreClient {
                     "list",
                     prefix.as_ref().map(Path::to_string).unwrap_or_default(),
                     true,
+                    None,
                     Box::new(move |state, _| {
                         let hidden = state.hide_ltx
                             && prefix
@@ -809,6 +899,7 @@ impl ObjectStore for StoreClient {
             "list",
             prefix.as_ref().map(Path::to_string).unwrap_or_default(),
             true,
+            None,
             Box::new(move |state, _| Ok(state.list_with_delimiter(prefix.as_ref()))),
         )
         .await
@@ -820,6 +911,7 @@ impl ObjectStore for StoreClient {
             "copy",
             to.to_string(),
             true,
+            None,
             Box::new(move |state, stamp| {
                 let object = state.get(&from)?.clone();
                 state.put(&to, object.data, object.attributes, stamp);
@@ -835,6 +927,7 @@ impl ObjectStore for StoreClient {
             "copy",
             to.to_string(),
             true,
+            None,
             Box::new(move |state, stamp| {
                 let object = state.get(&from)?.clone();
                 if state.objects.contains_key(&to) {
@@ -878,11 +971,18 @@ impl MultipartUpload for SimUpload {
         let location = self.location.clone();
         let attributes = std::mem::take(&mut self.attributes);
         let data = planted_l1(&self.client.store, &location, data.into());
+        let again = {
+            let (location, data, attributes) = (location.clone(), data.clone(), attributes.clone());
+            Arc::new(move |state: &mut StoreState, stamp: &Stamp| {
+                state.put(&location, data.clone(), attributes.clone(), stamp);
+            }) as Again
+        };
         self.client
             .request(
                 "put",
                 location.to_string(),
                 true,
+                Some(again),
                 Box::new(move |state, stamp| {
                     let e_tag = state.put(&location, data, attributes, stamp);
                     Ok(PutResult {
@@ -927,12 +1027,99 @@ fn planted_l1(store: &SimStore, location: &Path, data: Bytes) -> Bytes {
     dropped.map_or(data, Bytes::from)
 }
 
+/// How many keys one page of a paginated listing holds at most, whatever
+/// the caller asks for: small, so a listing of a few dozen keys pages, and
+/// the caller's cursor and its wrap after the last page run. Fixed, so a
+/// listing draws nothing beyond its request's own trip.
+pub const LIST_PAGE_KEYS: usize = 3;
+
+/// The opaque token that resumes a listing after `key`.
+fn page_token(key: &str) -> String {
+    let hex: String = key.bytes().map(|byte| format!("{byte:02x}")).collect();
+    format!("sim-page-{hex}")
+}
+
+/// The key a token from [`page_token`] resumes after.
+fn page_token_key(token: &str) -> Option<String> {
+    let hex = token.strip_prefix("sim-page-")?;
+    let bytes = (0..hex.len())
+        .step_by(2)
+        .map(|at| u8::from_str_radix(hex.get(at..at + 2)?, 16).ok())
+        .collect::<Option<Vec<u8>>>()?;
+    String::from_utf8(bytes).ok()
+}
+
+impl StoreState {
+    /// One page of the keys under the raw string `prefix`, as a provider's
+    /// paginated LIST serves it: in key order, after `offset` and after
+    /// the key the token names, at most `max_keys` and [`LIST_PAGE_KEYS`],
+    /// with a token when keys remain.
+    fn list_page(
+        &self,
+        prefix: &str,
+        options: &object_store::list::PaginatedListOptions,
+    ) -> object_store::Result<object_store::list::PaginatedListResult> {
+        let after = match options.page_token.as_deref() {
+            Some(token) => {
+                Some(
+                    page_token_key(token).ok_or_else(|| object_store::Error::Generic {
+                        store: "SimStore",
+                        source: format!("no such page token {token}").into(),
+                    })?,
+                )
+            }
+            None => None,
+        };
+        let limit = (options.max_keys.unwrap_or(LIST_PAGE_KEYS)).clamp(1, LIST_PAGE_KEYS);
+        let mut listed = (self.objects.iter())
+            .filter(|(key, _)| key.as_ref().starts_with(prefix))
+            .filter(|(key, _)| options.offset.as_deref().is_none_or(|o| key.as_ref() > o))
+            .filter(|(key, _)| after.as_deref().is_none_or(|a| key.as_ref() > a));
+        let objects: Vec<ObjectMeta> = (listed.by_ref().take(limit))
+            .map(|(key, object)| object.meta(key))
+            .collect();
+        let more = listed.next().is_some();
+        let page_token =
+            (more.then(|| objects.last()).flatten()).map(|last| page_token(last.location.as_ref()));
+        Ok(object_store::list::PaginatedListResult {
+            result: ListResult {
+                objects,
+                common_prefixes: Vec::new(),
+            },
+            page_token,
+        })
+    }
+}
+
+#[async_trait]
+impl object_store::list::PaginatedListStore for StoreClient {
+    async fn list_paginated(
+        &self,
+        prefix: Option<&str>,
+        options: object_store::list::PaginatedListOptions,
+    ) -> object_store::Result<object_store::list::PaginatedListResult> {
+        if options.delimiter.is_some() {
+            return Err(object_store::Error::NotImplemented);
+        }
+        let prefix = prefix.unwrap_or_default().to_string();
+        self.request(
+            "list",
+            prefix.clone(),
+            true,
+            None,
+            Box::new(move |state, _| state.list_page(&prefix, &options)),
+        )
+        .await
+    }
+}
+
 /// A bucket over `client` with every key under `prefix`, the way a node
 /// configures one from `CELLD_BUCKET`.
 pub fn bucket(client: &StoreClient, prefix: &str) -> crate::bucket::Bucket {
     let store: Arc<dyn ObjectStore> = Arc::new(client.clone());
     crate::bucket::Bucket::with_stores(
         store.clone(),
+        Arc::new(client.clone()),
         store,
         crate::bucket::StorageBackend::S3,
         "sim".to_string(),

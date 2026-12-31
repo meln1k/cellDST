@@ -251,6 +251,17 @@ fn every_planted_bug_is_caught() {
         (Mutation::KeepDrainToken, drain, "drain-token-left"),
         (Mutation::GraceFromHandOff, grace, "grace-work-cut"),
         (Mutation::CompactionDropsLast, compaction, "ltx-l1-mismatch"),
+        (
+            Mutation::CompactionDropsLast,
+            compaction,
+            "bucket-unrestorable",
+        ),
+        (
+            Mutation::CollectorExactOnly,
+            alarms,
+            "wake-entry-uncollected",
+        ),
+        (Mutation::PagedDropsTop, plain, "paged-diverged"),
     ] {
         let options = NodeOptions {
             planted: Some(mutation),

@@ -2,6 +2,7 @@
 //! started and what the bucket went through, against every property.
 
 mod checks;
+mod restore;
 
 use super::core_view::CoreView;
 use super::coverage::{self, Coverage, SharedTally};
@@ -11,7 +12,7 @@ use super::{heal_ms, props, shutdown, CELLS, NODES, RUN_MS};
 use crate::sim::io::cell_host::HostView;
 use crate::sim::io::store::{Failed, Mutation, SimStore};
 use bytes::Bytes;
-use checks::{alarm_checks, check, one_writer_per_epoch, op_bounds};
+use checks::{alarm_checks, check, one_writer_per_epoch, op_bounds, opened_without_ack};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// One operation as its client saw it, timed on the simulation's clock.
@@ -193,6 +194,11 @@ pub(super) fn judge(record: Record, options: NodeOptions) -> FleetRun {
             violations.push(finding);
         }
     }
+    // The bucket alone, restored once the run is over (`restore.rs`).
+    let restored = restore::audit(&store, &ops, &declared, &unowned, options);
+    watched.extend(restored.findings);
+    let (opened, starts_judged) = opened_without_ack(&ops, &hosted, &declared, &unowned);
+    watched.extend(opened);
     // Once the faults heal, a fleet node's log is open over an ensemble
     // again; one that is not acknowledges at the bucket's latency.
     if options.posture == Posture::Fleet {
@@ -253,11 +259,32 @@ pub(super) fn judge(record: Record, options: NodeOptions) -> FleetRun {
         watched.push(format!("{kind}: {finding}"));
     }
     situations.insert("alarm-fired", fired.len() as u64);
+    let (dups, over_newer) = dup_landings(&changes, &failed);
+    situations.insert("dup-landed", dups);
+    situations.insert("dup-over-newer-write", over_newer);
+    situations.insert("bucket-restore-judged", restored.judged);
+    situations.insert("start-judged-against-acks", starts_judged);
+    situations.insert("bucket-restore-after-gc", restored.after_gc);
+    situations.insert(
+        "paged-page-from-earlier-object",
+        restored.paged_from_earlier,
+    );
     let wall = |ms: u64| crate::sim::moonpool::clock::WALL_EPOCH_MS + ms as i64;
     let run_end_ms = (ops.iter().map(|op| op.end_ms))
         .max()
         .unwrap_or_default()
         .max(wall(RUN_MS + heal_ms()));
+    let collected = props::wake::uncollected(
+        &changes,
+        super::node::WAKER_TICK_MS as i64,
+        run_end_ms,
+        &failed,
+    );
+    situations.insert("wake-obsolete-collected", collected.late_deletes);
+    situations.insert("wake-entry-judged-at-end", collected.judged);
+    watched.extend(
+        (collected.findings.into_iter()).map(|(kind, finding)| format!("{kind}: {finding}")),
+    );
     let moonpool_chaos = options.extras.network || options.extras.storage;
     let (bounds, healed) = op_bounds(
         &ops,
@@ -272,13 +299,14 @@ pub(super) fn judge(record: Record, options: NodeOptions) -> FleetRun {
     let (unserved, left_judged) = shutdown::left_unserved(&timeline, &changes, &ops);
     watched.extend(unserved);
     situations.insert("left-record-judged", left_judged);
-    let (cut, ran_over) = shutdown::grace_work(&timeline, &hosted, &cores);
+    let (cut, ran_over, cut_after_grace) = shutdown::grace_work(&timeline, &hosted, &cores);
     watched.extend(cut);
     situations.insert("grace-ended-with-work", ran_over);
-    let cut_at_end = (timeline.kills.iter())
-        .filter(|(_, cause, _)| cause == "grace_period_expired")
-        .count();
-    situations.insert("stop-cut-by-chaos-end", cut_at_end as u64);
+    situations.insert("grace-cut-long-work", cut_after_grace);
+    let (cut_at_end, past_deadline) =
+        shutdown::grace_kills(&timeline, options.extras.drain_grace_ms);
+    situations.insert("stop-cut-by-chaos-end", cut_at_end);
+    situations.insert("stop-killed-past-deadline", past_deadline);
     let tallies: Vec<SharedTally> = cores.iter().map(|core| core.tally.clone()).collect();
     let mut coverage = coverage::of_run(
         &tallies,
@@ -291,6 +319,7 @@ pub(super) fn judge(record: Record, options: NodeOptions) -> FleetRun {
             "hang-timeout" | "hang-late" => "store-hang",
             "slow" => "store-slow",
             "lost-response" => "store-lost-response",
+            "duplicate" => "store-duplicate",
             _ => "store-unavailable",
         };
         *faults_seen.entry(kind.to_string()).or_default() += 1;
@@ -366,6 +395,25 @@ fn bucket_trace(changes: Vec<(Mutation, Option<Bytes>)>) -> impl Iterator<Item =
             }
         )
     })
+}
+
+/// The `dup` extra's late copies that landed, and how many of them landed
+/// after another write of their key since the request they copy was sent.
+fn dup_landings(changes: &[(Mutation, Option<Bytes>)], failed: &[Failed]) -> (u64, u64) {
+    let dups: Vec<&Failed> = (failed.iter())
+        .filter(|failed| failed.fate == "duplicate")
+        .collect();
+    let over_newer = (dups.iter())
+        .filter(|dup| {
+            (changes.iter()).any(|(change, _)| {
+                change.path == dup.path
+                    && change.at_ms > dup.sent_ms
+                    && change.at_ms < dup.at_ms
+                    && change.domain != dup.domain
+            })
+        })
+        .count();
+    (dups.len() as u64, over_newer as u64)
 }
 
 /// The kind of a finding: what stands before its first colon.

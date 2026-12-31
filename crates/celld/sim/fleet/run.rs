@@ -57,6 +57,7 @@ impl Config {
                 lost_response_per_mille: 5,
                 slow_per_mille: 20,
                 hang_per_mille: if options.extras.hang { 2 } else { 0 },
+                duplicate_late: options.extras.dup,
             },
         }
     }
@@ -280,6 +281,7 @@ impl Run {
             history: state.history.clone(),
             leases: Default::default(),
             cancels: Default::default(),
+            resets: Default::default(),
         };
         state.cores.push(core.clone());
         let process = core.process.clone();

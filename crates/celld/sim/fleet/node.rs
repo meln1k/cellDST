@@ -33,7 +33,7 @@ pub(super) const LEASE_TTL_MS: u64 = 10_000;
 
 /// How often the waker ticks (`CELLD_WAKER_TICK_MS`, a minute by default):
 /// a run lasts 100 s.
-const WAKER_TICK_MS: u64 = 5_000;
+pub(super) const WAKER_TICK_MS: u64 = 5_000;
 
 /// The wake scans of `main.rs`: once the node is healthy, the boot scan
 /// hints every due entry the elected probe keeps, and then
@@ -268,6 +268,7 @@ impl Life {
                 options.planted(Mutation::InclusiveWakeRetire),
                 Ordering::SeqCst,
             );
+            crate::wake::COLLECTOR_EXACT_ONLY.set(options.planted(Mutation::CollectorExactOnly));
             crate::wake_entry::set_arm_gate(crate::wake_entry::ArmGate {
                 bucket: bucket.clone(),
                 flusher: Arc::new(flusher),

@@ -113,6 +113,7 @@ fn a_world_link_request_takes_world_time_and_fails_at_named_sites() {
         lost_response_per_mille: 1_000,
         slow_per_mille: 0,
         hang_per_mille: 0,
+        duplicate_late: false,
     });
     let client = store.client(WorldLink::new(world.downgrade(), "n0"));
     moonpool_sim::buggify_init(1.0);
@@ -246,4 +247,46 @@ fn a_stalled_request_answers_late_or_fails_applied_or_not() {
     ]
     .into();
     assert_eq!(seen, all);
+}
+
+/// A paginated listing serves the keys under a raw prefix in key order, at
+/// most `LIST_PAGE_KEYS` a page, and its opaque token resumes after the
+/// page's last key until no token comes back.
+#[test]
+fn a_paginated_listing_pages_through_every_key_once() {
+    use object_store::list::{PaginatedListOptions, PaginatedListStore as _};
+    let mut world = moonpool_sim::SimWorld::new();
+    let store = SimStore::default();
+    let client = store.client(WorldLink::new(world.downgrade(), "n0"));
+    let keys: Vec<String> = (0..8).map(|i| format!("wake/entries/1/c/{i}")).collect();
+    for key in keys.iter().chain([&"wake/retired/c.json".to_string()]) {
+        store.outside_put(key, "x".into(), WALL_EPOCH_MS);
+    }
+    let pages = world.block_on(1, async move {
+        let mut pages = Vec::new();
+        let mut token = None;
+        loop {
+            let options = PaginatedListOptions {
+                max_keys: Some(128),
+                page_token: token,
+                ..Default::default()
+            };
+            let page = client
+                .list_paginated(Some("wake/entries/"), options)
+                .await
+                .unwrap();
+            pages.push(
+                (page.result.objects.iter())
+                    .map(|object| object.location.to_string())
+                    .collect::<Vec<_>>(),
+            );
+            token = page.page_token;
+            if token.is_none() {
+                return pages;
+            }
+        }
+    });
+    assert!(pages.iter().all(|page| page.len() <= LIST_PAGE_KEYS));
+    assert_eq!(pages.len(), keys.len().div_ceil(LIST_PAGE_KEYS));
+    assert_eq!(pages.concat(), keys);
 }

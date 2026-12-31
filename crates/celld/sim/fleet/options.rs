@@ -55,6 +55,14 @@ pub(super) enum Mutation {
     /// Compaction writes an L1 object without its last page (planted in
     /// the store).
     CompactionDropsLast,
+    /// The wake collector deletes only an entry of the exact identity its
+    /// cell's retirement record names (`wake::COLLECTOR_EXACT_ONLY`), so
+    /// an entry an epoch change orphaned is never collected.
+    CollectorExactOnly,
+    /// The paged reader drops the newest commit's top page from its page
+    /// map (`p < header.commit` in `celld_ltx::paged::build_page_map`;
+    /// planted in the judge's paged reader, which stands in for it).
+    PagedDropsTop,
 }
 
 impl Mutation {
@@ -172,6 +180,10 @@ pub(super) struct Extras {
     pub(super) bundles: bool,
     /// Every node runs additive L1 compaction, and with it L0 GC.
     pub(super) compaction: bool,
+    /// An unconditional PUT or DELETE whose response is lost lands again
+    /// 0 to 30 s later (`StoreFaults::duplicate_late`). Only by name: not
+    /// in `all` or `swarm`, so their seeds keep their traces.
+    pub(super) dup: bool,
 }
 
 impl Extras {
@@ -197,13 +209,14 @@ impl Extras {
             "hang" => self.hang = true,
             "bundles" => self.bundles = true,
             "compaction" => self.compaction = true,
+            "dup" => self.dup = true,
             // From a stream of its own.
             "grace" => {
                 use rand::{Rng as _, SeedableRng as _};
                 let mut rng = rand::rngs::StdRng::seed_from_u64(seed ^ 0x6ace_d4a1);
                 self.drain_grace_ms = if rng.gen_bool(0.5) { 2_000 } else { 10_000 };
             }
-            other => panic!("no extra {other}; there are {:?}", Self::NAMES),
+            other => panic!("no extra {other}; there are {:?} and dup", Self::NAMES),
         }
     }
 
@@ -257,6 +270,8 @@ pub(super) fn from_environment() -> impl Fn(u64) -> NodeOptions {
             "keep-drain-token" => Mutation::KeepDrainToken,
             "grace-from-hand-off" => Mutation::GraceFromHandOff,
             "compaction-drops-last" => Mutation::CompactionDropsLast,
+            "collector-exact-only" => Mutation::CollectorExactOnly,
+            "paged-drops-top" => Mutation::PagedDropsTop,
             other => panic!("no mutation {other}"),
         });
     let posture = match std::env::var("CELLD_SIM_POSTURE").as_deref() {

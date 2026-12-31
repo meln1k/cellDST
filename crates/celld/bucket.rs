@@ -533,36 +533,14 @@ fn user_metadata(attributes: &Attributes) -> Vec<(String, String)> {
         .collect()
 }
 
-/// The paginated listing an injected store cannot serve.
-///
-/// A test build constructs a bucket over plain injected stores, and a
-/// paginated listing serves an operator command rather than a node
-/// decision, so no injected store reaches one. Refusing is louder than an
-/// empty page, which a caller would read as a fleet that holds no cells.
-#[cfg(celld_internal_tests)]
-#[derive(Debug)]
-struct UnpaginatedStore;
-
-#[cfg(celld_internal_tests)]
-#[async_trait::async_trait]
-impl PaginatedListStore for UnpaginatedStore {
-    async fn list_paginated(
-        &self,
-        _prefix: Option<&str>,
-        _options: PaginatedListOptions,
-    ) -> object_store::Result<object_store::list::PaginatedListResult> {
-        Err(object_store::Error::NotSupported {
-            source: "an injected store serves no paginated listing".into(),
-        })
-    }
-}
-
 impl Bucket {
-    /// Builds a bucket over injected ordinary and conditional-write stores.
+    /// Builds a bucket over injected ordinary, paginated-listing and
+    /// conditional-write stores.
     #[cfg(celld_internal_tests)]
     #[doc(hidden)]
     pub fn with_stores(
         store: Arc<dyn ObjectStore>,
+        paginated: Arc<dyn PaginatedListStore>,
         cas_store: Arc<dyn ObjectStore>,
         backend: StorageBackend,
         name: String,
@@ -570,7 +548,7 @@ impl Bucket {
     ) -> Self {
         Self {
             store,
-            paginated: Arc::new(UnpaginatedStore),
+            paginated,
             cas_store,
             backend,
             name,

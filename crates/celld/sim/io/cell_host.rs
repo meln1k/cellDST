@@ -35,8 +35,16 @@ use std::sync::{Arc, Mutex};
 /// The response header that names the epoch whose runtime answered.
 pub const EPOCH_HEADER: &str = "x-sim-epoch";
 
-/// How long an append's work runs on after its answer, with a drain grace.
+/// How long an append's work runs on after its answer, with a drain grace,
+/// mostly: shorter than the shortest grace, so a drain that waits its
+/// grace out never cuts it.
 const WAIT_UNTIL_MS: u64 = 1_000;
+
+/// The longest an append's work runs on: one append in four draws its
+/// length up to this, longer than the longest grace, so a drain's grace
+/// can end with work running and the core cancels it
+/// (`end_drain_grace`).
+const LONG_WAIT_UNTIL_MS: u64 = 15_000;
 
 /// One node's scripted cell host. Clones share the node.
 #[derive(Clone)]
@@ -101,10 +109,26 @@ pub struct Fired {
 /// simulation's wall clock.
 #[derive(Clone, Debug, Default)]
 pub struct Lifecycle {
-    /// Each `waitUntil`: its cell, when it began, and when it settles.
-    pub work: Vec<(String, i64, i64)>,
+    /// Each `waitUntil`: its cell, the epoch of the runtime it ran on,
+    /// when it began, and when it settles.
+    pub work: Vec<(String, Option<u64>, i64, i64)>,
     /// Each runtime stop: its cell, its epoch and when it began.
     pub stops: Vec<(String, u64, i64)>,
+    /// Each runtime start that served a read: its cell, its epoch, when it
+    /// started and the log its database held as it opened ([`Opened`]).
+    pub starts: Vec<(String, u64, i64, Vec<String>)>,
+}
+
+/// What a runtime appended since it started, until its first read gives
+/// the log it opened on: that read's log less those appends. A read in the
+/// step that opens the database would take storage calls of its own and
+/// move the run's trace; the first read takes them anyway.
+#[derive(Debug, Default)]
+struct Opened {
+    started_ms: i64,
+    appended: Vec<String>,
+    /// The first read came, or the appends went astray of it.
+    done: bool,
 }
 
 /// A [`SimCellHost`] as a run's checks see it ([`SimCellHost::view`]).
@@ -145,6 +169,8 @@ struct Resident {
     /// write, as the engine's registry holds it: the actor reads it
     /// synchronously, where no storage call may run.
     alarm: Arc<Mutex<celld_logic::wake::AlarmSnapshot>>,
+    /// What the runtime opened on, until its first read ([`Opened`]).
+    opened: Arc<Mutex<Opened>>,
 }
 
 type Database = Arc<tokio::sync::Mutex<Open>>;
@@ -386,6 +412,31 @@ impl SimCellHost {
             .ok_or_else(|| anyhow!("cell runtime is not published: {cell}"))
     }
 
+    /// The first read of `cell`'s runtime at `epoch` answered `log`: note
+    /// the log the runtime opened on, unless its appends since are not the
+    /// read's tail, which a write that failed after its commit leaves.
+    fn opened_on(&self, cell: &str, epoch: u64, opened: &Mutex<Opened>, log: &str) {
+        let mut opened = opened.lock().unwrap();
+        if std::mem::replace(&mut opened.done, true) {
+            return;
+        }
+        let log: Vec<String> = (log.split(',').filter(|value| !value.is_empty()))
+            .map(str::to_string)
+            .collect();
+        let Some(before) = log.len().checked_sub(opened.appended.len()) else {
+            return;
+        };
+        if log[before..] != opened.appended[..] {
+            return;
+        }
+        (self.inner.lifecycle.lock().unwrap().starts).push((
+            cell.to_string(),
+            epoch,
+            opened.started_ms,
+            log[..before].to_vec(),
+        ));
+    }
+
     /// Remove the runtime of `cell` at `epoch` and close its database, once
     /// the jobs already on it finish. A caller that stops waiting before
     /// the lock leaves the runtime in place; after it, the close runs on.
@@ -418,9 +469,9 @@ impl SimCellHost {
     ) -> anyhow::Result<crate::engine_api::HttpResponse> {
         // With the `grace` extra, an append leaves work running after its
         // answer, as a `waitUntil` does, so a drain or a move has work to
-        // wait for. Shorter than the shortest grace, so a drain that waits
-        // its grace out never cuts it. Without the extra no task is
-        // spawned, and the run's trace does not change.
+        // wait for: mostly shorter than the shortest grace, sometimes longer
+        // than the longest. Without the extra no task is spawned and no
+        // length drawn, and the run's trace does not change.
         if request.method == "POST"
             && self
                 .inner
@@ -428,13 +479,19 @@ impl SimCellHost {
                 .load(std::sync::atomic::Ordering::SeqCst)
         {
             let began_ms = (self.inner.world_ms)();
+            let wait_ms = match moonpool_sim::sim_random_range_or_default(0..4_u64) {
+                0 => moonpool_sim::sim_random_range_or_default(WAIT_UNTIL_MS..LONG_WAIT_UNTIL_MS),
+                _ => WAIT_UNTIL_MS,
+            };
+            let epoch = self.published(&cell).ok().map(|resident| resident.epoch);
             (self.inner.lifecycle.lock().unwrap().work).push((
                 cell.clone(),
+                epoch,
                 began_ms,
-                began_ms + WAIT_UNTIL_MS as i64,
+                began_ms + wait_ms as i64,
             ));
             crate::asyncrt::spawn(async move {
-                crate::asyncrt::sleep(std::time::Duration::from_millis(WAIT_UNTIL_MS)).await;
+                crate::asyncrt::sleep(std::time::Duration::from_millis(wait_ms)).await;
                 drop(settled);
             })
             .detach();
@@ -448,12 +505,15 @@ impl SimCellHost {
             epoch,
             connection,
             alarm,
+            opened,
             ..
         } = resident;
         let note_io = self.io_note(&cell, epoch);
         let connection = lock_open(connection, &cell).await?;
         let alarms = self.alarms();
         let body = body.bytes().to_vec();
+        let appended = (method == "POST").then(|| String::from_utf8_lossy(&body).into_owned());
+        let of = cell.clone();
         let (body, write_position, observed_position) = crate::asyncrt::on_disk(move || {
             let answered = answer(
                 &connection,
@@ -466,6 +526,10 @@ impl SimCellHost {
             answered
         })
         .await?;
+        match appended {
+            Some(value) => opened.lock().unwrap().appended.push(value),
+            None => self.opened_on(&of, epoch, &opened, &String::from_utf8_lossy(&body)),
+        }
         Ok(HttpResponse {
             status: 200,
             body,
@@ -490,6 +554,7 @@ impl SimCellHost {
             epoch,
             connection,
             alarm,
+            opened,
             ..
         } = resident;
         let note_io = self.io_note(cell, epoch);
@@ -498,6 +563,7 @@ impl SimCellHost {
             .rsplit_once('@')
             .and_then(|(value, at_ms)| Some((value.to_string(), at_ms.parse::<i64>().ok()?)))
             .ok_or_else(|| anyhow!("a PUT body is <value>@<at_ms>: {body}"))?;
+        let appended = value.clone();
         let connection = lock_open(connection, cell).await?;
         let scope = cell.to_string();
         let generation = crate::storage::alarm_generation();
@@ -522,6 +588,7 @@ impl SimCellHost {
             armed
         })
         .await?;
+        opened.lock().unwrap().appended.push(appended);
         // `setAlarm` resolves on the committed write; the response edge
         // waits for the wake entry (`spawn_arm_gate` in `js.rs`). A failed
         // gate fails the answer, but the write stays committed, so the error
@@ -672,6 +739,10 @@ impl SimCellHost {
             crate::asyncrt::on_disk(move || connection.close()).await;
             anyhow::bail!("cell runtime already exists: {cell}");
         }
+        let opened = Opened {
+            started_ms: (self.inner.world_ms)(),
+            ..Default::default()
+        };
         if let Some(observer) = self.alarm_observer() {
             observer.alarm_moved(cell.clone(), alarm);
         }
@@ -683,6 +754,7 @@ impl SimCellHost {
                 published: false,
                 connection: Arc::new(tokio::sync::Mutex::new(connection)),
                 alarm: Arc::new(Mutex::new(alarm)),
+                opened: Arc::new(Mutex::new(opened)),
             },
         );
         // One isolate holds every scripted cell.
@@ -808,6 +880,7 @@ impl SimCellHost {
             epoch,
             connection,
             alarm,
+            opened,
             ..
         } = self.published(&cell)?;
         let note_io = self.io_note(&cell, epoch);
@@ -861,6 +934,9 @@ impl SimCellHost {
         })
         .await?;
         if let Some(fired) = fired {
+            if !silent {
+                (opened.lock().unwrap().appended).push(format!("{}!", fired.token));
+            }
             self.inner.fired.lock().unwrap().push(fired);
         }
         let alarm = self.snapshot(&cell);
