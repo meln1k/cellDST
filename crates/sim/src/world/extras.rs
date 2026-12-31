@@ -529,7 +529,10 @@ impl World {
     /// read once or never.
     pub(super) fn tail_cell(&mut self) -> Option<String> {
         let n = self.config.tail_cells;
-        if n == 0 || !self.extra_rngs.tail.chance(self.config.tail_share) {
+        if n == 0
+            || self.t + crate::TAIL_STOP_MS >= self.config.duration_ms
+            || !self.extra_rngs.tail.chance(self.config.tail_share)
+        {
             return None;
         }
         let u = self.extra_rngs.tail.below(1 << 20) as f64 / (1u64 << 20) as f64;

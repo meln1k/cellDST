@@ -1007,6 +1007,7 @@ impl SimConfig {
                 }
                 Extra::ManyCells => {
                     self.tail_cells = 1_000;
+                    duration = duration.max(self.duration_ms + TAIL_STOP_MS);
                     self.tail_share = *r.pick(&[0.2, 0.5]).unwrap();
                 }
             }
@@ -1023,6 +1024,10 @@ impl SimConfig {
         self.node_ttl_ms.get(node).copied().unwrap_or(self.ttl_ms)
     }
 }
+
+/// The many-cells tail reads nothing this long before the run ends, so the
+/// tail's last reads settle before the judges look.
+pub(crate) const TAIL_STOP_MS: u64 = 45_000;
 
 /// How long after a node leaves for good its cells must be served
 /// elsewhere and no live ensemble may name it (`departed-member-held`):
