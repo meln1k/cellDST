@@ -2091,10 +2091,7 @@ fn inbound_parent(job: &crate::WorkerJob) -> Option<crate::telemetry::ParentCont
     let crate::WorkerJob::Fetch { headers, .. } = job else {
         return None;
     };
-    headers
-        .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case("traceparent"))
-        .and_then(|(_, value)| crate::telemetry::parse_traceparent(value))
+    crate::telemetry::parent_in(headers)
 }
 
 /// An op in flight, carrying the id of the promise it will resolve.
