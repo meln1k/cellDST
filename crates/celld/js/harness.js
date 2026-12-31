@@ -10162,9 +10162,12 @@ if (!globalThis.AbortSignal) {
     }
     static timeout(ms) {
       const c = new AbortController();
-      setTimeout(() => c.abort(new DOMException(
+      // Unrefed: the timer fires while its event is live but does not keep
+      // the event open, as on workerd, Node and Bun (denoland/celld#306).
+      // `Number`, not `| 0`: a delay of 2^31 ms or more must not wrap to 0.
+      __op_timer_unrefed(Number(ms) || 0).then(() => c.abort(new DOMException(
         "The operation was aborted due to timeout", "TimeoutError",
-      )), ms);
+      )));
       return c.signal;
     }
     static any(signals) {

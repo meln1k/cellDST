@@ -700,7 +700,11 @@ snapshot. One pass deletes at most 64 epochs of a cell.
 ## Hot-cell overload
 
 celld admits at most 64 concurrent fetch events for one Durable Object
-(`CELLD_MAX_CELL_REQUESTS`). A Queue broker admits 256 concurrent producer
+(`CELLD_MAX_CELL_REQUESTS`). An admitted fetch counts until its response is
+sent and the work it left running ends: `waitUntil` promises, subrequests,
+and timers from `setTimeout` or `setInterval` that are still pending. Clear
+a timer when the work it guards is over. A pending `AbortSignal.timeout()`
+does not count. A Queue broker admits 256 concurrent producer
 calls, commits at most 64 in one transaction, and overlaps up to four
 transactions.
 

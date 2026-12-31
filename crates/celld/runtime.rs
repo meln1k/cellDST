@@ -1695,10 +1695,10 @@ impl RuntimeManager {
             // it does after a fetch answers. Waiting for it here held the
             // core in `AlarmState::Firing` until the leftover I/O ended or the
             // operation deadline expired the firing, so an `alarm()` that left
-            // one pending timer — what `AbortSignal.timeout` leaves behind
-            // after its fetch finished — delayed every re-arm by up to
-            // `CELLD_OPERATION_DEADLINE_MS`, and the core booked a handler
-            // that succeeded as a stuck one (denoland/celld#228).
+            // one pending timer, such as a `setTimeout` it never cleared,
+            // delayed every re-arm by up to `CELLD_OPERATION_DEADLINE_MS`,
+            // and the core booked a handler that succeeded as a stuck one
+            // (denoland/celld#228).
             Ok((alarm, wrote)) => {
                 watch_detached_alarm_drive(drive, &cell, op);
                 Ok((alarm, self.alarm_covered(&cell, alarm), wrote))
