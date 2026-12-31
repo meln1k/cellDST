@@ -27,7 +27,7 @@ use celld_logic::drain::DrainToken;
 use celld_logic::epoch_chain::{Step, Walk, Wants};
 use celld_logic::epoch_gc::ListedEpoch;
 use celld_logic::log_tier::{self, LogRecord, LogState};
-use celld_logic::wake::{waker_may_claim, AlarmSnapshot, PublicationId, Retirement};
+use celld_logic::wake::{scan_opens, waker_may_claim, AlarmSnapshot, PublicationId, Retirement};
 use celld_logic::{
     format::BUCKET_FORMAT, CapacityPeer, CasGuard, CasOutcome, Epoch, LeaseCasOutcome,
     NodeLeaseRecord, OwnerRecord,
@@ -932,16 +932,16 @@ impl Store {
             .any(|((c, _), due)| c == cell && *due <= at_ms)
     }
 
-    /// `due_scan`: every wake entry due by `now_ms`, as (cell, due).
-    /// Entries are filed by the minute they fall due in, so one is listed
-    /// from the start of that minute, under it. Each cell is listed once, at
-    /// its earliest minute.
-    pub fn wake_due(&self, now_ms: i64) -> Vec<(String, i64)> {
+    /// `due_scan`: every wake entry a scan at `now_ms` opens, the next scan
+    /// `tick_ms` later (`scan_opens`), as (cell, due). Entries are filed by
+    /// the minute they fall due in, so one is listed under that minute. Each
+    /// cell is listed once, at its earliest minute.
+    pub fn wake_due(&self, now_ms: i64, tick_ms: u64) -> Vec<(String, i64)> {
         let mut due: Vec<(String, i64)> = self
             .wake
             .iter()
             .map(|((cell, _), at_ms)| (cell.clone(), at_ms.div_euclid(60_000) * 60_000))
-            .filter(|(_, minute_ms)| *minute_ms <= now_ms)
+            .filter(|(_, minute_ms)| scan_opens(*minute_ms, now_ms, tick_ms))
             .collect();
         due.sort();
         due.dedup_by(|a, b| a.0 == b.0);
