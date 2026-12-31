@@ -2481,9 +2481,11 @@ it left:
   **read-unowned**,
   **lease-foreign-writer** (a peer changes only the folded log of a lease),
   **lease-expiry-regress**, **lease-tombstoned-live** (dead-node GC fenced
-  a lease before it ran out), **gc-kept-epoch**, **log-degraded-at-end** and
+  a lease before it ran out), **gc-kept-epoch**, **log-degraded-at-end**,
   **actor-panic** (the actor panicked; the node exits and the supervisor
-  restarts it, as `main` does when the actor's thread is gone).
+  restarts it, as `main` does when the actor's thread is gone) and
+  **wake-entry-unclassified** (a node put a wake entry that
+  `wake::parse_entry_key` rejects, so no collector pass deletes it).
 
 Until a 100k sweep on moonpool is clean, the sweep prints every finding as
 `WATCH`, the enforced ones too, and so are moonpool's own: a panic no task
@@ -2810,6 +2812,13 @@ The extras so far:
   production (faden-prod, December 2026) each about every seven minutes,
   up to 15 GB a day. The planted bug `RereadEvictedBundles` restores that
   download, and the run catches it. No sweep with this extra has run yet.
+- **far-alarms**: turns on **alarms**, and a tenth of its arms are due at
+  the first minute of year 10000 or at the largest JavaScript `Date` (year
+  275760), as `setAlarm` accepts. Their wake entries carry a year of five
+  or more digits, which `wake::parse_entry_key` rejects
+  (denoland/celld#322): in bucket-posture seeds 0..200,
+  **wake-entry-unclassified** hits in 180 (2,101 puts of 1,185 entries),
+  and nothing enforced fails.
 
 - **compaction**: every node runs additive L1 compaction, with a trigger of
   4 txids in place of production's 256, and L0 GC with no grace. Watched,

@@ -3,6 +3,7 @@
 //! check that every node serves every cell.
 
 use super::judge::{judge, FleetRun, Op};
+use super::options::Extras;
 use super::run::{Bundle, Config, Run};
 use super::{heal_ms, CELLS, CLIENTS, NODES, RUN_MS};
 use crate::sim::moonpool::clock::world_wall_ms;
@@ -56,8 +57,9 @@ impl Client {
 
     /// Think, pick a cell and a node, append or read, record it. With
     /// alarms, a fifth of the writes also arm the cell's alarm, for up to
-    /// eight seconds later.
-    async fn work(self, index: usize, alarms: bool, stop: Arc<AtomicBool>) {
+    /// eight seconds later. With far alarms, a tenth of those are due past
+    /// year 9999 instead.
+    async fn work(self, index: usize, extras: Extras, stop: Arc<AtomicBool>) {
         let mut writes = 0;
         while !stop.load(Ordering::SeqCst) {
             self.sleep_ms(self.random.random_range(20..200)).await;
@@ -68,8 +70,15 @@ impl Client {
                 format!("k{index}.{writes}")
             });
             let start_ms = self.wall_ms();
-            let arm_at = (alarms && write.is_some() && self.random.random_bool(0.2))
+            let mut arm_at = (extras.alarms && write.is_some() && self.random.random_bool(0.2))
                 .then(|| start_ms + self.random.random_range(500..8_000_i64));
+            // The first minute of year 10000 and the largest JavaScript `Date`.
+            if let Some(at_ms) = arm_at.as_mut().filter(|_| extras.far_alarms) {
+                if self.random.random_bool(0.1) {
+                    *at_ms = [253_402_300_800_000, 8_640_000_000_000_000]
+                        [self.random.random_range(0..2_usize)];
+                }
+            }
             let (method, body) = match (&write, arm_at) {
                 (Some(value), Some(at_ms)) => (Method::PUT, format!("{value}@{at_ms}")),
                 (Some(value), None) => (Method::POST, value.clone()),
@@ -130,7 +139,7 @@ impl Workload<Bundle> for Clients {
         let clients = (0..CLIENTS).map(|index| {
             client
                 .clone()
-                .work(index, self.config.options.extras.alarms, stop.clone())
+                .work(index, self.config.options.extras, stop.clone())
         });
         let timer = async {
             client.sleep_ms(RUN_MS).await;
