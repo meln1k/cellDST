@@ -413,6 +413,60 @@ impl Checker {
         );
     }
 
+    /// Watched: **authority holds on the node's own wall clock**
+    /// (`World::judge_authority`): `kind` is
+    /// `route-after-published-expiry`, `alarm-after-published-expiry` or
+    /// `leased-release-in-margin`.
+    pub fn past_published_expiry(&mut self, t: u64, kind: &'static str, who: &str, detail: String) {
+        self.watch(t, kind, who.to_string(), format!("{who}: {detail}"));
+    }
+
+    /// Watched: **a latched walk-down terminates** (`judge_memory`): the
+    /// latch outlived its window while the core held cells it would evict.
+    pub fn walkdown_wedged(&mut self, t: u64, who: &str, bytes: u64, ms: u64, cells: String) {
+        self.watch(
+            t,
+            "walkdown-wedged",
+            who.to_string(),
+            format!(
+                "{who} holds {} MiB, latched for {ms} ms, though it would evict {cells}",
+                bytes >> 20
+            ),
+        );
+    }
+
+    /// Watched: **a cell the core holds is named by its record**
+    /// (`judge_holdings`): `kind` is `held-cell-unrecorded` or
+    /// `recorded-cell-unheld`.
+    pub fn holding_disagrees(
+        &mut self,
+        t: u64,
+        kind: &'static str,
+        who: &str,
+        cell: &str,
+        detail: String,
+    ) {
+        self.watch(t, kind, format!("{who} {cell}"), detail);
+    }
+
+    /// Watched: **a quiet fleet's bucket calls stay within budget**
+    /// (`judge_bucket_budget`).
+    pub fn bucket_ops_over_budget(&mut self, t: u64, who: &str, detail: String) {
+        self.watch(t, "bucket-ops-over-budget", who.to_string(), detail);
+    }
+
+    /// Watched: **a live owner writes its lost record back**
+    /// (`judge_lost_repairs`).
+    pub fn lost_record_unrepaired(&mut self, t: u64, who: &str, cell: &str, detail: String) {
+        self.watch(t, "lost-record-unrepaired", format!("{who} {cell}"), detail);
+    }
+
+    /// Watched: **a dead owner's cell is served elsewhere**
+    /// (`judge_takeovers`).
+    pub fn takeover_slow(&mut self, t: u64, cell: &str, detail: String) {
+        self.watch(t, "takeover-slow", cell.to_string(), detail);
+    }
+
     /// Watched: **a deploy finishes.** After `max_age_ms`, celld forces a
     /// resident cell onto the new generation (README).
     pub fn deploy_stuck(&mut self, t: u64, who: &str, cell: &str, detail: String) {

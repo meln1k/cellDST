@@ -324,6 +324,9 @@ impl World {
             return self.deliver(node, delay, Event::RuntimeStopped { op });
         }
         if let Some(replica) = self.machines[node].proc_mut().replicas.remove(&key) {
+            if self.config.mutation == Some(Mutation::RetainedOnClose) {
+                self.machines[node].proc_mut().retained += 1;
+            }
             // Its proofs can no longer be given here.
             for waiter in &replica.waiters {
                 let event = waiter.answer(Err(Failure::Ambiguous), false);

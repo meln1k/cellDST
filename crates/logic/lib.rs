@@ -2278,6 +2278,7 @@ impl State {
         if !self.draining || prior == Some(self.node.as_str()) {
             return false;
         }
+        self.probe(Probe::ClaimRefusedWhileDraining);
         cell.waiting_for = None;
         set_phase(&mut self.occupied, cell, Phase::Inactive);
         self.finish_requests(id, cell, Err(RequestError::NodeUnavailable), effects);

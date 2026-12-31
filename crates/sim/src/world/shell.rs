@@ -219,6 +219,7 @@ impl World {
                 let (name, who) = (self.machines[node].name.clone(), self.who(node));
                 self.checker
                     .runtime_started(self.t, &name, &who, &cell, epoch);
+                self.takeover_served(node, &cell, epoch);
                 let p = self.machines[node].proc_mut();
                 p.watch.generations.insert(cell.clone(), p.generation);
                 let key = (cell.clone(), epoch);

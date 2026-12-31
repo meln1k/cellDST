@@ -107,6 +107,8 @@ fn main() {
         let mut covered = std::collections::BTreeMap::<(&str, &str), (u64, u64)>::new();
         // Per code probe: the seeds that took it, and how often in all.
         let mut probed = [(0u64, 0u64); celld_logic::Probe::COUNT];
+        // Per judged situation (`reach.rs`): the seeds that reached it.
+        let mut reached = [0u64; celld_sim::reach::SITUATIONS.len()];
         for seed in seeds {
             let outcome = run(seed, &config_for(seed));
             for (transition, times) in &outcome.coverage {
@@ -117,6 +119,9 @@ fn main() {
             for (seen, times) in probed.iter_mut().zip(outcome.probes) {
                 seen.0 += u64::from(times > 0);
                 seen.1 += times;
+            }
+            for (seeds, situation) in reached.iter_mut().zip(celld_sim::reach::SITUATIONS) {
+                *seeds += u64::from((situation.reached)(&outcome));
             }
             let mut kinds = std::collections::BTreeSet::new();
             for w in &outcome.watched {
@@ -177,6 +182,9 @@ fn main() {
             .map(|(probe, _)| probe.name())
             .collect();
         println!("probes never taken: {unprobed:?}");
+        for (situation, seeds) in celld_sim::reach::SITUATIONS.iter().zip(reached) {
+            println!("{}", situation.line(seeds, total));
+        }
         println!("{failed} of {total} seeds failed");
         if known.is_some() {
             println!("{unexpected} of {total} seeds did not fail as listed");

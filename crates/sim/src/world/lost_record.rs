@@ -47,6 +47,7 @@ impl World {
             .collect();
         if let Some(cell) = self.lost_rng.pick(&shipped).cloned() {
             if let Some((node, epoch)) = self.store.lose_owner(&cell) {
+                self.watch_lost_record(&cell, node.as_deref(), epoch);
                 self.stats.lost_records += 1;
                 self.note(|| {
                     format!("{cell}'s owner record is lost; it named {node:?} at {epoch}")
@@ -105,6 +106,7 @@ impl World {
         epoch: Epoch,
     ) {
         if self.store.repair_owner(cell, owner.clone(), epoch) {
+            self.lost_record_repaired(cell, owner.as_deref(), epoch);
             self.checker
                 .record_repaired(self.t, cell, epoch, owner.as_deref());
             self.stats.repaired_records += 1;

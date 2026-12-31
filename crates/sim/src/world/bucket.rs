@@ -270,6 +270,17 @@ impl World {
         // Too slow: the caller gives up, and the request still applies, late.
         let slow = request_ms + response_ms > timeout;
         let lost = lost.or(slow.then_some((Failure::Ambiguous, true)));
+        // Recorded, not drawn: a failed or spiked call is a fault the
+        // liveness monitors excuse on this node.
+        let spiked = request_ms.max(response_ms) > self.config.store_latency_ms.1;
+        if lost.is_some() || spiked {
+            let lasts = if lost.is_some() {
+                timeout
+            } else {
+                request_ms + response_ms
+            };
+            self.fault_span(Some(node), self.t + lasts);
+        }
         match lost {
             None => Fate::Answered {
                 request_ms,
@@ -409,6 +420,19 @@ impl World {
                 acks,
             } => {
                 let result = self.store.cas_lease(&guard, &record, load);
+                if let (
+                    LeaseCasOutcome::Applied { .. },
+                    Some(delay),
+                    Some(Mutation::LeaseNudgeEcho),
+                ) = (&result, answer_ms, self.config.mutation)
+                {
+                    let nudge = Event::NudgeNodeLease {
+                        now_ms: 0,
+                        now_mono_ms: 0,
+                    };
+                    let work = Work::Deliver(nudge);
+                    self.after(delay + 1, Item::Proc { node, inc, work });
+                }
                 let opened = matches!(result, LeaseCasOutcome::Applied { .. })
                     && record.log_state == Some(LogState::Open);
                 let acks = acks.filter(|_| opened);
@@ -434,7 +458,10 @@ impl World {
                 newest,
                 epoch,
             } => {
-                self.repair_owner(node, &cell, owner, newest, epoch);
+                let own = owner.as_deref() == Some(name.as_str()) && newest == epoch;
+                if !(own && self.config.mutation == Some(Mutation::OwnerRepairUnwritten)) {
+                    self.repair_owner(node, &cell, owner, newest, epoch);
+                }
                 core(Event::OwnerRepaired { op, result: Ok(()) })
             }
             StoreReq::ReadCapacityPeers { op } => core(Event::CapacityPeersRead {
@@ -480,10 +507,17 @@ impl World {
                     result: Ok(outcome),
                 })
             }
-            StoreReq::ReleaseOwner { op, cell, epoch } => core(Event::OwnerReleased {
-                op,
-                result: Ok(self.store.release_owner(&cell, epoch, &name)),
-            }),
+            StoreReq::ReleaseOwner { op, cell, epoch } => {
+                let result = match self.store.release_owner(&cell, epoch, &name) {
+                    CasOutcome::Applied
+                        if self.config.mutation == Some(Mutation::DropReleaseReply) =>
+                    {
+                        Err(Failure::Definite)
+                    }
+                    outcome => Ok(outcome),
+                };
+                core(Event::OwnerReleased { op, result })
+            }
             StoreReq::Verify { op, cell, epoch } => {
                 let record = self.store.read_owner(&cell);
                 let lost = record.is_none();

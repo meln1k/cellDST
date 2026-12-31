@@ -757,6 +757,10 @@ fn every_planted_bug_is_caught_by_its_check() {
             Mutation::CutWorkEarly => &["work-cut-early"],
             Mutation::StartFailureUnreported => &["kept-unreadable-base"],
             Mutation::CleanupRetriesUnreadable => &["liveness"],
+            Mutation::DropReleaseReply => &["held-cell-unrecorded"],
+            Mutation::OwnerRepairUnwritten => &["lost-record-unrepaired"],
+            Mutation::RetainedOnClose => &["walkdown-wedged"],
+            Mutation::LeaseNudgeEcho => &["bucket-ops-over-budget"],
         };
         let base = match mutation {
             // Only a drain closes a socket and then evicts its cell.
@@ -956,6 +960,30 @@ fn every_planted_bug_is_caught_by_its_check() {
                 },
                 ..crashing_and_pausing()
             },
+            // Only a release has a reply to drop: rebalances and a full node
+            // that releases what it evicts give records up.
+            Mutation::DropReleaseReply => SimConfig {
+                operator: Operator {
+                    rebalances: 14.0,
+                    ..SimConfig::calm().operator
+                },
+                max_resident: 2,
+                sticky_eviction: false,
+                ..SimConfig::calm()
+            },
+            // Only a lost record is repaired, and only an owner with no
+            // fault in the window is judged.
+            Mutation::OwnerRepairUnwritten => SimConfig {
+                faults: Faults {
+                    lost_records: 6.0,
+                    ..SimConfig::crashing(0.0).faults
+                },
+                ..SimConfig::crashing(0.0)
+            },
+            // Only a node over its memory ceiling sheds: a swarm draw with the
+            // memory model, ten cells and room for few of them.
+            Mutation::RetainedOnClose => SimConfig::swarm(15),
+            Mutation::LeaseNudgeEcho => SimConfig::calm(),
             // Only a handler that throws answers with an error.
             Mutation::ErrorsBypassGate => SimConfig {
                 error_probability: 0.2,

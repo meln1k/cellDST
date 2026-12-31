@@ -232,6 +232,9 @@ probes! {
     EvictionDeadline,
     /// A bounded stop gave up, and the runtime restarts in place.
     StopFailedRestarts,
+    /// A draining node refused to claim a cell another node or no node
+    /// owns (`refuse_new_ownership_during_drain`).
+    ClaimRefusedWhileDraining,
     /// A dormant cell's owner record was released to hand it off.
     DormantReleased,
     /// A dormant cell with WebSockets parked on it was released.

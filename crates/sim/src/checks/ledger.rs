@@ -12,7 +12,7 @@
 
 use std::collections::BTreeSet;
 
-use celld_logic::{Ledger, LedgerCell, Phase, RequestId, StopCause};
+use celld_logic::{Ledger, LedgerCell, OpId, Phase, RequestId, StopCause};
 
 use super::Hits;
 
@@ -33,6 +33,39 @@ pub(super) fn judge(
     marks(who, ledger, offers, hits);
     for cell in &ledger.cells {
         waiting(who, ledger, cell, hits);
+    }
+}
+
+/// Watched: **a quiet core's bookkeeping holds only live work.** Judged
+/// on the load sample once the fleet is quiet. Every admitted gate is an
+/// active request (`State::validate` asserts it, which the unvalidated
+/// build compiles out), and every start or publish the core still waits
+/// for, retired by a fence or timed out, is one the shell has yet to
+/// report: `runtime_ops` are those, as the contract has seen them. The
+/// request-keyed marks are judged at every step (`marks`).
+pub(super) fn live_work(
+    who: &str,
+    ledger: &Ledger<'_>,
+    runtime_ops: &BTreeSet<OpId>,
+    hits: &mut Hits<'_>,
+) {
+    if ledger.fenced {
+        return;
+    }
+    let gate = (ledger.admitted_gates.iter()).find(|r| !ledger.active_requests.contains_key(r));
+    if let Some(request) = gate {
+        hits.hit("live-work-leaked", format!("{who} gate"), || {
+            format!("{who} keeps gate request {request} admitted after it stopped being active")
+        });
+    }
+    let retired = ledger.retired_runtime_ops.keys();
+    let op = (retired.chain(ledger.timed_out_runtime_starts)).find(|op| !runtime_ops.contains(op));
+    if let Some(op) = op {
+        hits.hit("live-work-leaked", format!("{who} runtime op"), || {
+            format!(
+                "{who} still waits for runtime operation {op}, which its shell already reported"
+            )
+        });
     }
 }
 
@@ -258,6 +291,14 @@ pub(super) mod tests {
         pub keeps_record: bool,
         /// c0 waits behind the gate with no queue deadline armed.
         pub unbounded_queue: bool,
+        /// The in-flight cell operations, with their cells.
+        pub ops: BTreeMap<OpId, String>,
+        /// c0's own repair of its lost record in flight.
+        pub repair: Option<OpId>,
+        /// The gate requests admitted and not yet settled.
+        pub gates: BTreeSet<RequestId>,
+        pub retired: BTreeMap<OpId, (String, Epoch)>,
+        pub timed_out: BTreeSet<OpId>,
     }
 
     impl Books {
@@ -272,6 +313,12 @@ pub(super) mod tests {
                 fenced: false,
                 draining: self.draining,
                 authoritative: !self.unauthoritative,
+                vouches: !self.unauthoritative,
+                shedding: false,
+                cell_ops: &self.ops,
+                admitted_gates: &self.gates,
+                retired_runtime_ops: &self.retired,
+                timed_out_runtime_starts: &self.timed_out,
                 eviction_permits: &self.permits,
                 gate_pinned: &self.pinned,
                 active_requests: &self.active,
@@ -288,6 +335,10 @@ pub(super) mod tests {
                     quiescing: self.quiescing,
                     swapping: false,
                     releasing: false,
+                    release_op: None,
+                    repair_op: self.repair,
+                    ownership_proof: false,
+                    evictable: false,
                     waiting_for: self.waiting_for,
                     timed_out_start: false,
                     keeps_record: self.keeps_record,

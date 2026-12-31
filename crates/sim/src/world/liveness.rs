@@ -70,6 +70,7 @@ impl World {
             self.after(self.quiet_from - self.t, Item::Probe);
             return;
         }
+        self.judge_bucket_budget();
         self.note(|| "probe: every cell must take a write".into());
         let mut window = PROBE_WINDOW_MS;
         for cell in 0..self.config.cells {

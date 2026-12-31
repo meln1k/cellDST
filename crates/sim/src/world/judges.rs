@@ -12,7 +12,7 @@
 use std::collections::BTreeMap;
 
 use celld_logic::drain;
-use celld_logic::{Epoch, Phase, WebSocketKind};
+use celld_logic::{Effect, Epoch, OwnershipBasis, Phase, Route, WebSocketKind};
 
 use super::alarms::ALARM_SLACK_MS;
 use super::{Pending, Time, World, LOAD_SAMPLE_MS, OPERATION_DEADLINE_MS, WALL_EPOCH_MS};
@@ -35,6 +35,59 @@ const RESOLVE_SLACK_MS: u64 = 5_000;
 /// (`judge_answered`).
 const ANSWER_BOUND_MS: u64 = 2 * OPERATION_DEADLINE_MS;
 
+/// The background record reads a core has issued (`refresh_ownership`).
+fn refreshes(state: &celld_logic::State) -> u64 {
+    (state.probes())
+        .find(|(probe, _)| *probe == celld_logic::Probe::OwnershipRefreshIssued)
+        .map_or(0, |(_, times)| times)
+}
+
+/// How long past a third of a lease a live owner's repair of its lost
+/// record may land (`judge_lost_repairs`): a refresh read and the repair
+/// write, each a store round trip, at sim latency.
+const OWNER_REPAIR_SLACK_MS: u64 = 3_000;
+/// How long past a lease a dead owner's cell may wait to be served
+/// elsewhere (`judge_takeovers`): the takeover read, claim, restore and
+/// start at sim latency.
+const TAKEOVER_SLACK_MS: u64 = 5_000;
+/// How many load samples a holding may disagree with the bucket before it
+/// counts (`judge_holdings`).
+const HOLDING_SAMPLES: u32 = 3;
+
+/// A lost record whose live owner held the cell resident at the record's
+/// epoch, with a lease that vouched and a proof its refresh reads again:
+/// that owner writes it back within a third of a lease.
+pub(super) struct LostWatch {
+    cell: String,
+    node: usize,
+    inc: u64,
+    epoch: Epoch,
+    from: Time,
+}
+
+/// A cell whose owner died: served elsewhere within a lease of the first
+/// request after the owner's lease expired.
+pub(super) struct TakeoverWatch {
+    cell: String,
+    owner: String,
+    epoch: Epoch,
+    /// The dead owner's published expiry.
+    expires_ms: u64,
+    /// The first request after the expiry that reached a live,
+    /// authoritative ingress: when, and which ingress.
+    first: Option<(Time, usize)>,
+}
+
+/// What a process had done when its quiet window began
+/// (`judge_bucket_budget`).
+#[derive(Clone, Copy)]
+pub(super) struct QuietMark {
+    at: Time,
+    refreshes: u64,
+    lease_writes: u64,
+    nudges: u64,
+}
+
 /// What the judges remember of one process.
 #[derive(Default)]
 pub(super) struct Watch {
@@ -53,6 +106,22 @@ pub(super) struct Watch {
     /// Cells whose runtime this step stopped, for good: judged once the
     /// step is over, when every socket it closed has closed.
     pub(super) stopped: Vec<String>,
+    /// Cells held at an epoch the bucket's record does not name for this
+    /// node, and records naming it for cells its core does not hold: the
+    /// epoch, and for how many load samples in a row.
+    holdings: BTreeMap<String, (Epoch, u32)>,
+    unheld: BTreeMap<String, (Epoch, u32)>,
+    /// The cells the core itself would have evicted at some sample of the
+    /// current latch (`judge_memory`).
+    evictable: Vec<String>,
+    /// Lease writes the core asked for, and nudges to renew that the log
+    /// tier or an operator sent it.
+    pub(super) lease_writes: u64,
+    pub(super) nudges: u64,
+    /// Where its quiet window began, and the cells whose record it read
+    /// since: each was resident when it was read.
+    quiet: Option<QuietMark>,
+    quiet_cells: std::collections::BTreeSet<String>,
 }
 
 impl World {
@@ -64,6 +133,56 @@ impl World {
             .watch
             .touched
             .insert(cell.to_string(), t);
+    }
+
+    /// Watched: **authority holds on the node's own wall clock.** A local
+    /// route, a Worker route or an alarm fire happens only while the
+    /// node's wall clock is before the expiry of the lease it published,
+    /// and a release on the lease only while it is before that expiry less
+    /// the ownership margin (`docs/guarantees.md`, `node_authoritative`).
+    /// The node's own clock is the one the claim names, so skew and steps
+    /// excuse nothing; a VM suspend the monotonic clock does not count is
+    /// what breaks it today.
+    pub(super) fn judge_authority(&mut self, node: usize, effect: &Effect) {
+        let ttl = self.config.ttl_ms;
+        let (kind, cell, margin) = match effect {
+            Effect::Complete {
+                result: Ok(Route::Local),
+                ..
+            } => ("route-after-published-expiry", None, 0),
+            Effect::CompleteWorker {
+                route: Some(route), ..
+            } => ("route-after-published-expiry", Some(&route.cell), 0),
+            Effect::FireAlarm { cell, .. } => ("alarm-after-published-expiry", Some(cell), 0),
+            Effect::Release {
+                result: Ok(OwnershipBasis::Lease),
+                ..
+            } => ("leased-release-in-margin", None, ttl / 3),
+            _ => return,
+        };
+        let m = &self.machines[node];
+        let Some(record) = self.store.lease_record(&m.name) else {
+            return;
+        };
+        // Only the lease this process published: a predecessor's, or a
+        // tombstone, is no authority it claims.
+        if record.generation != super::shutdown::generation(node, m.inc) {
+            return;
+        }
+        let (wall, bound) = (self.wall(node), record.expires_ms.saturating_sub(margin));
+        if wall >= bound {
+            let who = self.who(node);
+            let what = match cell {
+                Some(cell) => format!("{kind} on {cell}"),
+                None => kind.to_string(),
+            };
+            let detail = format!(
+                "{what} at wall {wall}, {} ms past its bound {bound}",
+                wall - bound
+            );
+            self.checker
+                .past_published_expiry(self.t, kind, &who, detail);
+        }
     }
 
     /// The core is evicting `cell`: what it leaves behind must be safe to
@@ -325,15 +444,41 @@ impl World {
     }
 
     /// Every runtime of a cell still served here must have moved to the
-    /// deploy's generation, unless a later deploy has superseded it.
-    pub(super) fn judge_deploy(&mut self, node: usize, generation: u64, max_age_ms: u64) {
+    /// deploy's generation, unless a later deploy has superseded it, a
+    /// shutdown or a fence ended the process, or its heap was condemned
+    /// (`condemned-heap-kept` judges that). The deploy's age counts from
+    /// `since`, and starts again at the end of any fault that touched the
+    /// node or the bucket since.
+    pub(super) fn judge_deploy(
+        &mut self,
+        node: usize,
+        generation: u64,
+        max_age_ms: u64,
+        since: u64,
+    ) {
         let p = self.machines[node].proc();
-        if p.generation != generation || p.shutdown.is_some() {
+        if p.generation != generation || p.shutdown.is_some() || p.state.is_fenced() {
             return;
         }
+        if let Some(end) = self
+            .fault_end(node, since, self.t)
+            .filter(|end| *end > since)
+        {
+            let work = super::operator::OperatorWork::DeployDue {
+                generation,
+                max_age_ms,
+                since: end,
+            };
+            let delay = end.saturating_sub(self.t) + max_age_ms + DEPLOY_SLACK_MS;
+            self.work(node, delay, super::Work::Operator(work));
+            return;
+        }
+        self.stats.deploys_judged += 1;
+        let p = self.machines[node].proc();
         let stuck: Vec<(String, u64)> = p
             .published
             .keys()
+            .filter(|cell| !p.isolates.on_condemned(cell))
             .filter_map(|cell| {
                 let on = p.watch.generations.get(cell).copied().unwrap_or(0);
                 (on < generation).then(|| (cell.clone(), on))
@@ -477,18 +622,413 @@ impl World {
     /// per sample (`release_target`), and here every cell's memory comes
     /// back when it goes, so 10 s is plenty. A node holding a socket is
     /// excused: a socket can pin its cell resident.
+    ///
+    /// Watched too, as **walkdown-wedged**: the latch outlives the same
+    /// window while, at some sample of it, the core held a cell it would
+    /// itself evict (`State::eviction_refusal` admits it). A latch with
+    /// every resident cell refused at every sample has run out of cells to
+    /// shed, which is not a wedge. A surge still under way excuses both.
     pub(super) fn judge_memory(&mut self, node: usize) {
         let t = self.t;
+        let settled = self.settled_from();
         let p = self.machines[node].proc_mut();
-        if !p.state.shedding() || !p.sockets.is_empty() {
+        let surging = p.surge.is_some_and(|(_, until)| t < until);
+        if !p.state.shedding() || !p.sockets.is_empty() || surging {
             p.watch.shedding_since = None;
+            p.watch.evictable.clear();
             return;
         }
         let since = *p.watch.shedding_since.get_or_insert(t);
+        let ledger = p.state.ledger();
+        let evictable: Vec<String> = (ledger.cells.iter())
+            .filter(|cell| cell.evictable)
+            .map(|cell| cell.id.to_string())
+            .collect();
+        drop(ledger);
+        for cell in evictable {
+            if !p.watch.evictable.contains(&cell) {
+                p.watch.evictable.push(cell);
+            }
+        }
         let memory = p.memory;
-        if t >= self.settled_from() + MEMORY_RELIEF_MS && t - since > MEMORY_RELIEF_MS {
+        let wedged = (!p.watch.evictable.is_empty()).then(|| p.watch.evictable.join(", "));
+        if t >= settled + MEMORY_RELIEF_MS && t - since > MEMORY_RELIEF_MS {
             let who = self.who(node);
             self.checker.memory_kept(t, &who, memory, t - since);
+            if let Some(cells) = wedged {
+                self.checker
+                    .walkdown_wedged(t, &who, memory, t - since, cells);
+            }
+            self.stats.walkdowns_judged += 1;
+        }
+    }
+
+    /// Watched: **a cell the core holds is named by its record.** An
+    /// authoritative core holds a cell resident or dormant at epoch E only
+    /// while the bucket's record names (this node, E); and, once the fleet
+    /// is quiet, a record naming this node at E is held here. A cell with an
+    /// operation in flight is mid-transition, and a lost record is the
+    /// lost-record fault's; a mismatch counts only once it lasts
+    /// `HOLDING_SAMPLES` load samples.
+    pub(super) fn judge_holdings(&mut self, node: usize) {
+        let (settled, t, who) = (self.settled(), self.t, self.who(node));
+        let name = self.machines[node].name.clone();
+        let p = self.machines[node].proc();
+        let ledger = p.state.ledger();
+        let mut held = BTreeMap::new();
+        let mut unheld = BTreeMap::new();
+        if !ledger.fenced && ledger.authoritative {
+            let busy: std::collections::BTreeSet<&str> =
+                ledger.cell_ops.values().map(String::as_str).collect();
+            for cell in &ledger.cells {
+                let epoch = match cell.phase {
+                    Phase::Resident { epoch } | Phase::Dormant { epoch } => *epoch,
+                    _ => continue,
+                };
+                if busy.contains(cell.id) || self.store.is_lost(cell.id) {
+                    continue;
+                }
+                let recorded = self.store.recorded_owner(cell.id);
+                if recorded != Some((Some(name.as_str()), epoch)) {
+                    held.insert(cell.id.to_string(), (epoch, format!("{recorded:?}")));
+                }
+            }
+            for cell in self.cell_names.iter().filter(|_| settled) {
+                let Some((Some(owner), epoch)) = self.store.bucket_owner(cell) else {
+                    continue;
+                };
+                let known = ledger
+                    .cell(cell)
+                    .is_some_and(|c| !matches!(c.phase, Phase::Inactive | Phase::Remote { .. }));
+                if owner == name && !known && !busy.contains(cell.as_str()) {
+                    let phase = format!("{:?}", ledger.cell(cell).map(|c| c.phase));
+                    unheld.insert(cell.clone(), (epoch, phase));
+                }
+            }
+        }
+        if settled {
+            self.checker.core_quiet(t, &who, &ledger);
+        }
+        drop(ledger);
+        let watch = &mut self.machines[node].proc_mut().watch;
+        let mut hits = Vec::new();
+        for (kind, now, seen) in [
+            ("held-cell-unrecorded", held, &mut watch.holdings),
+            ("recorded-cell-unheld", unheld, &mut watch.unheld),
+        ] {
+            seen.retain(|cell, (epoch, _)| now.get(cell).is_some_and(|(e, _)| e == epoch));
+            for (cell, (epoch, what)) in now {
+                let samples = &mut seen.entry(cell.clone()).or_insert((epoch, 0)).1;
+                *samples += 1;
+                if *samples >= HOLDING_SAMPLES {
+                    hits.push((kind, cell, epoch, what));
+                }
+            }
+        }
+        for (kind, cell, epoch, what) in hits {
+            let detail = match kind {
+                "held-cell-unrecorded" => {
+                    format!("{who} holds {cell} at epoch {epoch}, but its record is {what}")
+                }
+                _ => format!("the record names {who} for {cell} at epoch {epoch}, held as {what}"),
+            };
+            self.checker.holding_disagrees(t, kind, &who, &cell, detail);
+        }
+    }
+
+    /// A process takes `effect`: count what the bucket budget judges.
+    pub(super) fn count_bucket_work(&mut self, node: usize, effect: &Effect) {
+        let watch = &mut self.machines[node].proc_mut().watch;
+        match effect {
+            Effect::CasNodeLease { .. } => watch.lease_writes += 1,
+            Effect::VerifyOwnership { cell, .. }
+                if watch.quiet.is_some() && !watch.quiet_cells.contains(cell) =>
+            {
+                watch.quiet_cells.insert(cell.clone());
+            }
+            _ => {}
+        }
+    }
+
+    /// Watched: **a quiet fleet's bucket calls stay within budget**
+    /// (`docs/guarantees.md`): over a quiet window of at least three
+    /// leases, a process renews its lease a third of a lease apart, and
+    /// once more per nudge it was sent, and reads each resident cell's
+    /// record in the background about once per renewal: at most three per
+    /// lease. The cells it read any record of in the window bound how many
+    /// were resident at a renewal. Marked at each load sample once the fleet
+    /// settled, judged when the probe starts.
+    pub(super) fn mark_quiet(&mut self, node: usize) {
+        if !self.settled() {
+            return;
+        }
+        let t = self.t;
+        let p = self.machines[node].proc_mut();
+        let refreshes = refreshes(&p.state);
+        let watch = &mut p.watch;
+        if watch.quiet.is_none() {
+            watch.quiet = Some(QuietMark {
+                at: t,
+                refreshes,
+                lease_writes: watch.lease_writes,
+                nudges: watch.nudges,
+            });
+        }
+    }
+
+    /// The probe starts: judge every process's quiet window
+    /// (`mark_quiet`).
+    pub(super) fn judge_bucket_budget(&mut self) {
+        let (t, ttl) = (self.t, self.config.ttl_ms);
+        for node in 0..self.machines.len() {
+            let Some(p) = self.machines[node].proc.as_ref() else {
+                continue;
+            };
+            let Some(mark) = p.watch.quiet else {
+                continue;
+            };
+            let window = t - mark.at;
+            if window < 3 * ttl {
+                continue;
+            }
+            let leases = window / ttl + 1;
+            let nudges = p.watch.nudges - mark.nudges;
+            let writes = p.watch.lease_writes - mark.lease_writes;
+            let reads = refreshes(&p.state) - mark.refreshes;
+            let residents = p.watch.quiet_cells.len() as u64;
+            let write_budget = 3 * leases + nudges + 2;
+            let read_budget = residents * (write_budget + 1);
+            let who = self.who(node);
+            self.stats.quiet_windows_judged += 1;
+            if writes > write_budget || reads > read_budget {
+                let detail = format!(
+                    "{who} made {writes} lease writes (budget {write_budget}) and {reads} \
+                     background record reads (budget {read_budget}) in a quiet window of {window} \
+                     ms, with {nudges} nudges, reading {residents} cells"
+                );
+                self.checker.bucket_ops_over_budget(t, &who, detail);
+            }
+        }
+    }
+
+    /// A fault touches `node`, or the whole bucket for `None`, from now
+    /// until `until`: the per-node windows the liveness monitors excuse.
+    pub(super) fn fault_span(&mut self, node: Option<usize>, until: Time) {
+        self.fault_spans.push((node, self.t, until));
+    }
+
+    /// The latest end of a fault touching `node` or the whole bucket that
+    /// overlaps `[from, to]`.
+    fn fault_end(&self, node: usize, from: Time, to: Time) -> Option<Time> {
+        (self.fault_spans.iter())
+            .filter(|(n, start, end)| n.is_none_or(|n| n == node) && *start <= to && *end >= from)
+            .map(|(_, _, end)| *end)
+            .max()
+    }
+
+    /// Someone deleted `cell`'s record, which named `owner` at `epoch`. If
+    /// that owner is up, holds the cell resident at that epoch with an
+    /// ownership proof its refresh reads again, and its lease vouches, its
+    /// own repair is judged (`judge_lost_repairs`).
+    pub(super) fn watch_lost_record(&mut self, cell: &str, owner: Option<&str>, epoch: Epoch) {
+        let Some(node) =
+            (0..self.machines.len()).find(|&n| Some(self.machines[n].name.as_str()) == owner)
+        else {
+            return;
+        };
+        let m = &self.machines[node];
+        let Some(p) = m.proc.as_ref() else {
+            return;
+        };
+        let ledger = p.state.ledger();
+        let judged = !ledger.fenced
+            && ledger.vouches
+            && ledger.cell(cell).is_some_and(|c| {
+                *c.phase == (Phase::Resident { epoch })
+                    && c.ownership_proof
+                    && c.release_op.is_none()
+            });
+        if judged {
+            let watch = LostWatch {
+                cell: cell.to_string(),
+                node,
+                inc: m.inc,
+                epoch,
+                from: self.t,
+            };
+            drop(ledger);
+            self.lost_watch.push(watch);
+        }
+    }
+
+    /// The bucket took a repair of `cell`'s record naming `owner` at
+    /// `epoch`: an owner repair under watch landed.
+    pub(super) fn lost_record_repaired(&mut self, cell: &str, owner: Option<&str>, epoch: Epoch) {
+        let bound = self.config.ttl_ms / 3 + OWNER_REPAIR_SLACK_MS;
+        let t = self.t;
+        let mut landed = Vec::new();
+        self.lost_watch.retain(|watch| {
+            let done = watch.cell == cell && watch.epoch == epoch;
+            if done {
+                landed.push((watch.node, t - watch.from));
+            }
+            !done
+        });
+        for (node, after) in landed {
+            if owner == Some(self.machines[node].name.as_str()) {
+                self.stats.lost_repairs_judged += 1;
+                self.stats.lost_repairs_slow += u64::from(after > bound / 2);
+            }
+        }
+    }
+
+    /// Watched: **a live owner writes its lost record back** within a
+    /// third of a lease and `OWNER_REPAIR_SLACK_MS` (`docs/guarantees.md`,
+    /// `lost_record.rs`). Excused: the owner died, paused or was cut off, a
+    /// bucket call of its failed, or it left the cell or its lease stopped
+    /// vouching, in the window.
+    pub(super) fn judge_lost_repairs(&mut self) {
+        let t = self.t;
+        let bound = self.config.ttl_ms / 3 + OWNER_REPAIR_SLACK_MS;
+        let mut kept = Vec::new();
+        for watch in std::mem::take(&mut self.lost_watch) {
+            if t < watch.from + bound {
+                kept.push(watch);
+                continue;
+            }
+            let m = &self.machines[watch.node];
+            let alive = m.inc == watch.inc && m.proc.is_some();
+            // An eviction or a release gave the cell up, which ends the
+            // owner's claim to repair it; a reset for the loss itself is
+            // what the property is about.
+            let still = alive && {
+                let ledger = m.proc().state.ledger();
+                let left = ledger.cell(&watch.cell).is_none_or(|c| {
+                    c.release_op.is_some()
+                        || matches!(
+                            c.phase,
+                            Phase::Dormant { .. }
+                                | Phase::EnsuringDurability { .. }
+                                | Phase::Cleaning { .. }
+                        )
+                });
+                ledger.vouches && !left
+            };
+            let disturbed = self.fault_end(watch.node, watch.from, t).is_some();
+            // Named again, by a write other than a repair.
+            let named =
+                self.store.bucket_owner(&watch.cell) == Some((Some(m.name.as_str()), watch.epoch));
+            if !still || disturbed || named {
+                continue;
+            }
+            self.stats.lost_repairs_judged += 1;
+            let who = self.who_at(watch.node, watch.inc);
+            let recorded = self.store.recorded_owner(&watch.cell);
+            let detail = format!(
+                "{who} held {} resident at epoch {} with a vouching lease when its record was \
+                 lost {} ms ago, and the record is {recorded:?}",
+                watch.cell,
+                watch.epoch,
+                t - watch.from
+            );
+            self.checker
+                .lost_record_unrepaired(t, &who, &watch.cell, detail);
+        }
+        self.lost_watch = kept;
+    }
+
+    /// The process on `node` is about to die: every cell the bucket names
+    /// it the owner of must be served elsewhere once its lease expires
+    /// (`judge_takeovers`). The audit's retirement is the audit's own goal.
+    pub(super) fn watch_takeovers(&mut self, node: usize) {
+        let m = &self.machines[node];
+        if m.retired {
+            return;
+        }
+        let Some(lease) = self.store.lease_record(&m.name) else {
+            return;
+        };
+        let expires_ms = lease.expires_ms;
+        for cell in &self.cell_names {
+            if let Some((Some(owner), epoch)) = self.store.recorded_owner(cell) {
+                if owner == m.name {
+                    self.takeovers.push(TakeoverWatch {
+                        cell: cell.clone(),
+                        owner: owner.to_string(),
+                        epoch,
+                        expires_ms,
+                        first: None,
+                    });
+                }
+            }
+        }
+    }
+
+    /// A request for `cell` reached a live process on `node`: if the cell's
+    /// dead owner's lease has expired on that ingress's clock, the takeover
+    /// clock starts.
+    pub(super) fn takeover_requested(&mut self, node: usize, cell: &str) {
+        if self.takeovers.is_empty() {
+            return;
+        }
+        let (t, wall) = (self.t, self.wall(node));
+        let authoritative = self.machines[node].proc().state.node_authoritative();
+        for watch in self.takeovers.iter_mut().filter(|w| w.cell == cell) {
+            if watch.first.is_none() && authoritative && wall >= watch.expires_ms {
+                watch.first = Some((t, node));
+            }
+        }
+    }
+
+    /// `cell` started at `epoch` on `node`: a takeover of a dead owner's
+    /// epoch below it is done.
+    pub(super) fn takeover_served(&mut self, node: usize, cell: &str, epoch: Epoch) {
+        let name = &self.machines[node].name;
+        let t = self.t;
+        let mut judged = 0;
+        self.takeovers.retain(|w| {
+            let served = w.cell == cell && (epoch > w.epoch || *name != w.owner);
+            if served && w.first.is_some_and(|(first, _)| first <= t) {
+                judged += 1;
+            }
+            !served
+        });
+        self.stats.takeovers_judged += judged;
+    }
+
+    /// Watched: **a dead owner's cell is served elsewhere** within a lease
+    /// and `TAKEOVER_SLACK_MS` of the first request after its lease expired
+    /// that reached a live, authoritative ingress; within two leases for a
+    /// lost record. Excused: a fault touching the ingress or the bucket in
+    /// the window, and in the fleet posture any machine down, which can
+    /// hold the dead session's log recovery.
+    pub(super) fn judge_takeovers(&mut self) {
+        let (t, ttl) = (self.t, self.config.ttl_ms);
+        let fleet_down = self.config.fleet && self.machines.iter().any(|m| !m.up());
+        let mut hits = Vec::new();
+        for (i, watch) in self.takeovers.iter().enumerate() {
+            let Some((first, ingress)) = watch.first else {
+                continue;
+            };
+            let lost = self.store.is_lost(&watch.cell);
+            let bound = if lost { 2 * ttl } else { ttl } + TAKEOVER_SLACK_MS;
+            if t < first + bound || fleet_down || self.fault_end(ingress, first, t).is_some() {
+                continue;
+            }
+            hits.push((i, ingress, first));
+        }
+        for (i, ingress, first) in hits.into_iter().rev() {
+            let watch = self.takeovers.remove(i);
+            self.stats.takeovers_judged += 1;
+            let detail = format!(
+                "{} of dead {} at epoch {} unserved {} ms after the first request past its \
+                 lease reached n{ingress}",
+                watch.cell,
+                watch.owner,
+                watch.epoch,
+                t - first
+            );
+            self.checker.takeover_slow(t, &watch.cell, detail);
         }
     }
 

@@ -43,8 +43,13 @@ pub(super) enum OperatorWork {
     Rebalance { cells: usize },
     /// The node adopts a new application generation.
     Deploy { max_age_ms: u64 },
-    /// A deploy's forced moves should all be done.
-    DeployDue { generation: u64, max_age_ms: u64 },
+    /// A deploy's forced moves should all be done, counting from `since`:
+    /// the deploy, or the end of the last fault that touched the node.
+    DeployDue {
+        generation: u64,
+        max_age_ms: u64,
+        since: u64,
+    },
 }
 
 impl World {
@@ -58,6 +63,7 @@ impl World {
             OperatorWork::Rebalance { .. } if !self.may_rebalance(node) => {}
             OperatorWork::Evict { cell } => self.evict(node, cell),
             OperatorWork::Nudge => {
+                self.machines[node].proc_mut().watch.nudges += 1;
                 let event = Event::NudgeNodeLease {
                     now_ms: 0,
                     now_mono_ms: 0,
@@ -69,7 +75,8 @@ impl World {
             OperatorWork::DeployDue {
                 generation,
                 max_age_ms,
-            } => self.judge_deploy(node, generation, max_age_ms),
+                since,
+            } => self.judge_deploy(node, generation, max_age_ms, since),
         }
     }
 
@@ -160,10 +167,9 @@ impl World {
             now_mono_ms: 0,
             // The planted bug forces every move at once, as celld did for a
             // cell still working once its minute was up.
-            max_age_ms: if self.config.mutation == Some(Mutation::CutWorkEarly) {
-                0
-            } else {
-                max_age_ms
+            max_age_ms: match self.config.mutation {
+                Some(Mutation::CutWorkEarly) => 0,
+                _ => max_age_ms,
             },
             eager_classes: Vec::new(),
         };
@@ -172,15 +178,15 @@ impl World {
         let since = self.mono(node);
         self.machines[node].proc_mut().deploy_age = Some((since, max_age_ms));
         self.drive(node, event);
-        // Watched only for a deploy in a quiet fleet: a fault can hold a
-        // move back for as long as it lasts.
-        if self.settled() {
-            let work = OperatorWork::DeployDue {
-                generation,
-                max_age_ms,
-            };
-            self.work(node, max_age_ms + DEPLOY_SLACK_MS, Work::Operator(work));
-        }
+        // A fault can hold a move back for as long as it lasts: the judge
+        // restarts the clock at the end of any fault that touched the node
+        // (`judge_deploy`).
+        let work = OperatorWork::DeployDue {
+            generation,
+            max_age_ms,
+            since: self.t,
+        };
+        self.work(node, max_age_ms + DEPLOY_SLACK_MS, Work::Operator(work));
     }
 
     /// The core admitted an eviction, or refused it at once.

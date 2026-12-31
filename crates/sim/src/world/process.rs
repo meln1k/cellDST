@@ -79,6 +79,7 @@ impl World {
         let memory = self.config.memory.map_or(0, |m| {
             let p = self.machines[node].proc();
             let (heaps, open) = (p.isolates.heaps() as u64, p.replicas.len() as u64);
+            let open = open + p.retained;
             let surge = match p.surge {
                 Some((bytes, until)) if self.t < until => bytes,
                 _ => 0,
@@ -124,6 +125,10 @@ impl World {
         self.judge_zombie(node);
         self.judge_resolved(node);
         self.judge_answered();
+        self.judge_holdings(node);
+        self.mark_quiet(node);
+        self.judge_lost_repairs();
+        self.judge_takeovers();
     }
 
     /// The process on `node` dies. Its open databases stay on disk as it
@@ -139,6 +144,7 @@ impl World {
             return;
         }
         self.judge_death(node);
+        self.watch_takeovers(node);
         let dead = self.machines[node].proc.take().expect("up");
         self.count_probes(&dead.state);
         self.note(|| format!("crash {who}{}", if wipe { " (disk wiped)" } else { "" }));

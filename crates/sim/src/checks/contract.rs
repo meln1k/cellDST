@@ -22,12 +22,26 @@ use super::{ledger, Checker, Hits, Installed};
 impl Checker {
     /// The core of process `who` is about to take `event`. What the event
     /// itself proves, `core_answered` needs for the same step.
-    pub fn core_asked(&mut self, who: &str, event: &Event) -> Asked {
+    /// `indexed` tells whether the core indexes an operation as an
+    /// in-flight cell operation before the step (`State::cell_op_indexed`).
+    pub fn core_asked(
+        &mut self,
+        who: &str,
+        event: &Event,
+        indexed: impl Fn(OpId) -> bool,
+    ) -> Asked {
         // Not `entry`, which would allocate a key at every event.
         if !self.cores.contains_key(who) {
             self.cores.insert(who.to_string(), Core::default());
         }
-        self.cores.get_mut(who).expect("inserted").asked(event)
+        let mut asked = self.cores.get_mut(who).expect("inserted").asked(event);
+        if let Event::OwnerReleased { op, .. }
+        | Event::OwnerCasCompleted { op, .. }
+        | Event::OwnerRepaired { op, .. } = event
+        {
+            asked.completed = indexed(*op).then_some(*op);
+        }
+        asked
     }
 
     /// The core of process `who` took the event `core_asked` was told of,
@@ -59,7 +73,27 @@ impl Checker {
         if effects.iter().any(|e| matches!(e, Effect::Halt { .. })) {
             core.halted(who, &mut hits);
         }
+        if let Some(op) = asked.completed.filter(|_| !ledger.fenced) {
+            reply_consumed(who, ledger, op, &mut hits);
+        }
         ledger::judge(who, ledger, &core.requests.offers, &mut hits);
+    }
+}
+
+impl Checker {
+    /// Watched, once the fleet is quiet: the bookkeeping of `who`'s core
+    /// holds only live work (`ledger::live_work`).
+    pub fn core_quiet(&mut self, t: u64, who: &str, ledger: &Ledger<'_>) {
+        let Some(core) = self.cores.get(who) else {
+            return;
+        };
+        let mut hits = Hits {
+            at_ms: t,
+            violations: &mut self.violations,
+            watched: &mut self.watched,
+            keys: &mut self.watched_keys,
+        };
+        ledger::live_work(who, ledger, &core.runtime_ops, &mut hits);
     }
 }
 
@@ -70,6 +104,9 @@ pub struct Asked {
     proving: bool,
     /// It reports this eviction proof successful.
     proved: Option<OpId>,
+    /// It completes this release, claim or repair, which the core indexed
+    /// as an in-flight cell operation before the step.
+    completed: Option<OpId>,
 }
 
 /// One process's core as its shell has seen it: what it was asked and what
@@ -81,6 +118,8 @@ pub(super) struct Core {
     runtimes: Runtimes,
     evictions: Evictions,
     ops: Ops,
+    /// The starts and publishes the shell has yet to report.
+    runtime_ops: BTreeSet<OpId>,
 }
 
 impl Core {
@@ -117,6 +156,10 @@ impl Core {
             }
             Event::RuntimeStarted { op, result, .. } => {
                 self.runtimes.started(*op, result.is_ok());
+                self.runtime_ops.remove(op);
+            }
+            Event::Published { op, .. } => {
+                self.runtime_ops.remove(op);
             }
             Event::AlarmFinished { op, cell, .. } => self.runtimes.handler_ended(cell, *op),
             // Nothing these ask or report is part of the contract. Listed
@@ -145,7 +188,6 @@ impl Core {
             | Event::SuccessorAdopted { .. }
             | Event::RestoreCompleted { .. }
             | Event::GenerationChanged { .. }
-            | Event::Published { .. }
             | Event::RuntimeStopped { .. }
             | Event::RuntimeStopFailed { .. }
             | Event::RuntimeStopCancelled { .. }
@@ -220,6 +262,10 @@ impl Core {
             }
             Effect::StartRuntime { op, cell, epoch } => {
                 self.runtimes.start(who, *op, cell, *epoch, hits);
+                self.runtime_ops.insert(*op);
+            }
+            Effect::Publish { op, .. } => {
+                self.runtime_ops.insert(*op);
             }
             Effect::StopRuntime {
                 cell, epoch, cause, ..
@@ -261,6 +307,9 @@ impl Core {
             Effect::VerifyOwnership { op, .. } => self.ops.verified(who, *op, hits),
             Effect::AbandonEvictionStop { op, .. } => self.ops.abandoned(who, *op, hits),
             Effect::ReconcileWakeEntry { cell, .. } => reconciled(who, ledger, cell, hits),
+            Effect::ReleaseOwner { cell, epoch, .. } => {
+                released_during_repair(who, ledger, cell, *epoch, hits);
+            }
             Effect::CasOwner {
                 cell,
                 guard,
@@ -286,9 +335,7 @@ impl Core {
             | Effect::ReadNodeLease { .. }
             | Effect::RecoverNodeLog { .. }
             | Effect::ReadCapacityPeers { .. }
-            | Effect::ReleaseOwner { .. }
             | Effect::AdoptReleased { .. }
-            | Effect::Publish { .. }
             | Effect::CloseWebSocket { .. } => {}
         }
     }
@@ -396,6 +443,44 @@ fn reconciled(who: &str, ledger: &Ledger<'_>, cell: &str, hits: &mut Hits<'_>) {
     if !held {
         hits.hit("wake-reconciled-unowned", format!("{who} {cell}"), || {
             format!("{who} reconciled {cell}'s wake entry while holding it in {phase:?}")
+        });
+    }
+}
+
+/// **A cell op's reply is consumed.** The step that delivers the
+/// completion of a release, a claim or a repair the core indexed as in
+/// flight consumes the index entry with it. One still indexed after its own
+/// completion had its slot overwritten while it was in flight
+/// (`take_cell_op`), and stays indexed for good. Meaningful unvalidated:
+/// with validation on, `State::validate` stops the run at the overwrite.
+fn reply_consumed(who: &str, ledger: &Ledger<'_>, op: OpId, hits: &mut Hits<'_>) {
+    if let Some(cell) = ledger.cell_ops.get(&op) {
+        hits.hit("cell-op-reply-dropped", format!("{who} {op}"), || {
+            format!("{who} took the completion of operation {op} on {cell} and left it indexed")
+        });
+    }
+}
+
+/// **No release before the owner's own repair lands.** While this node's
+/// write of its own lost record back is in flight (`Cell::restoring`), no
+/// release of the record starts: a release landing first finds no record
+/// and misses, and the repair then names this node after it gave the cell
+/// up (`may_release`). A release after the repair definitely failed clears
+/// the repair in the same step, so the books after it show none.
+fn released_during_repair(
+    who: &str,
+    ledger: &Ledger<'_>,
+    cell: &str,
+    epoch: Epoch,
+    hits: &mut Hits<'_>,
+) {
+    let repair = ledger.cell(cell).and_then(|c| c.repair_op);
+    if let Some(repair) = repair {
+        hits.hit("release-during-own-repair", format!("{who} {cell}"), || {
+            format!(
+                "{who} releases {cell} epoch {epoch} while its own repair (operation {repair}) \
+                 of the lost record is in flight"
+            )
         });
     }
 }
@@ -727,8 +812,8 @@ impl Ops {
 mod tests {
     use celld_logic::wake::AlarmSnapshot;
     use celld_logic::{
-        Channel, EvictSuccess, Failure, HaltReason, OwnershipBasis, RestoreSpec, RuntimeFailure,
-        WorkerRoute,
+        CasOutcome, Channel, EvictSuccess, Failure, HaltReason, OwnershipBasis, RestoreSpec,
+        RuntimeFailure, WorkerRoute,
     };
 
     use super::super::ledger::tests::Books;
@@ -739,7 +824,7 @@ mod tests {
     /// A core's step that leaves `books`: the event it took and the
     /// effects it returned.
     fn step_leaving(checker: &mut Checker, books: &Books, event: Event, effects: &[Effect]) {
-        let asked = checker.core_asked(WHO, &event);
+        let asked = checker.core_asked(WHO, &event, |_| true);
         checker.core_answered(0, WHO, asked, effects, &books.ledger());
     }
 
@@ -849,6 +934,58 @@ mod tests {
             result: Err(Failure::Definite),
         };
         step(&mut checker, finished, &[fire(7)]);
+        assert_eq!(checker.watched_kinds(), [] as [&str; 0]);
+    }
+
+    /// The planted bugs of `cell-op-reply-dropped` and
+    /// `release-during-own-repair` are in the core, so these hand each the
+    /// step it is for: a second release that overwrote the slot of one in
+    /// flight, whose completion then finds its op still indexed; and
+    /// `may_release` without its `restoring` arm.
+    #[test]
+    fn a_dropped_reply_and_a_release_under_repair_are_watched() {
+        let released = Event::OwnerReleased {
+            op: 5,
+            result: Ok(CasOutcome::Applied),
+        };
+        let indexed = Books {
+            ops: BTreeMap::from([(5, "c0".to_string())]),
+            ..Books::default()
+        };
+        let mut checker = Checker::default();
+        step_leaving(&mut checker, &indexed, released.clone(), &[]);
+        assert_eq!(checker.watched_kinds(), ["cell-op-reply-dropped"]);
+        // Consumed, or never indexed before the step: nothing.
+        let mut checker = Checker::default();
+        step_leaving(&mut checker, &Books::default(), released.clone(), &[]);
+        let asked = checker.core_asked(WHO, &released, |_| false);
+        checker.core_answered(0, WHO, asked, &[], &indexed.ledger());
+        assert_eq!(checker.watched_kinds(), [] as [&str; 0]);
+
+        let release = Effect::ReleaseOwner {
+            op: 8,
+            cell: "c0".to_string(),
+            epoch: 1,
+        };
+        let repairing = Books {
+            repair: Some(7),
+            ..Books::default()
+        };
+        let mut checker = Checker::default();
+        step_leaving(
+            &mut checker,
+            &repairing,
+            Event::BeginPreserve,
+            std::slice::from_ref(&release),
+        );
+        assert_eq!(checker.watched_kinds(), ["release-during-own-repair"]);
+        // A release after the repair definitely failed clears it first.
+        let mut checker = Checker::default();
+        let failed = Event::OwnerRepaired {
+            op: 7,
+            result: Err(Failure::Definite),
+        };
+        step_leaving(&mut checker, &Books::default(), failed, &[release]);
         assert_eq!(checker.watched_kinds(), [] as [&str; 0]);
     }
 

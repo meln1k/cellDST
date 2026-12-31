@@ -65,7 +65,7 @@ use celld_logic::{
     Timer, WebSocketId,
 };
 
-use self::judges::Watch;
+use self::judges::{LostWatch, TakeoverWatch, Watch};
 use crate::checks::Checker;
 use crate::coverage::{self, Coverage};
 use crate::store::Store;
@@ -353,6 +353,9 @@ struct Process {
     log: Option<Log>,
     /// The memory the last load sample measured.
     memory: u64,
+    /// Databases closed whose memory the samples still count
+    /// (`Mutation::RetainedOnClose`).
+    retained: u64,
     /// Memory no cell holds, in bytes, and when it passes.
     surge: Option<(u64, Time)>,
     /// Its readiness and its claim on the drain token.
@@ -390,6 +393,7 @@ impl Process {
             deploy_age: None,
             log: None,
             memory: 0,
+            retained: 0,
             surge: None,
             drain: drain::ProcDrain::default(),
         }
@@ -553,6 +557,14 @@ pub struct World {
     probes: [u64; Probe::COUNT],
     cell_names: Vec<String>,
     panic: Option<String>,
+    /// Every fault so far, by the node it touched, or `None` for the
+    /// bucket: (node, from, until). Recorded, never drawn: the liveness
+    /// monitors excuse what overlaps them (`judges.rs`).
+    fault_spans: Vec<(Option<usize>, Time, Time)>,
+    /// Lost records whose live owner's repair is being judged.
+    lost_watch: Vec<LostWatch>,
+    /// Dead owners' cells whose takeover is being judged.
+    takeovers: Vec<TakeoverWatch>,
 }
 
 impl World {
@@ -584,7 +596,7 @@ impl World {
         let core = core_config(&config);
         let store = Store::new(config.mutation);
         let cell_names = (0..config.cells).map(|c| format!("c{c}")).collect();
-        let checker = Checker::new(config.faults.clocks_can_disagree());
+        let checker = Checker::new(config.faults.clocks_can_disagree(config.ttl_ms));
         Self {
             seed,
             config,
@@ -631,6 +643,9 @@ impl World {
             recoveries: BTreeMap::new(),
             next_recovery: 0,
             panic: None,
+            fault_spans: Vec::new(),
+            lost_watch: Vec::new(),
+            takeovers: Vec::new(),
         }
     }
 
@@ -857,7 +872,8 @@ impl World {
                 _ => None,
             };
             let who = self.who(node);
-            let asked = self.checker.core_asked(&who, &event);
+            let state = &self.machines[node].proc().state;
+            let asked = (self.checker).core_asked(&who, &event, |op| state.cell_op_indexed(op));
             let state = &mut self.machines[node].proc_mut().state;
             let effects = on_event(state, event);
             (self.checker).core_answered(self.t, &who, asked, &effects, &state.ledger());
@@ -871,6 +887,8 @@ impl World {
             }
             for effect in effects {
                 self.record(node, "->", &effect);
+                self.judge_authority(node, &effect);
+                self.count_bucket_work(node, &effect);
                 self.execute(node, effect, &mut queue);
             }
             if self.machines[node]

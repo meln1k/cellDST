@@ -228,6 +228,12 @@ impl Store {
             })
     }
 
+    /// For a judge: the lease record the bucket holds for `node`, without
+    /// copying it.
+    pub fn lease_record(&self, node: &str) -> Option<&NodeLeaseRecord> {
+        self.leases.get(node).map(|(record, _, _)| record)
+    }
+
     pub fn cas_lease(
         &mut self,
         guard: &CasGuard,

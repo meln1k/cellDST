@@ -398,6 +398,7 @@ impl World {
             }
             return;
         }
+        self.takeover_requested(node, &cell);
         let shutdown = self.machines[node].proc().shutdown.is_some();
         if (via == Via::Client && socket.is_none() && shutdown) || self.preserving(node) {
             // A shutting-down node admits no new public request

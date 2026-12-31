@@ -159,6 +159,7 @@ impl World {
             self.stats.surges += 1;
             self.note(|| format!("n{node}'s memory surges by {mb} MB for {duration} ms"));
             self.disturbed_until(until);
+            self.fault_span(Some(node), until);
         }
         let gap = self.surge_gap();
         self.after(gap, Item::Surge);
@@ -184,6 +185,7 @@ impl World {
             format!("n{node}'s follower disk slows by up to {latency} ms for {duration} ms")
         });
         self.disturbed_until(self.t + duration);
+        self.fault_span(Some(node), self.t + duration);
         let gap = self.gray_gap();
         self.after(gap, Item::Gray);
     }
@@ -273,6 +275,7 @@ impl World {
         let kind = if suspend { "suspend" } else { "pause" };
         self.note(|| format!("{kind} n{node}#{inc} for {duration} ms"));
         self.disturbed_until(self.t + duration);
+        self.fault_span(Some(node), self.t + duration);
         self.after(duration, Item::Resume { node, inc });
     }
 
@@ -308,6 +311,7 @@ impl World {
         self.stats.partitions += 1;
         self.note(|| format!("partition n{node} ({mode:?}) for {duration} ms"));
         self.disturbed_until(self.t + duration);
+        self.fault_span(Some(node), self.t + duration);
         self.after(
             duration,
             Item::Heal {
@@ -344,6 +348,8 @@ impl World {
             // one a fault caused is part of the fault.
             self.disturbed_until(self.t + delay);
         }
+        // Down until it restarts, whatever killed it.
+        self.fault_span(Some(node), self.t + delay);
         self.after(delay, Item::Restart { node });
     }
 }

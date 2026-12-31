@@ -16,6 +16,7 @@
 mod checks;
 pub mod coverage;
 pub mod known;
+pub mod reach;
 mod rng;
 mod store;
 mod world;
@@ -318,10 +319,29 @@ pub enum Mutation {
     /// before its release named the storage error. The cell never leaves
     /// `Cleaning`. Caught by `liveness`.
     CleanupRetriesUnreadable,
+    /// The bucket applies a release of an owner record and the shell
+    /// reports it failed (`Failure::Definite`), as production maps every
+    /// release error, an applied write with a lost response included. The
+    /// core keeps the cell dormant over a record that no longer names it.
+    /// Caught by `held-cell-unrecorded`.
+    DropReleaseReply,
+    /// An owner's write of its own lost record back answers success but
+    /// never reaches the bucket, so peers hold the record for a lease and
+    /// repair it past the gap. Caught by `lost-record-unrepaired`.
+    OwnerRepairUnwritten,
+    /// A stopped cell's memory stays in the process's samples, as SQLite's
+    /// freed pages on the allocator's free lists did before the trim
+    /// (`main.rs`), so a cut yields nothing and the latch holds with idle
+    /// cells left. Caught by `walkdown-wedged`.
+    RetainedOnClose,
+    /// The shell nudges the core to renew its lease after every lease
+    /// write that applies, so renewals follow one another as fast as the
+    /// bucket answers. Caught by `bucket-ops-over-budget`.
+    LeaseNudgeEcho,
 }
 
 impl Mutation {
-    pub const ALL: [Mutation; 43] = [
+    pub const ALL: [Mutation; 47] = [
         Mutation::IgnoreCasGuard,
         Mutation::PhantomClaim,
         Mutation::SkipPublish,
@@ -365,6 +385,10 @@ impl Mutation {
         Mutation::CutWorkEarly,
         Mutation::StartFailureUnreported,
         Mutation::CleanupRetriesUnreadable,
+        Mutation::DropReleaseReply,
+        Mutation::OwnerRepairUnwritten,
+        Mutation::RetainedOnClose,
+        Mutation::LeaseNudgeEcho,
     ];
 }
 
@@ -725,13 +749,16 @@ fn drawn(seed: u64, salt: u64) -> Option<Rng> {
 }
 
 impl Faults {
-    /// Whether these faults let clocks disagree by more than a lease's
-    /// ownership margin: skewed, stepped, slowed or suspended. A read the
-    /// core released on its lease may then be stale (`docs/guarantees.md`).
-    pub fn clocks_can_disagree(&self) -> bool {
-        self.max_skew_ms > 0
+    /// Whether these faults let clocks disagree by more than the ownership
+    /// margin of a lease of `ttl_ms`: skewed by at least the margin between
+    /// two machines, stepped, slowed, or suspended. A read the core released
+    /// on its lease may then be stale (`docs/guarantees.md`). Each machine's
+    /// fixed skew is within `max_skew_ms` either way, so two disagree by
+    /// less than twice that; a suspend happens only to a paused process.
+    pub fn clocks_can_disagree(&self, ttl_ms: u64) -> bool {
+        2 * self.max_skew_ms >= ttl_ms / 3
             || self.clock_steps > 0.0
-            || self.suspend_probability > 0.0
+            || (self.suspend_probability > 0.0 && self.pauses > 0.0)
             || self.slow_mono_clock
     }
 
@@ -900,6 +927,22 @@ pub struct Stats {
     pub errors: u64,
     /// Load samples after which a node was shedding on memory pressure.
     pub shedding_samples: u64,
+    /// Lost records whose live, vouching owner's repair was judged
+    /// (`owner-repairs-lost-record`), and of those the ones repaired after
+    /// more than half their bound: near misses.
+    pub lost_repairs_judged: u64,
+    pub lost_repairs_slow: u64,
+    /// Takeovers of a dead owner's cell judged without excuse
+    /// (`takeover-slow`).
+    pub takeovers_judged: u64,
+    /// Deploys whose moves were judged once their faults were over
+    /// (`deploy-stuck`).
+    pub deploys_judged: u64,
+    /// Quiet windows of at least three leases whose bucket calls were
+    /// judged, one per process (`bucket-ops-over-budget`).
+    pub quiet_windows_judged: u64,
+    /// Latched walk-downs judged after settle (`walkdown-wedged`).
+    pub walkdowns_judged: u64,
 }
 
 /// What a run produced.
