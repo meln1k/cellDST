@@ -270,6 +270,10 @@ pub struct Compat {
     /// request's `signal` (Workerd worker-entrypoint.c++). Without it the
     /// signal never aborts.
     pub request_signal: bool,
+    /// `nodejs_compat_populate_process_env` (default on with `nodejs_compat`
+    /// for dates >= 2025-04-01): `process.env` holds the Worker's env before
+    /// the module evaluates (Workerd internal_process.ts getInitialEnv()).
+    pub populate_process_env: bool,
 }
 
 /// A non-main module the worker's main module may import, tagged by how the
