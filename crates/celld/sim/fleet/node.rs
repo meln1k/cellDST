@@ -101,7 +101,9 @@ impl Process<Bundle> for CelldNode {
         let node = format!("n{}", ctx.client_id());
         let bundle = ctx.providers().clone();
         let gate = Arc::new(ProcessGate::default());
-        let (core, clock) = run.boot(&node, &ip, &gate);
+        let world = moonpool_sim::SimTimeProvider::new(bundle.world.clone());
+        let wall_ms = move || crate::sim::moonpool::clock::world_wall_ms(&world);
+        let (core, clock) = run.boot(&node, &ip, &gate, wall_ms());
         let process = core.process.clone();
         let disk = crate::node_disk::NodeDisk::new(bundle.providers.storage().clone());
         let services = Arc::new(crate::host_services::HostServices::scripted());
@@ -167,6 +169,12 @@ impl Process<Bundle> for CelldNode {
         run.note(format!(
             "{process} exited {why}: {reason}; the supervisor restarts it in {delay} ms"
         ));
+        run.exited(&process, &node, wall_ms(), &reason);
+        run.tally_fault(if why == "unasked" {
+            "exit-unasked"
+        } else {
+            "exit-on-sigterm"
+        });
         // `main` exits, and the machine's supervisor starts it again. A
         // process moonpool reboots gracefully would otherwise keep its
         // tasks, its listener among them, until the grace runs out; an exit
@@ -246,16 +254,23 @@ impl Life {
         };
         host.set_wait_until(options.extras.drain_grace_ms > 0);
         host.set_ack_before_proof(options.planted(Mutation::EarlyAck));
+        host.set_stuck_proof(options.planted(Mutation::StuckProof));
         if let Some(bug) = options.planted.and_then(Mutation::l0_gc) {
             host.ltx().plant_l0_gc(bug);
         }
         if options.extras.alarms {
             host.set_alarms(true);
             host.set_silent_alarm(options.planted(Mutation::SilentAlarm));
+            host.set_unconsumed_alarm(options.planted(Mutation::UnconsumedAlarm));
             // `main.rs` installs the arm gate beside the bucket client.
+            let flusher = crate::wake::WakeFlusher::new();
+            (flusher.inclusive_retire).store(
+                options.planted(Mutation::InclusiveWakeRetire),
+                Ordering::SeqCst,
+            );
             crate::wake_entry::set_arm_gate(crate::wake_entry::ArmGate {
                 bucket: bucket.clone(),
-                flusher: Arc::new(crate::wake::WakeFlusher::new()),
+                flusher: Arc::new(flusher),
             });
         }
         run.hosted(&node, &host);
@@ -308,6 +323,8 @@ impl Life {
             ownership,
             durability: Arc::default(),
             drain_grace_ms: options.extras.drain_grace_ms,
+            keep_token: options.planted(Mutation::KeepDrainToken),
+            grace_from_hand_off: options.planted(Mutation::GraceFromHandOff),
         };
         let recovered = Arc::new(AtomicBool::new(false));
         let serving = Serving {
@@ -397,12 +414,22 @@ impl Life {
         // SIGTERM drains the node while its core runs on, as `main` does.
         let stop = async {
             sigterm.cancelled().await;
+            let sigterm_ms = world_ms();
+            run.sigterm(
+                &core.process,
+                &node,
+                sigterm_ms,
+                options.extras.drain_grace_ms,
+            );
             let stop = drain_and_seal(&app, &shutdown, &node).await;
             let now_ms = bundle.providers.time().now().as_millis() as u64;
             run.catch_up(&trace);
-            for finding in judge_stop(&run.store(), &node, &stop, &core, now_ms) {
+            let at = (sigterm_ms, world_ms());
+            let (findings, left) = judge_stop(&run.store(), &node, &stop, &core, now_ms, at);
+            for finding in findings {
                 run.watch(finding);
             }
+            left.into_iter().for_each(|left| run.left_record(left));
             stop.reason()
         };
         let reason = asyncrt::select! {

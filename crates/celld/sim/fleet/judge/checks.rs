@@ -141,8 +141,12 @@ pub(super) const ALARM_SLACK_MS: i64 = 30_000;
 ///   ever shown its alarm's time. A step back between the core's firing
 ///   and the handler's start, which the CPU model leaves time for, is not
 ///   early: the core fired on a reading that had reached it.
-/// - **alarm-refired**: a read holds one alarm's firing twice, which the
-///   at-least-once contract allows.
+/// - **alarm-repeated**: a read holds one alarm's firing twice, though its
+///   token was armed once. The scripted handler appends its marker and
+///   consumes the alarm in one transaction, so a lost commit loses both,
+///   and a second marker in one lineage is a second run on a database that
+///   held the first's consumption (`docs/guarantees.md`: "one
+///   installation's consumption is not repeated"), not at-least-once.
 /// - **alarm-unarmed**: a read holds a firing without the write that armed
 ///   it before it.
 pub(super) fn alarm_checks(
@@ -187,9 +191,10 @@ pub(super) fn alarm_checks(
                 let Some(armed) = value.strip_suffix('!') else {
                     continue;
                 };
-                if !seen.insert(value) {
+                let armed_once = arms.iter().filter(|(_, arm, _)| arm == armed).count() < 2;
+                if !seen.insert(value) && armed_once {
                     findings.push(format!(
-                        "alarm-refired: a read of {cell} holds {value} twice"
+                        "alarm-repeated: a read of {cell} holds {value} twice, armed once"
                     ));
                 }
                 if !log[..index].iter().any(|earlier| earlier == armed) {
@@ -223,4 +228,61 @@ pub(super) fn alarm_checks(
     findings.sort();
     findings.dedup();
     findings
+}
+
+/// How long a client op may take: the operation deadline (30 s,
+/// `operation_deadline_ms`), which bounds the durability wait too, and 5 s
+/// of slack.
+const OP_BOUND_MS: i64 = 35_000;
+
+/// **op-unbounded** (watched): a client op that timed out on the harness
+/// client's 10 s hop timeout, or took longer than [`OP_BOUND_MS`], or was
+/// still outstanding when the run ended, though no fault explains it: no
+/// node was paused, partitioned from the bucket, killed or restarting, and
+/// no bucket request hung, during it. moonpool's network and storage
+/// faults are not timed here, so with those extras an op during the chaos
+/// window is excused. Returns the findings and how many ops of the healed
+/// phase it judged.
+pub(super) fn op_bounds(
+    ops: &[Op],
+    timeline: &super::super::timeline::Timeline,
+    failed: &[crate::sim::io::store::Failed],
+    chaos_end_ms: i64,
+    run_end_ms: i64,
+    moonpool_chaos: bool,
+) -> (Vec<String>, u64) {
+    let mut findings = Vec::new();
+    let mut healed = 0;
+    let explained = |from: i64, to: i64| {
+        (moonpool_chaos && from < chaos_end_ms)
+            || (super::super::NODES.iter())
+                .any(|node| timeline.cut_off(node, from, to) || timeline.down(node, from, to))
+            || (failed.iter()).any(|failed| {
+                failed.fate.starts_with("hang") && failed.sent_ms <= to && failed.at_ms >= from
+            })
+    };
+    for (index, op) in ops.iter().enumerate() {
+        let timed_out = matches!(&op.result, Err(error) if error.contains("timed out"));
+        let took = op.end_ms - op.start_ms;
+        if op.start_ms >= chaos_end_ms {
+            healed += 1;
+        }
+        if !(timed_out || took > OP_BOUND_MS) || explained(op.start_ms, op.end_ms) {
+            continue;
+        }
+        let asked = timeline.asked.get(index).map_or("?", String::as_str);
+        findings.push(format!(
+            "op-unbounded: {} via {asked} from {} took {took} ms: {:?}",
+            op.cell, op.start_ms, op.result
+        ));
+    }
+    for (index, outstanding) in &timeline.outstanding {
+        if !explained(outstanding.since_ms, run_end_ms) {
+            findings.push(format!(
+                "op-unbounded: client {index}'s request to {} via {} from {} never ended",
+                outstanding.cell, outstanding.node, outstanding.since_ms
+            ));
+        }
+    }
+    (findings, healed)
 }

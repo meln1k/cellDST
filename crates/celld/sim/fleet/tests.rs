@@ -220,6 +220,11 @@ fn every_planted_bug_is_caught() {
         compaction: true,
         ..Default::default()
     });
+    let grace = with(Extras {
+        drain: true,
+        drain_grace_ms: 10_000,
+        ..Default::default()
+    });
     for (mutation, options, check) in [
         (Mutation::EarlyAck, plain, "lost-write"),
         (Mutation::KeepCoveredL0, compaction, "l0-covered"),
@@ -234,6 +239,18 @@ fn every_planted_bug_is_caught() {
         (Mutation::HideLtx, lost_record, "claim-over-lost-record"),
         (Mutation::EagerHandoffAck, drain, "handoff-unclaimed"),
         (Mutation::SilentAlarm, alarms, "alarm-lost"),
+        (Mutation::GcSkipsTombstone, alarms, "lease-deleted-live"),
+        (
+            Mutation::InclusiveWakeRetire,
+            alarms,
+            "wake-delete-unretired",
+        ),
+        (Mutation::UnconsumedAlarm, alarms, "alarm-repeated"),
+        (Mutation::StuckProof, plain, "op-unbounded"),
+        (Mutation::LostLeaseAsRejected, plain, "cas-misreported"),
+        (Mutation::KeepDrainToken, drain, "drain-token-left"),
+        (Mutation::GraceFromHandOff, grace, "grace-work-cut"),
+        (Mutation::CompactionDropsLast, compaction, "ltx-l1-mismatch"),
     ] {
         let options = NodeOptions {
             planted: Some(mutation),
@@ -242,10 +259,14 @@ fn every_planted_bug_is_caught() {
         // `HideLtx` is caught only when a peer claims before the owner
         // restores its own record, which its next ownership read does; the
         // first seed of a lost-record sweep with it to reach that is 9.
-        // `DeleteUncoveredL0` deletes data, so some seeds reach no verdict:
-        // their cells never restore and a client's workload is lost. Such a
-        // seed catches nothing; for every other bug it fails the test.
-        let loses_verdicts = mutation == Mutation::DeleteUncoveredL0;
+        // `DeleteUncoveredL0` and `CompactionDropsLast` lose data and
+        // `StuckProof` hangs writes, so some seeds reach no verdict: their
+        // cells never restore or a client's workload is lost. Such a seed
+        // catches nothing; for every other bug it fails the test.
+        let loses_verdicts = matches!(
+            mutation,
+            Mutation::DeleteUncoveredL0 | Mutation::CompactionDropsLast | Mutation::StuckProof
+        );
         let caught = (0..12).find(|seed| {
             let fleet = if loses_verdicts {
                 run(*seed, options).fleet

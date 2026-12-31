@@ -31,6 +31,30 @@ pub(super) enum Mutation {
     DeleteUncoveredL0,
     /// L0 GC deletes an epoch's newest L0 object.
     DeleteNewestL0,
+    /// Dead-node GC deletes a lease without its tombstone landing first
+    /// (planted in the store: the tombstone answers as applied and changes
+    /// nothing).
+    GcSkipsTombstone,
+    /// A conditional lease write that applied and then lost its response
+    /// or answered late is reported to the core as rejected (planted in the
+    /// store).
+    LostLeaseAsRejected,
+    /// Eager wake cleanup deletes the entry of the identity its retirement
+    /// record keeps (`WakeFlusher::inclusive_retire`).
+    InclusiveWakeRetire,
+    /// An alarm handler appends its marker and leaves the alarm
+    /// unconsumed, so it runs again.
+    UnconsumedAlarm,
+    /// No durability proof of `do:c0` ever settles, so its writes hang.
+    StuckProof,
+    /// A graceful stop never releases the drain token.
+    KeepDrainToken,
+    /// A drain's grace ends where its handoff begins, so the core cancels
+    /// running work at once.
+    GraceFromHandOff,
+    /// Compaction writes an L1 object without its last page (planted in
+    /// the store).
+    CompactionDropsLast,
 }
 
 impl Mutation {
@@ -225,6 +249,14 @@ pub(super) fn from_environment() -> impl Fn(u64) -> NodeOptions {
             "keep-covered-l0" => Mutation::KeepCoveredL0,
             "delete-uncovered-l0" => Mutation::DeleteUncoveredL0,
             "delete-newest-l0" => Mutation::DeleteNewestL0,
+            "gc-skips-tombstone" => Mutation::GcSkipsTombstone,
+            "lost-lease-as-rejected" => Mutation::LostLeaseAsRejected,
+            "inclusive-wake-retire" => Mutation::InclusiveWakeRetire,
+            "unconsumed-alarm" => Mutation::UnconsumedAlarm,
+            "stuck-proof" => Mutation::StuckProof,
+            "keep-drain-token" => Mutation::KeepDrainToken,
+            "grace-from-hand-off" => Mutation::GraceFromHandOff,
+            "compaction-drops-last" => Mutation::CompactionDropsLast,
             other => panic!("no mutation {other}"),
         });
     let posture = match std::env::var("CELLD_SIM_POSTURE").as_deref() {

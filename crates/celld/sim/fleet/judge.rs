@@ -6,10 +6,12 @@ mod checks;
 use super::core_view::CoreView;
 use super::coverage::{self, Coverage, SharedTally};
 use super::options::{NodeOptions, Posture};
-use super::{heal_ms, props, CELLS, NODES};
-use crate::sim::io::store::{Mutation, SimStore};
+use super::timeline::Timeline;
+use super::{heal_ms, props, shutdown, CELLS, NODES, RUN_MS};
+use crate::sim::io::cell_host::HostView;
+use crate::sim::io::store::{Failed, Mutation, SimStore};
 use bytes::Bytes;
-use checks::{alarm_checks, check, one_writer_per_epoch};
+use checks::{alarm_checks, check, one_writer_per_epoch, op_bounds};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// One operation as its client saw it, timed on the simulation's clock.
@@ -93,6 +95,14 @@ pub(super) struct Record {
     pub(super) history: Vec<String>,
     /// Each alarm a client asked for.
     pub(super) arms: Vec<(&'static str, String, i64)>,
+    /// When the faults and processes came and went.
+    pub(super) timeline: Timeline,
+    /// Every bucket request that met a fault.
+    pub(super) failed: Vec<Failed>,
+    /// Each fault kind's injections, as the run counted them.
+    pub(super) fault_tally: BTreeMap<String, u64>,
+    /// Every process's cell host, by process.
+    pub(super) hosted: Vec<(String, HostView)>,
 }
 
 /// Judge one run.
@@ -107,6 +117,10 @@ pub(super) fn judge(record: Record, options: NodeOptions) -> FleetRun {
         faults,
         history,
         arms,
+        timeline,
+        failed,
+        fault_tally,
+        hosted,
     } = record;
     let changes = store.mutations_with_bodies();
     // `log/<node>/<generation>.e<epoch>.loss.json`: who declared each when,
@@ -216,11 +230,80 @@ pub(super) fn judge(record: Record, options: NodeOptions) -> FleetRun {
             watched.push(line);
         }
     }
+    // The checks over the run's records of time (`timeline.rs`) and of
+    // faulted requests, all watched.
+    let mut situations: BTreeMap<&'static str, u64> = BTreeMap::new();
+    let leases = props::lease::check(&changes, &cores, &timeline, &failed);
+    situations.insert("lease-delete", leases.deletes);
+    situations.insert("renewal-judged", leases.renewals_judged);
+    situations.insert("renewal-after-back-step", leases.after_back_step);
+    situations.insert("lease-cas-ambiguous-applied", leases.ambiguous_applied);
+    let recoveries = props::recovery::check(&changes);
+    situations.insert("recovery-claim-taken-over", recoveries.taken_over);
+    situations.insert("foreign-epoch-ltx-put", recoveries.foreign_puts);
+    let (wake_findings, wake_deletes) = props::wake::check(&changes);
+    situations.insert("wake-entry-delete", wake_deletes);
+    let (chain_findings, l1_judged) = props::ltx_chain::check(&changes);
+    situations.insert("l1-judged", l1_judged);
+    for (kind, finding) in (leases.findings.into_iter())
+        .chain(recoveries.findings)
+        .chain(wake_findings)
+        .chain(chain_findings)
+    {
+        watched.push(format!("{kind}: {finding}"));
+    }
+    situations.insert("alarm-fired", fired.len() as u64);
+    let wall = |ms: u64| crate::sim::moonpool::clock::WALL_EPOCH_MS + ms as i64;
+    let run_end_ms = (ops.iter().map(|op| op.end_ms))
+        .max()
+        .unwrap_or_default()
+        .max(wall(RUN_MS + heal_ms()));
+    let moonpool_chaos = options.extras.network || options.extras.storage;
+    let (bounds, healed) = op_bounds(
+        &ops,
+        &timeline,
+        &failed,
+        wall(RUN_MS),
+        run_end_ms,
+        moonpool_chaos,
+    );
+    watched.extend(bounds);
+    situations.insert("op-judged-healed", healed);
+    let (unserved, left_judged) = shutdown::left_unserved(&timeline, &changes, &ops);
+    watched.extend(unserved);
+    situations.insert("left-record-judged", left_judged);
+    let (cut, ran_over) = shutdown::grace_work(&timeline, &hosted, &cores);
+    watched.extend(cut);
+    situations.insert("grace-ended-with-work", ran_over);
+    let cut_at_end = (timeline.kills.iter())
+        .filter(|(_, cause, _)| cause == "grace_period_expired")
+        .count();
+    situations.insert("stop-cut-by-chaos-end", cut_at_end as u64);
     let tallies: Vec<SharedTally> = cores.iter().map(|core| core.tally.clone()).collect();
-    let coverage = coverage::of_run(
+    let mut coverage = coverage::of_run(
         &tallies,
         (changes.iter()).map(|(change, _)| (change.op, change.path.as_str())),
     );
+    let mut faults_seen = fault_tally;
+    for failed in &failed {
+        let kind = match failed.fate {
+            "partitioned" | "partitioned-response" => "store-partitioned",
+            "hang-timeout" | "hang-late" => "store-hang",
+            "slow" => "store-slow",
+            "lost-response" => "store-lost-response",
+            _ => "store-unavailable",
+        };
+        *faults_seen.entry(kind.to_string()).or_default() += 1;
+    }
+    for (name, times) in faults_seen.into_iter().filter(|(_, times)| *times > 0) {
+        coverage.insert(("fault", name), times);
+    }
+    for name in coverage::enabled_faults(options) {
+        coverage.insert(("fault-enabled", name.to_string()), 1);
+    }
+    for (name, times) in situations.into_iter().filter(|(_, times)| *times > 0) {
+        coverage.insert(("situation", name.to_string()), times);
+    }
     let mut trace = faults.clone();
     trace.extend(ops.iter().map(|op| format!("{op:?}")));
     trace.extend(history);

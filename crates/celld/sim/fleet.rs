@@ -40,6 +40,7 @@ mod shutdown;
 mod sweep;
 #[cfg(test)]
 mod tests;
+mod timeline;
 
 use std::sync::{Arc, Mutex};
 

@@ -4,6 +4,7 @@
 
 use super::judge::{judge, FleetRun, Op};
 use super::run::{Bundle, Config, Run};
+use super::timeline::Outstanding;
 use super::{heal_ms, CELLS, CLIENTS, NODES, RUN_MS};
 use crate::sim::moonpool::clock::world_wall_ms;
 use crate::sim::moonpool::wire::{call_cell, Wire};
@@ -78,9 +79,20 @@ impl Client {
             if let (Some(value), Some(at_ms)) = (&write, arm_at) {
                 self.run.arm(cell, value.clone(), at_ms);
             }
+            let asked = node.clone();
+            let outstanding = Outstanding {
+                cell,
+                node: asked.clone(),
+                since_ms: start_ms,
+            };
+            self.run.outstanding(index, Some(outstanding));
             let answered = self.request(node, cell, &method, &body).await;
             let end_ms = self.wall_ms();
-            (self.run).record_op(Op::answered(cell, write, start_ms, end_ms, answered));
+            self.run.outstanding(index, None);
+            (self.run).record_op(
+                Op::answered(cell, write, start_ms, end_ms, answered),
+                &asked,
+            );
         }
     }
 
@@ -103,7 +115,7 @@ impl Client {
                     ));
                 }
                 let end_ms = self.wall_ms();
-                (self.run).record_op(Op::answered(cell, None, start_ms, end_ms, served));
+                (self.run).record_op(Op::answered(cell, None, start_ms, end_ms, served), node);
             }
         }
     }

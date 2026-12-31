@@ -58,6 +58,14 @@ struct HostInner {
     silent_alarm: std::sync::atomic::AtomicBool,
     /// Each alarm handler this host ran.
     fired: Arc<Mutex<Vec<Fired>>>,
+    /// A planted bug: an alarm handler appends its marker and leaves the
+    /// alarm unconsumed.
+    unconsumed_alarm: std::sync::atomic::AtomicBool,
+    /// A planted bug: no durability proof of `do:c0` ever settles.
+    stuck_proof: std::sync::atomic::AtomicBool,
+    /// When each cell's runtime stopped and each `waitUntil` ran
+    /// (`Lifecycle`), for the grace check.
+    lifecycle: Arc<Mutex<Lifecycle>>,
     world_ms: WorldClock,
     /// The highest reading the node's own clock has given.
     node_seen_ms: WorldClock,
@@ -89,10 +97,21 @@ pub struct Fired {
     pub node_ms: i64,
 }
 
+/// When a host's cells stopped and its `waitUntil` work ran, on the
+/// simulation's wall clock.
+#[derive(Clone, Debug, Default)]
+pub struct Lifecycle {
+    /// Each `waitUntil`: its cell, when it began, and when it settles.
+    pub work: Vec<(String, i64, i64)>,
+    /// Each runtime stop: its cell, its epoch and when it began.
+    pub stops: Vec<(String, u64, i64)>,
+}
+
 /// A [`SimCellHost`] as a run's checks see it ([`SimCellHost::view`]).
 #[derive(Clone)]
 pub struct HostView {
     fired: Arc<Mutex<Vec<Fired>>>,
+    lifecycle: Arc<Mutex<Lifecycle>>,
     host: std::sync::Weak<HostInner>,
 }
 
@@ -100,6 +119,11 @@ impl HostView {
     /// Each alarm handler the host ran, in order.
     pub fn fired(&self) -> Vec<Fired> {
         self.fired.lock().unwrap().clone()
+    }
+
+    /// When the host's cells stopped and its `waitUntil` work ran.
+    pub fn lifecycle(&self) -> Lifecycle {
+        self.lifecycle.lock().unwrap().clone()
     }
 
     /// Whether the host lives and runs a cell now.
@@ -230,6 +254,9 @@ impl SimCellHost {
                 alarms: Default::default(),
                 silent_alarm: Default::default(),
                 fired: Default::default(),
+                unconsumed_alarm: Default::default(),
+                stuck_proof: Default::default(),
+                lifecycle: Default::default(),
                 world_ms,
                 node_seen_ms,
                 services: crate::asyncrt::services(),
@@ -237,6 +264,20 @@ impl SimCellHost {
                 observer,
             }),
         })
+    }
+
+    /// Plant the stuck-proof bug; see `HostInner`.
+    pub fn set_stuck_proof(&self, stuck: bool) {
+        self.inner
+            .stuck_proof
+            .store(stuck, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Plant the unconsumed-alarm bug; see `HostInner`.
+    pub fn set_unconsumed_alarm(&self, unconsumed: bool) {
+        self.inner
+            .unconsumed_alarm
+            .store(unconsumed, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Plant the early-acknowledgement bug; see `HostInner`.
@@ -311,6 +352,7 @@ impl SimCellHost {
     pub fn view(&self) -> HostView {
         HostView {
             fired: self.inner.fired.clone(),
+            lifecycle: self.inner.lifecycle.clone(),
             host: Arc::downgrade(&self.inner),
         }
     }
@@ -385,6 +427,12 @@ impl SimCellHost {
                 .wait_until
                 .load(std::sync::atomic::Ordering::SeqCst)
         {
+            let began_ms = (self.inner.world_ms)();
+            (self.inner.lifecycle.lock().unwrap().work).push((
+                cell.clone(),
+                began_ms,
+                began_ms + WAIT_UNTIL_MS as i64,
+            ));
             crate::asyncrt::spawn(async move {
                 crate::asyncrt::sleep(std::time::Duration::from_millis(WAIT_UNTIL_MS)).await;
                 drop(settled);
@@ -684,6 +732,9 @@ impl SimCellHost {
             .detach();
             return Ok((position, celld_logic::ProofSource::Bucket));
         }
+        if cell == "do:c0" && (self.inner.stuck_proof).load(std::sync::atomic::Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
         self.inner.ltx.await_durable(cell, epoch, position).await
     }
 
@@ -693,6 +744,8 @@ impl SimCellHost {
         epoch: u64,
         mode: StopMode,
     ) -> anyhow::Result<()> {
+        let at_ms = (self.inner.world_ms)();
+        (self.inner.lifecycle.lock().unwrap().stops).push((cell.to_string(), epoch, at_ms));
         self.take_runtime(cell, epoch).await;
         let ltx = &self.inner.ltx;
         match mode {
@@ -761,6 +814,7 @@ impl SimCellHost {
         let due_by = scheduled_ms.max(crate::asyncrt::wall_ms());
         let (node_ms, world_ms) = ((self.inner.node_seen_ms)(), (self.inner.world_ms)());
         let silent = (self.inner.silent_alarm).load(std::sync::atomic::Ordering::SeqCst);
+        let unconsumed = (self.inner.unconsumed_alarm).load(std::sync::atomic::Ordering::SeqCst);
         let observe = self.alarm_observer();
         let connection = lock_open(connection, &cell).await?;
         let (scope, cached) = (cell.clone(), alarm.clone());
@@ -781,6 +835,9 @@ impl SimCellHost {
                 crate::storage::atomically(&connection, |c| {
                     if !silent {
                         append_log(c, &format!("{token}!"))?;
+                    }
+                    if unconsumed {
+                        return Ok(());
                     }
                     Ok(crate::storage::consume_alarm(c, &scope, at_ms)?)
                 })?;

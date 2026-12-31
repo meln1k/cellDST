@@ -66,6 +66,44 @@ pub struct Mutation {
     pub answered: bool,
 }
 
+/// One request that met a fault: it failed, it applied with its response
+/// lost, or it answered late. Kept beside the mutations, out of the trace,
+/// so a check can excuse what a fault explains.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Failed {
+    /// When the caller sent it and when it heard back or gave up, on the
+    /// simulation's wall clock.
+    pub sent_ms: i64,
+    pub at_ms: i64,
+    pub domain: String,
+    pub op: &'static str,
+    /// The key, or the listed prefix.
+    pub path: String,
+    /// `unavailable`, `partitioned`, `hang-timeout`, `hang-late`, `slow`,
+    /// `lost-response` or `partitioned-response`.
+    pub fate: &'static str,
+    /// Whether the store applied it.
+    pub applied: bool,
+}
+
+/// Planted store bugs (`Mutation` in `sim/fleet/options.rs`) that stand in
+/// for a shell bug the bucket's history shows the same way.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StorePlants {
+    /// A lease tombstone (`expires_ms: 0` on `nodes/<n>.json`) answers as
+    /// applied and changes nothing, so dead-node GC's delete removes the
+    /// record it meant to fence, as a GC that deletes without
+    /// tombstoning first does.
+    pub gc_skips_tombstone: bool,
+    /// A conditional lease write that applied and then lost its response
+    /// or answered late answers as a clean rejection, as a classifier that
+    /// reads a lost response or a timeout as "did not commit" would.
+    pub lost_lease_as_rejected: bool,
+    /// An L1 LTX object loses its last page on its way in, as a compaction
+    /// that drops its last input's pages writes it.
+    pub drop_l1_page: bool,
+}
+
 /// The shared simulated bucket.
 #[derive(Clone, Debug, Default)]
 pub struct SimStore {
@@ -93,6 +131,10 @@ struct StoreState {
     /// `mutations`: a read changes nothing, so it is cost, not history, and
     /// stays out of the trace.
     read_bytes: BTreeMap<(String, String), u64>,
+    /// Every request that met a fault, in the order they ended; out of the
+    /// trace, like `read_bytes`.
+    failed: Vec<Failed>,
+    plants: StorePlants,
 }
 
 #[derive(Clone, Debug)]
@@ -201,6 +243,16 @@ impl SimStore {
         state.mutations.last_mut().unwrap().answered = true;
     }
 
+    /// Plant the store bugs `plants` names.
+    pub fn set_plants(&self, plants: StorePlants) {
+        self.inner.lock().unwrap().plants = plants;
+    }
+
+    /// Every request that met a fault, in the order they ended.
+    pub fn failed(&self) -> Vec<Failed> {
+        self.inner.lock().unwrap().failed.clone()
+    }
+
     /// Cut `domain` off from the store, or reconnect it.
     pub fn set_partitioned(&self, domain: &str, partitioned: bool) {
         let mut state = self.inner.lock().unwrap();
@@ -267,6 +319,8 @@ impl SimStore {
 #[derive(Clone, Copy, Debug)]
 struct Trip {
     latency_ms: u64,
+    /// The latency is ten times its draw.
+    slow: bool,
     /// The request fails before the store sees it.
     unavailable: bool,
     /// The store applies the request and the response is lost.
@@ -340,7 +394,8 @@ impl WorldLink {
     fn trip(&self, faults: &StoreFaults, retried: bool) -> Trip {
         let per = |per_mille: u32| f64::from(per_mille) / 1_000.0;
         let mut latency_ms = moonpool_sim::sim_random_range_or_default(faults.latency_ms.clone());
-        if moonpool_sim::buggify_named!("celld.store.slow", per(faults.slow_per_mille)) {
+        let slow = moonpool_sim::buggify_named!("celld.store.slow", per(faults.slow_per_mille));
+        if slow {
             latency_ms *= 10;
         }
         let unavailable = moonpool_sim::buggify_named!(
@@ -358,6 +413,7 @@ impl WorldLink {
             .then(|| Hang::draw(retried));
         Trip {
             latency_ms,
+            slow,
             unavailable,
             lost,
             hang,
@@ -400,6 +456,7 @@ impl StoreClient {
     async fn request<T: Send + 'static>(
         &self,
         op: &'static str,
+        path: String,
         retried: bool,
         apply: Apply<T>,
     ) -> object_store::Result<T> {
@@ -407,17 +464,37 @@ impl StoreClient {
         let domain = link.domain();
         let faults = store.inner.lock().unwrap().faults.clone();
         let trip = link.trip(&faults, retried);
+        let sent_ms = link.world_wall_ms();
+        // Note a faulted request's fate; it draws nothing.
+        let failed = |state: &mut StoreState, fate: &'static str, applied: bool| {
+            state.failed.push(Failed {
+                sent_ms,
+                at_ms: link.world_wall_ms(),
+                domain: domain.clone(),
+                op,
+                path: path.clone(),
+                fate,
+                applied,
+            });
+        };
         let timed_out = || unreachable_error(op, "the request timed out");
         link.sleep(Duration::from_millis(trip.latency_ms / 2)).await;
         if let Some(hang) = trip.hang.filter(|hang| !hang.applied) {
             link.sleep(Duration::from_millis(hang.ms)).await;
             if !hang.answered {
+                failed(&mut store.inner.lock().unwrap(), "hang-timeout", false);
                 return Err(timed_out());
             }
         }
         let (applied, first_mutation) = {
             let mut state = store.inner.lock().unwrap();
             if trip.unavailable || state.partitioned.contains(&domain) {
+                let fate = if trip.unavailable {
+                    "unavailable"
+                } else {
+                    "partitioned"
+                };
+                failed(&mut state, fate, false);
                 return Err(unreachable_error(op, "the store was unreachable"));
             }
             let first_mutation = state.mutations.len();
@@ -432,11 +509,36 @@ impl StoreClient {
             .await;
         if let Some(hang) = trip.hang.filter(|hang| hang.applied) {
             link.sleep(Duration::from_millis(hang.ms)).await;
+            failed(&mut store.inner.lock().unwrap(), "hang-timeout", true);
             return Err(timed_out());
         }
         let mut state = store.inner.lock().unwrap();
         if trip.lost || state.partitioned.contains(&domain) {
+            let fate = if trip.lost {
+                "lost-response"
+            } else {
+                "partitioned-response"
+            };
+            failed(&mut state, fate, true);
+            let lease = op == "put" && !retried && path.starts_with("nodes/");
+            if lease && state.plants.lost_lease_as_rejected && applied.is_ok() {
+                return Err(object_store::Error::Precondition {
+                    path: path.clone(),
+                    source: "planted: a lost response reads as a rejection".into(),
+                });
+            }
             return Err(unreachable_error(op, "the response was lost"));
+        }
+        if trip.slow || trip.hang.is_some() {
+            let fate = if trip.slow { "slow" } else { "hang-late" };
+            failed(&mut state, fate, true);
+            let lease = op == "put" && !retried && path.starts_with("nodes/");
+            if lease && state.plants.lost_lease_as_rejected && applied.is_ok() {
+                return Err(object_store::Error::Precondition {
+                    path: path.clone(),
+                    source: "planted: a late response reads as a rejection".into(),
+                });
+            }
         }
         for mutation in &mut state.mutations[first_mutation..] {
             mutation.answered = true;
@@ -565,12 +667,20 @@ impl ObjectStore for StoreClient {
         opts: PutOptions,
     ) -> object_store::Result<PutResult> {
         let location = location.clone();
-        let data = Bytes::from(payload);
+        let data = planted_l1(&self.store, &location, Bytes::from(payload));
         let conditional = !matches!(opts.mode, PutMode::Overwrite);
         self.request(
             "put",
+            location.to_string(),
             !conditional,
             Box::new(move |state, stamp| {
+                if state.plants.gc_skips_tombstone && is_lease_tombstone(&location, &data) {
+                    state.next_etag += 1;
+                    return Ok(PutResult {
+                        e_tag: Some(state.next_etag.to_string()),
+                        version: None,
+                    });
+                }
                 let put = state.put_opts(&location, data, opts, stamp)?;
                 if location.filename() == Some("own.json") {
                     let written = state.objects.get(&location).cloned();
@@ -605,6 +715,7 @@ impl ObjectStore for StoreClient {
         let location = location.clone();
         self.request(
             "get",
+            location.to_string(),
             true,
             Box::new(move |state, stamp| {
                 let cached = (state.stale_owner_reads.as_ref())
@@ -650,6 +761,7 @@ impl ObjectStore for StoreClient {
         let location = location.clone();
         self.request(
             "delete",
+            location.to_string(),
             true,
             Box::new(move |state, stamp| {
                 if state.objects.remove(&location).is_some() {
@@ -668,6 +780,7 @@ impl ObjectStore for StoreClient {
             client
                 .request(
                     "list",
+                    prefix.as_ref().map(Path::to_string).unwrap_or_default(),
                     true,
                     Box::new(move |state, _| {
                         let hidden = state.hide_ltx
@@ -694,6 +807,7 @@ impl ObjectStore for StoreClient {
         let prefix = prefix.cloned();
         self.request(
             "list",
+            prefix.as_ref().map(Path::to_string).unwrap_or_default(),
             true,
             Box::new(move |state, _| Ok(state.list_with_delimiter(prefix.as_ref()))),
         )
@@ -704,6 +818,7 @@ impl ObjectStore for StoreClient {
         let (from, to) = (from.clone(), to.clone());
         self.request(
             "copy",
+            to.to_string(),
             true,
             Box::new(move |state, stamp| {
                 let object = state.get(&from)?.clone();
@@ -718,6 +833,7 @@ impl ObjectStore for StoreClient {
         let (from, to) = (from.clone(), to.clone());
         self.request(
             "copy",
+            to.to_string(),
             true,
             Box::new(move |state, stamp| {
                 let object = state.get(&from)?.clone();
@@ -761,12 +877,14 @@ impl MultipartUpload for SimUpload {
         }
         let location = self.location.clone();
         let attributes = std::mem::take(&mut self.attributes);
+        let data = planted_l1(&self.client.store, &location, data.into());
         self.client
             .request(
                 "put",
+                location.to_string(),
                 true,
                 Box::new(move |state, stamp| {
-                    let e_tag = state.put(&location, data.into(), attributes, stamp);
+                    let e_tag = state.put(&location, data, attributes, stamp);
                     Ok(PutResult {
                         e_tag: Some(e_tag.to_string()),
                         version: None,
@@ -779,6 +897,34 @@ impl MultipartUpload for SimUpload {
     async fn abort(&mut self) -> object_store::Result<()> {
         Ok(())
     }
+}
+
+/// Whether `data` at `location` is a lease tombstone: `nodes/<n>.json` with
+/// `expires_ms: 0`.
+fn is_lease_tombstone(location: &Path, data: &Bytes) -> bool {
+    location.as_ref().starts_with("nodes/")
+        && serde_json::from_slice::<serde_json::Value>(data)
+            .is_ok_and(|record| record["expires_ms"] == 0)
+}
+
+/// `data` for `location`, without its last page when `drop_l1_page` is
+/// planted and it is an L1 LTX object (`cells/<cell>/ltx/e<epoch>/0001/…`)
+/// of more than one page.
+fn planted_l1(store: &SimStore, location: &Path, data: Bytes) -> Bytes {
+    let key = location.as_ref();
+    let l1 = key.starts_with("cells/") && key.contains("/ltx/e") && key.contains("/0001/");
+    if !(l1 && store.inner.lock().unwrap().plants.drop_l1_page) {
+        return data;
+    }
+    let dropped = (|| {
+        let file = celld_ltx::ltx::decode_file(&data).ok()?;
+        let mut pages = celld_ltx::ltx::decode_file_pages(&data).ok()?;
+        (pages.len() > 1).then_some(())?;
+        pages.pop();
+        let trailer = file.trailer.post_apply_checksum;
+        celld_ltx::ltx::encode_file(&file.header, &pages, trailer).ok()
+    })();
+    dropped.map_or(data, Bytes::from)
 }
 
 /// A bucket over `client` with every key under `prefix`, the way a node

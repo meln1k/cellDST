@@ -337,6 +337,10 @@ pub async fn try_hold_waker(bucket: &Bucket, node: &str, now_ms: i64, ttl_ms: i6
 pub struct WakeFlusher {
     pub core: Mutex<WakeCore>,
     settled: Mutex<BTreeMap<String, PublicationId>>,
+    /// A planted bug for the system DST: eager cleanup retires inclusively,
+    /// deleting the entry of the identity its retirement record keeps.
+    #[cfg(all(test, celld_internal_tests))]
+    pub(crate) inclusive_retire: std::sync::atomic::AtomicBool,
 }
 
 /// The alarm source and its replication proof belong to the same host.
@@ -463,6 +467,12 @@ impl WakeFlusher {
         if let Some(previous) = previous {
             if let Some(at_ms) = previous.at_ms.filter(|_| proof.0.retires(previous.id)) {
                 obsolete.insert(celld_logic::wake::entry_key(at_ms, cell, previous.id));
+            }
+        }
+        #[cfg(all(test, celld_internal_tests))]
+        if (self.inclusive_retire).load(std::sync::atomic::Ordering::SeqCst) {
+            if let Some(at_ms) = proof.0.at_ms {
+                obsolete.insert(celld_logic::wake::entry_key(at_ms, cell, proof.0.id));
             }
         }
         for key in obsolete {

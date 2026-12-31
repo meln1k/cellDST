@@ -97,6 +97,61 @@ pub(super) struct Started {
     pub(super) in_place: bool,
 }
 
+/// One conditional write of the node's lease the core issued
+/// (`Effect::CasNodeLease`), and the outcome the shell reported for it
+/// (`Event::NodeLeaseCasCompleted`), on the world's wall clock.
+#[derive(Clone, Debug)]
+pub(super) struct LeaseCas {
+    pub(super) op: u64,
+    pub(super) issued_ms: i64,
+    pub(super) completed_ms: Option<i64>,
+    /// `applied <etag>`, `rejected`, `not-committed` or `ambiguous`.
+    pub(super) outcome: Option<String>,
+}
+
+/// Each lease write a process's core issued, in order.
+pub(super) type LeaseCasLog = Arc<Mutex<Vec<LeaseCas>>>;
+
+/// The lease writes a core's applied event issues and completes, read from
+/// its `Debug` detail (`core_audit::Applied::detail`).
+fn lease_cas(detail: &str, at_ms: i64, log: &mut Vec<LeaseCas>) {
+    let op_after = |text: &str, marker: &str| -> Vec<u64> {
+        (text.match_indices(marker))
+            .filter_map(|(at, _)| {
+                let rest = &text[at + marker.len()..];
+                rest[..rest.find(|c: char| !c.is_ascii_digit())?]
+                    .parse()
+                    .ok()
+            })
+            .collect()
+    };
+    let (event, effects) = detail.split_once(" => ").unwrap_or((detail, ""));
+    for op in op_after(event, "NodeLeaseCasCompleted { op: ") {
+        let result = (event.split_once("result: ")).map_or("", |(_, rest)| rest);
+        let outcome = if let Some(rest) = result.strip_prefix("Ok(Applied { etag: \"") {
+            format!("applied {}", rest.split('"').next().unwrap_or_default())
+        } else if result.starts_with("Ok(Rejected") {
+            "rejected".into()
+        } else if result.starts_with("Err(Definite") {
+            "not-committed".into()
+        } else {
+            "ambiguous".into()
+        };
+        if let Some(cas) = log.iter_mut().rev().find(|cas| cas.op == op) {
+            cas.completed_ms = Some(at_ms);
+            cas.outcome = Some(outcome);
+        }
+    }
+    for op in op_after(effects, "CasNodeLease { op: ") {
+        log.push(LeaseCas {
+            op,
+            issued_ms: at_ms,
+            completed_ms: None,
+            outcome: None,
+        });
+    }
+}
+
 /// What one process's core did, as its audit facts say: its coverage,
 /// its handoffs, the runtimes it starts and, in the run's `history`, every
 /// event it applied.
@@ -109,6 +164,11 @@ pub(super) struct CoreView {
     pub(super) handoffs: Handoffs,
     pub(super) started: Runtimes,
     pub(super) history: History,
+    pub(super) leases: LeaseCasLog,
+    /// Each cell whose running requests the core cancelled
+    /// (`Effect::CancelCellActivity` with requests), and when, on the
+    /// world's wall clock.
+    pub(super) cancels: Arc<Mutex<Vec<(String, i64)>>>,
 }
 
 impl CoreView {
@@ -127,6 +187,19 @@ impl CoreView {
             }),
             Fact::Applied(applied) => {
                 self.tally.lock().unwrap().observe(applied);
+                if applied.detail.contains("NodeLease") {
+                    lease_cas(&applied.detail, at_ms, &mut self.leases.lock().unwrap());
+                }
+                const CANCEL: &str = "CancelCellActivity { cell: \"";
+                for (at, _) in applied.detail.match_indices(CANCEL) {
+                    let rest = &applied.detail[at + CANCEL.len()..];
+                    // Within a drain's grace the core cancels a cell's
+                    // sockets alone, with no request: that cuts no work.
+                    let cut = |rest: &str| !rest.starts_with(", requests: [],");
+                    if let Some((cell, _)) = rest.split_once('"').filter(|(_, r)| cut(r)) {
+                        (self.cancels.lock().unwrap()).push((cell.to_string(), at_ms));
+                    }
+                }
                 (self.history.lock().unwrap()).push(format!("{}: {}", self.node, applied.detail));
             }
             _ => {}

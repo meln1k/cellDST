@@ -140,13 +140,10 @@ async fn request(
     let addr_of = |node: &str| run.addr_of(node);
     let answered = call_cell(wire, addr_of, node.to_string(), CELL, &method, &body).await;
     let ok = answered.is_ok();
-    run.record_op(Op::answered(
-        CELL,
-        write,
-        start_ms,
-        world_wall_ms(world),
-        answered,
-    ));
+    run.record_op(
+        Op::answered(CELL, write, start_ms, world_wall_ms(world), answered),
+        node,
+    );
     ok
 }
 

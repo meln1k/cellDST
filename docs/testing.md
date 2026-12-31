@@ -2484,6 +2484,35 @@ it left:
   a lease before it ran out), **gc-kept-epoch**, **log-degraded-at-end** and
   **actor-panic** (the actor panicked; the node exits and the supervisor
   restarts it, as `main` does when the actor's thread is gone).
+- Watched, over the run's records of time (`sim/fleet/timeline.rs`: each
+  pause, partition, step and stop with its start and heal, each process's
+  boot and end, moonpool's kills) and of faulted bucket requests
+  (`SimStore::failed`), all kept out of the trace:
+  **lease-deleted-live** and **lease-log-erased** (a delete of a lease
+  removed anything but the tombstone its deleter wrote last; planted bug
+  `GcSkipsTombstone`), **renewal-late** (an owner renewal landed past the
+  previous version's last third by the node's own clock, with no pause,
+  partition, stop or faulted lease request to excuse it),
+  **lease-expiry-regress** (now net of the writer's backward steps since the
+  version two back landed, and only over owner renewals: a claimant's stamp
+  and a tombstone are skipped), **cas-misreported** (the core was told a
+  lease write applied that never landed, or was rejected while it landed;
+  planted bug `LostLeaseAsRejected`), **recovery-after-takeover** and
+  **recovery-upload-after-takeover** (a recoverer sealed, declared a loss or
+  uploaded after the lease named another claimant), **wake-delete-unretired**
+  (planted bug `InclusiveWakeRetire`), **ltx-fork**, **ltx-l1-mismatch**,
+  **ltx-delete-gap** and **ltx-hole** (LTX objects linked by decoded pages and
+  txid ranges, since celld's carry no checksums; planted bug
+  `CompactionDropsLast`), **op-unbounded** (a client op timed out, overran
+  35 s or never ended with no fault to explain it; planted bug
+  `StuckProof`), **drain-token-left** (planted bug `KeepDrainToken`),
+  **drain-left-unserved** (a record a drained node left kept its cell
+  unserved 20 s past the exit and the heal of the faults on the node and its
+  log's recoverers) and **grace-work-cut** (planted bug
+  `GraceFromHandOff`). The coverage report counts each fault kind (`fault`;
+  `THIN fault` names a kind the configuration enables that fired in fewer
+  than half its seeds) and each situation these checks judge
+  (`situation`).
 
 Until a 100k sweep on moonpool is clean, the sweep prints every finding as
 `WATCH`, the enforced ones too, and so are moonpool's own: a panic no task
@@ -2672,8 +2701,11 @@ The extras so far:
   ever shown its alarm's time; a step back between the core's firing and
   the handler's start, which the CPU model leaves time for, does not
   count), **alarm-unarmed** (a firing without the write that
-  armed it before it) and **alarm-refired** (a firing twice, which the
-  at-least-once contract allows). The host also reports alarms to the
+  armed it before it) and **alarm-repeated** (a read holds one firing
+  twice though its token was armed once: the handler appends its marker and
+  consumes the alarm in one transaction, so a repeat in one lineage ran on
+  a database that held the first consumption; planted bug
+  `UnconsumedAlarm`). The host also reports alarms to the
   actor as the engine does, on the actor's channel apart from an
   activity's end: the alarm a cell starts with, and each one a turn moves
   to another time (`turn_reporter` in `runtime.rs`), so the core meets

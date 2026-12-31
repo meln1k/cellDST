@@ -3,6 +3,7 @@
 
 use super::core_view::CoreView;
 use super::operator::record_key;
+use super::timeline::LeftRecord;
 use super::CELLS;
 use crate::actor::AppHandle;
 use crate::asyncrt;
@@ -20,6 +21,12 @@ pub(super) struct Shutdown {
     pub(super) durability: Arc<Mutex<Option<crate::node_log::DurabilityOwner>>>,
     /// The node's drain grace (`Extras::drain_grace_ms`).
     pub(super) drain_grace_ms: u64,
+    /// A planted bug (`Mutation::KeepDrainToken`): the stop never releases
+    /// the drain token.
+    pub(super) keep_token: bool,
+    /// A planted bug (`Mutation::GraceFromHandOff`): the grace ends where
+    /// the handoff begins, so the core gets none.
+    pub(super) grace_from_hand_off: bool,
 }
 
 /// What a graceful stop came to.
@@ -79,6 +86,13 @@ pub(super) async fn drain_and_seal(app: &AppHandle, shutdown: &Shutdown, name: &
         asyncrt::sleep(Duration::from_millis(5)).await;
     };
     let release = drain.hand_off(admitted_drained);
+    let release = release.map(|grace_ms| {
+        if shutdown.grace_from_hand_off {
+            0
+        } else {
+            grace_ms
+        }
+    });
     if let Some(grace_ms) = release {
         let _ = app.tx.send(crate::actor::Message::ReleaseAll { grace_ms });
     }
@@ -111,7 +125,9 @@ pub(super) async fn drain_and_seal(app: &AppHandle, shutdown: &Shutdown, name: &
             asyncrt::sleep(Duration::from_millis(50.min(stall - now))).await;
         };
     let token = drain.token();
-    drain.release_token().await;
+    if !shutdown.keep_token {
+        drain.release_token().await;
+    }
     let process_deadline = drain.process_deadline_ms();
     let remaining = || Duration::from_millis(process_deadline.saturating_sub(asyncrt::mono_ms()));
     let durability = shutdown.durability.lock().unwrap().take();
@@ -153,18 +169,49 @@ pub(super) async fn drain_and_seal(app: &AppHandle, shutdown: &Shutdown, name: &
 ///   which a peer adopting a released record would lose.
 /// - **stop-unsealed**: the drain finished and the node log did not
 ///   seal within the process deadline.
+/// - **drain-token-left**: the stop ended while the fleet's drain token
+///   still named the node with a claim live by world time, though no
+///   request the node made to the token since its SIGTERM met a bucket
+///   fault (whose residue the token's TTL bounds by design). Judged before
+///   the others, which a stalled drain hides.
+///
+/// `at` is (SIGTERM, now) on the world's wall clock. Also returns each
+/// record a drained stop left naming the node, for
+/// **drain-left-unserved** (`judge.rs`).
 pub(super) fn judge_stop(
     store: &SimStore,
     name: &str,
     stop: &Stop,
     core: &CoreView,
     now_ms: u64,
-) -> Vec<String> {
+    at: (i64, i64),
+) -> (Vec<String>, Vec<LeftRecord>) {
     let reason = stop.reason();
-    if !stop.drained {
-        return vec![format!("drain-stalled: {name} {reason}")];
-    }
+    let (sigterm_ms, wall_ms) = at;
     let mut findings = Vec::new();
+    let token = (store.object(crate::drain_token::TOKEN_KEY))
+        .and_then(|token| serde_json::from_slice::<serde_json::Value>(&token).ok());
+    if let Some(token) = token.filter(|token| {
+        token["node"] == name && token["expires_ms"].as_i64().is_some_and(|ms| ms > wall_ms)
+    }) {
+        let faulted = (store.failed().iter()).any(|failed| {
+            failed.domain == name
+                && failed.path == crate::drain_token::TOKEN_KEY
+                && failed.at_ms >= sigterm_ms
+        });
+        if !faulted {
+            findings.push(format!(
+                "drain-token-left: {name} stopped at {wall_ms} while the drain token named it \
+                 until {}; {reason}",
+                token["expires_ms"]
+            ));
+        }
+    }
+    if !stop.drained {
+        findings.push(format!("drain-stalled: {name} {reason}"));
+        return (findings, Vec::new());
+    }
+    let mut left = Vec::new();
     if !stop.sealed {
         findings.push(format!("stop-unsealed: {name} {reason}"));
     }
@@ -191,6 +238,137 @@ pub(super) fn judge_stop(
              the cell as {phase}",
             record_key(cell)
         ));
+        left.push(LeftRecord {
+            cell: cell.to_string(),
+            node: name.to_string(),
+            epoch: record["epoch"].as_u64().unwrap_or_default(),
+            exit_ms: wall_ms,
+        });
     }
-    findings
+    (findings, left)
+}
+
+/// How long a cell a drained node left may go unserved: a lease and a
+/// restart's slack.
+const LEFT_BOUND_MS: i64 = 20_000;
+
+/// **drain-left-unserved** (watched): a record a drained node left naming
+/// itself (`judge_stop`) kept its cell unserved past [`LEFT_BOUND_MS`] from
+/// the later of the exit and the heal of every fault on the node or on a
+/// node that claimed the recovery of its log, though clients asked for the
+/// cell in that window. `drain-left-record` judges that a record remains,
+/// which is by design for a reset cell; this judges the outage it costs.
+/// Returns the findings and how many left records it judged.
+pub(super) fn left_unserved(
+    timeline: &super::timeline::Timeline,
+    changes: &[(crate::sim::io::store::Mutation, Option<bytes::Bytes>)],
+    ops: &[super::judge::Op],
+) -> (Vec<String>, u64) {
+    let mut findings = Vec::new();
+    let mut judged = 0;
+    for left in &timeline.left {
+        // The node and every node that claimed the recovery of its log.
+        let key = format!("nodes/{}.json", left.node);
+        let mut nodes: std::collections::BTreeSet<String> = (changes.iter())
+            .filter(|(change, _)| change.path == key && change.at_ms >= left.exit_ms)
+            .filter_map(|(_, body)| {
+                let wire = serde_json::from_slice::<serde_json::Value>(body.as_ref()?).ok()?;
+                Some(wire["log"]["claimant"].as_str()?.to_string())
+            })
+            .collect();
+        nodes.insert(left.node.clone());
+        let mut from = left.exit_ms;
+        for _ in 0..8 {
+            let healed = (timeline.faults.iter())
+                .filter(|span| nodes.contains(&span.node) && span.end_ms.is_some())
+                .filter(|span| span.overlaps(from, from + LEFT_BOUND_MS))
+                .filter_map(|span| span.end_ms)
+                .max()
+                .unwrap_or(from);
+            if healed <= from {
+                break;
+            }
+            from = healed;
+        }
+        let until = from + LEFT_BOUND_MS;
+        let on_cell = |op: &&super::judge::Op| op.cell == left.cell;
+        let served = (ops.iter().filter(on_cell))
+            .any(|op| op.result.is_ok() && left.exit_ms <= op.end_ms && op.end_ms <= until);
+        let asked =
+            (ops.iter().filter(on_cell)).any(|op| from <= op.start_ms && op.end_ms <= until);
+        if !asked {
+            continue;
+        }
+        judged += 1;
+        if served {
+            continue;
+        }
+        findings.push(format!(
+            "drain-left-unserved: {} left {} at epoch {} at {}, and no node served it by {until}",
+            left.node, left.cell, left.epoch, left.exit_ms
+        ));
+    }
+    (findings, judged)
+}
+
+/// **grace-work-cut** (watched): a drain cancelled a cell's activity
+/// (`Effect::CancelCellActivity`) or stopped its runtime while `waitUntil`
+/// work admitted before its SIGTERM still ran and would have settled
+/// within the grace, before the grace ended. The real
+/// `ShutdownDrain::hand_off` computes the grace the core gets and the real
+/// core cancels at its end. The scripted host does not cut work it is told
+/// to cancel, so the cancel is judged, not only the stop. Excused: a
+/// process that halted.
+/// Returns the findings and how many drains ended their grace with
+/// pre-SIGTERM work still running.
+pub(super) fn grace_work(
+    timeline: &super::timeline::Timeline,
+    hosted: &[(String, crate::sim::io::cell_host::HostView)],
+    cores: &[CoreView],
+) -> (Vec<String>, u64) {
+    let mut findings = Vec::new();
+    let mut ran_over = 0;
+    for term in timeline.sigterms.iter().filter(|term| term.grace_ms > 0) {
+        let halted = (timeline.incarnations.iter())
+            .any(|life| life.process == term.process && life.end.contains("halted"));
+        let grace_end = term.at_ms + term.grace_ms as i64;
+        for (_, host) in hosted
+            .iter()
+            .filter(|(process, _)| *process == term.process)
+        {
+            let lifecycle = host.lifecycle();
+            let before: Vec<_> = (lifecycle.work.iter())
+                .filter(|(_, began, settles)| *began <= term.at_ms && *settles > term.at_ms)
+                .collect();
+            if before.iter().any(|(_, _, settles)| *settles > grace_end) {
+                ran_over += 1;
+            }
+            let cancels = (cores.iter())
+                .filter(|core| core.process == term.process)
+                .flat_map(|core| core.cancels.lock().unwrap().clone())
+                .map(|(cell, at_ms)| (cell, "cancelled", at_ms));
+            let stops = (lifecycle.stops.iter())
+                .map(|(cell, epoch, at_ms)| (format!("{cell} e{epoch}"), "stopped", *at_ms));
+            for (subject, what, stopped) in cancels.chain(stops) {
+                let cell = subject.split(' ').next().unwrap_or_default();
+                let stopped = &stopped;
+                let cut = before.iter().find(|(of, began, settles)| {
+                    of == cell && *began <= *stopped && *stopped < *settles && *settles <= grace_end
+                });
+                if let (Some((_, began, settles)), false) = (cut, halted) {
+                    if term.at_ms <= *stopped && *stopped < grace_end {
+                        findings.push(format!(
+                            "grace-work-cut: {} {what} {subject} at {stopped}, {} ms after \
+                             SIGTERM with a {} ms grace, while work begun at {began} ran to \
+                             {settles}",
+                            term.process,
+                            stopped - term.at_ms,
+                            term.grace_ms
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    (findings, ran_over)
 }

@@ -26,6 +26,23 @@ impl Kills {
     }
 }
 
+/// How far moonpool's other fault events have been read.
+#[derive(Default)]
+pub(super) struct SimFaults(Cell<usize>);
+
+impl SimFaults {
+    /// The kind of each fault event moonpool injected since the last call,
+    /// but a kill ([`Kills`] reads those): a clog, a partition, a storage
+    /// fault, a graceful shutdown.
+    pub(super) fn since(&self, trace: &dyn TraceQuery) -> Vec<String> {
+        (trace.since(SIM_FAULT_EVENT_NAME, &self.0).iter())
+            .filter_map(|event| event.str("kind"))
+            .filter(|kind| *kind != "process_force_kill")
+            .map(str::to_string)
+            .collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::coverage::PHASES;

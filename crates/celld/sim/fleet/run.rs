@@ -7,10 +7,11 @@ use super::core_view::{CoreView, Handoffs, Runtimes};
 use super::coverage::SharedTally;
 use super::judge::{Op, Record};
 use super::options::{Mutation, NodeOptions};
+use super::timeline::{FaultKind, LeftRecord, Outstanding, Sigterm, Timeline};
 use super::History;
 use crate::asyncrt::ProcessGate;
 use crate::sim::io::cell_host::{HostView, SimCellHost};
-use crate::sim::io::store::{SimStore, StoreFaults};
+use crate::sim::io::store::{SimStore, StoreFaults, StorePlants};
 use crate::sim::moonpool::clock::MachineClock;
 use moonpool_sim::{ProviderEnv, SimProviders, StateHandle, TraceQuery, WeakSimWorld};
 use std::collections::BTreeMap;
@@ -80,6 +81,8 @@ struct RunState {
     /// Every process started, in boot order.
     cores: Vec<CoreView>,
     hosts: Vec<HostView>,
+    /// The process of each host, in `hosts` order.
+    processes: Vec<String>,
     faults: Vec<String>,
     watched: Vec<String>,
     violations: Vec<String>,
@@ -90,6 +93,12 @@ struct RunState {
     over: CancellationToken,
     /// How far moonpool's kills have been read.
     kills: audit::Kills,
+    /// How far moonpool's other fault events have been read.
+    sim_faults: audit::SimFaults,
+    /// When the faults and processes came and went (`timeline.rs`).
+    timeline: Timeline,
+    /// Each fault kind's injections (`coverage.rs`'s `fault` class).
+    tally: BTreeMap<String, u64>,
 }
 
 impl RunState {
@@ -121,6 +130,11 @@ impl Run {
             store.set_blind_writes(options.planted(Mutation::BlindCas));
             store.set_hide_ltx(options.planted(Mutation::HideLtx));
             store.set_stale_owner_reads(options.planted(Mutation::UnverifiedAck));
+            store.set_plants(StorePlants {
+                gc_skips_tombstone: options.planted(Mutation::GcSkipsTombstone),
+                lost_lease_as_rejected: options.planted(Mutation::LostLeaseAsRejected),
+                drop_l1_page: options.planted(Mutation::CompactionDropsLast),
+            });
             run.0.lock().unwrap().store = store;
         }
         state.publish(RUN_KEY, run.clone());
@@ -142,7 +156,73 @@ impl Run {
             let node = state.node_at(&ip).unwrap_or(ip);
             // Read late, so the note says when the kill came.
             (state.faults).push(format!("moonpool kills {node} at {at_ms} ms: {cause}"));
+            let wall_ms = crate::sim::moonpool::clock::WALL_EPOCH_MS + at_ms as i64;
+            state.timeline.killed(&node, &cause, wall_ms);
+            *state.tally.entry(format!("kill-{cause}")).or_default() += 1;
         }
+        for kind in state.sim_faults.since(trace) {
+            *state.tally.entry(format!("moonpool-{kind}")).or_default() += 1;
+        }
+    }
+
+    /// A fault of `kind` on `node` begins at `at_ms` on the world's wall
+    /// clock, counted as `tally` in the `fault` coverage class.
+    pub(super) fn fault_begins(&self, kind: FaultKind, node: &str, at_ms: i64, tally: &str) {
+        let mut state = self.0.lock().unwrap();
+        state.timeline.begin(kind, node, at_ms);
+        *state.tally.entry(tally.to_string()).or_default() += 1;
+    }
+
+    /// The open fault of `kind` on `node` heals at `at_ms`.
+    pub(super) fn fault_heals(&self, kind: FaultKind, node: &str, at_ms: i64) {
+        self.0.lock().unwrap().timeline.heal(kind, node, at_ms);
+    }
+
+    /// Every pause and partition still open heals at `at_ms`.
+    pub(super) fn faults_heal(&self, at_ms: i64) {
+        self.0.lock().unwrap().timeline.heal_all(at_ms);
+    }
+
+    /// Count one injection of a fault kind with no interval.
+    pub(super) fn tally_fault(&self, name: &str) {
+        *self
+            .0
+            .lock()
+            .unwrap()
+            .tally
+            .entry(name.to_string())
+            .or_default() += 1;
+    }
+
+    /// `process` on `node` exits at `at_ms` for `why`; a stop it was in ends.
+    pub(super) fn exited(&self, process: &str, node: &str, at_ms: i64, why: &str) {
+        let mut state = self.0.lock().unwrap();
+        state.timeline.end(process, at_ms, why);
+        state.timeline.heal(FaultKind::Stop, node, at_ms);
+    }
+
+    /// `process` took SIGTERM at `at_ms`, with a drain grace of `grace_ms`.
+    pub(super) fn sigterm(&self, process: &str, node: &str, at_ms: i64, grace_ms: u64) {
+        (self.0.lock().unwrap().timeline.sigterms).push(Sigterm {
+            process: process.to_string(),
+            node: node.to_string(),
+            at_ms,
+            grace_ms,
+        });
+    }
+
+    /// A drained process left `left` naming its node.
+    pub(super) fn left_record(&self, left: LeftRecord) {
+        self.0.lock().unwrap().timeline.left.push(left);
+    }
+
+    /// Client loop `index` sent a request, or heard back (`None`).
+    pub(super) fn outstanding(&self, index: usize, request: Option<Outstanding>) {
+        let mut state = self.0.lock().unwrap();
+        match request {
+            Some(request) => state.timeline.outstanding.insert(index, request),
+            None => state.timeline.outstanding.remove(&index),
+        };
     }
 
     pub(super) fn note(&self, fault: String) {
@@ -166,21 +246,26 @@ impl Run {
         self.0.lock().unwrap().violations.push(finding);
     }
 
-    pub(super) fn record_op(&self, op: Op) {
-        self.0.lock().unwrap().ops.push(op);
+    /// Record `op`, which asked `asked` first.
+    pub(super) fn record_op(&self, op: Op, asked: &str) {
+        let mut state = self.0.lock().unwrap();
+        state.ops.push(op);
+        state.timeline.asked.push(asked.to_string());
     }
 
     pub(super) fn arm(&self, cell: &'static str, value: String, at_ms: i64) {
         self.0.lock().unwrap().arms.push((cell, value, at_ms));
     }
 
-    /// A process boots on `node` at `ip`: the view of its core, and the
-    /// offset of its machine's wall clock.
+    /// A process boots on `node` at `ip` at `at_ms` on the world's wall
+    /// clock: the view of its core, and the offset of its machine's wall
+    /// clock.
     pub(super) fn boot(
         &self,
         node: &str,
         ip: &str,
         gate: &Arc<ProcessGate>,
+        at_ms: i64,
     ) -> (CoreView, Arc<MachineClock>) {
         let mut state = self.0.lock().unwrap();
         let incarnation = (state.cores.iter())
@@ -193,8 +278,18 @@ impl Run {
             handoffs: Handoffs::default(),
             started: Runtimes::default(),
             history: state.history.clone(),
+            leases: Default::default(),
+            cancels: Default::default(),
         };
         state.cores.push(core.clone());
+        let process = core.process.clone();
+        (state.timeline.incarnations).push(super::timeline::Incarnation {
+            node: node.to_string(),
+            process,
+            boot_ms: at_ms,
+            end_ms: None,
+            end: String::new(),
+        });
         let machine = state.machines.entry(node.to_string()).or_default();
         machine.addr = format!("{ip}:{}", crate::sim::moonpool::wire::PORT);
         machine.gate = Some(gate.clone());
@@ -205,7 +300,12 @@ impl Run {
     /// The node's cell host is up.
     pub(super) fn hosted(&self, node: &str, host: &SimCellHost) {
         let mut state = self.0.lock().unwrap();
+        let process = (state.cores.iter().rev())
+            .find(|core| core.node == node)
+            .map(|core| core.process.clone())
+            .unwrap_or_default();
         state.hosts.push(host.view());
+        state.processes.push(process);
         if let Some(machine) = state.machines.get_mut(node) {
             machine.host = Some(host.view());
         }
@@ -262,6 +362,12 @@ impl Run {
             faults: state.faults.clone(),
             history,
             arms: state.arms.clone(),
+            timeline: state.timeline.clone(),
+            failed: state.store.failed(),
+            fault_tally: state.tally.clone(),
+            hosted: (state.processes.iter().cloned())
+                .zip(state.hosts.iter().cloned())
+                .collect(),
         }
     }
 }

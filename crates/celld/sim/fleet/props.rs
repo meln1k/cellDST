@@ -15,6 +15,10 @@
 //! until a sweep has shown what the hits are.
 
 mod l0;
+pub(super) mod lease;
+pub(super) mod ltx_chain;
+pub(super) mod recovery;
+pub(super) mod wake;
 
 use super::core_view::{Adoption, CoreView};
 use super::options::Extras;
@@ -340,18 +344,8 @@ pub(super) fn check(
                     ));
                 }
             }
-            if let Some((last_generation, last_expires_ms, _)) = leases.get(node) {
-                if *last_generation == generation && expires_ms < *last_expires_ms && !tombstone {
-                    findings.push((
-                        "lease-expiry-regress",
-                        format!(
-                            "{node}: generation {generation} renewed from {last_expires_ms} \
-                             back to {expires_ms} at {}",
-                            change.at_ms
-                        ),
-                    ));
-                }
-            }
+            // **lease-expiry-regress** is judged net of the writer's
+            // backward steps, with the other lease checks (`lease.rs`).
             ledger.lease(node, &generation, change.at_ms);
             leases.insert(node.to_string(), (generation, expires_ms, wire));
         }

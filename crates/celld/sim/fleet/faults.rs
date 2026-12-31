@@ -12,6 +12,7 @@
 
 use super::operator::lose_record;
 use super::run::{Config, Run};
+use super::timeline::FaultKind;
 use super::RUN_MS;
 use crate::sim::moonpool::clock::world_wall_ms;
 use async_trait::async_trait;
@@ -87,15 +88,19 @@ fn pick_target(run: &Run, ctx: &FaultContext) -> Option<(String, String)> {
 }
 
 impl Faults {
-    /// Undo a fault that has run its course.
-    fn heal(run: &Run, due: &Due) {
+    /// Undo a fault that has run its course, at `wall_ms`.
+    fn heal(run: &Run, due: &Due, wall_ms: i64) {
         match due {
             Due::Resume(node) => {
                 if let Some(gate) = run.gate(node) {
                     gate.set(false);
                 }
+                run.fault_heals(FaultKind::Pause, node, wall_ms);
             }
-            Due::Reconnect(node) => run.store().set_partitioned(node, false),
+            Due::Reconnect(node) => {
+                run.store().set_partitioned(node, false);
+                run.fault_heals(FaultKind::Partition, node, wall_ms);
+            }
             Due::Stop | Due::Lose => {}
         }
     }
@@ -110,6 +115,7 @@ impl Faults {
         // ownership and some do not.
         let lasts: u64 = random.random_range(1_000..15_000);
         let until = now_ms(ctx) + lasts;
+        let wall_ms = world_wall_ms(ctx.time());
         match random.random_range(0..3) {
             0 => {
                 let Some(gate) = run.gate(&node).filter(|_| !ctx.is_dead(&ip)) else {
@@ -117,17 +123,25 @@ impl Faults {
                 };
                 gate.set(true);
                 run.note(format!("pause {node} for {lasts} ms"));
+                run.fault_begins(FaultKind::Pause, &node, wall_ms, "pause");
                 agenda.add(until, Due::Resume(node));
             }
             1 => {
                 run.store().set_partitioned(&node, true);
                 run.note(format!("partition {node} for {lasts} ms"));
+                run.fault_begins(FaultKind::Partition, &node, wall_ms, "partition");
                 agenda.add(until, Due::Reconnect(node));
             }
             _ => {
                 let step: i64 = random.random_range(-2_000..2_000);
                 run.clock(&node).offset_ms.fetch_add(step, Ordering::SeqCst);
                 run.note(format!("step {node}'s wall clock by {step} ms"));
+                let tally = if step < 0 {
+                    "step-back"
+                } else {
+                    "step-forward"
+                };
+                run.fault_begins(FaultKind::Step(step), &node, wall_ms, tally);
             }
         }
         Ok(())
@@ -185,6 +199,12 @@ impl Faults {
         run.note(format!(
             "operator: stops {node} gracefully; it restarts {restart} ms after the deadline if it overruns it"
         ));
+        run.fault_begins(
+            FaultKind::Stop,
+            &node,
+            world_wall_ms(ctx.time()),
+            "drain-stop",
+        );
         Ok(())
     }
 
@@ -200,7 +220,10 @@ impl Faults {
         let random = ctx.random();
         let wall_ms = world_wall_ms(ctx.time());
         match lose_record(&run.store(), wall_ms, |of| random.random_range(0..of)) {
-            Some(note) => run.note(note),
+            Some(note) => {
+                run.note(note);
+                run.tally_fault("lost-record");
+            }
             None => agenda.add(now + 1_000, Due::Lose),
         }
     }
@@ -230,7 +253,7 @@ impl FaultInjector for Faults {
                 match due {
                     Due::Stop => self.stop(&run, ctx)?,
                     Due::Lose => Self::lose(&run, ctx, &mut agenda),
-                    heal => Self::heal(&run, &heal),
+                    heal => Self::heal(&run, &heal, world_wall_ms(ctx.time())),
                 }
             }
             if now >= next_fault {
@@ -238,9 +261,11 @@ impl FaultInjector for Faults {
                 next_fault = now + ctx.random().random_range(2_000..6_000_u64);
             }
         }
+        let wall_ms = world_wall_ms(ctx.time());
         for due in agenda.due.values() {
-            Self::heal(&run, due);
+            Self::heal(&run, due, wall_ms);
         }
+        run.faults_heal(wall_ms);
         run.note("every fault healed".into());
         Ok(())
     }
