@@ -9,9 +9,14 @@
 //! the binary, the same trade the Parquet sink made by skipping arrow.
 //! Field numbers follow opentelemetry-proto v1: trace/v1/trace.proto,
 //! logs/v1/logs.proto, common/v1/common.proto, resource/v1/resource.proto.
+//!
+//! The module also owns the resource: it reads the operator's
+//! `OTEL_RESOURCE_ATTRIBUTES` and `OTEL_SERVICE_NAME`, adds the node's own
+//! keys, and encodes the result once, when telemetry starts.
 
 use crate::telemetry::Log;
 use crate::telemetry::Span;
+use anyhow::{anyhow, bail};
 
 const WIRE_VARINT: u64 = 0;
 const WIRE_FIXED64: u64 = 1;
@@ -80,18 +85,79 @@ fn key_value(out: &mut Vec<u8>, field: u64, name: &str, value: Vec<u8>) {
     field_bytes(out, field, &kv);
 }
 
-/// resource.v1.Resource: attributes=1.
-fn resource(node: &str, region: &str, service: &str) -> Vec<u8> {
+/// The resource keys celld sets on every node. They replace an operator
+/// attribute of the same name: a fleet-wide value would be false on every
+/// node, and celld's own version keeps a key of its own so that
+/// `service.version` stays the application's (denoland/celld#314).
+const CELLD_KEYS: [&str; 3] = ["service.instance.id", "celld.region", "celld.version"];
+
+/// The operator's resource attributes, `service.name` first.
+///
+/// `list` is `OTEL_RESOURCE_ATTRIBUTES` as the OpenTelemetry SDK spec
+/// describes it: comma-separated `key=value` pairs, each percent-decoded,
+/// every value a string, a later key replacing an earlier one.
+/// `service_name` is `OTEL_SERVICE_NAME`, which wins for `service.name`;
+/// without either, the service is `celld`. The spec lets an SDK discard a
+/// malformed list; celld refuses it, as it refuses every malformed variable.
+pub fn resource_attributes(
+    list: Option<&str>,
+    service_name: Option<String>,
+) -> anyhow::Result<Vec<(String, String)>> {
+    let mut attributes: Vec<(String, String)> = Vec::new();
+    for pair in list
+        .unwrap_or_default()
+        .split(',')
+        .filter(|pair| !pair.trim().is_empty())
+    {
+        let decode = |part: &str| {
+            percent_encoding::percent_decode_str(part.trim())
+                .decode_utf8()
+                .map(|part| part.into_owned())
+                .map_err(|_| anyhow!("OTEL_RESOURCE_ATTRIBUTES: {pair:?} is not UTF-8"))
+        };
+        let (key, value) = pair
+            .split_once('=')
+            .ok_or_else(|| anyhow!("OTEL_RESOURCE_ATTRIBUTES: {pair:?} is not key=value"))?;
+        let key = decode(key)?;
+        if key.is_empty() {
+            bail!("OTEL_RESOURCE_ATTRIBUTES: {pair:?} has no key");
+        }
+        let value = decode(value)?;
+        attributes.retain(|(existing, _)| *existing != key);
+        attributes.push((key, value));
+    }
+    let listed = attributes
+        .iter()
+        .position(|(key, _)| key == "service.name")
+        .map(|index| attributes.remove(index).1);
+    let service = service_name.or(listed).unwrap_or_else(|| "celld".into());
+    attributes.insert(0, ("service.name".into(), service));
+    Ok(attributes)
+}
+
+/// resource.v1.Resource: attributes=1. The operator's `attributes`, then
+/// the node's own [`CELLD_KEYS`], warning about each operator attribute
+/// they replace. Built once, when telemetry starts.
+pub fn resource(attributes: &[(String, String)], node: &str, region: &str) -> Vec<u8> {
     let mut out = Vec::new();
-    key_value(&mut out, 1, "service.name", any_string(service));
+    for (name, value) in attributes {
+        if CELLD_KEYS.contains(&name.as_str()) {
+            tracing::warn!(
+                key = name.as_str(),
+                "OTEL_RESOURCE_ATTRIBUTES sets a key celld sets itself; ignoring it"
+            );
+            continue;
+        }
+        key_value(&mut out, 1, name, any_string(value));
+    }
+    key_value(&mut out, 1, "service.instance.id", any_string(node));
+    key_value(&mut out, 1, "celld.region", any_string(region));
     key_value(
         &mut out,
         1,
-        "service.version",
+        "celld.version",
         any_string(env!("CARGO_PKG_VERSION")),
     );
-    key_value(&mut out, 1, "service.instance.id", any_string(node));
-    key_value(&mut out, 1, "celld.region", any_string(region));
     out
 }
 
@@ -163,14 +229,14 @@ fn span_message(span: &Span) -> Vec<u8> {
 
 /// collector.v1.ExportTraceServiceRequest: resource_spans=1, holding one
 /// ResourceSpans{resource=1, scope_spans=2{scope=1, spans=2}}.
-pub fn traces_request(spans: &[Span], node: &str, region: &str, service: &str) -> Vec<u8> {
+pub fn traces_request(spans: &[Span], resource: &[u8]) -> Vec<u8> {
     let mut scope_spans = Vec::new();
     field_bytes(&mut scope_spans, 1, &scope());
     for span in spans {
         field_bytes(&mut scope_spans, 2, &span_message(span));
     }
     let mut resource_spans = Vec::new();
-    field_bytes(&mut resource_spans, 1, &resource(node, region, service));
+    field_bytes(&mut resource_spans, 1, resource);
     field_bytes(&mut resource_spans, 2, &scope_spans);
     let mut out = Vec::new();
     field_bytes(&mut out, 1, &resource_spans);
@@ -198,14 +264,14 @@ fn log_message(log: &Log) -> Vec<u8> {
 
 /// collector.v1.ExportLogsServiceRequest: resource_logs=1, holding one
 /// ResourceLogs{resource=1, scope_logs=2{scope=1, log_records=2}}.
-pub fn logs_request(logs: &[Log], node: &str, region: &str, service: &str) -> Vec<u8> {
+pub fn logs_request(logs: &[Log], resource: &[u8]) -> Vec<u8> {
     let mut scope_logs = Vec::new();
     field_bytes(&mut scope_logs, 1, &scope());
     for log in logs {
         field_bytes(&mut scope_logs, 2, &log_message(log));
     }
     let mut resource_logs = Vec::new();
-    field_bytes(&mut resource_logs, 1, &resource(node, region, service));
+    field_bytes(&mut resource_logs, 1, resource);
     field_bytes(&mut resource_logs, 2, &scope_logs);
     let mut out = Vec::new();
     field_bytes(&mut out, 1, &resource_logs);
