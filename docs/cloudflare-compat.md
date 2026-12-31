@@ -125,7 +125,8 @@ The `tail` and `email` handlers are unavailable.
 - AES-GCM accepts authentication tags from 96 through 128 bits in 8-bit steps.
 - RSA-OAEP accepts SHA-1, SHA-256, SHA-384, and SHA-512. A nonempty label must
   contain valid UTF-8.
-- A secret key cannot use `jwk` with `exportKey()` or `wrapKey()`.
+- An HMAC key over MD5 or SHA-224 exports as a JWK without `alg`, because JOSE
+  names no such algorithm.
 - Ed25519 signs and verifies, and `NODE-ED25519` names the same algorithm. A
   signature from one spelling verifies under the other.
 - X25519 derives bits and keys. A peer key of a low order gives a shared secret

@@ -1917,6 +1917,7 @@ fn webcrypto_aes_gcm(
     }
     Some(match key.len() {
         16 => by_iv!(aes::Aes128),
+        24 => by_iv!(aes::Aes192),
         32 => by_iv!(aes::Aes256),
         _ => return None,
     })
@@ -1929,9 +1930,13 @@ fn webcrypto_aes_gcm(
 #[derive(Clone, Copy)]
 enum AesMode {
     Gcm,
-    /// GCM reports a failure by returning nothing and the block modes report
-    /// a cause, so the two answer to different callers and cannot share one
-    /// branch.
+    /// RFC 3394 key wrap: "encrypting" wraps and "decrypting" unwraps. Web
+    /// Crypto reaches it only through `wrapKey` and `unwrapKey`; `crypto.js`
+    /// keeps it out of `encrypt` and `decrypt`.
+    Kw,
+    /// GCM and KW report a failure by returning nothing and the block modes
+    /// report a cause, so the two answer to different callers and cannot
+    /// share one branch.
     Block(AesBlockMode),
 }
 
@@ -1945,6 +1950,7 @@ impl AesMode {
     fn parse(name: &str) -> Option<Self> {
         Some(match name {
             "AES-GCM" => Self::Gcm,
+            "AES-KW" => Self::Kw,
             "AES-CBC" => Self::Block(AesBlockMode::Cbc),
             "AES-CTR" => Self::Block(AesBlockMode::Ctr),
             _ => return None,
@@ -1952,7 +1958,7 @@ impl AesMode {
     }
 }
 
-/// AES-CBC with PKCS#7 padding, and AES-CTR. Both take 128- or 256-bit keys,
+/// AES-CBC with PKCS#7 padding, and AES-CTR. Both take 128-, 192- or 256-bit keys,
 /// and CTR is its own inverse, so `encrypting` only matters for CBC.
 ///
 /// The counter block belongs to the caller, and incrementing it in place is
@@ -1985,10 +1991,11 @@ fn webcrypto_aes_block_mode(
         }
         match key.len() {
             16 => run!(aes::Aes128),
+            24 => run!(aes::Aes192),
             32 => run!(aes::Aes256),
             other => {
                 return Err(anyhow!(
-                    "AES-CTR requires a 128- or 256-bit key, got {other} bytes"
+                    "AES-CTR requires a 128-, 192- or 256-bit key, got {other} bytes"
                 ))
             }
         }
@@ -2015,16 +2022,41 @@ fn webcrypto_aes_block_mode(
     }
     match key.len() {
         16 => Ok(run!(aes::Aes128)),
+        24 => Ok(run!(aes::Aes192)),
         32 => Ok(run!(aes::Aes256)),
         other => Err(anyhow!(
-            "AES-CBC requires a 128- or 256-bit key, got {other} bytes"
+            "AES-CBC requires a 128-, 192- or 256-bit key, got {other} bytes"
         )),
     }
 }
 
+/// AES-KW (RFC 3394) under a 128-, 192- or 256-bit key-encryption key. A key
+/// of another size and wrapped bytes that fail the integrity check both
+/// return nothing; `crypto.js` checks the data's length rules by name first.
+fn webcrypto_aes_kw(key: &[u8], data: &[u8], wrapping: bool) -> Option<Vec<u8>> {
+    macro_rules! run {
+        ($kek:ty) => {{
+            let kek = <$kek>::try_from(key).ok()?;
+            if wrapping {
+                kek.wrap_vec(data)
+            } else {
+                kek.unwrap_vec(data)
+            }
+            .ok()
+        }};
+    }
+    match key.len() {
+        16 => run!(aes_kw::KekAes128),
+        24 => run!(aes_kw::KekAes192),
+        32 => run!(aes_kw::KekAes256),
+        _ => None,
+    }
+}
+
 /// `$$aesEncrypt(mode, key, iv, data, additionalData, tagBytes)` and its
-/// decrypt counterpart return a Uint8Array. The last two arguments apply only
-/// to AES-GCM, so one typed-array op pair still serves all three AES modes.
+/// decrypt counterpart return a Uint8Array. The IV applies to every mode but
+/// AES-KW and the last two arguments only to AES-GCM, so one typed-array op
+/// pair serves all four AES modes.
 fn op_webcrypto_aes(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
@@ -2050,26 +2082,24 @@ fn op_webcrypto_aes(
         throw(scope, anyhow!("unsupported AES mode: {mode}"));
         return;
     };
-    match parsed {
-        // AES-GCM keeps reporting a failure by returning nothing, because
-        // `crypto.js` turns that into the `OperationError` the Web Crypto
-        // specification names. A host `Error` thrown from here would replace a
-        // specified DOMException with an unspecified one. The block modes have
-        // no such JS-side error, so they report the cause instead of returning
-        // `undefined` for the JS layer to misread.
-        AesMode::Gcm => {
-            if let Some(out) =
-                webcrypto_aes_gcm(&key, &iv, &additional_data, &data, tag_size, encrypting)
-            {
-                webcrypto_return_bytes(scope, rv, &out);
-            }
-        }
+    // AES-GCM and AES-KW keep reporting a failure by returning nothing,
+    // because `crypto.js` turns that into the `OperationError` the Web Crypto
+    // specification names. A host `Error` thrown from here would replace a
+    // specified DOMException with an unspecified one. The block modes have no
+    // such JS-side error, so they report the cause instead of returning
+    // `undefined` for the JS layer to misread.
+    let out = match parsed {
+        AesMode::Gcm => webcrypto_aes_gcm(&key, &iv, &additional_data, &data, tag_size, encrypting),
+        AesMode::Kw => webcrypto_aes_kw(&key, &data, encrypting),
         AesMode::Block(block) => {
             match webcrypto_aes_block_mode(block, &key, &iv, &data, encrypting) {
-                Ok(out) => webcrypto_return_bytes(scope, rv, &out),
-                Err(error) => throw(scope, error),
+                Ok(out) => Some(out),
+                Err(error) => return throw(scope, error),
             }
         }
+    };
+    if let Some(out) = out {
+        webcrypto_return_bytes(scope, rv, &out);
     }
 }
 
