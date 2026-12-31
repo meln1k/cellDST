@@ -191,7 +191,8 @@ pub(super) struct HeardPeer {
     pub(super) status: u16,
     /// The answer's text, for a refusal.
     pub(super) answer: String,
-    /// Whether the process had recovered its predecessor's log.
+    /// Whether the process had recovered its predecessor's log when it
+    /// accepted the connection.
     pub(super) recovered: bool,
     /// For an append: the leader session, its log epoch and the end this
     /// follower confirmed durable, if it confirmed one.

@@ -532,11 +532,14 @@ async fn serve(
             }
         };
         backoff.accepted();
+        // A connection answers as the process stood when it accepted it,
+        // so its exchanges are judged against that too.
+        let recovered = recovered.load(Ordering::SeqCst);
         let serving = Serving {
-            recovering: !recovered.load(Ordering::SeqCst),
+            recovering: !recovered,
             ..serving
         };
-        let (app, core, recovered) = (app.clone(), core.clone(), recovered.clone());
+        let (app, core) = (app.clone(), core.clone());
         let world_ms = world_ms.clone();
         asyncrt::spawn(async move {
             let seen = |path: &str| {
@@ -545,7 +548,7 @@ async fn serve(
                 }
             };
             let heard = |heard: wire::Heard<'_>| {
-                let heard = HeardPeer::of(&heard, world_ms(), recovered.load(Ordering::SeqCst));
+                let heard = HeardPeer::of(&heard, world_ms(), recovered);
                 core.heard.lock().unwrap().push(heard);
             };
             wire::serve_connection(&app, serving, &seen, &heard, stream).await;

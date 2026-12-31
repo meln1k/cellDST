@@ -24,6 +24,10 @@ use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+/// How long the stall extra holds a node's bucket listing: past the 60 s
+/// maintenance watchdog.
+pub(super) const STALL_MS: u64 = 70_000;
+
 pub(super) struct Faults {
     pub(super) config: Config,
 }
@@ -113,7 +117,7 @@ impl Faults {
     }
 
     /// Draw one fault, and add its heal to `agenda` if one is due later.
-    fn draw(run: &Run, ctx: &FaultContext, agenda: &mut Agenda) -> SimulationResult<()> {
+    fn draw(&self, run: &Run, ctx: &FaultContext, agenda: &mut Agenda) -> SimulationResult<()> {
         let Some((node, ip)) = pick_target(run, ctx) else {
             return Ok(());
         };
@@ -140,8 +144,20 @@ impl Faults {
                 agenda.add(until, Due::Reconnect(node));
             }
             _ => {
-                let step: i64 = random.random_range(-2_000..2_000);
-                run.clock(&node).offset_ms.fetch_add(step, Ordering::SeqCst);
+                let mut step: i64 = random.random_range(-2_000..2_000);
+                let clock = run.clock(&node);
+                // The steps are sized for the 10 s lease. Under the
+                // mixed-ttl extra, every node's clock stays within a sixth
+                // of the smallest TTL, so two clocks stay within its third,
+                // the margin the fleet claims safety inside
+                // (docs/guarantees.md). It draws nothing more.
+                let ttls = self.config.options.extras.ttl_ms;
+                if let Some(bound) = ttls.into_iter().filter(|ttl| *ttl > 0).min() {
+                    let bound = bound as i64 / 6;
+                    let offset = clock.offset_ms.load(Ordering::SeqCst);
+                    step = (offset + step).clamp(-bound, bound) - offset;
+                }
+                clock.offset_ms.fetch_add(step, Ordering::SeqCst);
                 run.note(format!("step {node}'s wall clock by {step} ms"));
                 let tally = if step < 0 {
                     "step-back"
@@ -198,8 +214,10 @@ impl Faults {
         let wall_ms = world_wall_ms(ctx.time());
         match due {
             Due::Stall => {
-                run.store().stall_next(&node, 70_000);
-                run.note(format!("stall {node}'s next bucket listing for 70000 ms"));
+                run.store().stall_next(&node, STALL_MS);
+                run.note(format!(
+                    "stall {node}'s next bucket listing for {STALL_MS} ms"
+                ));
                 run.tally_fault("bucket-stall");
             }
             Due::LongPause(lasts) => {
@@ -318,7 +336,7 @@ impl FaultInjector for Faults {
                 }
             }
             if now >= next_fault {
-                Self::draw(&run, ctx, &mut agenda)?;
+                self.draw(&run, ctx, &mut agenda)?;
                 next_fault = now + ctx.random().random_range(2_000..6_000_u64);
             }
         }

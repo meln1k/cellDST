@@ -215,13 +215,58 @@ fn end_of(timeline: &Timeline, process: &str) -> Option<i64> {
         .and_then(|life| life.end_ms)
 }
 
+/// Whether `leader`'s fragment at `epoch` is closed
+/// (`log_tier::fragment_closed`) on the last version of its lease record
+/// that landed by `at_ms`, as fragment GC (`node_log.rs`) reads it: a
+/// record of another generation closes nothing.
+fn fragment_closed_by(input: &Input<'_>, leader: &str, epoch: u64, at_ms: i64) -> bool {
+    let (node, generation) = leader.split_once('/').unwrap_or((leader, ""));
+    let key = format!("nodes/{node}.json");
+    let Some(body) = (input.changes.iter())
+        .filter(|(change, _)| change.path == key && change.at_ms <= at_ms)
+        .last()
+        .and_then(|(_, body)| body.as_ref())
+    else {
+        return false;
+    };
+    let Ok(wire) = serde_json::from_slice::<crate::ownership_store::NodeLeaseWire>(body) else {
+        return false;
+    };
+    if !generation.is_empty() && wire.generation != generation {
+        return false;
+    }
+    let (Some(log), Some(state)) = (
+        wire.log.as_ref(),
+        crate::ownership_store::log_state_from_wire(&wire.log),
+    ) else {
+        return false;
+    };
+    let record = celld_logic::log_tier::LogRecord {
+        epoch: log.epoch,
+        ensemble: log.ensemble.iter().cloned().collect(),
+        tiered: log.tiered,
+        state,
+        claimant: log.claimant.clone(),
+        claimed_ms: log.claimed_ms,
+    };
+    celld_logic::log_tier::fragment_closed(&record, epoch)
+}
+
 /// follower-ack-survives-crash: a follower process's first read of a
-/// leader's fragment from its disk holds every end an earlier process of
+/// leader's fragment from its disk holds every end the previous process of
 /// its machine confirmed for that leader, unless the machine was wiped
-/// since.
+/// since, or the leader's record closed that epoch's fragment before the
+/// reload (fragment GC and `adopt` may remove a closed fragment).
 fn follower_acks(input: &Input<'_>, judged: &mut Judged) {
     for core in input.cores {
         let Some(boot_ms) = boot_of(input.timeline, &core.process) else {
+            continue;
+        };
+        let Some(previous) = (input.timeline.incarnations.iter())
+            .filter(|life| life.node == core.node && life.boot_ms < boot_ms)
+            .max_by_key(|life| life.boot_ms)
+            .map(|life| life.process.as_str())
+        else {
             continue;
         };
         for (at_ms, note) in notes(core) {
@@ -239,10 +284,10 @@ fn follower_acks(input: &Input<'_>, judged: &mut Judged) {
                     *node == core.node && cause.contains("wipe") && ack_ms <= *kill_ms
                 })
             };
-            // The newest confirmation an earlier process of this machine
+            // The newest confirmation the previous process of this machine
             // gave the leader: its epoch, then its end.
             let confirmed = (input.cores.iter())
-                .filter(|earlier| earlier.node == core.node && earlier.process != core.process)
+                .filter(|earlier| earlier.process == previous)
                 .flat_map(heard)
                 .filter(|heard| heard.at_ms < boot_ms && !wiped_since(heard.at_ms))
                 .filter_map(|heard| heard.confirmed.map(|confirmed| (heard.at_ms, confirmed)))
@@ -251,6 +296,10 @@ fn follower_acks(input: &Input<'_>, judged: &mut Judged) {
             let Some((ack_ms, (_, epoch, acked))) = confirmed else {
                 continue;
             };
+            if fragment_closed_by(input, &leader, epoch, at_ms) {
+                judged.count("follower-reload-fragment-closed");
+                continue;
+            }
             judged.count("follower-reload-judged");
             let lost =
                 fragment_epoch < epoch || (fragment_epoch == epoch && end < acked && acked > base);
@@ -350,7 +399,15 @@ fn maintenance(input: &Input<'_>, judged: &mut Judged) {
                 }
                 ShellNote::MaintenanceStuck { phase, stuck_ms } => {
                     judged.count("maintenance-phase-stuck");
-                    if !timeline.cut_off(&core.node, at_ms - 60_000, *at_ms) {
+                    // The stall extra's held listing is a call without its
+                    // timeout: a phase behind it is the extra's.
+                    let stalled = (input.failed.iter()).any(|failed| {
+                        failed.fate == "stall"
+                            && failed.domain == core.node
+                            && failed.sent_ms <= *at_ms
+                            && failed.at_ms >= at_ms - 60_000
+                    });
+                    if !stalled && !timeline.cut_off(&core.node, at_ms - 60_000, *at_ms) {
                         judged.hit(
                             "maintenance-phase-stuck",
                             format!(
@@ -554,7 +611,7 @@ fn peer_answers(input: &Input<'_>, judged: &mut Judged) {
         for heard in heard(core) {
             if heard.status == 503 && heard.answer.contains("predecessor recovery in progress") {
                 judged.count("peer-refused-recovering");
-                if heard.recovered {
+                if heard.recovered && heard.path.starts_with("/peer/") {
                     judged.hit(
                         "recovery-surface-stale",
                         format!(

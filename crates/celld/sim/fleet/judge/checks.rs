@@ -239,22 +239,22 @@ const OP_BOUND_MS: i64 = 35_000;
 /// client's 10 s hop timeout, or took longer than [`OP_BOUND_MS`], or was
 /// still outstanding when the run ended, though no fault explains it: no
 /// node was paused, partitioned from the bucket, killed or restarting, and
-/// no bucket request hung, during it. moonpool's network and storage
-/// faults are not timed here, so with those extras an op during the chaos
-/// window is excused. Returns the findings and how many ops of the healed
-/// phase it judged.
+/// no bucket request hung, during it. moonpool's gray failures and CPU
+/// model, always on, and its network and storage faults, with their
+/// extras, are not timed here, so an op that starts in the chaos window is
+/// excused. Returns the findings and how many ops of the healed phase it
+/// judged.
 pub(super) fn op_bounds(
     ops: &[Op],
     timeline: &super::super::timeline::Timeline,
     failed: &[crate::sim::io::store::Failed],
     chaos_end_ms: i64,
     run_end_ms: i64,
-    moonpool_chaos: bool,
 ) -> (Vec<String>, u64) {
     let mut findings = Vec::new();
     let mut healed = 0;
     let explained = |from: i64, to: i64| {
-        (moonpool_chaos && from < chaos_end_ms)
+        from < chaos_end_ms
             || (super::super::NODES.iter())
                 .any(|node| timeline.cut_off(node, from, to) || timeline.down(node, from, to))
             || (failed.iter()).any(|failed| {

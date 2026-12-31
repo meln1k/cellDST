@@ -149,6 +149,8 @@ struct StoreState {
     /// The `stall` extra: the domain whose next listing is held this long
     /// before it fails, as a call without its client's timeout would be.
     stall: Option<(String, u64)>,
+    /// The held listing's domain and when its hold ends, once it began.
+    stalled: Option<(String, i64)>,
 }
 
 /// A late copy of a request whose response was lost: what it does, and
@@ -297,6 +299,15 @@ impl SimStore {
     /// extra): the node-log maintenance phases list. It draws nothing.
     pub fn stall_next(&self, domain: &str, ms: u64) {
         self.inner.lock().unwrap().stall = Some((domain.to_string(), ms));
+    }
+
+    /// When `domain`'s held listing ends, on the simulation's wall clock,
+    /// once it began.
+    pub fn stall_ends(&self, domain: &str) -> Option<i64> {
+        let state = self.inner.lock().unwrap();
+        (state.stalled.as_ref())
+            .filter(|(stalled, _)| stalled == domain)
+            .map(|(_, end_ms)| *end_ms)
     }
 
     pub fn set_partitioned(&self, domain: &str, partitioned: bool) {
@@ -528,7 +539,10 @@ impl StoreClient {
         let stall = {
             let mut state = store.inner.lock().unwrap();
             match &state.stall {
-                Some((stalled, _)) if *stalled == domain && op == "list" => state.stall.take(),
+                Some((stalled, ms)) if *stalled == domain && op == "list" => {
+                    state.stalled = Some((domain.clone(), sent_ms + *ms as i64));
+                    state.stall.take()
+                }
                 _ => None,
             }
         };

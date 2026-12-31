@@ -902,7 +902,8 @@ lines below judge each extra's situation among the seeds run with it.
   socket) than the workload's hot cells plus the cells a request reached it
   for in the last 10 s. Today's core keeps an entry for every cell it ever
   saw, so it fires in most many-cells seeds, as the catalog expects by
-  reading.
+  reading. The tail reads stop 45 s before the run ends, and the run is 45 s
+  longer for it.
 
 The next properties judge the core alone, at every step of every process:
 `Checker::core_asked` takes the event before the core does, and
@@ -2650,7 +2651,8 @@ it left:
   removed anything but the tombstone its deleter wrote last; planted bug
   `GcSkipsTombstone`), **renewal-late** (an owner renewal landed past the
   previous version's last third by the node's own clock, with no pause,
-  partition, stop or faulted lease request to excuse it),
+  partition, stop, forward step of its clock or faulted lease request to
+  excuse it),
   **lease-expiry-regress** (now net of the writer's backward steps since the
   version two back landed, and only over owner renewals: a claimant's stamp
   and a tombstone are skipped), **cas-misreported** (the core was told a
@@ -2662,8 +2664,9 @@ it left:
   **ltx-delete-gap** and **ltx-hole** (LTX objects linked by decoded pages and
   txid ranges, since celld's carry no checksums; planted bug
   `CompactionDropsLast`), **op-unbounded** (a client op timed out, overran
-  35 s or never ended with no fault to explain it; planted bug
-  `StuckProof`), **drain-token-left** (planted bug `KeepDrainToken`),
+  35 s or never ended with no fault to explain it; moonpool's gray failures
+  and CPU model are always on and untimed, so only ops that start once the
+  chaos window closed are judged; planted bug `StuckProof`), **drain-token-left** (planted bug `KeepDrainToken`),
   **drain-left-unserved** (a record a drained node left kept its cell
   unserved 20 s past the exit and the heal of the faults on the node and its
   log's recoverers) and **grace-work-cut** (planted bug
@@ -2682,12 +2685,16 @@ it left:
   `storage::is_io_failure` decision. The harness's listener keeps each peer
   answer (`core_view::HeardPeer`), with the end an append confirmed.
   **follower-ack-lost** (a follower process's first reload of a leader's
-  fragment holds less than an earlier process of its machine confirmed,
-  with no wipe since), **fleet-ack-unbacked**, **fleet-ack-no-follower**
+  fragment holds less than the previous process of its machine confirmed,
+  with no wipe since, unless `log_tier::fragment_closed` holds for the
+  confirmed epoch on the leader's last lease record before the reload:
+  fragment GC and `adopt` remove a closed fragment, and a crash can cut
+  that removal before its state lands), **fleet-ack-unbacked**, **fleet-ack-no-follower**
   and **fleet-ack-leader-member** (a credit beyond what a member's
   listener confirmed before it, at the credited epoch; planted bug
   `CreditAnyMember`), **maintenance-phase-stuck** (the 60 s watchdog
-  warned, with no pause or partition of the node to excuse it) and
+  warned, with no pause or partition of the node or **stall** extra's held
+  request of its own in the minute before to excuse it) and
   **maintenance-ticker-stalled** (no pass for 65 s in a process neither
   paused nor partitioned; the **stall** extra's held request stands for a
   call without its timeout), **own-log-publish-failed** and
@@ -2703,8 +2710,9 @@ it left:
   bug `MemberNeverLongDead` with the **scale** extra: recovery of a log
   whose ensemble names the departed node never ends),
   **recovery-surface-stale** (a 503 "predecessor recovery in progress"
-  from a process that had recovered: the harness snapshots `recovering`
-  per connection at accept, as `main.rs` does not), **peer-auth-refused**
+  to a `/peer/` request on a connection accepted after the process had
+  recovered: the harness snapshots `recovering` per connection at accept
+  and judges against that snapshot), **peer-auth-refused**
   (a member refused by authentication while the two clocks were less than
   a third of a TTL apart and neither end paused for 20 s or more in the
   minute before, since a request read after a long pause is older than the
@@ -3116,7 +3124,10 @@ The extras so far:
   fails (a `stall` request), past the maintenance watchdog's 60 s, as a
   call without its client's timeout would be; and once, 2 to 8 s in, one node pauses for 31 to 40 s, past
   the 30 s recovery-claim TTL, which gives **recovery-after-takeover** its
-  situation. Drawn from the run's stream only while it is on.
+  situation. Drawn from the run's stream only while it is on. The liveness
+  check gives the stalled node its 20 s from the end of its held listing
+  plus the boot ladder's longest backoff, three of its TTLs, and the run's
+  time budget grows by the 70 s hold and that backoff.
 
 - **preserve** (only by name): one to three times, an operator preserves
   a node: SIGTERM in `main.rs`'s `ShutdownMode::Preserve`, which the
@@ -3156,7 +3167,10 @@ The extras so far:
   actor's `lease_spec.ttl_ms`, since `CELLD_TTL_MS` is the shared process
   environment). In a run whose TTLs differ, each loss finding is repeated
   as **mixed-ttl-unsafe**. **renewal-late** judges each node with its own
-  TTL.
+  TTL. The fleet claims safety only while clocks agree within a third of
+  the smallest TTL (`docs/guarantees.md`), so with this extra a clock step
+  is clamped to keep each node's offset within a sixth of the smallest
+  TTL; it draws nothing more.
 
 `CELLD_LOG_WINDOW` is not set by any extra: the stream it enables needs an
 upgradable connection, which the simulated wire does not carry.

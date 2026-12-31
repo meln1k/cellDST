@@ -2,9 +2,9 @@
 
 use super::clients::{Clients, Verdict};
 use super::coverage;
-use super::faults::Faults;
+use super::faults::{Faults, STALL_MS};
 use super::judge::FleetRun;
-use super::node::CelldNode;
+use super::node::{ttl_of, CelldNode};
 use super::options::{from_environment, NodeOptions};
 use super::run::{Bundle, Config};
 use super::{heal_ms, NODES, RUN_MS};
@@ -63,7 +63,15 @@ pub(super) fn run(seed: u64, options: NodeOptions) -> SeedRun {
             .capture_timeline(false)
             .trace_level(tracing::level_filters::LevelFilter::OFF)
     };
-    simulate(seed, builder, &verdict)
+    // The liveness check waits out the stall extra's hold and the boot
+    // ladder's backoff after it (`Client::check_liveness`).
+    let backoff_ms = (NODES.iter()).map(|node| 3 * ttl_of(&options, node)).max();
+    let stall_ms = if options.extras.stall {
+        STALL_MS + backoff_ms.unwrap_or_default()
+    } else {
+        0
+    };
+    simulate(seed, builder, &verdict, stall_ms)
 }
 
 /// Moonpool's chaos surfaces a run of `options` enables. The network and
@@ -117,6 +125,7 @@ pub(super) fn simulate(
     seed: u64,
     builder: SimulationBuilder<Bundle>,
     verdict: &Verdict,
+    slack_ms: u64,
 ) -> SeedRun {
     crate::disk_bridge::reset_stacks();
     // `CELLD_SIM_CHECK_DETERMINISM` runs the seed twice and reports the
@@ -129,9 +138,12 @@ pub(super) fn simulate(
     let report = builder
         .set_debug_seeds(vec![seed])
         .set_iterations(1)
-        // The run's own length, with room for the workload's last checks:
-        // a stall guard that trips sooner ends a long healed replay.
-        .run_time_budget(Duration::from_millis(RUN_MS + heal_ms() + 60_000))
+        // The run's own length, with room for the workload's last checks
+        // and `slack_ms` more: a stall guard that trips sooner ends a long
+        // healed replay.
+        .run_time_budget(Duration::from_millis(
+            RUN_MS + heal_ms() + 60_000 + slack_ms,
+        ))
         .run();
     let moonpool = match report {
         Ok(report) => (report.failure_causes.into_values())

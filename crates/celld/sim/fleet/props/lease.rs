@@ -9,10 +9,10 @@
 //!   what a delete removed (`dead_node_gc.rs`'s `retire_dead_node`).
 //! - **renewal-late**: an owner renewal landed when the node's own wall
 //!   clock had already reached the previous version's `expires_ms − ttl/3`,
-//!   though the node was neither paused, partitioned nor stopping, and no
-//!   request it made to its lease met a bucket fault, since that version
-//!   landed. Every vouching argument assumes the margin
-//!   (`celld_logic`'s `node_authoritative`).
+//!   though the node was neither paused, partitioned nor stopping, its
+//!   clock did not step forward, and no request it made to its lease met
+//!   a bucket fault, since that version landed. Every vouching argument
+//!   assumes the margin (`celld_logic`'s `node_authoritative`).
 //! - **lease-expiry-regress**: an owner renewal lowered `expires_ms` by Δ
 //!   while its writer's clock stepped back by no more than Δ in all since
 //!   the version two back landed. A renewal is sampled after the version it
@@ -28,7 +28,7 @@
 //! stamp keeps the expiry, and dead-node GC writes 0.
 
 use super::super::core_view::CoreView;
-use super::super::timeline::Timeline;
+use super::super::timeline::{FaultKind, Timeline};
 use super::Finding;
 use crate::sim::io::store::{Failed, Mutation};
 use bytes::Bytes;
@@ -202,7 +202,15 @@ fn renewal_with(
             && failed.at_ms >= from
             && failed.sent_ms <= to
     });
+    // A forward step of the node's clock between the versions moves its
+    // reading past the margin without the renewal running late.
+    let stepped_forward = (timeline.faults.iter()).any(|span| {
+        span.node == node
+            && (span.start_ms > from && span.start_ms <= to)
+            && matches!(span.kind, FaultKind::Step(ms) if ms > 0)
+    });
     let excused = faulted
+        || stepped_forward
         || timeline.cut_off(node, from, to)
         || timeline.stopping(node, from, to)
         || timeline.down(node, from, to);

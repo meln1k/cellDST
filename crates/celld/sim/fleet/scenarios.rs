@@ -81,7 +81,7 @@ pub(super) fn stale_owner(seed: u64, options: NodeOptions) -> SeedRun {
         })
         .fault_factory(move || Box::new(StepN1 { options }))
         .chaos_duration(Duration::from_millis(CHAOS_MS));
-    simulate(seed, builder, &verdict)
+    simulate(seed, builder, &verdict, 0)
 }
 
 /// Long enough for the step, which comes 2 to 5 s in.
@@ -239,7 +239,7 @@ pub(super) fn all_restart(seed: u64, options: NodeOptions, staggered: bool) -> S
         })
         .fault_factory(move || Box::new(CrashAll { options, staggered }))
         .chaos_duration(Duration::from_millis(super::RUN_MS));
-    simulate(seed, builder, &verdict)
+    simulate(seed, builder, &verdict, 0)
 }
 
 /// The all-node restart's one fault: every node crashes at once, keeping
@@ -297,7 +297,7 @@ pub(super) fn fold_loss(seed: u64, options: NodeOptions) -> SeedRun {
         })
         .fault_factory(move || Box::new(CutN0WipeN1 { options }))
         .chaos_duration(Duration::from_millis(FOLD_CHAOS_MS));
-    simulate(seed, builder, &verdict)
+    simulate(seed, builder, &verdict, 0)
 }
 
 /// The cut starts 3 to 5 s in and lasts `CUT_MS`: past the 5 s an
@@ -407,7 +407,7 @@ pub(super) fn bad_sector(seed: u64, options: NodeOptions) -> SeedRun {
         })
         .fault_factory(move || Box::new(UnreadableDatabase { options }))
         .chaos_duration(Duration::from_millis(SECTOR_CHAOS_MS));
-    simulate(seed, builder, &verdict)
+    simulate(seed, builder, &verdict, 0)
 }
 
 /// Long enough for the database to go bad, 2 to 4 s in.
@@ -519,7 +519,7 @@ pub(super) fn bundle_gc(seed: u64, planted: Option<Mutation>) -> SeedRun {
                 verdict: judged.clone(),
             })
         });
-    simulate(seed, builder, &verdict)
+    simulate(seed, builder, &verdict, 0)
 }
 
 /// How long the writer may take to fill n0's session past its row index.

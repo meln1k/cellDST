@@ -304,15 +304,7 @@ pub(super) fn judge(record: Record, options: NodeOptions) -> FleetRun {
         watched.push(format!("{kind}: {finding}"));
     }
     situations.extend(shell.situations);
-    let moonpool_chaos = options.extras.network || options.extras.storage;
-    let (bounds, healed) = op_bounds(
-        &ops,
-        &timeline,
-        &failed,
-        wall(RUN_MS),
-        run_end_ms,
-        moonpool_chaos,
-    );
+    let (bounds, healed) = op_bounds(&ops, &timeline, &failed, wall(RUN_MS), run_end_ms);
     watched.extend(bounds);
     situations.insert("op-judged-healed", healed);
     let (unserved, left_judged) = shutdown::left_unserved(&timeline, &changes, &ops);

@@ -134,8 +134,9 @@ pub(super) const SITUATIONS: &[&str] = &[
     "dup-landed",
     "dup-over-newer-write",
     // follower-ack-survives-crash: a follower's reload judged against what
-    // its machine confirmed.
+    // its machine confirmed, and one excused as its fragment closed.
     "follower-reload-judged",
+    "follower-reload-fragment-closed",
     // fleet-ack-backed-by-ensemble: a fleet credit judged, and one on two
     // members.
     "fleet-credit-judged",
