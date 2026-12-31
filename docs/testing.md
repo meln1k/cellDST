@@ -2665,13 +2665,18 @@ The extras so far:
   gate with its own `WakeFlusher` and, once healthy, runs the waker: the
   boot due scan, the elected pass and dead-node GC, and `run_periodic`
   every 5 s. A cell's alarm handler appends `<value>!` and consumes the
-  alarm. Watched: **alarm-lost** (the last alarm the final read of a cell
-  shows armed came due 30 s before that read, and nothing after it fired
-  it; planted bug `SilentAlarm`, a handler that consumes its alarm without
-  running), **alarm-early** (a handler ran before its node's own clock had
-  ever shown its alarm's time; a step back between the core's firing and
-  the handler's start, which the CPU model leaves time for, does not
-  count), **alarm-unarmed** (a firing without the write that
+  alarm. A scripted run (`scenarios.rs`, the next-minute-alarm run) arms
+  an alarm for a second into the next minute, crashes the node 1.5 s
+  before the minute turns and restarts it, and finds **alarm-late** when
+  the alarm fires more than 500 ms late: the boot scan opened only the
+  minutes already begun, so it waited for the first periodic scan
+  (denoland/celld#308). Watched: **alarm-lost** (the last alarm the final
+  read of a cell shows armed came due 30 s before that read, and nothing
+  after it fired it; planted bug `SilentAlarm`, a handler that consumes
+  its alarm without running), **alarm-early** (a handler ran before its
+  node's own clock had ever shown its alarm's time; a step back between
+  the core's firing and the handler's start, which the CPU model leaves
+  time for, does not count), **alarm-unarmed** (a firing without the write that
   armed it before it) and **alarm-refired** (a firing twice, which the
   at-least-once contract allows). The host also reports alarms to the
   actor as the engine does, on the actor's channel apart from an
