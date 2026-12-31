@@ -1,6 +1,7 @@
 //! `celld-sim [--seed N | --seeds A..B] [--crashes PER_MINUTE | --chaos | --swarm]
 //! [--fleet] [--memory ROOM] [--mutation NAME] [--list-lag MS] [--mixed-ttl]
-//! [--misreported-releases RATE] [--coverage] [--trace] [--known FILE | --record]`
+//! [--misreported-releases RATE] [--extras NAME[,NAME…]|all] [--coverage] [--trace]
+//! [--known FILE | --record]`
 //!
 //! One seed prints what happened. A range prints one line per failing seed,
 //! with its first violation or panic, and one line per watched property a
@@ -12,9 +13,10 @@
 //! by `MS` (`SimConfig::list_lag_ms`), and `--mixed-ttl` gives each node a
 //! lease TTL of its own (`SimConfig::mixed_ttl`), and
 //! `--misreported-releases` reports that share of applied releases as
-//! failed (`Faults::misreported_releases`). None is ever drawn by
-//! `--swarm`: each moves runs off the known failures, so a seed's listed
-//! failures do not hold under them.
+//! failed (`Faults::misreported_releases`), and `--extras` makes the named
+//! workload and clock additions (`Extra`, `SimConfig::with_extras`). None
+//! is ever drawn by `--swarm`: each moves runs off the known failures, so a
+//! seed's listed failures do not hold under them.
 //! `--coverage` prints every phase transition a range took, and every code
 //! probe of the core (`celld_logic::Probe`), with how many seeds took it. A
 //! range always ends with the phases and probes none of its seeds reached.
@@ -29,7 +31,7 @@
 #![allow(clippy::disallowed_macros)]
 
 use celld_sim::known::{Failure, KnownFailures, Verdict};
-use celld_sim::{run, Memory, Mutation, SimConfig};
+use celld_sim::{run, Extra, Memory, Mutation, SimConfig};
 
 fn main() {
     let mut seed = 0;
@@ -41,6 +43,7 @@ fn main() {
     let mut memory = None;
     let (mut list_lag_ms, mut mixed_ttl) = (0, false);
     let mut misreported_releases = 0.0;
+    let mut extras = Vec::new();
     let (mut known, mut record) = (None, false);
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -89,6 +92,10 @@ fn main() {
                 let rate = args.next().and_then(|s| s.parse().ok());
                 misreported_releases = rate.expect("--misreported-releases RATE");
             }
+            "--extras" => {
+                let list = args.next().expect("--extras NAME[,NAME…]|all");
+                extras = Extra::parse(&list).unwrap_or_else(|e| panic!("{e}"));
+            }
             "--chaos" => config = SimConfig::chaos(),
             "--crashes" => {
                 let rate = args.next().and_then(|s| s.parse().ok());
@@ -110,6 +117,10 @@ fn main() {
         if misreported_releases > 0.0 {
             base.faults.misreported_releases = misreported_releases;
         }
+        let base = match extras.is_empty() {
+            true => base,
+            false => base.with_extras(seed, &extras),
+        };
         SimConfig {
             trace,
             mutation,
@@ -311,6 +322,27 @@ fn main() {
         stats.ltx_unlisted,
         stats.ltx_listed_stale
     );
+    if !outcome.extras.is_empty() {
+        println!(
+            "extras {:?}: chunks {}, syncs {}, streams with a write between outputs {}, \
+             departures {} ({} judged), joins {}, calm crashes {}, takeovers judged {}, \
+             quiet answers {}, walk-downs cleared after 2+ cuts {} (slow {}), \
+             most cells one ingress forwarded {}",
+            outcome.extras.iter().map(|e| e.name()).collect::<Vec<_>>(),
+            stats.chunks,
+            stats.syncs,
+            stats.streams_written,
+            stats.departures,
+            stats.departures_judged,
+            stats.joins,
+            stats.calm_crashes,
+            stats.takeovers_judged,
+            stats.quiet_answers,
+            stats.walkdowns_cleared,
+            stats.walkdowns_slow,
+            stats.forwarded_cells
+        );
+    }
     for w in &outcome.watched {
         println!("WATCH t={} {}: {}", w.at_ms, w.kind, w.detail);
     }

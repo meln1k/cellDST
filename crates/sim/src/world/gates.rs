@@ -36,6 +36,45 @@ pub(super) struct Gate {
     /// For an alarm handler's call: the write that set the alarm it
     /// consumed, which names the installation across epochs.
     consumed: Option<WriteId>,
+    /// The channel it is held on: `Fetch` for a call, `Response` for a
+    /// streaming handler's chunk and `Sync` for its `storage.sync()`.
+    pub(super) channel: Channel,
+    /// The streaming handler it is a chunk of, by its request.
+    pub(super) stream: Option<RequestId>,
+}
+
+impl Gate {
+    /// An output a streaming handler of `cell` at `epoch` sends on
+    /// `channel`, sampled as `egress`.
+    pub(super) fn chunk(
+        reveal: Reveal,
+        egress: &Egress,
+        opened: Time,
+        channel: Channel,
+        stream: RequestId,
+    ) -> Self {
+        Self {
+            reveal,
+            position: egress.position,
+            observed: egress.observed,
+            opened,
+            consumed: None,
+            channel,
+            stream: Some(stream),
+        }
+    }
+
+    /// The `OutputAt` that holds it on its gate request.
+    pub(super) fn output(&self, request: RequestId) -> Event {
+        Event::OutputAt {
+            request,
+            channel: self.channel,
+            position: self.position,
+            observed: self.observed,
+            epoch: Some(self.reveal.epoch),
+            now_mono_ms: 0,
+        }
+    }
 }
 
 impl World {
@@ -101,6 +140,8 @@ impl World {
             observed: egress.observed,
             opened: self.t,
             consumed,
+            channel: Channel::Fetch,
+            stream: None,
         };
         let gate = self.pend(node, Pending::Gate(held));
         let event = Event::GateRequestAt {
@@ -125,22 +166,22 @@ impl World {
         let delay = self.net_rng.range(0, 2);
         match result {
             Ok(Route::Local) => {
-                let event = Event::OutputAt {
-                    request,
-                    channel: Channel::Fetch,
-                    position: gate.position,
-                    observed: gate.observed,
-                    epoch: Some(gate.reveal.epoch),
-                    now_mono_ms: 0,
-                };
+                let (event, stream) = (gate.output(request), gate.stream);
                 self.deliver(node, delay, event);
+                if let Some(stream) = stream {
+                    self.chunk_held(node, stream, request, delay);
+                }
             }
             Ok(Route::Remote { .. }) => {
+                let stream = gate.stream;
                 p.pending.remove(&request);
                 self.deliver(node, delay, Event::ActivityFinished { request });
+                self.stream_ended(node, stream);
             }
             Err(_) => {
+                let stream = gate.stream;
                 p.pending.remove(&request);
+                self.stream_ended(node, stream);
             }
         }
     }
@@ -158,8 +199,10 @@ impl World {
             return;
         };
         gate.reveal.leased = result == Ok(OwnershipBasis::Lease);
-        if result.is_ok() {
+        if result.is_ok() && gate.stream.is_none() {
             self.stats.effects += 1;
+        }
+        if result.is_ok() {
             let who = self.who(node);
             self.checker
                 .response_released(self.t, &self.store, &who, &gate.reveal);
@@ -171,5 +214,8 @@ impl World {
         let delay = self.net_rng.range(0, 2);
         let cell = gate.reveal.cell;
         self.work(node, delay, Work::ActivityDone { request, cell });
+        if let Some(stream) = gate.stream {
+            self.chunk_settled(node, stream, request, gate.channel, result.is_ok());
+        }
     }
 }

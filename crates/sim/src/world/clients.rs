@@ -244,6 +244,8 @@ pub(super) enum ClientWork {
     End { request: RequestId },
     /// The ingress resolves a forwarded request's route again.
     Redispatch { op: u64 },
+    /// A streaming handler sends its next output (`extras.rs`).
+    Stream { handler: RequestId },
 }
 
 impl World {
@@ -253,7 +255,21 @@ impl World {
             ClientWork::Effect { request } => self.handler_effect(node, request),
             ClientWork::End { request } => self.handler_end(node, request),
             ClientWork::Redispatch { op } => self.redispatch(op),
+            ClientWork::Stream { handler } => self.stream_step(node, handler),
         }
+    }
+
+    /// Request `op`'s ingress and cell.
+    pub(super) fn op_route(&self, op: u64) -> (usize, String) {
+        let entry = &self.ops[&op];
+        (entry.ingress, entry.cell.clone())
+    }
+
+    /// A client's request `op`, not a liveness goal's, still waiting: its
+    /// ingress, its cell and when it was sent.
+    pub(super) fn op_quiet(&self, op: u64) -> Option<(usize, String, Time)> {
+        let entry = self.ops.get(&op).filter(|entry| entry.goal.is_none())?;
+        Some((entry.ingress, entry.cell.clone(), entry.sent_at))
     }
 
     pub(super) fn start_clients(&mut self) {
@@ -272,7 +288,11 @@ impl World {
             }
         } else {
             let write = self.work_rng.chance(self.config.write_probability);
-            self.send(cell, write, ingress, None);
+            // A read of a tail cell, now and then (`Extra::ManyCells`).
+            match self.tail_cell() {
+                Some(tail) => self.send(tail, false, ingress, None),
+                None => self.send(cell, write, ingress, None),
+            }
         }
 
         let (lo, hi) = self.config.request_gap_ms;
@@ -409,6 +429,8 @@ impl World {
             return;
         }
         self.takeover_requested(node, &cell);
+        let t = self.t;
+        (self.machines[node].proc_mut().watch.arrived).insert(cell.clone(), t);
         let shutdown = self.machines[node].proc().shutdown.is_some();
         if (via == Via::Client && socket.is_none() && shutdown) || self.preserving(node) {
             // A shutting-down node admits no new public request
@@ -492,8 +514,9 @@ impl World {
                 self.machines[node].proc_mut().take_client(request);
                 self.bounce(op, Bounce::Stale);
             }
-            Err(_) => {
+            Err(error) => {
                 self.machines[node].proc_mut().take_client(request);
+                self.refused(node, op, error);
                 self.settle(op, false);
             }
         }
@@ -520,6 +543,7 @@ impl World {
             .position(|m| m.name == owner)
             .expect("routes name fleet nodes");
         self.stats.forwarded += 1;
+        self.forwarded_cell(op);
         let delay = self.net_rng.range(1, 5);
         self.after(
             delay,
@@ -605,6 +629,18 @@ impl World {
     /// left for the core to release or refuse.
     pub(super) fn abort_requests(&mut self, node: usize, requests: Vec<RequestId>) {
         for request in requests {
+            // A streaming handler's activity ends with its abort.
+            if let Some(stream) = self.machines[node].proc_mut().streams.remove(&request) {
+                let delay = self.net_rng.range(0, 3);
+                let cell = stream.cell().to_string();
+                self.work(node, delay, Work::ActivityDone { request, cell });
+                let p = self.machines[node].proc_mut();
+                if p.client(request).is_some_and(|req| !req.answered) {
+                    let req = p.take_client(request).unwrap();
+                    self.settle(req.op, false);
+                }
+                continue;
+            }
             let p = self.machines[node].proc_mut();
             let Some(req) = p.client(request) else {
                 continue;
@@ -634,8 +670,11 @@ impl World {
     /// The client stops waiting. Nobody is told the request worked, or
     /// that it failed.
     pub(super) fn give_up(&mut self, op: u64) {
-        if self.ops.remove(&op).is_some() {
+        if let Some(entry) = self.ops.remove(&op) {
             self.stats.cancelled += 1;
+            if entry.goal.is_none() {
+                self.answers.push((op, "cancelled"));
+            }
             self.cancel_routes(op);
         }
     }
@@ -734,6 +773,12 @@ impl World {
             let at = self.forward_breaks.rng.range(0, end - 1);
             self.bounce_after(op, Bounce::Ambiguous, at);
         }
+        // A client's handler may stream (`Extra::Streams`).
+        let req = self.machines[node].proc().client(request).unwrap();
+        let client = self.ops.get(&op).is_some_and(|o| o.goal.is_none());
+        if client && !req.error && !req.upgrade {
+            self.draw_stream(node, request);
+        }
     }
 
     /// The handler's write goes into the open database, and the replicator
@@ -789,6 +834,7 @@ impl World {
 
     /// The handler threw: the request fails and its activity ends.
     fn handler_failed(&mut self, node: usize, request: RequestId) {
+        self.machines[node].proc_mut().streams.remove(&request);
         let req = self.machines[node].proc_mut().take_client(request).unwrap();
         self.settle(req.op, false);
         self.activity_done(node, request, &req.cell);
@@ -829,7 +875,12 @@ impl World {
                 now_mono_ms: 0,
             },
         );
-        self.activity_done(node, request, &cell);
+        // A streaming handler's activity lasts until its last output.
+        let streaming =
+            (self.machines[node].proc.as_ref()).is_some_and(|p| p.streams.contains_key(&request));
+        if !streaming {
+            self.activity_done(node, request, &cell);
+        }
     }
 
     /// The gate released or refused the response: the client hears back.
@@ -846,7 +897,10 @@ impl World {
             }
             return self.gate_released(node, request, result);
         }
-        assert_eq!(channel, Channel::Response, "handlers answer or fetch");
+        // A streaming handler's chunk or sync is a gate request of its own.
+        if channel != Channel::Response || self.machines[node].proc().gate(request).is_some() {
+            return self.gate_released(node, request, result);
+        }
         let p = self.machines[node].proc_mut();
         if let Some(req) = p.client_mut(request) {
             if let (Ok(basis), ArmGate::Pending { .. }) = (result, req.arm_gate) {
@@ -861,6 +915,10 @@ impl World {
         let Some(req) = p.take_client(request) else {
             return;
         };
+        if let Err(error) = result {
+            self.refused(node, req.op, error);
+        }
+        self.stream_head_settled(node, request, result.is_ok());
         match (result, req.error, req.arm_gate) {
             // An error goes out after the arm gate whether it landed or not
             // (`fail_with_arm_gates`).
@@ -944,7 +1002,17 @@ impl World {
     /// The client hears its answer. Only the first one counts: a request
     /// whose ingress died has already failed, whatever happens to it later.
     fn settle(&mut self, op: u64, answered: bool) {
+        let error = self.op_errors.remove(&op);
         if let Some(entry) = self.ops.remove(&op) {
+            if entry.goal.is_none() {
+                let kind = if answered {
+                    "ok"
+                } else {
+                    error.unwrap_or("failed")
+                };
+                self.answers.push((op, kind));
+                self.stats.quiet_answers += u64::from(self.quiet_sent(entry.sent_at));
+            }
             self.answer(entry.goal, answered);
         }
     }

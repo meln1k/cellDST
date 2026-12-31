@@ -229,7 +229,7 @@ impl World {
             self.stats.drain_bypasses += 1;
             return self.hand_off(node);
         }
-        let delay = self.agenda_ms(RETRY_MS.min(donor.wait_ms - waited));
+        let delay = self.agenda_ms(node, RETRY_MS.min(donor.wait_ms - waited));
         self.work(node, delay, Work::Drain(DrainWork::Retry));
     }
 
@@ -311,7 +311,7 @@ impl World {
             // The planted bug stops asking after one unsettled read.
             Err(_) if self.config.mutation == Some(Mutation::GateStopsAsking) => {}
             Err(_) => {
-                let delay = self.agenda_ms(GATE_TICK_MS);
+                let delay = self.agenda_ms(node, GATE_TICK_MS);
                 self.work(node, delay, Work::Drain(DrainWork::GateTick));
             }
         }

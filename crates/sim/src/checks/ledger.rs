@@ -343,6 +343,7 @@ pub(super) mod tests {
                     timed_out_start: false,
                     keeps_record: self.keeps_record,
                     queue_deadline: !self.unbounded_queue,
+                    idle: false,
                 }],
             }
         }

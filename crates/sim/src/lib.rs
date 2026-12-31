@@ -125,6 +125,38 @@ pub struct SimConfig {
     /// Opt-in (`--mixed-ttl`, `SimConfig::mixed_ttl`), never drawn by
     /// `swarm`.
     pub node_ttl_ms: Vec<u64>,
+    /// The workload and clock additions this run makes (`Extra`,
+    /// `--extras`), never drawn by `swarm`. Each sets the fields below
+    /// from a stream of its own (`SimConfig::with_extras`), and the world
+    /// draws what they need while it runs from streams of their own too,
+    /// so a run without them keeps its trace.
+    pub extras: Vec<Extra>,
+    /// Share of handlers that stream (`Extra::Streams`): after their
+    /// answer leaves, they write and send one to three more outputs, each
+    /// its own gate request, or call `storage.sync()`.
+    pub stream_probability: f64,
+    /// A node leaves for good this long after the fleet settles
+    /// (`Extra::ScaleIn`), and a node with a new name joins this long
+    /// after the run starts (`Extra::ScaleOut`).
+    pub departure_ms: Option<u64>,
+    pub join_ms: Option<u64>,
+    /// A process crashes this long after the fleet settles, and restarts
+    /// as after any crash (`Extra::CalmCrash`).
+    pub calm_crash_ms: Option<u64>,
+    /// The machine whose processes' monotonic clocks run at a quarter speed
+    /// (`Extra::SlowMono`), as `Faults::slow_mono_clock` runs every one's.
+    pub slow_mono_node: Option<usize>,
+    /// Every process's monotonic clock starts low, just above the longest
+    /// suspend, as a freshly booted host's does (`Extra::LowMono`).
+    pub low_mono_origin: bool,
+    /// The memory of a database a process closes leaves its samples late,
+    /// and part of it only at a later trim (`Extra::LaggedMemory`).
+    pub lagged_memory: bool,
+    /// Cells beyond the `cells` the workload keeps hot: this many more,
+    /// named `t0..`, that this share of client requests read, by a
+    /// Zipf-like weight (`Extra::ManyCells`).
+    pub tail_cells: usize,
+    pub tail_share: f64,
     /// A bug planted in the simulated shell or bucket.
     pub mutation: Option<Mutation>,
     /// Keep a human-readable line for every event and effect.
@@ -367,10 +399,23 @@ pub enum Mutation {
     /// answers the ingress `409 stale route`, so it dispatches the request
     /// again. Caught by `handler-ran-twice`.
     AbortBouncesStale,
+    /// A streaming handler's chunks after its head take no ticket of their
+    /// own: they leave at once, on the head's release, as the bug S15's
+    /// comment describes (`types.rs`). Caught by `chunk-before-durable` and
+    /// `read-before-durable`, with `Extra::Streams`.
+    StreamOneTicket,
+    /// A streaming handler takes its next chunk's ticket on the previous
+    /// chunk's gate request while that one is still held: two tickets on
+    /// one `(request, channel)`. Production keeps the newer output under
+    /// that key (`actor.rs`), so the older barrier's release lets the newer
+    /// chunk out. With validation on, `State::validate` stops the run
+    /// ("two outputs held"); with it off, `read-before-durable` catches it.
+    /// With `Extra::Streams`.
+    TwoTicketsOneKey,
 }
 
 impl Mutation {
-    pub const ALL: [Mutation; 50] = [
+    pub const ALL: [Mutation; 52] = [
         Mutation::IgnoreCasGuard,
         Mutation::PhantomClaim,
         Mutation::SkipPublish,
@@ -421,7 +466,100 @@ impl Mutation {
         Mutation::HideLtx,
         Mutation::RetryAmbiguousForward,
         Mutation::AbortBouncesStale,
+        Mutation::StreamOneTicket,
+        Mutation::TwoTicketsOneKey,
     ];
+}
+
+/// A workload or clock addition a run makes only when named
+/// (`--extras NAME[,NAME…|all]`, `SimConfig::with_extras`), never drawn by
+/// `swarm`: each moves runs off the known failures, so a seed's listed
+/// failures do not hold under it. Named, an extra is on in every seed, at
+/// settings drawn from a stream of its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Extra {
+    /// Handlers that stream, write after their answer left, and call
+    /// `storage.sync()` (`streamed-chunk-gated`).
+    Streams,
+    /// A node leaves for good in the calm window (`departed-member-released`).
+    ScaleIn,
+    /// A node with a new name joins mid-run.
+    ScaleOut,
+    /// A process crashes once the fleet has settled, with no other fault
+    /// (`takeover-within-bound`).
+    CalmCrash,
+    /// One machine's monotonic time runs at a quarter speed
+    /// (`clock-envelope-enforced`): its leases outlive their published
+    /// expiry, so its leased releases are judged with the clock excuse.
+    SlowMono,
+    /// Monotonic clocks start low (`mono-origin-invariant`).
+    LowMono,
+    /// A minute of client traffic after the fleet settles
+    /// (`no-false-failure-when-quiet`).
+    Quiet,
+    /// Freed memory leaves the samples late, and partly only at a trim
+    /// (`memory-walkdown-terminates`). Turns the memory model on.
+    LaggedMemory,
+    /// A long tail of cells clients read once in a while
+    /// (`core-state-bounded-by-live-work`).
+    ManyCells,
+}
+
+impl Extra {
+    pub const ALL: [Extra; 9] = [
+        Extra::Streams,
+        Extra::ScaleIn,
+        Extra::ScaleOut,
+        Extra::CalmCrash,
+        Extra::SlowMono,
+        Extra::LowMono,
+        Extra::Quiet,
+        Extra::LaggedMemory,
+        Extra::ManyCells,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Extra::Streams => "streams",
+            Extra::ScaleIn => "scale-in",
+            Extra::ScaleOut => "scale-out",
+            Extra::CalmCrash => "calm-crash",
+            Extra::SlowMono => "slow-mono",
+            Extra::LowMono => "low-mono",
+            Extra::Quiet => "quiet",
+            Extra::LaggedMemory => "lagged-memory",
+            Extra::ManyCells => "many-cells",
+        }
+    }
+
+    /// A comma-separated list of names, or `all`.
+    pub fn parse(list: &str) -> Result<Vec<Extra>, String> {
+        if list == "all" {
+            return Ok(Extra::ALL.to_vec());
+        }
+        let mut extras = Vec::new();
+        for name in list.split(',') {
+            let extra = (Extra::ALL.iter())
+                .find(|extra| extra.name() == name)
+                .ok_or_else(|| format!("no extra {name}: {:?}", Extra::ALL.map(Extra::name)))?;
+            if !extras.contains(extra) {
+                extras.push(*extra);
+            }
+        }
+        extras.sort();
+        Ok(extras)
+    }
+
+    /// The salt of this extra's streams: its settings', and, xor-ed with
+    /// one more bit, the run's.
+    fn salt(self) -> u64 {
+        0x4558_5452_4100_0000 + ((self as u64) << 8)
+    }
+
+    /// The stream the world draws this extra's choices from while it runs.
+    pub(crate) fn stream(self, seed: u64) -> Rng {
+        Rng::new(seed ^ self.salt() ^ 0x80)
+    }
 }
 
 /// What happens to a node besides its requests and its faults, and how
@@ -607,6 +745,16 @@ impl SimConfig {
             paged: 0.0,
             list_lag_ms: 0,
             node_ttl_ms: Vec::new(),
+            extras: Vec::new(),
+            stream_probability: 0.0,
+            departure_ms: None,
+            join_ms: None,
+            calm_crash_ms: None,
+            slow_mono_node: None,
+            low_mono_origin: false,
+            lagged_memory: false,
+            tail_cells: 0,
+            tail_share: 0.0,
             mutation: None,
             trace: false,
         }
@@ -814,10 +962,74 @@ impl SimConfig {
         }
     }
 
+    /// This configuration with `extras` on (`Extra`), each one's settings
+    /// drawn from `seed`'s stream of its own, so one extra moves no draw of
+    /// another, and none of the configuration's. A run that needs the
+    /// fleet calm for a while after it settles lasts long enough for it.
+    pub fn with_extras(mut self, seed: u64, extras: &[Extra]) -> Self {
+        // When the fleet settles at the latest, as `World::settled_from`
+        // reckons it: a lost bucket call's timeout after the chaos, or a
+        // restart the chaos caused, up to three leases after it.
+        let ttl = self.ttl_ms;
+        let settled = self.chaos_ms + (15_000_u64).max(3 * ttl);
+        let mut duration = self.duration_ms;
+        for &extra in extras {
+            let mut r = Rng::new(seed ^ extra.salt());
+            match extra {
+                Extra::Streams => {
+                    self.stream_probability = *r.pick(&[0.1, 0.3]).unwrap();
+                }
+                Extra::ScaleIn => {
+                    let after = r.range(0, 5_000);
+                    self.departure_ms = Some(after);
+                    duration = duration.max(settled + after + departure_bound_ms(ttl) + 4_000);
+                }
+                Extra::ScaleOut => {
+                    self.join_ms = Some(r.range(1_000, self.chaos_ms + 10_000));
+                }
+                Extra::CalmCrash => {
+                    let after = r.range(0, 2_000);
+                    self.calm_crash_ms = Some(after);
+                    // Its lease runs out, a request finds it, and the
+                    // takeover's bound passes, while clients still send.
+                    duration = duration.max(settled + after + 2 * ttl + 12_000);
+                }
+                Extra::SlowMono => {
+                    self.slow_mono_node = Some(r.below(self.nodes as u64) as usize);
+                }
+                Extra::LowMono => self.low_mono_origin = true,
+                Extra::Quiet => duration = duration.max(settled + 60_000),
+                Extra::LaggedMemory => {
+                    self.lagged_memory = true;
+                    if self.memory.is_none() {
+                        self.memory = Some(Memory::with_room(r.range(1, 4)));
+                    }
+                }
+                Extra::ManyCells => {
+                    self.tail_cells = 1_000;
+                    self.tail_share = *r.pick(&[0.2, 0.5]).unwrap();
+                }
+            }
+        }
+        Self {
+            extras: extras.to_vec(),
+            duration_ms: duration,
+            ..self
+        }
+    }
+
     /// The lease TTL node `node` runs with.
     pub fn ttl_of(&self, node: usize) -> u64 {
         self.node_ttl_ms.get(node).copied().unwrap_or(self.ttl_ms)
     }
+}
+
+/// How long after a node leaves for good its cells must be served
+/// elsewhere and no live ensemble may name it (`departed-member-held`):
+/// production's member-fate grace, `max(3·ttl, 20 s)` past the departed
+/// lease's expiry (`node_log.rs`), one maintenance tick, and ten seconds.
+pub(crate) fn departure_bound_ms(ttl_ms: u64) -> u64 {
+    ttl_ms + (3 * ttl_ms).max(20_000) + 30_000 + 10_000
 }
 
 /// A draw of `SimConfig::swarm` added after the rest: from a stream of its
@@ -1041,6 +1253,28 @@ pub struct Stats {
     /// releases reported as failed (`Faults::misreported_releases`).
     pub ambiguous_forwards: u64,
     pub misreported_releases: u64,
+    /// Outputs streaming handlers sent after their answer
+    /// (`Extra::Streams`): chunks and syncs the gate released, and the
+    /// requests with at least two released outputs on one channel and a
+    /// write between them.
+    pub chunks: u64,
+    pub syncs: u64,
+    pub streams_written: u64,
+    /// Nodes that left for good, and those whose departure was judged
+    /// (`departed-member-held`); nodes that joined with a new name.
+    pub departures: u64,
+    pub departures_judged: u64,
+    pub joins: u64,
+    /// Crashes in the calm window (`Extra::CalmCrash`).
+    pub calm_crashes: u64,
+    /// Client answers in the quiet window, which `quiet-failure` judges.
+    pub quiet_answers: u64,
+    /// Latches whose walk-down took at least two cuts and then cleared, and
+    /// latches that cleared only after more than five seconds.
+    pub walkdowns_cleared: u64,
+    pub walkdowns_slow: u64,
+    /// The most distinct cells one ingress forwarded and never owned.
+    pub forwarded_cells: u64,
 }
 
 /// What a run produced.
@@ -1069,6 +1303,12 @@ pub struct Outcome {
     /// How many times the cores took each code probe, in `Probe::ALL`
     /// order (`celld_logic::Probe`).
     pub probes: [u64; celld_logic::Probe::COUNT],
+    /// The extras the run made (`SimConfig::extras`).
+    pub extras: Vec<Extra>,
+    /// Every client request, by its number, and how it ended: `ok`, an
+    /// error kind, `failed` or `cancelled`. Liveness goals' requests are
+    /// not listed.
+    pub answers: Vec<(u64, &'static str)>,
 }
 
 impl Outcome {

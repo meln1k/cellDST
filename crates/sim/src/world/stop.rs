@@ -150,7 +150,7 @@ impl World {
 
     /// One attempt of `report_stopped_when_released`'s loop.
     fn attempt_stop(&mut self, node: usize, cell: &str, epoch: Epoch) {
-        let attempt_until = self.t + self.agenda_ms(STOP_ATTEMPT_MS);
+        let attempt_until = self.t + self.agenda_ms(node, STOP_ATTEMPT_MS);
         let stop = self.stop_mut(node, cell, epoch).expect("a stop");
         if stop.abandon {
             return self.abandoned(node, cell, epoch);

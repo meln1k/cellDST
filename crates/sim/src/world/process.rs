@@ -33,7 +33,10 @@ impl World {
         self.machines[node].booting = false;
         // Large enough that a suspend can hold the clock back without it
         // ever reaching zero.
-        let mono_base = self.net_rng.range(1_000_000_000, 2_000_000_000);
+        let mut mono_base = self.net_rng.range(1_000_000_000, 2_000_000_000);
+        if self.config.low_mono_origin {
+            mono_base = self.low_mono_base(node);
+        }
         let m = &mut self.machines[node];
         m.inc += 1;
         m.proc = Some(Process::new(&m.name, mono_base, self.core));
@@ -84,9 +87,16 @@ impl World {
                 Some((bytes, until)) if self.t < until => bytes,
                 _ => 0,
             };
-            m.base + m.heap * heaps + m.cell * open + surge
+            let lagged: u64 = p.lagged.iter().map(|(bytes, _)| bytes).sum();
+            m.base + m.heap * heaps + m.cell * open + surge + lagged
         });
-        self.machines[node].proc_mut().memory = memory;
+        let p = self.machines[node].proc_mut();
+        p.memory = memory;
+        // Each sample counts lagging memory once more.
+        p.lagged.retain_mut(|(_, samples)| {
+            *samples -= 1;
+            *samples > 0
+        });
         let load = pressure::Load {
             resident_cells: self.machines[node].proc().state.occupied(),
             rss_bytes: memory,
@@ -129,6 +139,7 @@ impl World {
         self.mark_quiet(node);
         self.judge_lost_repairs();
         self.judge_takeovers();
+        self.judge_idle_entries(node);
     }
 
     /// The process on `node` dies. Its open databases stay on disk as it

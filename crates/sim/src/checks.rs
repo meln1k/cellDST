@@ -469,6 +469,42 @@ impl Checker {
         self.watch(t, "takeover-slow", cell.to_string(), detail);
     }
 
+    /// Watched: **each chunk takes its own ticket** (`streamed-chunk-gated`).
+    /// A streaming handler's output after its answer left the shell with
+    /// no `Release` of its own. What it revealed is judged as any release
+    /// is, by `read-before-durable`.
+    pub fn chunk_unticketed(&mut self, t: u64, who: &str, cell: &str, request: u64) {
+        self.watch(
+            t,
+            "chunk-before-durable",
+            format!("{who} {request}"),
+            format!("{who} sent a chunk of request {request} on {cell} without its own release"),
+        );
+    }
+
+    /// Watched: **a departed member is released**
+    /// (`departed-member-released`): within the member-fate bound of a
+    /// node's departure for good, no record names it for a cell clients
+    /// asked for since, and no live log's ensemble names it.
+    pub fn departed_member_held(&mut self, t: u64, subject: String, detail: String) {
+        self.watch(t, "departed-member-held", subject, detail);
+    }
+
+    /// Watched: **a healthy fleet fails no request**
+    /// (`no-false-failure-when-quiet`): a client request sent once the
+    /// fleet settled ended in a refusal with no excuse.
+    pub fn quiet_failure(&mut self, t: u64, op: u64, detail: String) {
+        self.watch(t, "quiet-failure", op.to_string(), detail);
+    }
+
+    /// Watched: **idle cell entries are bounded by live work**
+    /// (`core-state-bounded-by-live-work`, clause c): a quiet core keeps
+    /// more idle entries (`LedgerCell::idle`) than the fleet's hot cells
+    /// and the cells that reached it lately.
+    pub fn idle_entries_unbounded(&mut self, t: u64, who: &str, detail: String) {
+        self.watch(t, "idle-entries-unbounded", who.to_string(), detail);
+    }
+
     /// Watched: **a deploy finishes.** After `max_age_ms`, celld forces a
     /// resident cell onto the new generation (README).
     pub fn deploy_stuck(&mut self, t: u64, who: &str, cell: &str, detail: String) {

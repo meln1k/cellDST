@@ -49,7 +49,10 @@ impl World {
         for &member in &entry.ensemble {
             let m = &self.machines[member];
             if !m.serves_follower_disk() {
-                gathered.undecided |= !m.retired;
+                // A machine that left for good is gone only once its
+                // member fate is decided, as production's grace has it.
+                let gone = m.retired && m.gone_from.is_none_or(|gone| self.t >= gone);
+                gathered.undecided |= !gone;
                 continue;
             }
             gathered.answering.push(member);

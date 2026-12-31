@@ -1,5 +1,5 @@
 use celld_sim::known::{Failure, KnownFailures, Verdict};
-use celld_sim::{run, Faults, Mutation, Operator, Outcome, SimConfig};
+use celld_sim::{run, Extra, Faults, Mutation, Operator, Outcome, SimConfig};
 
 #[test]
 fn calm_fleet_serves_every_request_and_breaks_nothing() {
@@ -767,6 +767,14 @@ fn every_planted_bug_is_caught_by_its_check() {
             Mutation::LeaseNudgeEcho => &["bucket-ops-over-budget"],
             Mutation::HideLtx => &["epoch-reused", "two-writers"],
             Mutation::RetryAmbiguousForward | Mutation::AbortBouncesStale => &["handler-ran-twice"],
+            Mutation::StreamOneTicket => &["chunk-before-durable", "read-before-durable"],
+            // With validation on, `State::validate` stops the run at the
+            // second ticket, before any check can judge what it releases:
+            // the validate-only guard is what catches it. With validation
+            // off (`cargo test --release`), the newer chunk leaves on the
+            // older barrier's proof, as production's shell would let it.
+            Mutation::TwoTicketsOneKey if cfg!(debug_assertions) => &["two-outputs-held"],
+            Mutation::TwoTicketsOneKey => &["read-before-durable"],
         };
         let base = match mutation {
             // Only a drain closes a socket and then evicts its cell.
@@ -1017,6 +1025,10 @@ fn every_planted_bug_is_caught_by_its_check() {
             // memory model, ten cells and room for few of them.
             Mutation::RetainedOnClose => SimConfig::swarm(15),
             Mutation::LeaseNudgeEcho => SimConfig::calm(),
+            // Only a streaming handler sends chunks after its answer.
+            Mutation::StreamOneTicket | Mutation::TwoTicketsOneKey => {
+                SimConfig::calm().with_extras(0, &[Extra::Streams])
+            }
             // Only a handler that throws answers with an error.
             Mutation::ErrorsBypassGate => SimConfig {
                 error_probability: 0.2,
@@ -1032,7 +1044,13 @@ fn every_planted_bug_is_caught_by_its_check() {
         let fired = |config: &SimConfig, seed: u64| -> Vec<&'static str> {
             let outcome = run(seed, config);
             let hits = outcome.violations.iter().chain(&outcome.watched);
-            hits.map(|v| v.kind).collect()
+            let mut kinds: Vec<&str> = hits.map(|v| v.kind).collect();
+            // The validated core's own guard (`TwoTicketsOneKey`).
+            let panic = outcome.panic.as_deref().unwrap_or_default();
+            if panic.contains("two outputs held") {
+                kinds.push("two-outputs-held");
+            }
+            kinds
         };
         let mut missing: Vec<&str> = expected.to_vec();
         for seed in 0..80 {

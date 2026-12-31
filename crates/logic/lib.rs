@@ -2740,6 +2740,7 @@ impl State {
                     .saturating_add(observed_remaining)
                     .checked_sub(prior.spec.ttl_ms)
                 else {
+                    self.probe(Probe::LeaseAnchorUnrepresentable);
                     self.fence_node(HaltReason::NodeLeaseExpired, effects);
                     return;
                 };

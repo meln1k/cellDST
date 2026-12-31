@@ -107,6 +107,11 @@ pub struct LedgerCell<'a> {
     /// A `QueuedActivation` deadline is armed for the cell, or the node
     /// arms none (no `operation_deadline_ms`).
     pub queue_deadline: bool,
+    /// The entry holds nothing live: `Inactive`, or `Remote` with a route
+    /// cache it would not reuse now; no alarm, wake, resume epoch, resume
+    /// demand or confirmation; and no requests, operations, refusals or
+    /// sockets. Dropping it would lose nothing.
+    pub idle: bool,
 }
 
 impl State {
@@ -137,6 +142,7 @@ impl State {
             .map(|held| held.request)
             .collect();
         gated.sort_unstable();
+        let busy: BTreeSet<&str> = self.cell_ops.values().map(String::as_str).collect();
         // `cells` is a `BTreeMap`, so these come sorted by id.
         let cells = (self.cells.iter())
             .map(|(id, cell)| LedgerCell {
@@ -159,6 +165,22 @@ impl State {
                 keeps_record: cell.keeps_record(),
                 queue_deadline: cell.queued_generation.is_some()
                     || self.config.operation_deadline_ms.is_none(),
+                idle: match &cell.phase {
+                    Phase::Inactive => true,
+                    Phase::Remote { cache, .. } => !cache.reusable(self.now_ms, self.now_mono_ms),
+                    _ => false,
+                } && cell.alarm.is_none()
+                    && !cell.alarm_wake
+                    && cell.resume_epoch.is_none()
+                    && !cell.resume_demand
+                    && !cell.confirming
+                    && cell.requests.is_empty()
+                    && cell.capacity_refusals.is_empty()
+                    && cell.websockets.is_empty()
+                    && cell.waiting_for.is_none()
+                    && cell.releasing.is_none()
+                    && cell.restoring.is_none()
+                    && !busy.contains(id.as_str()),
             })
             .collect();
         Ledger {

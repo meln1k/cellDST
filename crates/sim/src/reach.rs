@@ -6,7 +6,7 @@
 
 use celld_logic::Probe;
 
-use crate::Outcome;
+use crate::{Extra, Outcome};
 
 /// One situation a check needs, and the share of seeds that must reach it.
 pub struct Situation {
@@ -41,7 +41,7 @@ fn probed(outcome: &Outcome, probe: Probe) -> bool {
 }
 
 /// Every situation the core DST's sweeps are judged on.
-pub const SITUATIONS: [Situation; 12] = [
+pub const SITUATIONS: [Situation; 20] = [
     Situation {
         name: "resumed-superseded",
         check: "resumed-superseded",
@@ -138,6 +138,71 @@ pub const SITUATIONS: [Situation; 12] = [
         reached: |o| o.stats.ltx_listed_stale > 0,
         seeds: 10,
         per: 2000,
+    },
+    // The extras' situations, among the seeds run with each.
+    Situation {
+        name: "stream-wrote-between-outputs",
+        check: "chunk-before-durable",
+        among: |o| o.extras.contains(&Extra::Streams),
+        reached: |o| o.stats.streams_written > 0,
+        seeds: 9,
+        per: 10,
+    },
+    Situation {
+        name: "departure-judged",
+        check: "departed-member-held",
+        among: |o| o.extras.contains(&Extra::ScaleIn),
+        reached: |o| o.stats.departures_judged > 0,
+        seeds: 10,
+        per: 100,
+    },
+    Situation {
+        name: "node-joined",
+        check: "a new name mid-run",
+        among: |o| o.extras.contains(&Extra::ScaleOut),
+        reached: |o| o.stats.joins > 0,
+        seeds: 10,
+        per: 100,
+    },
+    Situation {
+        name: "calm-takeover-judged",
+        check: "takeover-slow",
+        among: |o| o.extras.contains(&Extra::CalmCrash),
+        reached: |o| o.stats.calm_crashes > 0 && o.stats.takeovers_judged > 0,
+        seeds: 1,
+        per: 20,
+    },
+    Situation {
+        name: "early-uptime-fence",
+        check: "mono-origin-invariant",
+        among: |o| o.extras.contains(&Extra::LowMono),
+        reached: |o| probed(o, Probe::LeaseAnchorUnrepresentable),
+        seeds: 1,
+        per: 300,
+    },
+    Situation {
+        name: "quiet-answers-500",
+        check: "quiet-failure",
+        among: |o| o.extras.contains(&Extra::Quiet),
+        reached: |o| o.stats.quiet_answers >= 500,
+        seeds: 1,
+        per: 1,
+    },
+    Situation {
+        name: "walkdown-cleared-after-cuts",
+        check: "walkdown-wedged",
+        among: |o| o.extras.contains(&Extra::LaggedMemory),
+        reached: |o| o.stats.walkdowns_cleared > 0 || o.stats.walkdowns_slow > 0,
+        seeds: 10,
+        per: 200,
+    },
+    Situation {
+        name: "ingress-forwarded-100-cells",
+        check: "idle-entries-unbounded",
+        among: |o| o.extras.contains(&Extra::ManyCells),
+        reached: |o| o.stats.forwarded_cells >= 100,
+        seeds: 10,
+        per: 100,
     },
 ];
 

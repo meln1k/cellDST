@@ -37,6 +37,7 @@ mod alarms;
 mod bucket;
 mod clients;
 mod drain;
+mod extras;
 mod faults;
 mod gates;
 mod gc;
@@ -103,10 +104,18 @@ const PEER_PROTOCOL: u16 = 1;
 /// Something due at a simulated instant.
 enum Item {
     /// Work for one process. Dropped if that process has died since.
-    Proc { node: usize, inc: u64, work: Work },
+    Proc {
+        node: usize,
+        inc: u64,
+        work: Work,
+    },
     /// Work another node's process sent over the network: `Proc`, but lost
     /// if the receiver's machine is partitioned when it arrives.
-    Peer { node: usize, inc: u64, work: Work },
+    Peer {
+        node: usize,
+        inc: u64,
+        work: Work,
+    },
     /// A bucket request arrives at the bucket and is applied. It applies
     /// even if its sender has died since: it was already on the wire. Its
     /// answer returns after `answer_ms`, or never when the response is lost.
@@ -119,16 +128,28 @@ enum Item {
     /// A client sends its next request.
     ClientNew,
     /// A client stops waiting for its request.
-    GiveUp { op: u64 },
+    GiveUp {
+        op: u64,
+    },
     /// A request reaches a node: from its client, or forwarded by the
     /// ingress. Not tied to a process: it reaches whichever
     /// process runs on the node by then, or none.
-    Arrive { node: usize, op: u64, via: Via },
+    Arrive {
+        node: usize,
+        op: u64,
+        via: Via,
+    },
     /// A forward came back to the ingress without running.
-    Bounced { op: u64, why: Bounce },
+    Bounced {
+        op: u64,
+        why: Bounce,
+    },
     /// A donor's offer of a released cell reaches a peer. Like `Arrive`,
     /// it reaches whichever process runs there by then.
-    Offer { node: usize, offer: Offer },
+    Offer {
+        node: usize,
+        offer: Offer,
+    },
     /// A follower disk turns slow.
     Gray,
     /// A process's memory surges.
@@ -142,7 +163,9 @@ enum Item {
     /// The next act of this kind.
     Operator(Act),
     /// The supervisor starts a new process on the node.
-    Restart { node: usize },
+    Restart {
+        node: usize,
+    },
     /// A booting process's recovery of its predecessor's log reaches the
     /// bucket and the followers. Its answer returns after `answer_ms`, or
     /// never.
@@ -158,17 +181,38 @@ enum Item {
         recovered: bool,
     },
     /// The next step of a log recovery under way.
-    Recovery { id: u64, step: RecoveryStep },
+    Recovery {
+        id: u64,
+        step: RecoveryStep,
+    },
     /// A paused process runs again.
-    Resume { node: usize, inc: u64 },
+    Resume {
+        node: usize,
+        inc: u64,
+    },
     /// A node's network comes back.
-    Heal { node: usize, partition: u64 },
+    Heal {
+        node: usize,
+        partition: u64,
+    },
     /// Liveness: every cell must now take a write.
     Probe,
     /// Liveness: the fleet dies and a fresh node must restore every cell.
     Audit,
     /// One attempt at a liveness goal.
-    GoalSend { goal: usize },
+    GoalSend {
+        goal: usize,
+    },
+    /// A node leaves for good (`Extra::ScaleIn`), and its departure is
+    /// judged.
+    Depart,
+    DepartureJudged {
+        departure: usize,
+    },
+    /// A node with a new name joins (`Extra::ScaleOut`).
+    Join,
+    /// A process crashes in the calm window (`Extra::CalmCrash`).
+    CalmCrash,
     /// The run is over.
     End,
 }
@@ -226,6 +270,10 @@ struct Machine {
     inc: u64,
     /// The supervisor will never start another process here.
     retired: bool,
+    /// For a machine that left for good mid-run (`Extra::ScaleIn`): from
+    /// when the fleet takes its member fate as decided, production's grace
+    /// past its lease. A machine the audit retired is decided at once.
+    gone_from: Option<Time>,
     /// How far this machine's wall clock is off: its fixed skew plus every
     /// step since.
     wall_offset_ms: i64,
@@ -255,6 +303,7 @@ impl Machine {
             name: format!("n{index}"),
             inc: 0,
             retired: false,
+            gone_from: None,
             wall_offset_ms,
             disk: Disk::default(),
             partition: None,
@@ -360,6 +409,12 @@ struct Process {
     surge: Option<(u64, Time)>,
     /// Its readiness and its claim on the drain token.
     drain: drain::ProcDrain,
+    /// Streaming handlers whose answer is out, by request
+    /// (`Extra::Streams`).
+    streams: BTreeMap<RequestId, extras::Stream>,
+    /// Memory closed databases still hold in the samples, in bytes, and
+    /// for how many more samples (`Extra::LaggedMemory`).
+    lagged: Vec<(u64, u32)>,
 }
 
 impl Process {
@@ -396,6 +451,8 @@ impl Process {
             retained: 0,
             surge: None,
             drain: drain::ProcDrain::default(),
+            streams: BTreeMap::new(),
+            lagged: Vec::new(),
         }
     }
 }
@@ -571,6 +628,21 @@ pub struct World {
     lost_watch: Vec<LostWatch>,
     /// Dead owners' cells whose takeover is being judged.
     takeovers: Vec<TakeoverWatch>,
+    /// What the extras draw while the run goes on (`extras.rs`).
+    extra_rngs: extras::Rngs,
+    /// Nodes that left for good, while their departure is judged.
+    departures: Vec<extras::Departure>,
+    /// The tail cells' names (`SimConfig::tail_cells`).
+    tail_names: Vec<String>,
+    /// Distinct cells each ingress forwarded, with the tail on.
+    forwarded_cells: BTreeMap<usize, BTreeSet<String>>,
+    /// When an operator act last reached each node: the quiet-failure
+    /// excuse.
+    operator_acts: BTreeMap<usize, Time>,
+    /// The error kind each client request failed with, until it settles.
+    op_errors: BTreeMap<u64, &'static str>,
+    /// How every client request ended (`Outcome::answers`).
+    answers: Vec<(u64, &'static str)>,
 }
 
 impl World {
@@ -609,7 +681,11 @@ impl World {
         // A mixed fleet's clocks disagree past the shortest lease's margin.
         let shortest_ttl = (0..config.nodes).map(|node| config.ttl_of(node)).min();
         let shortest_ttl = shortest_ttl.unwrap_or(config.ttl_ms);
-        let checker = Checker::new(config.faults.clocks_can_disagree(shortest_ttl));
+        let slow = config.slow_mono_node.is_some();
+        let checker = Checker::new(config.faults.clocks_can_disagree(shortest_ttl) || slow);
+        // Seeded apart from `master`, so they shift none of its streams.
+        let extra_rngs = extras::Rngs::new(seed);
+        let tail_names = (0..config.tail_cells).map(|c| format!("t{c}")).collect();
         Self {
             seed,
             config,
@@ -661,6 +737,13 @@ impl World {
             fault_spans: Vec::new(),
             lost_watch: Vec::new(),
             takeovers: Vec::new(),
+            extra_rngs,
+            departures: Vec::new(),
+            tail_names,
+            forwarded_cells: BTreeMap::new(),
+            operator_acts: BTreeMap::new(),
+            op_errors: BTreeMap::new(),
+            answers: Vec::new(),
         }
     }
 
@@ -718,13 +801,23 @@ impl World {
     }
 
     fn mono(&self, node: usize) -> u64 {
-        self.machines[node].proc().mono_base + mono_ms(self.config.faults.slow_mono_clock, self.t)
+        // Wrapping: a low origin (`SimConfig::low_mono_origin`) is below
+        // the simulated time a later process starts at, so its base is
+        // "negative". The clock itself never goes below its origin.
+        (self.machines[node].proc().mono_base).wrapping_add(mono_ms(self.slow_mono(node), self.t))
     }
 
-    /// How long the agenda takes for a process's monotonic clock to move
-    /// by `mono_ms`.
-    fn agenda_ms(&self, mono_ms: u64) -> u64 {
-        if self.config.faults.slow_mono_clock {
+    /// Whether the monotonic clock of `node`'s processes runs slow: every
+    /// node's with `Faults::slow_mono_clock`, one machine's with
+    /// `SimConfig::slow_mono_node`.
+    fn slow_mono(&self, node: usize) -> bool {
+        self.config.faults.slow_mono_clock || self.config.slow_mono_node == Some(node)
+    }
+
+    /// How long the agenda takes for the monotonic clock of `node`'s
+    /// process to move by `mono_ms`.
+    fn agenda_ms(&self, node: usize, mono_ms: u64) -> u64 {
+        if self.slow_mono(node) {
             4 * mono_ms
         } else {
             mono_ms
@@ -741,6 +834,7 @@ impl World {
         self.start_lost_records();
         self.start_operator();
         self.start_liveness();
+        self.start_extras();
         while let Some(((t, _), item)) = self.agenda.pop_first() {
             self.t = t;
             if matches!(item, Item::End) {
@@ -819,6 +913,10 @@ impl World {
             Item::Probe => self.probe(),
             Item::Audit => self.audit(),
             Item::GoalSend { goal } => self.goal_send(goal),
+            Item::Depart => self.depart(),
+            Item::DepartureJudged { departure } => self.judge_departure(departure),
+            Item::Join => self.join_fleet(),
+            Item::CalmCrash => self.calm_crash(),
             Item::End => {}
         }
     }
@@ -1007,6 +1105,8 @@ impl World {
             stats: self.stats,
             coverage: self.coverage,
             probes: self.probes,
+            extras: self.config.extras,
+            answers: self.answers,
         }
     }
 }

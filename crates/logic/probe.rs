@@ -281,4 +281,8 @@ probes! {
     InitialLeaseFailed,
     /// The node fenced itself and halts.
     NodeFenced,
+    /// An adopted lease's expiry falls less than a TTL after the monotonic
+    /// clock's origin, so its anchor cannot name it, and the node fences:
+    /// a forward clock step early in uptime.
+    LeaseAnchorUnrepresentable,
 }

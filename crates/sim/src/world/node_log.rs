@@ -513,6 +513,24 @@ impl World {
             .unwrap_or(0)
     }
 
+    /// Whether the log the process on `node` leads still counts on
+    /// `member`: its record names it, and it ships to it, or could reopen
+    /// without it, as a peer is there to follow. A degraded log with no
+    /// peer left waits on nobody: it rides the bucket.
+    pub(in crate::world) fn log_holds_member(&self, node: usize, member: usize) -> bool {
+        let Some(log) = self.machines[node]
+            .proc
+            .as_ref()
+            .and_then(|p| p.log.as_ref())
+        else {
+            return false;
+        };
+        let named = self.session(&log.session).ensemble.contains(&member);
+        let peer = (self.machines.iter().enumerate())
+            .any(|(i, peer)| i != node && i != member && !peer.retired && peer.up());
+        named && (log.posture == Posture::Shipping || peer)
+    }
+
     fn session(&self, session: &str) -> &Session {
         self.sessions
             .get(session)

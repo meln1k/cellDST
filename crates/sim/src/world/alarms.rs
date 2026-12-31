@@ -315,10 +315,12 @@ impl World {
         self.drive(node, Event::ActivityFinished { request });
         // The handler may leave a background task that writes the alarm
         // later, outside any activity (`SimConfig::background_alarms`),
-        // from a stream of its own.
+        // from a stream of its own. The tail of cells clients only read
+        // (`SimConfig::tail_cells`) leaves none.
         let chance = self.config.background_alarms;
         let epoch = self.machines[node].proc().published.get(cell).copied();
-        if let Some(epoch) = epoch.filter(|_| chance > 0.0) {
+        let epoch = epoch.filter(|_| chance > 0.0 && !self.tail_cell_named(cell));
+        if let Some(epoch) = epoch {
             if self.background_rng.chance(chance) {
                 let (lo, hi) = BACKGROUND_LAG_MS;
                 let lag = self.background_rng.range(lo, hi);

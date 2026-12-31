@@ -122,6 +122,16 @@ pub(super) struct Watch {
     /// since: each was resident when it was read.
     quiet: Option<QuietMark>,
     quiet_cells: std::collections::BTreeSet<String>,
+    /// When a request for each cell last reached this process
+    /// (`judge_idle_entries`).
+    pub(super) arrived: BTreeMap<String, Time>,
+    /// The last load sample at which the process was full: at its
+    /// residency cap, or shedding (`refused`).
+    pub(super) last_full: Option<Time>,
+    /// The current latch's cuts so far, and the residents at the last
+    /// sample (`Stats::walkdowns_cleared`).
+    shed_cuts: u32,
+    shed_occupied: usize,
 }
 
 impl World {
@@ -634,10 +644,22 @@ impl World {
         let p = self.machines[node].proc_mut();
         let surging = p.surge.is_some_and(|(_, until)| t < until);
         if !p.state.shedding() || !p.sockets.is_empty() || surging {
+            if let Some(since) = p.watch.shedding_since.filter(|_| !p.state.shedding()) {
+                // The latch cleared: a walk-down that took at least two
+                // cuts, and one that took more than five seconds.
+                self.stats.walkdowns_cleared += u64::from(p.watch.shed_cuts >= 2);
+                self.stats.walkdowns_slow += u64::from(t - since > MEMORY_RELIEF_MS / 2);
+            }
             p.watch.shedding_since = None;
             p.watch.evictable.clear();
+            p.watch.shed_cuts = 0;
             return;
         }
+        let occupied = p.state.occupied();
+        if p.watch.shedding_since.is_some() && occupied < p.watch.shed_occupied {
+            p.watch.shed_cuts += 1;
+        }
+        p.watch.shed_occupied = occupied;
         let since = *p.watch.shedding_since.get_or_insert(t);
         let ledger = p.state.ledger();
         let evictable: Vec<String> = (ledger.cells.iter())
@@ -821,7 +843,7 @@ impl World {
 
     /// The latest end of a fault touching `node` or the whole bucket that
     /// overlaps `[from, to]`.
-    fn fault_end(&self, node: usize, from: Time, to: Time) -> Option<Time> {
+    pub(super) fn fault_end(&self, node: usize, from: Time, to: Time) -> Option<Time> {
         (self.fault_spans.iter())
             .filter(|(n, start, end)| n.is_none_or(|n| n == node) && *start <= to && *end >= from)
             .map(|(_, _, end)| *end)
@@ -944,7 +966,9 @@ impl World {
     /// (`judge_takeovers`). The audit's retirement is the audit's own goal.
     pub(super) fn watch_takeovers(&mut self, node: usize) {
         let m = &self.machines[node];
-        if m.retired {
+        // A machine that left for good is judged; one the audit retired
+        // has the audit's goal.
+        if m.retired && m.gone_from.is_none() {
             return;
         }
         let Some(lease) = self.store.lease_record(&m.name) else {
@@ -970,11 +994,14 @@ impl World {
     /// dead owner's lease has expired on that ingress's clock, the takeover
     /// clock starts.
     pub(super) fn takeover_requested(&mut self, node: usize, cell: &str) {
-        if self.takeovers.is_empty() {
+        if self.takeovers.is_empty() && self.departures.is_empty() {
             return;
         }
         let (t, wall) = (self.t, self.wall(node));
         let authoritative = self.machines[node].proc().state.node_authoritative();
+        if authoritative {
+            self.departed_cell_requested(cell);
+        }
         for watch in self.takeovers.iter_mut().filter(|w| w.cell == cell) {
             if watch.first.is_none() && authoritative && wall >= watch.expires_ms {
                 watch.first = Some((t, node));
@@ -1006,11 +1033,22 @@ impl World {
     /// hold the dead session's log recovery.
     pub(super) fn judge_takeovers(&mut self) {
         let (t, ttl) = (self.t, self.config.ttl_ms);
-        let fleet_down = self.config.fleet && self.machines.iter().any(|m| !m.up());
+        // A machine that left for good holds a dead session's recovery
+        // only until its member fate is decided (`Machine::gone_from`).
+        let decided = |m: &super::Machine| m.gone_from.is_some_and(|gone| t >= gone);
+        let fleet_down = self.config.fleet && self.machines.iter().any(|m| !m.up() && !decided(m));
         let mut hits = Vec::new();
         for (i, watch) in self.takeovers.iter().enumerate() {
             let Some((first, ingress)) = watch.first else {
                 continue;
+            };
+            // In the fleet posture the clock starts no earlier than the
+            // departed members' fates are decided.
+            let first = match self.config.fleet {
+                true => (self.machines.iter())
+                    .filter_map(|m| m.gone_from)
+                    .fold(first, Time::max),
+                false => first,
             };
             let lost = self.store.is_lost(&watch.cell);
             let bound = if lost { 2 * ttl } else { ttl } + TAKEOVER_SLACK_MS;

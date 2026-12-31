@@ -13,7 +13,7 @@ use super::clients::CLIENTS_STOP_BEFORE_END_MS;
 use super::judges::DEPLOY_SLACK_MS;
 use super::shutdown::{Mode, ShutdownWork};
 use super::{Item, Pending, Work, World};
-use crate::Mutation;
+use crate::{Extra, Mutation};
 
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Act {
@@ -120,7 +120,12 @@ impl World {
         let up: Vec<usize> = (0..self.machines.len())
             .filter(|&node| self.machines[node].up())
             .collect();
-        if let Some(&node) = self.op_rng.pick(&up) {
+        // With the quiet extra, shutdowns end with the chaos: a drain or a
+        // preserve holds the fleet unsettled for a while after it.
+        let held = self.config.extras.contains(&Extra::Quiet)
+            && !self.in_chaos()
+            && matches!(act, Act::Drain | Act::Preserve);
+        if let Some(&node) = self.op_rng.pick(&up).filter(|_| !held) {
             let work = match act {
                 Act::Evict => {
                     let cell = format!("c{}", self.op_rng.below(self.config.cells as u64));
@@ -136,6 +141,9 @@ impl World {
                     max_age_ms: *self.op_rng.pick(&[0, 1_000, 10_000]).unwrap(),
                 }),
             };
+            if !matches!(act, Act::Nudge) {
+                self.operator_acts.insert(node, self.t);
+            }
             // Through the process's queue, so a pause holds it back.
             self.work(node, 0, work);
         }
