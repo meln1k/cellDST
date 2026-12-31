@@ -10,15 +10,24 @@
   const _hmacVerify = $$hmacVerify;
   const _aesEncrypt = $$aesEncrypt;
   const _aesDecrypt = $$aesDecrypt;
+  // atob_btoa.js runs first. Captured now, so a Worker that replaces the
+  // globals cannot change what a JWK's `k` decodes to.
+  const _atob = atob;
+  const _btoa = btoa;
 
   // MD5 is not in the Web Crypto spec; Cloudflare accepts it for `digest`,
   // and the host op has always implemented it.
   const _DIGEST_ALGS = new Set([
     "SHA-1", "SHA-256", "SHA-384", "SHA-512", "MD5",
   ]);
-  const _SECRET_KEY_ALGS = new Set(
-    ["HMAC", "AES-GCM", "AES-CBC", "AES-CTR"],
-  );
+  // The AES modes `encrypt` and `decrypt` accept. Both test against this one
+  // set, so neither can grow a mode the other refuses. AES-KW is an AES key
+  // too, but Web Crypto lets it only wrap and unwrap.
+  const _AES_MODES = new Set(["AES-GCM", "AES-CBC", "AES-CTR"]);
+  const _AES_KEY_ALGS = new Set([..._AES_MODES, "AES-KW"]);
+  // Every AES key is 128, 192 or 256 bits, whichever mode it is for.
+  const _AES_KEY_BYTES = new Set([16, 24, 32]);
+  const _SECRET_KEY_ALGS = new Set(["HMAC", ..._AES_KEY_ALGS]);
   // Cloudflare accepts its own pre-standard curve spellings beside the
   // standard ones.
   const _curveName = (curve) =>
@@ -164,9 +173,6 @@
     return JSON.parse(__crypto_operation(operation, JSON.stringify(input)));
   }
 
-  // The AES modes the host ops accept. `encrypt` and `decrypt` both test
-  // against this one set, so neither can grow a mode the other refuses.
-  const _AES_MODES = new Set(["AES-GCM", "AES-CBC", "AES-CTR"]);
   const _AES_GCM_TAG_LENGTHS = new Set([96, 104, 112, 120, 128]);
   const _RSA_OAEP_HASHES = new Set([
     "SHA-1", "SHA-256", "SHA-384", "SHA-512",
@@ -213,6 +219,155 @@
     return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength);
   }
 
+  // AES-KW (RFC 3394) works in 64-bit blocks and needs at least two of them,
+  // and a wrapped key carries one more for the integrity check, so the
+  // lengths are checked here, by name. It rides the AES host ops, where
+  // encrypting wraps and decrypting unwraps, and reports a failed integrity
+  // check by returning nothing, as AES-GCM does.
+  function _aesKw(key, data, wrapping) {
+    const bytes = _toBuf(data);
+    const min = wrapping ? 16 : 24;
+    if (bytes.byteLength % 8 !== 0 || bytes.byteLength < min) {
+      throw _operationError(
+        (wrapping ? "AES-KW input" : "AES-KW wrapped key") +
+          ` must be a multiple of 8 bytes and at least ${min} bytes`,
+      );
+    }
+    const empty = new Uint8Array();
+    const out = (wrapping ? _aesEncrypt : _aesDecrypt)(
+      "AES-KW", key.__celldMaterial.bytes, empty, bytes, empty, 0);
+    if (!out) {
+      throw _operationError(
+        wrapping ? "AES-KW key wrapping failed." : "AES-KW key unwrapping failed.");
+    }
+    return out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength);
+  }
+
+  // The algorithms that wrap keys some other way than with `encrypt` and
+  // unwrap them some other way than with `decrypt`. AES-KW has no encrypt
+  // or decrypt at all. It wraps whole 64-bit blocks, so a JWK's JSON is
+  // padded with spaces to the next one, as Node does; JSON.parse skips them
+  // on unwrap.
+  const _KEY_WRAPPERS = {
+    "AES-KW": {
+      wrap: (key, data) => _aesKw(key, data, true),
+      unwrap: (key, data) => _aesKw(key, data, false),
+      jsonBlockBytes: 8,
+    },
+  };
+
+  function _dataError(message) {
+    return new DOMException(message, "DataError");
+  }
+
+  // A secret key from its bytes, whichever format they came in. An AES key
+  // is 128, 192 or 256 bits. An HMAC key is not empty, and a stated
+  // `length` may leave off up to 7 bits of its last byte, which the key
+  // then reports, as the spec's HMAC import says.
+  function _secretKey(name, raw, algorithm, extractable, usages) {
+    let length = raw.byteLength * 8;
+    if (_AES_KEY_ALGS.has(name) && !_AES_KEY_BYTES.has(raw.byteLength)) {
+      throw _dataError(
+        "Imported AES key length must be 128, 192, or 256 bits but " +
+          `provided ${length}.`);
+    }
+    if (name === "HMAC") {
+      if (length === 0) throw _dataError("HMAC key is empty");
+      if (algorithm?.length !== undefined) {
+        const requested = Number(algorithm.length);
+        if (!(requested <= length && requested > length - 8)) {
+          throw _dataError(
+            `HMAC length ${requested} does not fit a ${length}-bit key`);
+        }
+        length = requested;
+      }
+    }
+    const normalized = name === "HMAC"
+      ? { name, hash: { name: _hashName(algorithm?.hash) }, length }
+      : { name, length };
+    return _makeKey("secret", normalized, extractable, usages, { bytes: raw });
+  }
+
+  // A secret key's JWK, both ways. `k` is base64url without padding; `alg`
+  // is the JOSE name of an HMAC key's hash or an AES key's mode and length,
+  // and a key with no JOSE name, such as HMAC over MD5, has none.
+  const _SECRET_JWK_ALGS = {
+    "HMAC": { "SHA-1": "HS1", "SHA-256": "HS256", "SHA-384": "HS384",
+      "SHA-512": "HS512" },
+    "AES-GCM": { 16: "A128GCM", 24: "A192GCM", 32: "A256GCM" },
+    "AES-CBC": { 16: "A128CBC", 24: "A192CBC", 32: "A256CBC" },
+    "AES-CTR": { 16: "A128CTR", 24: "A192CTR", 32: "A256CTR" },
+    "AES-KW": { 16: "A128KW", 24: "A192KW", 32: "A256KW" },
+  };
+  function _secretJwkAlg(name, byteLength, hash) {
+    return _SECRET_JWK_ALGS[name][name === "HMAC" ? hash : byteLength];
+  }
+
+  // The binary string builds in 32 KiB chunks, because spreading a large
+  // HMAC key into one call would pass the engine's argument limit.
+  function _secretKeyToJwk(key) {
+    const bytes = key.__celldMaterial.bytes;
+    let binary = "";
+    for (let i = 0; i < bytes.length; i += 0x8000) {
+      binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+    }
+    // Members in the order workerd writes them.
+    const jwk = {
+      kty: "oct",
+      key_ops: Array.from(key.usages),
+      alg: _secretJwkAlg(key.algorithm.name, bytes.byteLength,
+        _hashName(key.algorithm.hash)),
+      ext: true,
+      k: _btoa(binary).replace(/\+/g, "-").replace(/\//g, "_")
+        .replace(/=+$/, ""),
+    };
+    if (jwk.alg === undefined) delete jwk.alg;
+    return jwk;
+  }
+
+  // The bytes of a secret key's JWK, once its members agree with the
+  // import: an `oct` key, a `use` for this kind of key, distinct `key_ops`
+  // that cover the usages asked for, no `ext: false` behind an extractable
+  // import, and the `alg` this algorithm, hash and length name. Each is the
+  // DataError Web Crypto names. `k` decodes through the forgiving `atob`,
+  // so, as in Node, a padded or standard-alphabet `k` still imports.
+  function _secretJwkBytes(name, jwk, algorithm, extractable, usages) {
+    if (jwk?.kty !== "oct") throw _dataError("JWK kty must be \"oct\"");
+    if (typeof jwk.k !== "string") throw _dataError("JWK k must be base64url");
+    let raw;
+    try {
+      const binary = _atob(jwk.k.replace(/-/g, "+").replace(/_/g, "/"));
+      raw = Uint8Array.from(binary, (char) => char.charCodeAt(0));
+    } catch {
+      throw _dataError("JWK k must be base64url");
+    }
+    if (jwk.use !== undefined && jwk.use !== (name === "HMAC" ? "sig" : "enc")) {
+      throw _dataError("JWK use does not fit " + name);
+    }
+    if (jwk.key_ops !== undefined && (!Array.isArray(jwk.key_ops) ||
+        new Set(jwk.key_ops).size !== jwk.key_ops.length ||
+        !Array.from(usages || []).every((u) => jwk.key_ops.includes(u)))) {
+      throw _dataError("JWK key_ops must be distinct and cover the usages");
+    }
+    if (jwk.ext === false && extractable) {
+      throw _dataError("JWK ext is false but the key is extractable");
+    }
+    if (jwk.alg !== undefined &&
+        jwk.alg !== _secretJwkAlg(name, raw.byteLength,
+          _hashName(algorithm?.hash))) {
+      throw _dataError("JWK alg does not match " + name);
+    }
+    return raw;
+  }
+
+  function _requireKeyFor(algorithm, key, role) {
+    const name = _algorithmName(algorithm);
+    if (_algorithmName(key?.algorithm) !== name) {
+      throw new DOMException(
+        `${name} ${role} key must be an ${name} key`, "InvalidAccessError");
+    }
+  }
+
   class SubtleCrypto {
     get [Symbol.toStringTag]() { return "SubtleCrypto"; }
 
@@ -240,13 +395,13 @@
         );
       }
       if (format === "raw" && _SECRET_KEY_ALGS.has(name)) {
-        const raw = _toBuf(keyData).slice();
-        const normalized = name === "HMAC"
-          ? { name, hash: { name: _hashName(algorithm?.hash) }, length: raw.byteLength * 8 }
-          : { name, length: raw.byteLength * 8 };
-        return _makeKey(
-          "secret", normalized, extractable, usages, { bytes: raw },
-        );
+        return _secretKey(
+          name, _toBuf(keyData).slice(), algorithm, extractable, usages);
+      }
+      if (format === "jwk" && _SECRET_KEY_ALGS.has(name)) {
+        const raw = _secretJwkBytes(
+          name, keyData, algorithm, extractable, usages);
+        return _secretKey(name, raw, algorithm, extractable, usages);
       }
       // A Secure Curves public key has a `raw` form: the 32-byte point on
       // its own. It is checked before the asymmetric block below, because
@@ -341,6 +496,13 @@
         }
         const raw = key.__celldMaterial.bytes;
         return raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength);
+      }
+      if (format === "jwk" && key?.type === "secret" &&
+          _SECRET_KEY_ALGS.has(key.algorithm?.name)) {
+        if (!key.extractable) {
+          throw new DOMException("key is not extractable", "InvalidAccessError");
+        }
+        return _secretKeyToJwk(key);
       }
       if (format === "jwk" && key?.__celldMaterial?.jwk) {
         if (!key.extractable) {
@@ -449,7 +611,7 @@
       // An HMAC key with no stated length defaults to its hash's block
       // size, which is what the spec's getKeyLength returns.
       const length = derived?.length ??
-        (name === "AES-GCM" || name === "AES-CBC" || name === "AES-CTR"
+        (_AES_KEY_ALGS.has(name)
           ? 256
           : name === "HMAC"
             ? ({ "SHA-384": 1024, "SHA-512": 1024 }[
@@ -486,9 +648,12 @@
             { bytes: raw },
           );
         }
-        byteLength = Number(algorithm?.length || 256) / 8;
-        if (byteLength !== 16 && byteLength !== 32) {
-          throw new DOMException("AES-GCM length must be 128 or 256", "OperationError");
+        const bits = Number(algorithm?.length || 256);
+        byteLength = bits / 8;
+        if (!_AES_KEY_BYTES.has(byteLength)) {
+          throw _operationError(
+            "Generated AES key length must be 128, 192, or 256 bits but " +
+              `requested ${bits}.`);
         }
         const raw = new Uint8Array(byteLength);
         crypto.getRandomValues(raw);
@@ -685,21 +850,37 @@
     }
 
     // wrapKey and unwrapKey compose the primitives exactly the way the
-    // spec defines them: export + encrypt, and decrypt + import. A
-    // jwk-format key crosses as its JSON bytes.
+    // spec defines them: export + encrypt, and decrypt + import, or the
+    // algorithm's own wrap and unwrap from `_KEY_WRAPPERS`. A jwk-format key
+    // crosses as its JSON bytes. Either way the wrapping key must be a key
+    // for the algorithm asked for, as in Node and workerd: an AES-KW key
+    // does not encrypt with AES-GCM, nor an AES-GCM key wrap with AES-KW.
     async wrapKey(format, key, wrappingKey, wrapAlgorithm) {
+      _requireKeyFor(wrapAlgorithm, wrappingKey, "wrapping");
+      const wrapper = _KEY_WRAPPERS[_algorithmName(wrapAlgorithm)];
       const exported = await this.exportKey(format, key);
-      const raw = format === "jwk"
-        ? new TextEncoder().encode(JSON.stringify(exported))
-        : exported;
-      return this.encrypt(wrapAlgorithm, wrappingKey, raw);
+      let raw = exported;
+      if (format === "jwk") {
+        // A JWK's JSON is ASCII, so its length is its byte count.
+        const json = JSON.stringify(exported);
+        const block = wrapper?.jsonBlockBytes ?? 1;
+        raw = new TextEncoder().encode(
+          json + " ".repeat((block - json.length % block) % block));
+      }
+      return wrapper
+        ? wrapper.wrap(wrappingKey, raw)
+        : this.encrypt(wrapAlgorithm, wrappingKey, raw);
     }
 
     async unwrapKey(
       format, wrapped, unwrappingKey, unwrapAlgorithm,
       algorithm, extractable, usages,
     ) {
-      const raw = await this.decrypt(unwrapAlgorithm, unwrappingKey, wrapped);
+      _requireKeyFor(unwrapAlgorithm, unwrappingKey, "unwrapping");
+      const wrapper = _KEY_WRAPPERS[_algorithmName(unwrapAlgorithm)];
+      const raw = wrapper
+        ? wrapper.unwrap(unwrappingKey, wrapped)
+        : await this.decrypt(unwrapAlgorithm, unwrappingKey, wrapped);
       const keyData = format === "jwk"
         ? JSON.parse(new TextDecoder().decode(raw))
         : raw;
