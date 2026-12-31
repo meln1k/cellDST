@@ -31,6 +31,10 @@ pub(super) enum Mutation {
     DeleteUncoveredL0,
     /// L0 GC deletes an epoch's newest L0 object.
     DeleteNewestL0,
+    /// A node refuses a peer request signed for another node without
+    /// marking the route stale, so a recovery takes the refusal for an
+    /// answer from the member whose address it reused.
+    UnmarkedStaleOwner,
 }
 
 impl Mutation {
@@ -225,6 +229,7 @@ pub(super) fn from_environment() -> impl Fn(u64) -> NodeOptions {
             "keep-covered-l0" => Mutation::KeepCoveredL0,
             "delete-uncovered-l0" => Mutation::DeleteUncoveredL0,
             "delete-newest-l0" => Mutation::DeleteNewestL0,
+            "unmarked-stale-owner" => Mutation::UnmarkedStaleOwner,
             other => panic!("no mutation {other}"),
         });
     let posture = match std::env::var("CELLD_SIM_POSTURE").as_deref() {

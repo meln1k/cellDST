@@ -2503,6 +2503,27 @@ L0 GC bugs for the watched checks of the **compaction** extra below:
 every output gate ends with a fresh owner read, `UnverifiedAck` makes that
 read stale: a node reads each owner record as it last wrote it.
 
+Every fleet run keeps each machine's node name across restarts, so no peer
+ever answered for another node. celld without `CELLD_NODE` takes a new
+name at every start, on the address its predecessor's lease still names. A
+recovery counts a follower whose lease expired more than its grace ago
+(three lease TTLs, at least 20 s) as gone with its disk when nothing
+answers at its address. When another node listens there, it refuses the
+seal request as signed for another node (409), and the recovery took that
+refusal for the follower's own answer, which left the follower undecided
+however long its lease had been dead. Two nodes that fenced together and
+restarted in place, each the other's only follower, then refused to seal
+each other's log for good, and no cell either had served could be restored
+(a K3s fleet, December 2026). The log routes now mark that refusal a stale
+route (`peer_routes::refusal`), as the abort and tunnel routes already
+did, and a recovery counts a stale-route refusal as an address nothing
+answers on. The scripted reused-address run (`scenarios.rs`) names each
+restarted process anew (`Config::fresh_names`), cuts both nodes off from
+the bucket past their leases, and reads a cell n0 served through `n0.1`:
+the recovery declares the loss once n1's lease is past the grace, and the
+cell is served. `UnmarkedStaleOwner` drops the mark, and the cell is never
+served again (liveness).
+
 A run generates more when `CELLD_SIM_EXTRAS` names an *extra*; `all` turns
 every one on, and `swarm` gives each seed its own subset, drawn from a
 stream seeded by the seed. An extra draws from the run's stream only while

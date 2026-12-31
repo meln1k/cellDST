@@ -93,17 +93,7 @@ pub(crate) fn accept(mut request: Request<Incoming>, app: AppHandle) -> HttpRepl
         b"",
         app.peer_auth.source(),
     ) {
-        let mut denied = response(error.status(), error.message());
-        // A wrong target means the dialer holds a stale lease for this
-        // address; the stale marker lets its redispatch invalidate the
-        // route instead of retrying the same dead name.
-        if matches!(error, peer_auth::VerifyError::WrongTarget) {
-            denied.headers_mut().insert(
-                hyper::header::HeaderName::from_static(STALE_ROUTE_HEADER),
-                hyper::header::HeaderValue::from_static(STALE_ROUTE_VALUE),
-            );
-        }
-        return peer_response(denied);
+        return peer_answer(peer_routes::refusal(&error));
     }
     let headers = request.headers();
     if headers

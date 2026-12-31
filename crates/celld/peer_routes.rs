@@ -9,7 +9,8 @@
 
 use crate::actor::{AppHandle, HandoffAttempt, HandoffRequest, HandoffResponse};
 use crate::node_log::FollowerStore;
-use axum::http::{HeaderMap, Method, StatusCode};
+use crate::peer_auth::{VerifyError, STALE_ROUTE_HEADER, STALE_ROUTE_VALUE};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use std::sync::Arc;
 
 /// Peer fetches and RPC calls, and log appends, can carry the same
@@ -42,11 +43,38 @@ pub enum Served {
     Stream(Arc<FollowerStore>),
 }
 
-/// A peer route's answer: its status and its body.
-pub type PeerAnswer = (StatusCode, Vec<u8>);
+/// A peer route's answer.
+pub struct PeerAnswer {
+    pub status: StatusCode,
+    pub body: Vec<u8>,
+    /// It refuses a request signed for another node ([`refusal`]).
+    pub stale_route: bool,
+}
+
+impl PeerAnswer {
+    pub fn new(status: StatusCode, body: Vec<u8>) -> Self {
+        Self {
+            status,
+            body,
+            stale_route: false,
+        }
+    }
+
+    /// The headers the answer carries: the stale-route mark, if it is one.
+    pub fn headers(&self) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        if self.stale_route {
+            headers.insert(
+                STALE_ROUTE_HEADER,
+                HeaderValue::from_static(STALE_ROUTE_VALUE),
+            );
+        }
+        headers
+    }
+}
 
 fn text(status: StatusCode, body: impl Into<String>) -> PeerAnswer {
-    (status, body.into().into_bytes())
+    PeerAnswer::new(status, body.into().into_bytes())
 }
 
 /// What a peer route refuses before reading the body, or the largest body
@@ -112,11 +140,24 @@ pub(crate) fn admit(app: &AppHandle, request: &PeerRequest<'_>) -> Result<(), Pe
             request.body,
             app.peer_auth.source(),
         )
-        .map_err(|error| text(error.status(), error.message()))?;
+        .map_err(|error| refusal(&error))?;
     if *request.method != Method::POST {
         return Err(text(StatusCode::METHOD_NOT_ALLOWED, "method not allowed"));
     }
     Ok(())
+}
+
+/// The answer to a peer request that failed verification, on every route
+/// with a peer-auth gate. One signed for another node is marked a stale
+/// route: the caller holds a lease for this address whose node no longer
+/// listens here, so it drops the route, or a recovery counts that node
+/// gone, instead of retrying the same dead name. No other refusal is
+/// marked: a replay, also a 409, proves nothing about the node.
+pub fn refusal(error: &VerifyError) -> PeerAnswer {
+    PeerAnswer {
+        stale_route: matches!(error, VerifyError::WrongTarget),
+        ..text(error.status(), error.message())
+    }
 }
 
 /// The log tier's follower endpoints (`crate::node_log`): append fsyncs
@@ -163,7 +204,7 @@ async fn serve_log(
         _ => Err(anyhow::anyhow!("unknown log endpoint")),
     };
     match result {
-        Ok(body) => (StatusCode::OK, body),
+        Ok(body) => PeerAnswer::new(StatusCode::OK, body),
         Err(error) => text(StatusCode::BAD_REQUEST, format!("{error:#}")),
     }
 }
@@ -230,7 +271,7 @@ async fn serve_handoff(app: &AppHandle, request: HandoffRequest) -> PeerAnswer {
         }
     };
     match serde_json::to_vec(&result) {
-        Ok(body) => (status, body),
+        Ok(body) => PeerAnswer::new(status, body),
         Err(_) => text(StatusCode::INTERNAL_SERVER_ERROR, "encode handoff response"),
     }
 }

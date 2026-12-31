@@ -480,3 +480,35 @@ fn recovery_uploads_only_rows_that_continue_the_chain() {
         tasks.join().await;
     });
 }
+
+/// A recovery counts a member gone only on the refusal of a request signed
+/// for another node. A replay is a 409 too, and proves nothing about the
+/// member: counting it would seal away rows its disk still holds.
+#[test]
+fn only_a_wrong_target_refusal_proves_a_member_gone() {
+    use crate::peer_auth::VerifyError;
+    let stale_owner = |status, headers: &axum::http::HeaderMap| {
+        let error = check_peer_answer("member", status, headers).unwrap_err();
+        error.downcast_ref::<PeerHttpError>().unwrap().stale_owner
+    };
+    for error in [
+        VerifyError::Unauthorized,
+        VerifyError::WrongTarget,
+        VerifyError::IncompatibleVersion,
+        VerifyError::Replay,
+        VerifyError::ReplayCapacity,
+    ] {
+        let answer = crate::peer_routes::refusal(&error);
+        assert_eq!(
+            stale_owner(answer.status, &answer.headers()),
+            matches!(error, VerifyError::WrongTarget),
+            "{error:?}"
+        );
+    }
+    // The mark on any other status is not that refusal.
+    let marked = crate::peer_routes::refusal(&VerifyError::WrongTarget).headers();
+    assert!(!stale_owner(
+        reqwest::StatusCode::SERVICE_UNAVAILABLE,
+        &marked
+    ));
+}

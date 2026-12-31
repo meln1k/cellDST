@@ -97,11 +97,12 @@ impl Process<Bundle> for CelldNode {
         }
         let run = Run::shared(ctx.state(), &self.config);
         let ip = ctx.my_ip().to_string();
-        // Process `k` of the group is the node `nk`.
-        let node = format!("n{}", ctx.client_id());
         let bundle = ctx.providers().clone();
         let gate = Arc::new(ProcessGate::default());
-        let (core, clock) = run.boot(&node, &ip, &gate);
+        let booted_ms = bundle.providers.time().now().as_millis() as u64;
+        let fresh_names = self.config.fresh_names;
+        let (core, clock) = run.boot(ctx.client_id(), fresh_names, &ip, booted_ms, &gate);
+        let node = core.node.clone();
         let process = core.process.clone();
         let disk = crate::node_disk::NodeDisk::new(bundle.providers.storage().clone());
         let services = Arc::new(crate::host_services::HostServices::scripted());
@@ -313,6 +314,7 @@ impl Life {
         let serving = Serving {
             recovering: false,
             eager_handoff_ack: options.planted(Mutation::EagerHandoffAck),
+            unmarked_stale_owner: options.planted(Mutation::UnmarkedStaleOwner),
         };
         let log = crate::node_boot::NodeLogSpec {
             ltx: host.ltx(),
