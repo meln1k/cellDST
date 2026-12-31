@@ -233,12 +233,19 @@ static IMPORT_BRACES_RE: std::sync::LazyLock<regex::Regex> =
 pub(super) type ExternalImports =
     std::collections::BTreeMap<String, std::collections::BTreeSet<String>>;
 
-/// Scan a bundle for its external (`cloudflare:*` / `node:*`) imports and the
-/// named/default bindings pulled from each. V8 static-links these, so a stub
-/// must provide exactly these names; namespace imports (`* as x`) need none.
-pub(super) fn scan_external_imports(src: &str) -> ExternalImports {
+/// Scan a Worker's modules for their external (`cloudflare:*` / `node:*`)
+/// imports and the named/default bindings pulled from each, merged per
+/// specifier: one stub serves a specifier to every module that imports it,
+/// so it must export every name any of them imports (denoland/celld#304).
+/// A namespace import (`* as x`) records `*`, which asks for the full surface.
+pub(super) fn scan_external_imports<'a>(
+    sources: impl IntoIterator<Item = &'a str>,
+) -> ExternalImports {
     let mut map = ExternalImports::default();
-    for cap in IMPORT_RE.captures_iter(src) {
+    for cap in sources
+        .into_iter()
+        .flat_map(|src| IMPORT_RE.captures_iter(src))
+    {
         if !is_external(&cap[2]) {
             continue;
         }
@@ -562,17 +569,20 @@ fn internals_import() -> String {
 }
 
 /// Compile one stub module per external specifier into the isolate's module
-/// registry. Run before
-/// instantiating a real bundle; `resolve_external` then serves them.
+/// registry, exporting every name the main module and its siblings import
+/// from it. Run before instantiating a real bundle; `resolve_external` then
+/// serves them.
 pub(super) fn register_stubs(scope: &mut v8::PinScope, config: &WorkerConfig) {
     let registry = modreg(scope);
     registry.modules.lock().unwrap().clear();
     registry.trusted.lock().unwrap().clear();
-    for (spec, names) in &config.main_imports {
+    for (spec, names) in &config.external_imports {
         install_lazy_module(scope, spec);
         // `import * as x` binds the whole namespace, so the stub's exports
         // must be the module's full surface — probed from the backing
-        // object, like dynamic import() — not just the scanned names.
+        // object, like dynamic import() — not just the scanned names. One
+        // module's namespace import gives every importer that surface, a
+        // superset of the names each of them asked for.
         let s = if names.contains("*") {
             full_surface_source(scope, spec, names).unwrap_or_else(|| stub_source(spec, names))
         } else {
@@ -758,32 +768,17 @@ pub(super) fn register_wasm_modules(scope: &mut v8::PinScope, modules: &[(String
 }
 
 /// Register a loaded worker's sibling JS modules (Worker Loader multi-module
-/// bundles), in addition to the builtins `register_stubs` already added for the
-/// main module. Each module is registered under its own name and `./name` so
-/// both bare and relative sibling imports resolve; the whole graph links when
-/// the main module instantiates. Any builtin a sibling imports (and the main
-/// module did not) is stubbed too.
+/// bundles); `register_stubs` already added the builtins they import. Each
+/// module is registered under its own name and `./name` so both bare and
+/// relative sibling imports resolve; the whole graph links when the main
+/// module instantiates.
 pub(super) fn register_loader_modules(
     scope: &mut v8::PinScope,
     config: &WorkerConfig,
     main: v8::Local<v8::Module>,
 ) {
-    for (_name, _source, imports) in config.es_modules() {
-        for (spec, names) in imports {
-            if modreg(scope).modules.lock().unwrap().contains_key(spec) {
-                continue;
-            }
-            install_lazy_module(scope, spec);
-            let s = if names.contains("*") {
-                full_surface_source(scope, spec, names).unwrap_or_else(|| stub_source(spec, names))
-            } else {
-                stub_source(spec, names)
-            };
-            register_internal_stub(scope, spec, &s);
-        }
-    }
     register_named_module(scope, &config.main_module_name, main, false);
-    for (name, source, _imports) in config.es_modules() {
+    for (name, source) in es_module_sources(&config.modules) {
         register_sibling_module(scope, name, source, false);
     }
 }

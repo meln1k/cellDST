@@ -1,8 +1,9 @@
 //! Dynamic Workers and facets beyond `examples/dynamic-worker-tails` and
 //! `examples/facets`: anonymous `load()`, `get()` by id with a relative
 //! import, a named entrypoint with props over RPC, `globalOutbound: null`
-//! against the default network access, `dispose()`, and facets from `ctx.exports` with props, `abort` and
-//! `delete`.
+//! against the default network access, every name a non-main module imports
+//! from `cloudflare:workers`, `dispose()`, and facets from `ctx.exports` with
+//! props, `abort` and `delete`.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -51,6 +52,16 @@ fn scenario(app: &mut App) {
         "fetched 200"
     );
     assert_eq!(hits.load(Ordering::SeqCst), 1);
+    // A module that is not the main module sees every name it imports from
+    // `cloudflare:workers` (denoland/celld#304).
+    for (index, bundle) in ["sibling", "siblings", "namespace"].into_iter().enumerate() {
+        let reply = app.get(index % app.nodes(), &format!("/imports?bundle={bundle}"));
+        assert_eq!(
+            (reply.status, reply.text()),
+            (200, r#"["function","function","object"]"#.to_string()),
+            "{bundle}"
+        );
+    }
     let reply = app.get(0, "/dispose");
     assert_eq!(
         reply.json(),
