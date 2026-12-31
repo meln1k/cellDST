@@ -152,10 +152,14 @@ pub(super) struct Extras {
     pub(super) bundles: bool,
     /// Every node runs additive L1 compaction, and with it L0 GC.
     pub(super) compaction: bool,
+    /// The `far-alarms` extra, which turns on `alarms` too: a tenth of the
+    /// arms are due past year 9999, as a `setAlarm` of a far JavaScript
+    /// `Date` is.
+    pub(super) far_alarms: bool,
 }
 
 impl Extras {
-    const NAMES: [&'static str; 9] = [
+    const NAMES: [&'static str; 10] = [
         "lost-record",
         "drain",
         "alarms",
@@ -165,6 +169,7 @@ impl Extras {
         "hang",
         "bundles",
         "compaction",
+        "far-alarms",
     ];
 
     fn set(&mut self, name: &str, seed: u64) {
@@ -177,6 +182,8 @@ impl Extras {
             "hang" => self.hang = true,
             "bundles" => self.bundles = true,
             "compaction" => self.compaction = true,
+            // Far alarms are alarms: without them there is nothing to move.
+            "far-alarms" => (self.alarms, self.far_alarms) = (true, true),
             // From a stream of its own.
             "grace" => {
                 use rand::{Rng as _, SeedableRng as _};
