@@ -305,6 +305,7 @@ impl Life {
         crate::node_log::MEMBER_NEVER_LONG_DEAD.set(options.planted(Mutation::MemberNeverLongDead));
         crate::node_log::CREDIT_ANY_MEMBER.set(options.planted(Mutation::CreditAnyMember));
         crate::node_log::OWN_PREDECESSOR_LIVE.set(options.planted(Mutation::OwnPredecessorLive));
+        crate::node_log::STALE_RECOVERY_CLAIM.set(options.planted(Mutation::StaleRecoveryClaim));
         crate::storage::IGNORE_LOST_FRAMES.set(options.planted(Mutation::IgnoreLostFrames));
         crate::peer_auth::NARROW_CLOCK_WINDOW.set(options.planted(Mutation::NarrowClockWindow));
         let ttl_ms = ttl_of(&options, &node);

@@ -2659,7 +2659,8 @@ it left:
   lease write applied that never landed, or was rejected while it landed;
   planted bug `LostLeaseAsRejected`), **recovery-after-takeover** and
   **recovery-upload-after-takeover** (a recoverer sealed, declared a loss or
-  uploaded after the lease named another claimant), **wake-delete-unretired**
+  uploaded after the lease named another claimant; planted bug
+  `StaleRecoveryClaim`, pinned on fleet seed 189), **wake-delete-unretired**
   (planted bug `InclusiveWakeRetire`), **ltx-fork**, **ltx-l1-mismatch**,
   **ltx-delete-gap** and **ltx-hole** (LTX objects linked by decoded pages and
   txid ranges, since celld's carry no checksums; planted bug
@@ -2705,7 +2706,8 @@ it left:
   and uncut installed no lease within 20 s of its boot or its
   predecessor's published expiry, whichever is later, plus the member-fate
   grace, max(3·TTL, 20 s), when a peer was down or cut off then; a stall
-  extra's held request excuses it; planted bug `OwnPredecessorLive`) and
+  extra's held request excuses it; planted bugs `OwnPredecessorLive` and
+  `StaleRecoveryClaim`, the latter pinned on fleet seed 33) and
   **boot-recovery-gave-up** (the ladder's fourth attempt failed; planted
   bug `MemberNeverLongDead` with the **scale** extra: recovery of a log
   whose ensemble names the departed node never ends),
@@ -3539,6 +3541,23 @@ the peer request `/peer/handoff`, and the drain token in the bucket.
 A fleet-posture seed writes a loss record about four times as often as a
 client sees a loss: 170 and 156 of 1,000 seeds wrote one (without and with
 epoch GC), and 46 and 35 had a **declared-loss**.
+
+#### A recovery claim left without a heartbeat (2026-12-31)
+
+A 10,000-seed fleet sweep hit **recovery-after-takeover** in 7 seeds and
+**boot-recovery-slow** in 22, with no pause past the claim's TTL. A recovery
+pass that refused to seal (`FoldVerdict::Refuse`) returned and left its
+claim on the dead node's log with its last heartbeat. The next pass came on
+the 30 s maintenance tick, the claim's own TTL; it resumed the claim
+without a heartbeat, so a boot that read it stale took it over, and the old
+claimant then declared the epoch lost without re-reading its claim (seed
+189: n2 took over at 69968 ms, n0 wrote the loss record at 69974 ms). A
+boot of the dead node meanwhile waited out the abandoned claim (seed 33:
+23 s). Recovery now stamps a claim it resumes, lands a heartbeat before it
+declares a loss (`confirm_claim`), and releases its claim when it refuses
+to seal (`log_tier::release_recovery`). `StaleRecoveryClaim` restores the
+old behaviour, and `every_planted_bug_is_caught` pins it on seeds 189 and
+33, whose traces under it match the build before the fix.
 
 ## Live fleets: what simulation cannot see
 

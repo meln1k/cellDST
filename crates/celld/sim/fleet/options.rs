@@ -64,6 +64,10 @@ pub(super) enum Mutation {
     /// The boot's fence recheck reads the node's own predecessor session as
     /// live (`node_log::OWN_PREDECESSOR_LIVE`), so every attempt fails.
     OwnPredecessorLive,
+    /// Recovery resumes its claim without a beat, declares loss without
+    /// confirming the claim, and keeps it after refusing to seal
+    /// (`node_log::STALE_RECOVERY_CLAIM`).
+    StaleRecoveryClaim,
     /// `is_io_failure` has no `LostFrames` arm
     /// (`storage::IGNORE_LOST_FRAMES`).
     IgnoreLostFrames,
@@ -327,6 +331,7 @@ pub(super) fn from_environment() -> impl Fn(u64) -> NodeOptions {
             "member-never-long-dead" => Mutation::MemberNeverLongDead,
             "credit-any-member" => Mutation::CreditAnyMember,
             "own-predecessor-live" => Mutation::OwnPredecessorLive,
+            "stale-recovery-claim" => Mutation::StaleRecoveryClaim,
             "ignore-lost-frames" => Mutation::IgnoreLostFrames,
             "narrow-clock-window" => Mutation::NarrowClockWindow,
             "no-recovery-seal-tail" => Mutation::NoRecoverySealTail,

@@ -220,6 +220,20 @@ pub fn refresh_recovery(record: &LogRecord, claimant: &str, now_ms: u64) -> Opti
     })
 }
 
+/// The claimant gives its claim up without sealing: a pass that refused to
+/// seal leaves the log recovering, with a heartbeat any peer reads as stale,
+/// so a boot waiting behind it takes over at once instead of waiting out
+/// the claim. `None` when the claim is no longer this node's.
+pub fn release_recovery(record: &LogRecord, claimant: &str) -> Option<LogRecord> {
+    if !recovery_claimed_by(record, claimant) {
+        return None;
+    }
+    Some(LogRecord {
+        claimed_ms: None,
+        ..record.clone()
+    })
+}
+
 /// Take a recovery over from a claimant whose heartbeat went stale. `None`
 /// while the claim is live or the log is not recovering.
 pub fn take_over_recovery(

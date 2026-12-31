@@ -362,6 +362,33 @@ fn every_planted_bug_is_caught() {
             "seed {seed}: UngappedRepair passed one-writer: {planted:?}"
         );
     }
+    // A recovery pass that refused to seal kept its claim with no heartbeat
+    // until the next maintenance tick, as long as the claim's lifetime. On
+    // seed 189 a boot took the stale claim over and the old claimant then
+    // declared the epoch lost; on seed 33 the boot of n0 waited out the
+    // abandoned claim. A fleet sweep of 10,000 seeds hit these 7 and 22
+    // times before the fix.
+    for (seed, check) in [(189, "recovery-after-takeover"), (33, "boot-recovery-slow")] {
+        let kinds = |options: NodeOptions| {
+            let fleet = fleet(seed, options);
+            (fleet.violations.iter().chain(&fleet.watched))
+                .map(|finding| kind_of(finding).to_string())
+                .collect::<Vec<_>>()
+        };
+        let clean = kinds(fleet_posture);
+        assert!(
+            !clean.iter().any(|kind| kind == check),
+            "seed {seed}: {clean:?}"
+        );
+        let planted = kinds(NodeOptions {
+            planted: Some(Mutation::StaleRecoveryClaim),
+            ..fleet_posture
+        });
+        assert!(
+            planted.iter().any(|kind| kind == check),
+            "seed {seed}: StaleRecoveryClaim passed {check}: {planted:?}"
+        );
+    }
 }
 
 /// A seed is the whole run: the same seed gives the same trace, in the
