@@ -4257,7 +4257,8 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-        celld::node_boot::boot_wake_scan(&client, &ownership, &node, &app.tx).await;
+        let tick_ms = celld::env_vars::positive::<u64>("CELLD_WAKER_TICK_MS")?.unwrap_or(60_000);
+        celld::node_boot::boot_wake_scan(&client, &ownership, &node, &app.tx, tick_ms).await;
 
         // And again, on a timer, for the rest of the process's life.
         //
@@ -4283,7 +4284,6 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
         // hint for a cell this node already serves is ignored, and one for a
         // cell with a live owner elsewhere resolves to that owner rather
         // than stealing it.
-        let tick_ms = celld::env_vars::positive::<u64>("CELLD_WAKER_TICK_MS")?.unwrap_or(60_000);
         celld::asyncrt::spawn(celld::wake::run_periodic(
             client,
             ownership,

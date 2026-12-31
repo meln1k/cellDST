@@ -442,6 +442,13 @@ the ownership epoch and a persistent SQLite sequence. An alarm response waits
 for its publication PUT and the output proof; an update within the same minute
 also needs a new PUT.
 
+A node scans the entries at boot and on each due-scan interval, and wakes the
+cells whose entries fall in any minute that starts before its next scan. A
+cell nothing else wakes, such as one whose node restarted, is therefore loaded
+up to an interval and a minute before its alarm, and held for the alarm until
+it fires while the node has room. Under capacity pressure or a drain the node
+can still evict it; the alarm then waits for the scan that next finds it.
+
 Cleanup publishes a retirement record under `wake/retired/` with conditional
 writes. The record needs a durability proof, a current owner, and, if an alarm
 remains armed, a confirmed replacement publication. Cleanup deletes only older

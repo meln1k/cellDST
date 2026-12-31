@@ -5,11 +5,12 @@
 //! - The role is `wake/waker.json`, a lease whose holder renews it each tick
 //!   (`try_hold_waker`). Correctness never depends on it: two holders only
 //!   hint the same cells twice, and none only delays a hint.
-//! - The due scan lists the due entries. A process that holds the role reads
-//!   the node leases and each due cell's owner record, and hints the cells
-//!   a live owner will not wake itself (`elected_due`), keeping an entry
-//!   whose read failed. Any other process hints every due entry, which the
-//!   core takes only for cells it owns.
+//! - The due scan lists the entries due before the next tick (`scan_opens`).
+//!   A process that holds the role reads the node leases and each due
+//!   cell's owner record, and hints the cells a live owner will not wake
+//!   itself (`elected_due`), keeping an entry whose read failed. Any other
+//!   process hints every due entry, which the core takes only for cells it
+//!   owns.
 //! - The cleanup pass (`Collector::pass`) lists every entry, reads each
 //!   cell's retirement certificate, deletes the entries it retires, and
 //!   refreshes the due ones it does not: the owner, if resident here,
@@ -280,7 +281,7 @@ impl World {
             },
             WakerReq::ListDue { live } => WakerWork::Due {
                 live,
-                due: self.store.wake_due(now_ms as i64),
+                due: self.store.wake_due(now_ms as i64, WAKE_TICK_MS),
             },
             WakerReq::Probe {
                 cell,

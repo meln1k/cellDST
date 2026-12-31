@@ -285,6 +285,20 @@ pub fn waker_may_claim(held_by_us: bool, expires_ms: Ms, now_ms: Ms) -> bool {
     held_by_us || expires_ms <= now_ms
 }
 
+/// Does a due scan at `now_ms`, whose next scan runs `tick_ms` later, open
+/// the entries filed under the minute starting at `minute_ms`?
+///
+/// It opens every minute that starts before the next scan, not only the
+/// minutes already begun. An entry is filed under the minute its alarm falls
+/// in, so a minute that starts between this scan and the next can hold an
+/// alarm due before the next scan would open it: after a restart, nothing
+/// else wakes its cell, and the alarm fired a whole tick late
+/// (denoland/celld#308). Woken now, the cell arms its timer from SQLite and
+/// is held for the alarm until it fires.
+pub fn scan_opens(minute_ms: i64, now_ms: i64, tick_ms: u64) -> bool {
+    minute_ms <= now_ms.saturating_add(i64::try_from(tick_ms).unwrap_or(i64::MAX))
+}
+
 /// The elected waker's decision for one due entry once it has read the
 /// cell's owner record: does this node need to send the `Fleet` hint?
 ///

@@ -33,7 +33,7 @@ pub(super) const LEASE_TTL_MS: u64 = 10_000;
 
 /// How often the waker ticks (`CELLD_WAKER_TICK_MS`, a minute by default):
 /// a run lasts 100 s.
-const WAKER_TICK_MS: u64 = 5_000;
+pub(super) const WAKER_TICK_MS: u64 = 5_000;
 
 /// The wake scans of `main.rs`: once the node is healthy, the boot scan
 /// hints every due entry the elected probe keeps, and then
@@ -43,7 +43,14 @@ pub(super) async fn waker(app: AppHandle, shutdown: Shutdown, node: String) {
     while !app.healthy().await {
         asyncrt::sleep(std::time::Duration::from_millis(10)).await;
     }
-    crate::node_boot::boot_wake_scan(&shutdown.bucket, &shutdown.ownership, &node, &app.tx).await;
+    crate::node_boot::boot_wake_scan(
+        &shutdown.bucket,
+        &shutdown.ownership,
+        &node,
+        &app.tx,
+        WAKER_TICK_MS,
+    )
+    .await;
     crate::wake::run_periodic(
         shutdown.bucket,
         shutdown.ownership,
