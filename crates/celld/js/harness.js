@@ -3112,6 +3112,10 @@ const __endActorEvent = (event) => {
   const index = __actorEventStack.lastIndexOf(event);
   if (index >= 0) __actorEventStack.splice(index, 1);
 };
+// Whether `event` still runs. It leaves the stack when it ends, and when the
+// engine retires its context: past the handler budget, waiting on nothing,
+// or at shutdown.
+const __actorEventLive = (event) => __actorEventStack.includes(event);
 const __endActorEventsForContext = (context) => {
   for (let index = __actorEventStack.length - 1; index >= 0; index--) {
     if (__actorEventStack[index].context === context)
@@ -8586,6 +8590,94 @@ const __wfTrackStorageFailures = (storage, driver) => {
   return tracked;
 };
 
+// One drive's replay state. `outcome` settles once the drive finishes:
+// complete, failed, paused or suspended. A finished driver starts no step and
+// settles nothing; `abandon` finishes a drive whose alarm event is gone,
+// without an outcome, so nothing it left can run beside the next replay.
+const __wfNewDriver = (storage, generation) => {
+  const driver = {
+    storage: undefined,
+    storageFailure: undefined,
+    generation,
+    ledgerPrefix: __wfLedgerPrefix(generation),
+    counts: new Map(),
+    ordinal: 0,
+    running: 0,
+    blocked: [],
+    pauseRequested: false,
+    finished: false,
+    checkQueued: false,
+    stallTimer: undefined,
+    clearStall() {
+      if (this.stallTimer !== undefined) {
+        clearTimeout(this.stallTimer);
+        this.stallTimer = undefined;
+      }
+    },
+    abandon() {
+      this.finished = true;
+      this.clearStall();
+    },
+  };
+  driver.storage = __wfTrackStorageFailures(storage, driver);
+  driver.outcome = new Promise((resolve) => {
+    driver.finish = (result) => {
+      if (driver.finished) return;
+      driver.abandon();
+      resolve(result);
+    };
+  });
+  // Quiescence: when a step is blocked, no step callback is executing,
+  // and a macrotask has passed, nothing can progress, so the invocation
+  // suspends. The macrotask lets every microtask chain a completed step
+  // unblocked drain first; checking on the spot would suspend an instance
+  // whose next step is one `await` away from starting.
+  driver.check = () => {
+    if (driver.checkQueued || driver.finished) return;
+    driver.checkQueued = true;
+    setTimeout(() => {
+      driver.checkQueued = false;
+      if (driver.finished || driver.running !== 0) return;
+      if (driver.pauseRequested) {
+        driver.finish({ kind: "pause" });
+        return;
+      }
+      if (driver.blocked.length > 0) {
+        driver.finish({ kind: "suspend" });
+        return;
+      }
+      // No step runs, none is blocked, and run() has not settled: it
+      // awaits something that is not a step. Upstream permits that -- an
+      // un-stepped `await fetch()` between steps is legal, merely
+      // non-durable -- so this is not yet an error; but a promise that
+      // never settles would wedge the alarm handler in silence, with the
+      // instance "running" forever. A grace timer splits the two: if the
+      // same nothing-can-progress state still holds when it fires, the
+      // instance fails loudly. The timer is a plain in-isolate timeout,
+      // not a durable alarm, on purpose: an eviction or a restart replays
+      // run() from the top anyway, so losing the timer loses nothing --
+      // the replay re-enters the same stall and re-arms its own grace.
+      if (driver.stallTimer !== undefined) return;
+      driver.stallTimer = setTimeout(() => {
+        driver.stallTimer = undefined;
+        if (driver.finished || driver.running !== 0 || driver.blocked.length > 0) {
+          return;
+        }
+        driver.finish({
+          kind: "error",
+          error: __wfError(
+            "run() has been awaiting something that is not a step for " +
+              (__WF_STALL_GRACE_MS / 1000) + " seconds while no step is " +
+              "running or blocked; a replay cannot resume this wait, so " +
+              "wrap long async work in step.do",
+          ),
+        });
+      }, __WF_STALL_GRACE_MS);
+    }, 0);
+  };
+  return driver;
+};
+
 // The WorkflowStep the driver hands to run(). Each method resolves its step
 // record by (name, occurrence count) -- the count is assigned synchronously
 // at call time, so `Promise.all` of two same-named steps gets deterministic
@@ -9234,9 +9326,10 @@ const __WorkflowCell = (() => {
     // seeing the flag, the re-arm below starts a fresh drive immediately.
     // A failed drive is not re-raised here: the engine already retries the
     // alarm that fired it.
-    if (this._wfDriving !== undefined) {
+    const live = this._liveDrive();
+    if (live !== undefined) {
       this._wfNudge = Date.now();
-      await this._wfDriving.catch(() => {});
+      await live.promise.catch(() => {});
       if (this._wfNudge !== undefined) {
         this._wfNudge = undefined;
         const meta = await storage.get("__wf.meta");
@@ -9293,15 +9386,36 @@ const __WorkflowCell = (() => {
     // the suspend-time re-arm would strand a "running" instance with no
     // alarm and no wake entry. The suspend path re-arms explicitly, and a
     // terminal drive deletes.
-    const driving = this._drive(meta);
-    this._wfDriving = driving;
+    const drive = {
+      event: __currentActorEvent(),
+      driver: __wfNewDriver(storage, meta.generation),
+    };
+    drive.promise = this._drive(meta, drive.driver);
+    this._wfDriving = drive;
     try {
-      await driving;
+      await drive.promise;
     } finally {
-      this._wfDriving = undefined;
+      // A later alarm may have replaced a drive it found dead.
+      if (this._wfDriving === drive) this._wfDriving = undefined;
     }
   }
-  async _drive(meta) {
+  // The drive in flight in this isolate, if the alarm event running it is
+  // still live. When the engine ends that event -- past the handler budget,
+  // or waiting on nothing -- it drops the drive's native ops, so the drive
+  // never settles. Parking behind it parked every retried alarm until its
+  // own budget ran out, and the instance stayed "running" forever
+  // (denoland/celld#299). The dead drive is abandoned instead, and the
+  // caller replays over the ledger. An alarm already parked when the drive
+  // died still waits out its own budget; the retry of that failure finds
+  // the drive dead.
+  _liveDrive() {
+    const drive = this._wfDriving;
+    if (drive === undefined || __actorEventLive(drive.event)) return drive;
+    drive.driver.abandon();
+    this._wfDriving = undefined;
+    return undefined;
+  }
+  async _drive(meta, driver) {
     const storage = this._state.storage;
     // The drive owns `status`, `output`, and `error`; every other piece of
     // instance state belongs to the RPCs (sendEvent's sequence lives in its
@@ -9341,83 +9455,6 @@ const __WorkflowCell = (() => {
       });
       return;
     }
-    const driver = {
-      storage: undefined,
-      storageFailure: undefined,
-      generation: meta.generation,
-      ledgerPrefix: __wfLedgerPrefix(meta.generation),
-      counts: new Map(),
-      ordinal: 0,
-      running: 0,
-      blocked: [],
-      pauseRequested: false,
-      finished: false,
-      checkQueued: false,
-      stallTimer: undefined,
-      clearStall() {
-        if (this.stallTimer !== undefined) {
-          clearTimeout(this.stallTimer);
-          this.stallTimer = undefined;
-        }
-      },
-    };
-    driver.storage = __wfTrackStorageFailures(storage, driver);
-    const outcome = new Promise((resolve) => {
-      driver.finish = (result) => {
-        if (driver.finished) return;
-        driver.finished = true;
-        driver.clearStall();
-        resolve(result);
-      };
-    });
-    // Quiescence: when a step is blocked, no step callback is executing,
-    // and a macrotask has passed, nothing can progress, so the invocation
-    // suspends. The macrotask lets every microtask chain a completed step
-    // unblocked drain first; checking on the spot would suspend an instance
-    // whose next step is one `await` away from starting.
-    driver.check = () => {
-      if (driver.checkQueued || driver.finished) return;
-      driver.checkQueued = true;
-      setTimeout(() => {
-        driver.checkQueued = false;
-        if (driver.finished || driver.running !== 0) return;
-        if (driver.pauseRequested) {
-          driver.finish({ kind: "pause" });
-          return;
-        }
-        if (driver.blocked.length > 0) {
-          driver.finish({ kind: "suspend" });
-          return;
-        }
-        // No step runs, none is blocked, and run() has not settled: it
-        // awaits something that is not a step. Upstream permits that -- an
-        // un-stepped `await fetch()` between steps is legal, merely
-        // non-durable -- so this is not yet an error; but a promise that
-        // never settles would wedge the alarm handler in silence, with the
-        // instance "running" forever. A grace timer splits the two: if the
-        // same nothing-can-progress state still holds when it fires, the
-        // instance fails loudly. The timer is a plain in-isolate timeout,
-        // not a durable alarm, on purpose: an eviction or a restart replays
-        // run() from the top anyway, so losing the timer loses nothing --
-        // the replay re-enters the same stall and re-arms its own grace.
-        if (driver.stallTimer !== undefined) return;
-        driver.stallTimer = setTimeout(() => {
-          driver.stallTimer = undefined;
-          if (driver.finished || driver.running !== 0 || driver.blocked.length > 0) {
-            return;
-          }
-          driver.finish({
-            kind: "error",
-            error: __wfError(
-              "run() has been awaiting something that is not a step for " +
-                (__WF_STALL_GRACE_MS / 1000) + " seconds while no step is " +
-                "running or blocked; a replay cannot resume this wait, so " +
-                "wrap long async work in step.do",
-            ),
-          });
-        }, __WF_STALL_GRACE_MS);
-      }, 0);
-    };
     if (
       meta.status !== "running" &&
       !(await settle((current) => {
@@ -9444,7 +9481,7 @@ const __WorkflowCell = (() => {
       (error) => driver.finish({ kind: "error", error }),
     );
     /*__CELLD_TEST_WORKFLOW_AFTER_RUN_STARTED__*/
-    let result = await outcome;
+    let result = await driver.outcome;
     // The workflow can catch a rejected step promise, but it cannot turn an
     // engine storage failure into a successful run. Preserve the alarm so
     // the runtime retries over the last committed ledger prefix.
