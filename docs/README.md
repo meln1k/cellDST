@@ -524,7 +524,8 @@ live only on its followers' disks until its bucket upload. A restarted node
 reports healthy only after it recovers its predecessor's log, and that
 needs the followers to answer. A follower whose lease expired more than
 max(3 × `CELLD_TTL_MS`, 20 s) ago, 30 s by default, counts as gone with
-its disk, so a recovery still waiting for it then declares a bounded loss
+its disk, also when another node now listens at its address, so a
+recovery still waiting for it then declares a bounded loss
 (`log/<node>.e<epoch>.loss.json`) of writes that its disk still holds. An
 orchestrator that starts nodes one at a time and waits for each to become
 ready causes exactly this, because each node waits on the next. On

@@ -29,7 +29,7 @@ use celld::js::{
     QueueDispatchReq, RpcCallReq, SvcCallReq, SvcRpcReq, WorkerConfigOptions, WorkflowBinding,
 };
 use celld::ownership_store::BucketOwnership;
-use celld::peer_auth::{self, PeerAuth};
+use celld::peer_auth::{self, PeerAuth, STALE_ROUTE_HEADER, STALE_ROUTE_VALUE};
 use celld::peer_routes::{self, MAX_PEER_CONTROL_BODY_BYTES, MAX_PEER_FORWARD_BODY_BYTES};
 use celld::protocol::DeployPointer;
 use celld::runtime::{Replication, RuntimeFetch, RuntimeManager, RuntimeOptions, ServiceFetch};
@@ -190,8 +190,6 @@ fn clean_reload_is_eligible(
 
 type HttpReply = Response<UnsyncBoxBody<Bytes, std::io::Error>>;
 
-const STALE_ROUTE_HEADER: &str = "x-cells-route-error";
-const STALE_ROUTE_VALUE: &str = "stale-owner";
 /// Marks a forwarded fetch whose handler failed on the owner, so the caller's
 /// `stub.fetch()` rejects as it does for a local owner. Without the marker a
 /// remote handler failure looks like an application 500 response.
@@ -255,6 +253,14 @@ fn response(status: StatusCode, body: impl Into<Bytes>) -> HttpReply {
 
 fn asset_response(response: axum::response::Response) -> HttpReply {
     response.map(|body| body.map_err(std::io::Error::other).boxed_unsync())
+}
+
+/// A peer route's answer as `main` sends it.
+fn peer_answer(answer: peer_routes::PeerAnswer) -> HttpReply {
+    let headers = answer.headers();
+    let mut reply = response(answer.status, answer.body);
+    reply.headers_mut().extend(headers);
+    peer_response(reply)
 }
 
 fn peer_response(mut response: HttpReply) -> HttpReply {
@@ -2115,14 +2121,7 @@ async fn internal_abort(request: Request<Incoming>, app: AppHandle, path: String
         &body,
         app.peer_auth.source(),
     ) {
-        let mut denied = response(error.status(), error.message());
-        if matches!(error, peer_auth::VerifyError::WrongTarget) {
-            denied.headers_mut().insert(
-                hyper::header::HeaderName::from_static(STALE_ROUTE_HEADER),
-                hyper::header::HeaderValue::from_static(STALE_ROUTE_VALUE),
-            );
-        }
-        return peer_response(denied);
+        return peer_answer(peer_routes::refusal(&error));
     }
     if parts.method != hyper::Method::POST {
         return peer_response(response(
@@ -2489,7 +2488,7 @@ async fn internal_probe(request: Request<Incoming>, app: AppHandle) -> HttpReply
         &body,
         app.peer_auth.source(),
     ) {
-        return peer_response(response(error.status(), error.message()));
+        return peer_answer(peer_routes::refusal(&error));
     }
     if parts.method != hyper::Method::GET {
         return peer_response(response(
@@ -2524,7 +2523,7 @@ async fn internal_peer(request: Request<Incoming>, app: AppHandle, path: String)
     let entered_us = celld::asyncrt::mono_us();
     let limit = match peer_routes::before_body(&app, &path) {
         Ok(limit) => limit,
-        Err((status, body)) => return peer_response(response(status, body)),
+        Err(refused) => return peer_answer(refused),
     };
     let (mut parts, body) = request.into_parts();
     let body = match collect_limited_body(body, limit).await {
@@ -2550,9 +2549,7 @@ async fn internal_peer(request: Request<Incoming>, app: AppHandle, path: String)
         entered_us,
     };
     let store = match peer_routes::serve(&app, &path, &peer_request).await {
-        peer_routes::Served::Answer((status, body)) => {
-            return peer_response(response(status, body))
-        }
+        peer_routes::Served::Answer(answer) => return peer_answer(answer),
         peer_routes::Served::Stream(store) => store,
     };
     // The ordered append stream (the ordered-transport design): the
@@ -2750,7 +2747,7 @@ async fn handle_internal(
                 &body,
                 app.peer_auth.source(),
             ) {
-                return Ok(peer_response(response(error.status(), error.message())));
+                return Ok(peer_answer(peer_routes::refusal(&error)));
             }
             let mut name = None;
             for (key, value) in url::form_urlencoded::parse(
