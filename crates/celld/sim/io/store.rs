@@ -547,8 +547,18 @@ impl StoreClient {
             }
         };
         if let Some((_, ms)) = stall {
+            // Noted as the hold begins, with the time it ends: a run can end
+            // inside the hold, and the judges' stall excuses must still see it.
+            store.inner.lock().unwrap().failed.push(Failed {
+                sent_ms,
+                at_ms: sent_ms + ms as i64,
+                domain: domain.clone(),
+                op,
+                path: path.clone(),
+                fate: "stall",
+                applied: false,
+            });
             link.sleep(Duration::from_millis(ms)).await;
-            failed(&mut store.inner.lock().unwrap(), "stall", false);
             return Err(timed_out());
         }
         link.sleep(Duration::from_millis(trip.latency_ms / 2)).await;
