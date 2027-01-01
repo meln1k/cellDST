@@ -129,6 +129,7 @@ def main(description, run):
     parser = argparse.ArgumentParser(description=description)
     parser.add_argument('--binary', type=Path, required=True)
     parser.add_argument('--without-fix', type=Path)
+    parser.add_argument('--durability', choices=['bucket', 'fleet'], default='bucket')
     args = parser.parse_args()
     assert shutil.which('esbuild'), 'esbuild must be on PATH'
     # Never use ambient cloud credentials or a caller's celld configuration.
@@ -136,7 +137,7 @@ def main(description, run):
            if not key.startswith(('AWS_', 'CELLD_', 'S3_'))}
     env.update(AWS_ACCESS_KEY_ID='local-test', AWS_SECRET_ACCESS_KEY=SECRET,
                AWS_DEFAULT_REGION='us-east-1', AWS_EC2_METADATA_DISABLED='true',
-               CELLD_DURABILITY='bucket', CELLD_V8_HEAP_LIMIT_MB='128',
+               CELLD_DURABILITY=args.durability, CELLD_V8_HEAP_LIMIT_MB='128',
                CELLD_TOKIO_THREADS='2')
     with tempfile.TemporaryDirectory(prefix='celld-s3-') as temporary:
         root = Path(temporary)

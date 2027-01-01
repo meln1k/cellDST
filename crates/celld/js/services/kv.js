@@ -31,6 +31,8 @@
 //   for bytes and the parsed JSON reply otherwise.
 // - `btoa(bytes)`, `atob(text)`: base64 of bytes and back, for the operator
 //   route.
+// - `now()`: the engine's clock. Never the global `Date.now`, which the
+//   Worker sharing the isolate can replace.
 function kvService(host) {
   // Run one bounded reclamation transaction. A cell supplies only its ordered
   // candidate query and its per-row transition, so KV expiry and Queue retention
@@ -146,7 +148,7 @@ function kvService(host) {
         `INSERT INTO ${__KV_META_TABLE} (name, value) VALUES ('blob-sweep-due', 1)
          ON CONFLICT(name) DO UPDATE SET value = excluded.value`,
       );
-      const now = Date.now();
+      const now = host.now();
       const deadline = now + __kvLimits().blobSweepMs;
       const armed = await this.ctx.storage.getAlarm();
       // During an alarm event, `getAlarm()` can still report the timestamp that
@@ -458,7 +460,7 @@ function kvService(host) {
         await this.ctx.storage.deleteAlarm();
         return;
       }
-      const now = Date.now();
+      const now = host.now();
       const deadlines = [];
       // Never in the past: a deadline already due is swept on this wake, and
       // arming behind `now` would spin.
@@ -489,7 +491,7 @@ function kvService(host) {
 
     async alarm() {
       const removed = await this._withBlobProtocol(async () => {
-        const now = Date.now();
+        const now = host.now();
         // If expiry will remove a blob reference, persist the due bit and a
         // future wake before deleting the row. A crash later in this alarm then
         // leaves the next owner enough durable state to finish collection.
@@ -547,7 +549,7 @@ function kvService(host) {
       // A full batch means there is more to reclaim, so come back promptly
       // rather than waiting for the next natural deadline.
       if (removed >= __kvLimits().sweepBatchRows) {
-        await this.ctx.storage.setAlarm(Date.now() + 1);
+        await this.ctx.storage.setAlarm(host.now() + 1);
         return;
       }
       await this._rearm();
@@ -664,7 +666,7 @@ function kvService(host) {
       } catch {
         return Response.json({ error: "KV_ERROR: invalid request body" }, { status: 400 });
       }
-      const now = Date.now();
+      const now = host.now();
       try {
         let result;
         switch (body.op) {
@@ -986,7 +988,7 @@ function kvService(host) {
       const rows = await this._stub.__kvGet({
         keys,
         withMetadata,
-        now: Date.now(),
+        now: host.now(),
       });
       return rows.map((row) => {
         if (!row.found) return { key: row.key, value: null, metadata: null };
@@ -1046,7 +1048,7 @@ function kvService(host) {
         : null;
       if (metadata !== null) __kvCheckMetadata(metadata);
       const expiresAt = __kvExpiryAt(
-        Date.now(),
+        host.now(),
         options && options.expiration,
         options && options.expirationTtl,
       );
@@ -1073,7 +1075,7 @@ function kvService(host) {
       const prefix = options && options.prefix ? String(options.prefix) : "";
       const limit = __kvListLimit(options && options.limit);
       const after = options && options.cursor ? __kvCursor.decode(String(options.cursor)) : "";
-      const page = await this._stub.__kvList({ prefix, limit, after, now: Date.now() });
+      const page = await this._stub.__kvList({ prefix, limit, after, now: host.now() });
       const keys = page.keys.map((entry) => {
         const key = { name: entry.name };
         if (entry.metadata !== null) key.metadata = JSON.parse(entry.metadata);

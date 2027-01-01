@@ -2,6 +2,12 @@
 // once per isolate by `js.rs::install_harness` after the Web-API prelude.
 // Lived as a 4,000-line raw string inside js.rs until 2026-07-29; it is a
 // JavaScript program and belongs in a .js file, like the rest of src/js/.
+
+// The time of the current turn's last I/O, which `Date.now()` and
+// `performance.now()` report (see `__CloudflareDate`). Engine code reads this
+// binding and never the global `Date.now`, which a Worker can replace: the
+// Worker's clock must not reach a cron, queue, workflow or KV deadline.
+let __ioTimestamp = 0;
 function __bodyBytes(body) {
   if (body == null) return new Uint8Array();
   if (body && body.__celldBodyBytes instanceof Uint8Array)
@@ -3862,7 +3868,7 @@ const __makeServiceBinding = __celld.__makeServiceBinding =
     let noRetry = false;
     const ctrl = {
       scheduledTime: options.scheduledTime === undefined
-        ? Date.now() : Number(options.scheduledTime),
+        ? __ioTimestamp : Number(options.scheduledTime),
       cron: options.cron === undefined ? "" : String(options.cron),
       noRetry() { noRetry = true; },
     };
@@ -6138,7 +6144,7 @@ class CelldCronSchedule {
     // as a tick this cell owes, instead of at the next occurrence.
     if (__cell.cronFireNow && !this._firedNow) {
       this._firedNow = true;
-      const now = Date.now();
+      const now = __ioTimestamp;
       const indices = (__cell.crons || []).map((_, index) => index);
       this._owed = { at: now, indices, armedFor: now };
       await this._state.storage.setAlarm(now);
@@ -6148,7 +6154,7 @@ class CelldCronSchedule {
     // An alarm already due is a tick that is late, not one that is wrong.
     // Leaving it alone is what makes a fleet that was down fire the missed
     // occurrence once, instead of skipping it by re-arming into the future.
-    if (armed === null || armed > Date.now()) await this._arm(null, [], false);
+    if (armed === null || armed > __ioTimestamp) await this._arm(null, [], false);
     return new Response(null, { status: 204 });
   }
   async alarm(info) {
@@ -6165,7 +6171,7 @@ class CelldCronSchedule {
     // repeats only the expressions that failed, because the ones that
     // succeeded already ran for this occurrence.
     const due = owed === null
-      ? __cron_plan(crons, info.scheduledTime, Date.now(), 0, false).matching
+      ? __cron_plan(crons, info.scheduledTime, __ioTimestamp, 0, false).matching
       : owed.indices;
     const failed = [];
     for (const index of due) {
@@ -6213,7 +6219,7 @@ class CelldCronSchedule {
     // the tick.
     this._retry = failed.length ? (retried ? this._retry + 1 : 1) : 0;
     // A negative first argument means "arming only, nothing fired".
-    const plan = __cron_plan(crons, -1, Date.now(), this._retry, failed.length > 0);
+    const plan = __cron_plan(crons, -1, __ioTimestamp, this._retry, failed.length > 0);
     // The next occurrence beats the backoff whenever it is sooner, and it then
     // cancels the retry rather than queueing behind it, so the record the
     // retry needed goes when the retry does.
@@ -6288,6 +6294,7 @@ const {
   // behaviour.
   btoa: (bytes) => $$btoa(bytes),
   atob: (text) => $$atob(text, true),
+  now: () => __ioTimestamp,
 });
 
 __runtimeClass("__KvNamespace", __KvNamespaceCell);
@@ -6682,7 +6689,7 @@ class __QueueCell {
     return this._meta("paused") === "1";
   }
 
-  _metrics(now = Date.now(), waitingOnly = false) {
+  _metrics(now = __ioTimestamp, waitingOnly = false) {
     const expiresBefore = now - __queueLimits().retentionMs;
     const sql = this._open();
     const stats = sql.exec(
@@ -6757,7 +6764,7 @@ class __QueueCell {
     };
   }
 
-  async _rearm(now = Date.now(), waitForWake = false) {
+  async _rearm(now = __ioTimestamp, waitForWake = false) {
     const sql = this._open();
     const consumer = __cell.queueConsumers?.[this.queue];
     const paused = this._paused();
@@ -6902,7 +6909,7 @@ class __QueueCell {
       group.timer = null;
     }
 
-    const now = Date.now();
+    const now = __ioTimestamp;
     try {
       const sql = this._open();
       this.ctx.storage.transactionSync(() => {
@@ -7238,7 +7245,7 @@ class __QueueCell {
         throw __queueError("a Queue transfer has an invalid dead-letter source");
       }
     }
-    const now = Date.now();
+    const now = __ioTimestamp;
     const sql = this._open();
     this.ctx.storage.transactionSync(() => {
       for (const { transferId, entry, deadLetterSource } of transfers) {
@@ -7283,7 +7290,7 @@ class __QueueCell {
   }
 
   async _driveDlq(limit = 100) {
-    const now = Date.now();
+    const now = __ioTimestamp;
     const pending = this._open().exec(
       `SELECT seq, id, body, content_type, size, dlq_target, dlq_transfer_id,
               transfer_kind
@@ -7339,7 +7346,7 @@ class __QueueCell {
   }
 
   async alarm() {
-    const now = Date.now();
+    const now = __ioTimestamp;
     try {
       await this._driveDlq();
     } catch (error) {
@@ -7447,7 +7454,7 @@ class __QueueCell {
     );
     const retryPolicy = __queuePolicy({
       op: "retries",
-      now: Date.now(),
+      now: __ioTimestamp,
       entries: retrying.map(({ row }) => ({
         attempt: row.attempts + 1,
         maxRetries: consumer.maxRetries,
@@ -7521,7 +7528,7 @@ class __QueueCell {
   }
 
   async _purge() {
-    const now = Date.now();
+    const now = __ioTimestamp;
     const sql = this._open();
     let deleted = 0;
     let leased = 0;
@@ -7590,7 +7597,7 @@ class __QueueCell {
   }
 
   _peek(limit) {
-    const now = Date.now();
+    const now = __ioTimestamp;
     const cutoff = now - __queueLimits().retentionMs;
     const rows = this._open().exec(
       `SELECT id, body, content_type, size, enqueued_at, visible_at, attempts,
@@ -7637,7 +7644,7 @@ class __QueueCell {
     // is durable, so selecting it a second time would invent another identity
     // where replaying the existing identity is sufficient.
     await this._driveDlq(100);
-    const now = Date.now();
+    const now = __ioTimestamp;
     const cutoff = now - __queueLimits().retentionMs;
     const candidates = this._open().exec(
       `SELECT seq, dead_letter_source
@@ -8282,7 +8289,7 @@ const __wfSleepUntil = (timestamp, name) => {
         "or a UNIX timestamp in milliseconds",
     );
   }
-  const delay = at - Date.now();
+  const delay = at - __ioTimestamp;
   if (delay > __WF_MAX_WAIT_MS) {
     throw __wfError(
       `sleepUntil ${JSON.stringify(name)} is ${delay} ms away, above the ` +
@@ -8508,7 +8515,7 @@ const __wfRetentionMs = (meta, status) =>
     ? (meta.retention?.successMs ?? __WF_RETENTION_MAX_MS)
     : (meta.retention?.errorMs ?? __WF_RETENTION_MAX_MS);
 const __wfFinishRetention = (meta, transaction) => {
-  meta.endedMs = Date.now();
+  meta.endedMs = __ioTimestamp;
   meta.expiresMs = meta.endedMs + __wfRetentionMs(meta, meta.status);
   transaction.setAlarm(meta.expiresMs);
 };
@@ -8790,7 +8797,7 @@ const __wfMakeStep = (driver) => {
       // A pending retry whose backoff has not elapsed blocks without
       // executing; the deadline was persisted when the attempt failed, so a
       // replay cannot reset the backoff.
-      if (record !== undefined && record.nextAt > Date.now()) {
+      if (record !== undefined && record.nextAt > __ioTimestamp) {
         return { block: record.nextAt, kind: "retry" };
       }
       const attempt = (record === undefined ? 0 : record.attempt) + 1;
@@ -8878,7 +8885,7 @@ const __wfMakeStep = (driver) => {
           : retries.backoff === "linear"
           ? attempt
           : 1;
-        const nextAt = Date.now() + base * factor;
+        const nextAt = __ioTimestamp + base * factor;
         await storage.put(key, {
           kind: "do",
           status: "retrying",
@@ -8902,9 +8909,9 @@ const __wfMakeStep = (driver) => {
       // from "now" on replay would extend the sleep by however long the
       // instance was down, so a crash could postpone a deadline forever.
       at = deadline();
-      if (at - Date.now() > __WF_MAX_WAIT_MS) {
+      if (at - __ioTimestamp > __WF_MAX_WAIT_MS) {
         throw __wfError(
-          `sleep ${JSON.stringify(name)} ends ${at - Date.now()} ms from now, ` +
+          `sleep ${JSON.stringify(name)} ends ${at - __ioTimestamp} ms from now, ` +
             "above the upstream limit of 365 days",
         );
       }
@@ -8915,7 +8922,7 @@ const __wfMakeStep = (driver) => {
         ordinal: historyOrdinal,
       });
     }
-    if (at <= Date.now()) {
+    if (at <= __ioTimestamp) {
       await storage.put(key, {
         kind: "sleep",
         status: "completed",
@@ -8940,7 +8947,7 @@ const __wfMakeStep = (driver) => {
           name,
           key,
           ordinal,
-          () => Date.now() + durationMs,
+          () => __ioTimestamp + durationMs,
         ));
     },
     sleepUntil: (name, timestamp) => {
@@ -8956,7 +8963,7 @@ const __wfMakeStep = (driver) => {
           // A replay uses the persisted deadline after it has passed. Check
           // the moving future bound only while the deadline is first installed,
           // or every successful sleep would fail on the resume that completes it.
-          if (at - Date.now() < 0) {
+          if (at - __ioTimestamp < 0) {
             throw __wfError(
               `sleepUntil ${JSON.stringify(name)} needs a future timestamp`,
             );
@@ -8985,7 +8992,7 @@ const __wfMakeStep = (driver) => {
             kind: "event",
             status: "waiting",
             type: checked.type,
-            deadline: Date.now() + checked.timeoutMs,
+            deadline: __ioTimestamp + checked.timeoutMs,
             ordinal,
           };
           await storage.put(key, record);
@@ -8993,7 +9000,7 @@ const __wfMakeStep = (driver) => {
         // The deadline is checked before the buffer: an event that arrived
         // after the persisted deadline must time the step out, not succeed
         // because the replay that noticed it ran late.
-        if (record.deadline <= Date.now()) {
+        if (record.deadline <= __ioTimestamp) {
           const error = new Error(
             `waitForEvent ${JSON.stringify(name)} timed out waiting for an event ` +
               `of type ${JSON.stringify(record.type)}`,
@@ -9101,7 +9108,7 @@ const __WorkflowCell = (() => {
     if (params !== undefined) __wfCheckValue(params, "the workflow params");
     const result = transactionSync(storage, (transaction) => {
       let meta = transaction.kv.get("__wf.meta");
-      if (meta !== undefined && expireTerminal(transaction, meta, Date.now())) {
+      if (meta !== undefined && expireTerminal(transaction, meta, __ioTimestamp)) {
         meta = undefined;
       }
       if (meta !== undefined && skipExisting) return { id: instanceId, created: false };
@@ -9119,12 +9126,12 @@ const __WorkflowCell = (() => {
         retention,
         ...(locationHint === undefined ? {} : { locationHint }),
         generation,
-        createdMs: Date.now(),
+        createdMs: __ioTimestamp,
         status: "queued",
       });
       // The metadata and alarm are one SQLite commit. A committed creation
       // therefore always has the wake that can start or recover its drive.
-      transaction.setAlarm(Date.now());
+      transaction.setAlarm(__ioTimestamp);
       /*__CELLD_TEST_WORKFLOW_META_CREATED__*/
       return { id: instanceId, created: true };
     });
@@ -9134,7 +9141,7 @@ const __WorkflowCell = (() => {
     const meta = transactionSync(this._state.storage, (transaction) => {
       const current = transaction.kv.get("__wf.meta");
       if (current === undefined) return undefined;
-      return expireTerminal(transaction, current, Date.now()) ? undefined : current;
+      return expireTerminal(transaction, current, __ioTimestamp) ? undefined : current;
     });
     // A cell exists on first address like any cell, so an absent ledger is
     // the only honest "no such instance" signal. Inventing an instance here
@@ -9150,7 +9157,7 @@ const __WorkflowCell = (() => {
     const deleted = transactionSync(storage, (transaction) => {
       const meta = transaction.kv.get("__wf.meta");
       if (meta === undefined) return false;
-      if (expireTerminal(transaction, meta, Date.now())) return false;
+      if (expireTerminal(transaction, meta, __ioTimestamp)) return false;
       clearInstance(transaction);
       return true;
     });
@@ -9172,10 +9179,10 @@ const __WorkflowCell = (() => {
       if (meta.status === "running") {
         meta.status = "waitingForPause";
         // A drive lost after this commit must re-enter and finish the pause.
-        transaction.setAlarm(Date.now());
+        transaction.setAlarm(__ioTimestamp);
       } else {
         meta.status = "paused";
-        meta.pausedMs = Date.now();
+        meta.pausedMs = __ioTimestamp;
         transaction.deleteAlarm();
       }
       transaction.kv.put("__wf.meta", meta);
@@ -9189,7 +9196,7 @@ const __WorkflowCell = (() => {
       if (meta.status === "waitingForPause") {
         meta.status = "running";
         transaction.kv.put("__wf.meta", meta);
-        transaction.setAlarm(Date.now());
+        transaction.setAlarm(__ioTimestamp);
         return;
       }
       if (meta.status !== "paused") {
@@ -9197,7 +9204,7 @@ const __WorkflowCell = (() => {
           `cannot resume an instance with status ${JSON.stringify(meta.status)}`,
         );
       }
-      const offset = Math.max(0, Date.now() - (meta.pausedMs ?? Date.now()));
+      const offset = Math.max(0, __ioTimestamp - (meta.pausedMs ?? __ioTimestamp));
       for (const [key, record] of transaction.kv.list({
         prefix: __wfLedgerPrefix(meta.generation) + "step.",
       })) {
@@ -9210,7 +9217,7 @@ const __WorkflowCell = (() => {
       delete meta.pausedMs;
       meta.status = "queued";
       transaction.kv.put("__wf.meta", meta);
-      transaction.setAlarm(Date.now());
+      transaction.setAlarm(__ioTimestamp);
     });
   }
   async __wfRestart(options) {
@@ -9268,7 +9275,7 @@ const __WorkflowCell = (() => {
       delete meta.output;
       delete meta.error;
       transaction.kv.put("__wf.meta", meta);
-      transaction.setAlarm(Date.now());
+      transaction.setAlarm(__ioTimestamp);
     });
   }
   async __wfTerminate() {
@@ -9307,13 +9314,13 @@ const __WorkflowCell = (() => {
       transaction.kv.put(__wfEventKey(meta.generation, sequence), {
         type,
         payload,
-        timestampMs: Date.now(),
+        timestampMs: __ioTimestamp,
       });
       // Allocation, the event body, and the nudge are one commit. Parallel
       // writers cannot reuse a sequence and a crash cannot expose a partial
       // acknowledged send.
       if (meta.status !== "paused" && meta.status !== "waitingForPause") {
-        transaction.setAlarm(Date.now());
+        transaction.setAlarm(__ioTimestamp);
       }
     });
   }
@@ -9333,7 +9340,7 @@ const __WorkflowCell = (() => {
     // alarm that fired it.
     const live = this._liveDrive();
     if (live !== undefined) {
-      this._wfNudge = Date.now();
+      this._wfNudge = __ioTimestamp;
       await live.promise.catch(() => {});
       if (this._wfNudge !== undefined) {
         this._wfNudge = undefined;
@@ -9342,7 +9349,7 @@ const __WorkflowCell = (() => {
           meta !== undefined && !__wfTerminal(meta.status) &&
           meta.status !== "paused" && meta.status !== "waitingForPause"
         ) {
-          await storage.setAlarm(Date.now());
+          await storage.setAlarm(__ioTimestamp);
         }
       }
       return;
@@ -9361,7 +9368,7 @@ const __WorkflowCell = (() => {
           transaction.deleteAlarm();
           return;
         }
-        if (!expireTerminal(transaction, current, Date.now())) {
+        if (!expireTerminal(transaction, current, __ioTimestamp)) {
           transaction.setAlarm(current.expiresMs);
         }
       });
@@ -9377,7 +9384,7 @@ const __WorkflowCell = (() => {
         if (current === undefined || current.generation !== meta.generation ||
             current.status !== "waitingForPause") return;
         current.status = "paused";
-        current.pausedMs = Date.now();
+        current.pausedMs = __ioTimestamp;
         transaction.kv.put("__wf.meta", current);
         transaction.deleteAlarm();
       });
@@ -9507,7 +9514,7 @@ const __WorkflowCell = (() => {
         // this stale settlement strands an acknowledged resume as paused.
         if (current.status !== "waitingForPause") return;
         current.status = "paused";
-        current.pausedMs = Date.now();
+        current.pausedMs = __ioTimestamp;
         transaction.deleteAlarm();
       });
       return;
@@ -10307,7 +10314,7 @@ if (!globalThis.File) {
       super(parts, options);
       this.#name = String(name);
       const lm = options == null ? undefined : options.lastModified;
-      if (lm === undefined) this.#lastModified = Date.now();
+      if (lm === undefined) this.#lastModified = __ioTimestamp;
       else {
         const n = +lm; // ToNumber: throws for BigInt, like WebIDL
         this.#lastModified = Number.isFinite(n) ? Math.trunc(n) : 0;
@@ -11050,7 +11057,6 @@ globalThis.WebSocketPair = function WebSocketPair() {
 // while JavaScript runs. Keep Date and performance on one turn timestamp so
 // neither becomes a timing side channel and the two APIs cannot disagree.
 const __NativeDate = Date;
-let __ioTimestamp = 0;
 const __CloudflareDate = function Date(...args) {
   if (new.target) {
     return Reflect.construct(

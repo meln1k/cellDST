@@ -5492,6 +5492,22 @@ impl Worker {
             inject_compatibility_flags(scope, compat)?;
             inject_storage_compatibility(scope, compat)?;
             inject_process_env(scope, &config)?;
+            // The importable env (`import { env } from "cloudflare:workers"`)
+            // is `__cell.env`, and workerd fills it before the main module
+            // evaluates, so `build_env` runs before `compile_module`. It
+            // follows `inject_namespace_keys`: a Durable Object binding reads
+            // its namespace key and a service binding `__cell.script` when it
+            // is built. Only the steps after evaluation read the module's
+            // exports; the rest run here, so a binding used at module scope
+            // finds its configuration.
+            inject_namespace_keys(scope, script_name, do_classes)?;
+            inject_crons(scope, &config.crons)?;
+            inject_workflows(scope, script_name, &config.workflow_bindings)?;
+            inject_containers(scope, &config.containers)?;
+            inject_kv_limits(scope)?;
+            inject_queue_config(scope, &config)?;
+            inject_routing(scope, node)?;
+            build_env(scope, &config)?;
 
             let module = match compile_module(scope, &config.main_module_name, src) {
                 Some(m) => m,
@@ -5570,19 +5586,9 @@ impl Worker {
                     .ok_or_else(|| anyhow!("DO class {cn} not exported"))?;
                 register_class(scope, cn, cls)?;
             }
-            inject_namespace_keys(scope, script_name, do_classes)?;
-            inject_crons(scope, &config.crons)?;
-            inject_workflows(scope, script_name, &config.workflow_bindings)?;
-            inject_containers(scope, &config.containers)?;
-            inject_kv_limits(scope)?;
-            inject_queue_config(scope, &config)?;
             populate_cf_exports(scope, ns, do_classes)?;
             register_entrypoints(scope, ns)?;
             validate_workflow_classes(scope, ns, &config.workflow_bindings)?;
-            // build env from bindings and stash it in the harness
-            build_env(scope, &config)?;
-            // tell the harness which cells are local (route the rest cross-node)
-            inject_routing(scope, node)?;
 
             // entry fetch. A loaded Worker often exists for its Durable
             // Object class alone, and workerd loads such a module without a
