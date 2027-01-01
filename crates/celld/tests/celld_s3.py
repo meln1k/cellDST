@@ -94,6 +94,8 @@ class Fleet:
                       '--region', 'us-east-1']
         self.project = root / self.bucket
         self.project.mkdir()
+        # The last process started as each node, and its internal URL.
+        self.children, self.internal = {}, {}
 
     def deploy(self, worker, wrangler):
         (self.project / 'worker.js').write_text(worker)
@@ -102,8 +104,9 @@ class Fleet:
                        env=self.env, check=True)
         print(f'{self.bucket}: deployed bundle to S3', flush=True)
 
-    def nodes(self, stack, generation, count=2, env=None):
-        """Start `count` nodes; return their public URLs.
+    def nodes(self, stack, generation, count=2, env=None, only=None):
+        """Start `count` nodes, or the indexes in `only`; return their public
+        URLs.
 
         Node `index` is named `<generation>-<index>`, keeps its local state
         in `<project>/<generation>-<index>` and logs beside it, so starting
@@ -111,7 +114,7 @@ class Fleet:
         adds to every node's environment.
         """
         urls = []
-        for index in range(count):
+        for index in (range(count) if only is None else only):
             public, internal = port(), port()
             name = f'{generation}-{index}'
             log = self.project / f'{name}.log'
@@ -122,8 +125,16 @@ class Fleet:
                 dict(self.env, **(env or {}), CELLD_NODE=name,
                      CELLD_WATCH=str(self.project / name)))
             ready(child, f'http://127.0.0.1:{public}/.well-known/celld/health', log)
+            self.children[name] = child
+            self.internal[name] = f'http://127.0.0.1:{internal}'
             urls.append(f'http://127.0.0.1:{public}')
         return urls
+
+    def stop(self, name, signal):
+        """Send the last process started as node `name` `signal`; wait."""
+        child = self.children[name]
+        child.send_signal(signal)
+        child.wait(timeout=120)
 
     def assert_durable_ltx(self):
         # Bucket durability uploads per-cell LTX; fleet durability can upload

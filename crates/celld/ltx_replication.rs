@@ -37,18 +37,19 @@ impl Replication {
         credentials: Option<StorageCredentials>,
         node: &str,
     ) -> anyhow::Result<Self> {
-        Ok(Self {
-            ltx: Arc::new(LtxRepl::start(
-                watch,
-                bucket.backend(),
-                bucket.name,
-                bucket.prefix,
-                endpoint,
-                region,
-                credentials,
-                node,
-            )?),
-        })
+        let ltx = LtxRepl::start(
+            watch,
+            bucket.backend(),
+            bucket.name,
+            bucket.prefix,
+            endpoint,
+            region,
+            credentials,
+            node,
+        )?;
+        // Before the core reads the disk: earlier processes left them.
+        ltx.prune_superseded_at_boot();
+        Ok(Self { ltx: Arc::new(ltx) })
     }
 
     /// The log tier installs its shipper and takeover interlock here.

@@ -107,7 +107,7 @@ fn a_lost_owner_record_is_refused_until_repaired() {
 /// A database whose write fails as its runtime starts is discarded, not
 /// cleaned up: a cleanup's final upload cannot read it, and waits forever.
 /// With moonpool's network and storage faults, the start's write fails with
-/// `SQLITE_IOERR_WRITE` (778) on seed 62. A pinned seed, because moonpool
+/// `SQLITE_IOERR_WRITE` (778) on seed 173. A pinned seed, because moonpool
 /// fails only the sectors a file already has: no scripted fault lands
 /// between the restore, which reads the new database, and the start, which
 /// appends to its empty WAL. The reset of a resident cell is scripted
@@ -119,7 +119,7 @@ fn a_database_a_start_failed_on_is_discarded() {
         storage: true,
         ..Default::default()
     });
-    let seed = 62;
+    let seed = 173;
     let outcome = run(seed, options);
     assert!(
         outcome.moonpool.is_empty(),
@@ -268,8 +268,8 @@ fn every_planted_bug_is_caught() {
     // repair of a dead owner's record, or of the repairer's own, takes the
     // gap, and only after a peer held the record for a lease, so few seeds
     // reach that; these are from a lost-record sweep with the mutation
-    // (`CELLD_SIM_MUTATION=ungapped-repair`); 5 of 1,000 seeds reached it.
-    for seed in [268, 302] {
+    // (`CELLD_SIM_MUTATION=ungapped-repair`); 2 of 609 seeds reached it.
+    for seed in [301, 533] {
         let kinds = |options: NodeOptions| {
             let fleet = fleet(seed, options);
             (fleet.violations.iter().chain(&fleet.watched))
@@ -336,4 +336,45 @@ fn l0_gc_deletes_the_l0_objects_an_l1_covers() {
     }
     // Clean is vacuous unless a pass deleted something.
     assert!(deletes > 0, "no L0 GC pass deleted an L0 object");
+}
+
+/// Every kind of finding about a node's own disk (`props/disk.rs`).
+const LOCAL_KINDS: [&str; 2] = ["local-l0-covered", "local-epoch-superseded"];
+
+/// A node kept a local L0 file for every transaction of an epoch it ran,
+/// and the live database of every epoch a crash left behind, until its disk
+/// ran out of inodes (denoland/celld#311). A fold now deletes the local L0
+/// files it covered, and a claim or a boot the older live databases.
+#[test]
+fn nodes_delete_the_local_files_they_no_longer_need() {
+    for options in [
+        with(Extras {
+            compaction: true,
+            ..Default::default()
+        }),
+        NodeOptions {
+            extras: Extras {
+                compaction: true,
+                bundles: true,
+                ..Default::default()
+            },
+            ..Posture::Fleet.into()
+        },
+    ] {
+        let (mut l0, mut superseded) = (0, 0);
+        for seed in 0..4 {
+            let fleet = fleet(seed, options);
+            assert_clean(seed, &fleet, &LOCAL_KINDS);
+            l0 += fleet.disks_judged.l0;
+            superseded += fleet.disks_judged.superseded;
+        }
+        // Clean is vacuous unless the disk listings held local L0 files of
+        // an owned epoch that a confirmed fold covered, and a cell its node
+        // had held at an earlier epoch.
+        assert!(l0 > 0, "{options:?}: no owned epoch's L0 files were judged");
+        assert!(
+            superseded > 0,
+            "{options:?}: no node held a cell at two epochs"
+        );
+    }
 }

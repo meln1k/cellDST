@@ -237,7 +237,7 @@ impl Life {
             let observer = crate::actor::CellObserver::new(messages.clone());
             asyncrt::on_disk(move || {
                 SimCellHost::start(
-                    std::path::Path::new("/data"),
+                    std::path::Path::new(super::DATA_DIR),
                     Arc::new(client),
                     &vfs,
                     options.epoch_gc,
@@ -338,7 +338,7 @@ impl Life {
         let booted = crate::node_boot::boot_node(
             actor,
             &node,
-            "/data".into(),
+            super::DATA_DIR.into(),
             Some(log),
             |follower| AppHandle {
                 tx: messages,
