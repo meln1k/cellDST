@@ -182,10 +182,11 @@ pub(crate) enum CellProgress {
 }
 
 impl InFlight {
-    /// Successful cells keep detached I/O. Recheck after adoption because
-    /// unreferenced operations alone cannot keep the driver alive.
+    /// A cell event that answered, or whose client disconnected, keeps its
+    /// detached I/O (`object_owns_io` names the exceptions). Recheck after adoption because unreferenced operations
+    /// alone cannot keep the driver alive.
     ///
-    /// `finished` does not look in the mailbox. A completed cell event's
+    /// `finished` does not look in the mailbox. Such an event's
     /// continuations can still run in another event's turn and hand it ops,
     /// so its driver ends only through `Mailbox::close_if_empty`: an op that
     /// is already there is adopted, and a later one stays with its sender.
@@ -195,7 +196,7 @@ impl InFlight {
         }
         if !self.finished() {
             CellProgress::Wait
-        } else if self.completed_cell_event && !self.context.mailbox.close_if_empty() {
+        } else if self.object_owns_io && !self.context.mailbox.close_if_empty() {
             CellProgress::Adopt(self.take_handed_ops())
         } else {
             CellProgress::Finished

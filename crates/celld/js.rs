@@ -2873,10 +2873,15 @@ pub struct InFlight {
     /// request stays in flight until it settles, as the single-request loop
     /// keeps driving it.
     background: Option<v8::Global<v8::Promise>>,
-    /// A successfully completed Durable Object event keeps every referenced
-    /// native operation alive. Workerd does not require `waitUntil` for this
-    /// I/O, so dropping these operations loses detached timers and subrequests.
-    completed_cell_event: bool,
+    /// A Durable Object event that answered, or whose client disconnected,
+    /// keeps every referenced native operation alive: its timers and
+    /// subrequests belong to the object, not to the request. Workerd does not
+    /// require `waitUntil` for this I/O, and a promise the object kept for
+    /// later requests, such as a lazily started resource, settles only
+    /// through it. A handler that threw, ran past its budget or hit a fatal
+    /// SQL error still drops it, as do a cancelled alarm and shutdown
+    /// (#139).
+    object_owns_io: bool,
     /// Ops this request is waiting on, so a completion can be attributed to
     /// the request whose context must be current while its continuation runs.
     ops: std::collections::BTreeSet<u64>,
@@ -2937,7 +2942,7 @@ impl InFlight {
                 reply.fail_with_arm_gates(anyhow!(error), self.context.take_arm_gates());
             return;
         }
-        self.completed_cell_event = self.scope.is_some();
+        self.object_owns_io = self.scope.is_some();
         let (background, gated_reply) = match reply {
             Answer::Fetch(reply) => {
                 // A value the decoder refuses is a failure in the turn like a
@@ -3284,7 +3289,7 @@ impl InFlight {
     pub fn end_with_instance(&mut self) {
         self.fail(anyhow!(instances::CONTEXT_ENDED));
         self.background = None;
-        self.completed_cell_event = false;
+        self.object_owns_io = false;
         self.context.seal_wait_until();
     }
 
@@ -3304,29 +3309,32 @@ impl InFlight {
     /// Whether a native operation can still resume JavaScript for this event.
     ///
     /// A detached reply gate is host work. It cannot keep handler operations
-    /// alive after the handler ends. A successfully completed Durable Object
-    /// event keeps its pending I/O without `waitUntil`, as Workerd does. An
-    /// operation that owns the event's `IoContext` and a block that holds or
-    /// is queued to take a cell's input gate can also continue. The block
+    /// alive after the handler ends. A Durable Object event that answered,
+    /// or whose client disconnected, keeps its pending I/O without
+    /// `waitUntil`, as Workerd does (`object_owns_io` names the
+    /// exceptions). An operation that
+    /// owns the event's `IoContext` and a block that holds or is queued to
+    /// take a cell's input gate can also continue. The block
     /// belongs to the object, not to the client: it runs to completion as
     /// workerd's critical section does, and its `finally` opens the gate.
     /// Dropping its ops with the reply dropped the timer or subrequest it
     /// awaited, and the gate stayed shut for every later event (#733).
     pub(crate) fn keeps_native_ops(&self) -> bool {
         self.reply.is_some()
-            || self.completed_cell_event
             || !self.io_context_ops.is_empty()
             || self.keeps_native_ops_after_disconnect()
     }
 
     /// Whether work that survives a normal client disconnect still needs
-    /// this event's native operations.
+    /// this event's native operations: a Durable Object's own I/O
+    /// (`object_owns_io`), `waitUntil` work, or a cell's input gate.
     ///
     /// An origin claim covers operations started before a cross-entry block.
     /// Its callback can already hold their promises even though another
     /// event owns the block's turn and therefore owns the gate engagement.
     fn keeps_native_ops_after_disconnect(&self) -> bool {
-        self.background.is_some()
+        self.object_owns_io
+            || self.background.is_some()
             || self.engages_gate()
             || self.context.has_cross_entry_gate_claim()
     }
@@ -4265,7 +4273,7 @@ fn begin<'s>(
                 reply: Some(Answer::Fetch(reply)),
                 gated_reply: None,
                 background: None,
-                completed_cell_event: false,
+                object_owns_io: false,
                 ops: std::collections::BTreeSet::new(),
                 io_context_ops: std::collections::BTreeSet::new(),
                 unrefed_ops: std::collections::BTreeSet::new(),
@@ -4357,7 +4365,7 @@ fn begin_entrypoint_rpc(
                 reply: Some(Answer::Rpc(reply)),
                 gated_reply: None,
                 background: None,
-                completed_cell_event: false,
+                object_owns_io: false,
                 ops: std::collections::BTreeSet::new(),
                 io_context_ops: std::collections::BTreeSet::new(),
                 unrefed_ops: std::collections::BTreeSet::new(),
@@ -4598,7 +4606,7 @@ fn begin_queue(
                 reply: Some(Answer::Queue(reply)),
                 gated_reply: None,
                 background: None,
-                completed_cell_event: false,
+                object_owns_io: false,
                 ops: std::collections::BTreeSet::new(),
                 io_context_ops: std::collections::BTreeSet::new(),
                 unrefed_ops: std::collections::BTreeSet::new(),
@@ -4778,7 +4786,7 @@ fn start_cell_event<'s>(
                 reply: Some(answer),
                 gated_reply: None,
                 background: None,
-                completed_cell_event: false,
+                object_owns_io: false,
                 ops: std::collections::BTreeSet::new(),
                 io_context_ops: std::collections::BTreeSet::new(),
                 unrefed_ops: std::collections::BTreeSet::new(),
@@ -4834,7 +4842,7 @@ fn start_cell_event<'s>(
                     reply: None,
                     gated_reply,
                     background,
-                    completed_cell_event: false,
+                    object_owns_io: false,
                     ops: std::collections::BTreeSet::new(),
                     io_context_ops: std::collections::BTreeSet::new(),
                     unrefed_ops: std::collections::BTreeSet::new(),
@@ -5257,23 +5265,32 @@ fn cancel(tc: &mut v8::PinScope, entry: &mut InFlight, shutdown: bool) {
         finish_retired_input_gate_context(tc, &entry.context);
     }
     drop(guard);
+    let alarm = matches!(entry.reply, Some(Answer::Alarm(_)));
     entry.fail_cancelled(anyhow!("The client has disconnected"));
     if shutdown {
         // A lifecycle cancellation can be consumed either between turns or
         // during an operation turn. Keep the background cleanup here so both
-        // paths retire the same work.
+        // paths retire the same work. Nothing is left running: the instance
+        // ends, and nothing will run a block that holds a cell's input gate
+        // to its end, so its gate is given up instead.
+        entry.object_owns_io = false;
         entry.retire_background_for_shutdown();
-    }
-    // A cancelled handler with no waitUntil work has nothing left to drive.
-    // Drop its host ops now, so their guards cancel routed work. Explicit
-    // waitUntil work keeps its ops and continues after the client disconnects.
-    //
-    // So does a handler that holds or awaits the cell's input gate, or whose
-    // cross-entry block can still use an operation started by this event.
-    // Not at shutdown: nothing will run the block to its end, so its gate is
-    // given up instead.
-    if shutdown || !entry.keeps_native_ops_after_disconnect() {
         entry.abandon();
+    } else {
+        // The client is gone, but the Durable Object is not: what the
+        // handler started is the object's, as when it answers, and a later
+        // request may await it. Not an alarm's, whose failure path waits for
+        // its drive to end (`RuntimeManager::fire_alarm`); only shutdown
+        // cancels one today.
+        entry.object_owns_io = entry.scope.is_some() && !alarm;
+        // Otherwise the handler drops its host ops now, so their guards
+        // cancel routed work, unless something still needs them: explicit
+        // waitUntil work, which continues after the client disconnects; a
+        // block that holds or awaits a cell's input gate; or a cross-entry
+        // block that can still use an operation this event started.
+        if !entry.keeps_native_ops_after_disconnect() {
+            entry.abandon();
+        }
     }
 }
 
