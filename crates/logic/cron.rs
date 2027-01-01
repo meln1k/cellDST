@@ -535,8 +535,8 @@ fn day_of_week_matches(field: &DayOfWeek, day: u32, weekday: u32, last: u32) -> 
 /// Strictly after is what makes a re-arm from inside the handler terminate: an
 /// occurrence that returned itself would arm an alarm already due and spin.
 /// A wrapped one would be worse: it is negative, so no wake entry can carry
-/// it and it never fires, and the cron cell keeps an armed deadline in the
-/// past as a late tick, so the schedule would stay silent for good.
+/// it and it never fires, so the schedule stays silent until the next boot or
+/// deployment arms the cron cell again and replaces it.
 pub fn next_after(cron: &Cron, after_ms: Ms) -> Option<Ms> {
     let start = after_ms.div_euclid(60_000) + 1;
     let mut time = start.rem_euclid(1440);

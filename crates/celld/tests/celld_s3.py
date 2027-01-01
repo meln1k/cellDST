@@ -86,8 +86,8 @@ def durable(url):
 class Fleet:
     """One binary's bucket, project directory and celld nodes."""
 
-    def __init__(self, binary, fixed, root, endpoint, s3, env):
-        self.binary, self.s3, self.env = binary, s3, env
+    def __init__(self, binary, fixed, root, endpoint, s3, env, args):
+        self.binary, self.s3, self.env, self.args = binary, s3, env, args
         self.bucket = 'fixed' if fixed else 'without-fix'
         s3.create_bucket(Bucket=self.bucket)
         self.flags = ['--bucket', f's3://{self.bucket}', '--endpoint', endpoint,
@@ -103,7 +103,11 @@ class Fleet:
         print(f'{self.bucket}: deployed bundle to S3', flush=True)
 
     def nodes(self, stack, generation, count=2):
-        """Start `count` nodes on fresh local paths; return their public URLs."""
+        """Start `count` nodes; return their public URLs.
+
+        Each node's name and local path come from `generation`, so a
+        generation started again restarts its nodes on their earlier state.
+        """
         urls = []
         for index in range(count):
             public, internal = port(), port()
@@ -125,8 +129,11 @@ class Fleet:
         print(f'{self.bucket}: durable LTX objects confirmed in S3', flush=True)
 
 
-def main(description, run):
+def main(description, run, arguments=None):
+    """`arguments(parser)` adds a script's own options; `fleet.args` has them."""
     parser = argparse.ArgumentParser(description=description)
+    if arguments:
+        arguments(parser)
     parser.add_argument('--binary', type=Path, required=True)
     parser.add_argument('--without-fix', type=Path)
     parser.add_argument('--durability', choices=['bucket', 'fleet'], default='bucket')
@@ -150,6 +157,6 @@ def main(description, run):
             s3 = boto3.client('s3', endpoint_url=address, region_name='us-east-1',
                               aws_access_key_id='local-test', aws_secret_access_key=SECRET)
             if args.without_fix:
-                run(Fleet(args.without_fix.resolve(), False, root, address, s3, env), False)
-            run(Fleet(args.binary.resolve(), True, root, address, s3, env), True)
+                run(Fleet(args.without_fix.resolve(), False, root, address, s3, env, args), False)
+            run(Fleet(args.binary.resolve(), True, root, address, s3, env, args), True)
 

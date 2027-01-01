@@ -6154,7 +6154,10 @@ class CelldCronSchedule {
     // An alarm already due is a tick that is late, not one that is wrong.
     // Leaving it alone is what makes a fleet that was down fire the missed
     // occurrence once, instead of skipping it by re-arming into the future.
-    if (armed === null || armed > __ioTimestamp) await this._arm(null, [], false);
+    // A negative deadline is the exception: no wake entry can carry it, so it
+    // never fires, and leaving it would silence the schedule for good (#162).
+    if (armed === null || armed < 0 || armed > __ioTimestamp)
+      await this._arm(null, [], false);
     return new Response(null, { status: 204 });
   }
   async alarm(info) {
