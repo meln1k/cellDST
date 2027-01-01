@@ -72,6 +72,10 @@ celld logs a warning when it loads such a target.
 
 - celld rejects a descending range such as `SAT-SUN` and a list that contains
   `*`.
+- `LW` and `L-<n>W` fire once a month, on the day Cloudflare's next-run
+  search picks. Cloudflare also fires on a Monday that search skips, such as
+  the one after a Saturday target, when the schedule is deployed that Monday
+  before its minute; celld does not.
 - celld runs one handler for each occurrence across the fleet. After downtime,
   it runs one missed occurrence and skips the rest.
 - celld serializes the handlers for one script. It retries a failure until the
