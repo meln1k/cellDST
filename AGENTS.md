@@ -15,8 +15,9 @@ production, and shows what that broken state leads to.
 
 ```sh
 # The suite, as CI runs it (.github/workflows/sim.yml): debug, validation on.
-cargo fmt -p celld-sim -- --check
-cargo clippy -p celld-sim --all-targets --locked -- -D warnings
+cargo fmt -p celld-logic -p celld-sim -- --check
+cargo clippy -p celld-logic -p celld-sim --all-targets --locked -- -D warnings
+cargo test -p celld-logic --locked
 cargo test -p celld-sim --locked
 
 # The same suite with validation compiled out, as the image build runs it.
