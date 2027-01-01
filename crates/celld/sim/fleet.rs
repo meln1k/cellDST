@@ -49,6 +49,8 @@ type History = Arc<Mutex<Vec<String>>>;
 pub(super) const NODES: [&str; 3] = ["n0", "n1", "n2"];
 pub(super) const CELLS: [&str; 6] = ["do:c0", "do:c1", "do:c2", "do:c3", "do:c4", "do:c5"];
 pub(super) const CLIENTS: usize = 8;
+/// Where every node keeps its cells, on its machine's disk.
+pub(super) const DATA_DIR: &str = "/data";
 /// Virtual time with clients and faults, then with neither.
 pub(super) const RUN_MS: u64 = 40_000;
 /// Twice the shell's longest wait: a boot whose third recovery attempt
