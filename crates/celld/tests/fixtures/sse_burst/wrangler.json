@@ -1,0 +1,7 @@
+{
+  "name": "sse-burst",
+  "main": "worker.js",
+  "compatibility_date": "2026-08-01",
+  "durable_objects": { "bindings": [{ "name": "POOL", "class_name": "Pool" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Pool"] }]
+}
