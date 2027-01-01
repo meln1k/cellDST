@@ -312,6 +312,26 @@ impl Bucket {
         }
     }
 
+    /// The bucket's client environment variable `name`, such as
+    /// `S3_ENDPOINT`.
+    #[allow(dead_code)]
+    pub fn var(&self, name: &str) -> &str {
+        let (_, value) = (self.env.iter())
+            .find(|(key, _)| *key == name)
+            .unwrap_or_else(|| panic!("the bucket sets {name}"));
+        value
+    }
+
+    /// Set the bucket's client environment variable `name` for every client
+    /// started from now on, nodes and deploys alike.
+    #[allow(dead_code)]
+    pub fn set_var(&mut self, name: &str, value: String) {
+        let (_, old) = (self.env.iter_mut())
+            .find(|(key, _)| *key == name)
+            .unwrap_or_else(|| panic!("the bucket sets {name}"));
+        *old = value;
+    }
+
     /// Deploy `worker` as the bucket's next version.
     #[allow(dead_code)]
     pub fn redeploy(&self, worker: &str) {
