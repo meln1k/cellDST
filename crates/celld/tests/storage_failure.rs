@@ -17,7 +17,6 @@
 //! cargo test -p celld --test storage_failure
 //! ```
 
-use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 mod servers;
 
@@ -94,22 +93,6 @@ WRAP(pwrite, (int fd, const void *b, size_t c, off_t o), (fd, b, c, o))
 WRAP(pwrite64, (int fd, const void *b, size_t c, off_t o), (fd, b, c, o))
 "#;
 
-/// Build the fault library in `directory`.
-fn shim(directory: &Path) -> PathBuf {
-    let (source, library) = (directory.join("shim.c"), directory.join("shim.so"));
-    std::fs::write(&source, SHIM).unwrap();
-    let compiler = std::env::var("CC").unwrap_or_else(|_| "cc".to_string());
-    let built = std::process::Command::new(compiler)
-        .args(["-shared", "-fPIC", "-o"])
-        .arg(&library)
-        .arg(&source)
-        .arg("-ldl")
-        .status()
-        .expect("a C compiler");
-    assert!(built.success(), "the fault library builds");
-    library
-}
-
 /// The events the core applied so far, in order.
 fn events(server: &servers::Server) -> Vec<String> {
     (server.logs().lines())
@@ -146,7 +129,7 @@ fn a_failed_write_reaches_the_core_before_its_activity_ends() {
     std::fs::write(project.path().join("index.js"), WORKER).unwrap();
     std::fs::write(project.path().join("wrangler.jsonc"), WRANGLER).unwrap();
     let scratch = tempfile::tempdir().expect("a scratch directory");
-    let library = shim(scratch.path());
+    let library = servers::preload(scratch.path(), SHIM);
     let trigger = scratch.path().join("fault");
     let (server, port) = servers::dev(
         project.path(),

@@ -21,7 +21,7 @@ use object_store::{
     ListResult, MultipartUpload, ObjectMeta, ObjectStore, PutMode, PutMultipartOptions, PutOptions,
     PutPayload, PutResult,
 };
-use rusqlite::{params, Connection, OptionalExtension as _, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension as _};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fmt;
@@ -29,11 +29,15 @@ use std::path::{Path as FsPath, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
+mod writer;
+use writer::{Write, Writer};
+
 const STORE: &str = "celld development store";
 
 #[derive(Clone, Debug)]
 pub(crate) struct LocalStore {
     database: PathBuf,
+    writer: Arc<Writer>,
 }
 
 #[derive(Debug)]
@@ -56,8 +60,11 @@ struct StoredAttribute {
 impl LocalStore {
     pub(crate) fn open(database: impl AsRef<FsPath>) -> object_store::Result<Self> {
         let database = database.as_ref().to_path_buf();
-        let store = Self { database };
-        let connection = store.connect()?;
+        let store = Self {
+            writer: Writer::for_file(&database),
+            database,
+        };
+        let connection = connect(&store.database)?;
         connection
             .pragma_update(None, "journal_mode", "WAL")
             .map_err(db_error)?;
@@ -82,14 +89,8 @@ impl LocalStore {
         Ok(store)
     }
 
-    fn connect(&self) -> object_store::Result<Connection> {
-        let connection = Connection::open(&self.database).map_err(db_error)?;
-        configure_connection(&connection)?;
-        Ok(connection)
-    }
-
     fn read(&self, key: &str) -> object_store::Result<StoredObject> {
-        self.connect()?
+        connect(&self.database)?
             .query_row(
                 "SELECT key, body, etag, modified_ms, attributes, length(body)
                  FROM objects WHERE key = ?1",
@@ -120,7 +121,7 @@ impl LocalStore {
         after: Option<&str>,
         mut visit: impl FnMut(ObjectMeta) -> object_store::Result<bool>,
     ) -> object_store::Result<()> {
-        let connection = self.connect()?;
+        let connection = connect(&self.database)?;
         // Keep the existing row format, including for older dev binaries.
         // This index contains everything a listing needs without following
         // the body's overflow pages (denoland/celld#328). Select it explicitly:
@@ -159,52 +160,14 @@ impl LocalStore {
         body: Bytes,
         options: PutOptions,
     ) -> object_store::Result<PutResult> {
-        let attributes = encode_attributes(&options.attributes)?;
-        let modified_ms = crate::asyncrt::wall_ms();
-        let mut connection = self.connect()?;
-        let transaction = connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(db_error)?;
-        let current = transaction
-            .query_row("SELECT etag FROM objects WHERE key = ?1", [&key], |row| {
-                row.get::<_, i64>(0)
-            })
-            .optional()
-            .map_err(db_error)?;
-        match options.mode {
-            PutMode::Overwrite => {}
-            PutMode::Create if current.is_some() => return Err(already_exists(&key)),
-            PutMode::Create => {}
-            PutMode::Update(version) => {
-                let current = current.map(|etag| etag.to_string());
-                if current.as_deref().is_none() || version.e_tag.as_deref() != current.as_deref() {
-                    return Err(precondition(&key));
-                }
-            }
-        }
-        let etag = transaction
-            .query_row(
-                "UPDATE store_sequence SET next_etag = next_etag + 1
-                 WHERE singleton = 1 RETURNING next_etag - 1",
-                [],
-                |row| row.get::<_, i64>(0),
-            )
-            .map_err(db_error)?;
-        transaction
-            .execute(
-                "INSERT INTO objects(key, body, etag, modified_ms, attributes)
-                 VALUES (?1, ?2, ?3, ?4, ?5)
-                 ON CONFLICT(key) DO UPDATE SET
-                   body = excluded.body,
-                   etag = excluded.etag,
-                   modified_ms = excluded.modified_ms,
-                   attributes = excluded.attributes",
-                params![key, body.as_ref(), etag, modified_ms, attributes],
-            )
-            .map_err(db_error)?;
-        transaction.commit().map_err(db_error)?;
+        let put = Write::Put {
+            key,
+            body,
+            options,
+            modified_ms: crate::asyncrt::wall_ms(),
+        };
         Ok(PutResult {
-            e_tag: Some(etag.to_string()),
+            e_tag: self.writer.write(put)?,
             version: None,
         })
     }
@@ -227,6 +190,12 @@ impl LocalStore {
         )?;
         Ok(())
     }
+}
+
+fn connect(database: &FsPath) -> object_store::Result<Connection> {
+    let connection = Connection::open(database).map_err(db_error)?;
+    configure_connection(&connection)?;
+    Ok(connection)
 }
 
 fn configure_connection(connection: &Connection) -> object_store::Result<()> {
@@ -304,16 +273,12 @@ impl ObjectStore for LocalStore {
 
     async fn delete(&self, location: &Path) -> object_store::Result<()> {
         let store = self.clone();
-        let key = location.to_string();
-        crate::asyncrt::blocking(move || {
-            store
-                .connect()?
-                .execute("DELETE FROM objects WHERE key = ?1", [key])
-                .map_err(db_error)?;
-            Ok(())
-        })
-        .await
-        .map_err(db_error)?
+        let delete = Write::Delete {
+            key: location.to_string(),
+        };
+        crate::asyncrt::blocking(move || store.writer.write(delete).map(drop))
+            .await
+            .map_err(db_error)?
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
@@ -778,8 +743,7 @@ mod tests {
             let (store, _dir) = store();
             // Small bodies expose metadata-wide scans that the large-body
             // regression above cannot distinguish from a prefix seek.
-            store
-                .connect()
+            connect(&store.database)
                 .unwrap()
                 .execute_batch(
                     "WITH RECURSIVE n(i) AS (
