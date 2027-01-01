@@ -159,6 +159,24 @@ fn start_gateway(
     Some((server, env))
 }
 
+/// Build the C `source` in `directory` into a library for `LD_PRELOAD`,
+/// with the C compiler in `CC`, or `cc`.
+#[allow(dead_code)]
+pub fn preload(directory: &Path, source: &str) -> PathBuf {
+    let (file, library) = (directory.join("preload.c"), directory.join("preload.so"));
+    std::fs::write(&file, source).unwrap();
+    let compiler = std::env::var("CC").unwrap_or_else(|_| "cc".to_string());
+    let built = Command::new(compiler)
+        .args(["-shared", "-fPIC", "-o"])
+        .arg(&library)
+        .arg(&file)
+        .arg("-ldl")
+        .status()
+        .expect("a C compiler");
+    assert!(built.success(), "the preload library builds");
+    library
+}
+
 fn free_port() -> u16 {
     TcpListener::bind("127.0.0.1:0")
         .and_then(|listener| listener.local_addr())
