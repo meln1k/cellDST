@@ -142,9 +142,8 @@ enum DayOfMonth {
     Last,
     /// `L-<n>` — `n` days before the last day.
     LastOffset(u32),
-    /// `LW` — the last weekday of the month.
-    LastWeekday,
-    /// `L-<n>W` — the weekday closest to `n` days before the last day.
+    /// `L-<n>W` — the weekday closest to `n` days before the last day, and
+    /// `LW`, the last weekday of the month, as `n` = 0.
     LastOffsetWeekday(u32),
     /// `<d>W` — the weekday closest to day `d`, inside the same month.
     ClosestWeekday(u32),
@@ -233,7 +232,7 @@ fn parse_day_of_month(text: &str) -> Result<DayOfMonth, String> {
     if let Some(rest) = text.strip_prefix('L') {
         return match rest {
             "" => Ok(DayOfMonth::Last),
-            "W" => Ok(DayOfMonth::LastWeekday),
+            "W" => Ok(DayOfMonth::LastOffsetWeekday(0)),
             _ => {
                 let (digits, weekday) = match rest.strip_suffix('W') {
                     Some(digits) => (digits, true),
@@ -365,14 +364,15 @@ fn parse_item(item: &str, field: &Field) -> Result<u64, String> {
             }
         },
     };
-    // A descending range is refused, and this is the one place celld declines
-    // to follow Cloudflare. Cloudflare accepts it and wraps around the end of
-    // the field for Quartz's sake, but takes one value too many at the low end:
-    // `SAT-SUN` matches Friday there and `NOV-FEB` matches October, which
-    // contradicts the worked example in saffron's own comment. Copying that
-    // ships a schedule known to fire on a day nobody asked for, and correcting
-    // it silently means the same expression means two things. Refusing stops
-    // the deploy where the developer is watching instead.
+    // A descending range is refused, one of the two places celld declines to
+    // follow Cloudflare (the other is in `day_of_month_matches`). Cloudflare
+    // accepts it and wraps around the end of the field for Quartz's sake, but
+    // takes one value too many at the low end: `SAT-SUN` matches Friday there
+    // and `NOV-FEB` matches October, which contradicts the worked example in
+    // saffron's own comment. Copying that ships a schedule known to fire on a
+    // day nobody asked for, and correcting it silently means the same
+    // expression means two things. Refusing stops the deploy where the
+    // developer is watching instead.
     if first > last {
         return Err(format!(
             "{} field has a descending range in {item:?}; celld does not wrap a range around the end of a field",
@@ -502,12 +502,10 @@ fn day_of_month_matches(field: &DayOfMonth, day: u32, weekday: u32, last: u32) -
         DayOfMonth::Days(days) => days & (1 << day) != 0,
         DayOfMonth::Last => day == last,
         DayOfMonth::LastOffset(offset) => day + offset == last,
-        DayOfMonth::LastWeekday => day == nearest_weekday(last, day, weekday, last),
         // A month too short for the offset has no target, and no day.
-        DayOfMonth::LastOffsetWeekday(offset) => last
-            .checked_sub(offset)
-            .filter(|&target| target >= 1)
-            .is_some_and(|target| day == nearest_weekday(target, day, weekday, last)),
+        DayOfMonth::LastOffsetWeekday(offset) => {
+            offset < last && day == nearest_weekday(last - offset, day, weekday, last)
+        }
         DayOfMonth::ClosestWeekday(target) => {
             (!is_weekend(weekday) && day == target)
                 || (weekday == 1 && day > 1 && day - 1 == target)
@@ -527,9 +525,7 @@ fn day_of_month_matches(field: &DayOfMonth, day: u32, weekday: u32, last: u32) -
 /// after a Sunday, or the Friday before when the Sunday is the last day.
 /// `day` is another day of the month, which falls on `weekday`.
 fn nearest_weekday(target: u32, day: u32, weekday: u32, last: u32) -> u32 {
-    // Both days are in one month, at most 30 apart, so adding 35 keeps the
-    // difference from going below zero.
-    match (weekday + 35 + target - day) % 7 {
+    match (i64::from(weekday) + i64::from(target) - i64::from(day)).rem_euclid(7) {
         6 if target == 1 => 3,
         6 => target - 1,
         0 if target == last => target - 2,

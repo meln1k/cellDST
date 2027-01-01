@@ -27,8 +27,9 @@ fn next_after_returns_none_past_the_last_representable_minute() {
 
 /// `L-<n>W` fires once a month, on the weekday (Monday to Friday) of the
 /// month nearest the day `n` before its last, and not at all in a month
-/// shorter than `n + 1` days; `LW` on the weekday nearest the last day. This is the day Cloudflare fires on: the
-/// pinned dates are what saffron's `next_after` returns.
+/// shorter than `n + 1` days; `LW` on the weekday nearest the last day.
+/// This is the day Cloudflare fires on: the pinned dates are what saffron's
+/// `next_after` returns.
 #[test]
 fn last_offset_weekday_fires_once_on_the_nearest_weekday() {
     for (expression, after, next) in [
@@ -50,6 +51,11 @@ fn last_offset_weekday_fires_once_on_the_nearest_weekday() {
             Some(next),
             "{expression} after {after}"
         );
+    }
+
+    // Cloudflare's offsets run from 1: `LW` is not spelled `L-0W`.
+    for expression in ["0 0 L-0W * *", "0 0 L-0 * *"] {
+        assert!(parse(expression).is_err(), "{expression}");
     }
 
     // One whole 400-year Gregorian cycle meets every month length and
