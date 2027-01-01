@@ -2,8 +2,9 @@
 //! `examples/facets`: anonymous `load()`, `get()` by id with a relative
 //! import, a named entrypoint with props over RPC, `globalOutbound: null`
 //! against the default network access, every name a non-main module imports
-//! from `cloudflare:workers`, `dispose()`, and facets from `ctx.exports` with
-//! props, `abort` and `delete`.
+//! from `cloudflare:workers`, a loaded Worker's env and a Durable Object
+//! binding read at module scope, `dispose()`, and facets from `ctx.exports`
+//! with props, `abort` and `delete`.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -60,6 +61,15 @@ fn scenario(app: &mut App) {
             (reply.status, reply.text()),
             (200, r#"["function","function","object"]"#.to_string()),
             "{bundle}"
+        );
+    }
+    // A Durable Object binding read at module scope is the handler's, and a
+    // loaded Worker reads its own env there (meln1k/cellDST#165).
+    for node in 0..app.nodes() {
+        assert_eq!(app.json(node, "/module-do"), json!(true));
+        assert_eq!(
+            app.json(node, "/module-env"),
+            json!(["module scope", "module scope"])
         );
     }
     let reply = app.get(0, "/dispose");

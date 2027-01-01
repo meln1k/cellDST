@@ -4,7 +4,8 @@
 //! Crypto, streamed and compressed bodies, HTMLRewriter, the always-miss
 //! cache, Node.js built-ins, form data, redirects, repeated headers, TCP
 //! sockets, EventSource, MessageChannel, a wasm module, timers and
-//! `scheduler.wait`, and `TextDecoderStream`.
+//! `scheduler.wait`, `TextDecoderStream`, and bindings read from
+//! `cloudflare:workers` at module scope.
 
 use std::io::Write;
 use std::time::Duration;
@@ -32,6 +33,14 @@ fn scenario(app: &mut App) {
             })
         );
     }
+
+    // `import { env } from "cloudflare:workers"` holds the bindings while the
+    // module evaluates, and is the handler's env (meln1k/cellDST#165).
+    assert_eq!(
+        app.json(0, "/module-env?key=module"),
+        json!({ "same": true, "add": 5, "stored": "hej" })
+    );
+    assert_eq!(app.json(1, "/kv?key=module"), "hej");
 
     // `waitUntil` work finishes after the response, here on another node's
     // read.
