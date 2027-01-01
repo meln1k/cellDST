@@ -1,6 +1,6 @@
 //! `Db::sync` captures what other connections commit to the WAL, and
 //! reports `LostFrames` when the WAL file lacks frames SQLite's WAL index
-//! says were committed.
+//! says were committed. Local L0 retention leaves it the files it reads.
 // The test damages the WAL on the host's disk, outside any node storage.
 #![allow(clippy::disallowed_methods)]
 
@@ -73,6 +73,64 @@ fn captures_pass_across_checkpoints_and_idle_syncs() {
         app.execute("INSERT INTO t VALUES (?1)", [round]).unwrap();
         db.sync().unwrap();
     }
+}
+
+/// The max txids of the local L0 files, ascending.
+fn local_l0(db: &Db) -> Vec<u64> {
+    let dir = db_internal::ltx_level_dir(db, 0);
+    let mut maxes: Vec<u64> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .map(|name| celld_ltx::ltx::parse_filename(&name).unwrap().1 .0)
+        .collect();
+    maxes.sort_unstable();
+    maxes
+}
+
+#[test]
+fn retention_deletes_covered_l0_files_but_the_newest() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cell.db");
+    let mut db = Db::open(&path).unwrap();
+    let app = app(&db, &path);
+    app.execute_batch("CREATE TABLE t(x)").unwrap();
+    db.sync().unwrap();
+    for x in 0..4 {
+        app.execute("INSERT INTO t VALUES (?1)", [x]).unwrap();
+        db.sync().unwrap();
+    }
+    assert_eq!(local_l0(&db), [1, 2, 3, 4, 5]);
+
+    assert_eq!(db.retain_l0_above(celld_ltx::TXID(3)).unwrap(), 3);
+    assert_eq!(local_l0(&db), [4, 5]);
+    // A reader behind the retention starts above it, and reads every file.
+    let read: Vec<u64> = (db.local_l0_after(celld_ltx::TXID(1), celld_ltx::TXID(5)))
+        .map(|(txid, bytes)| {
+            bytes.unwrap();
+            txid.0
+        })
+        .collect();
+    assert_eq!(read, [4, 5]);
+    // A fold through the newest still leaves it: the capture reads it.
+    assert_eq!(db.retain_l0_above(celld_ltx::TXID(9)).unwrap(), 1);
+    assert_eq!(local_l0(&db), [5]);
+
+    // A reopened database recomputes its position from the directory.
+    drop(db);
+    let mut db = Db::open(&path).unwrap();
+    app.execute_batch("INSERT INTO t VALUES (9)").unwrap();
+    db.sync().unwrap();
+    assert_eq!(db.pos().unwrap().txid.0, 6);
+    assert_eq!(local_l0(&db), [5, 6]);
+
+    // A cleared L0 directory starts a new chain, which may start lower:
+    // readers no longer skip what the last fold covered.
+    db.retain_l0_above(celld_ltx::TXID(5)).unwrap();
+    db.reset_local_state().unwrap();
+    let txids: Vec<u64> = (db.local_l0_after(celld_ltx::TXID(0), celld_ltx::TXID(2)))
+        .map(|(txid, _)| txid.0)
+        .collect();
+    assert_eq!(txids, [1, 2]);
 }
 
 #[test]

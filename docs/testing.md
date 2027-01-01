@@ -107,7 +107,10 @@ epoch, claims the next epoch and reuses the database as that epoch's
 eviction snapshot. An idle eviction or a cleanup
 keeps the closed database on its node as an eviction snapshot, and the
 node's next activation of the cell opens it instead of reading the bucket,
-unless that activation took the cell over. An eviction or a cleanup stops
+unless that activation took the cell over. A database a crash or a fence
+left live goes once nothing opens it again: when the node opens a later
+epoch of the cell, or when a process starts and the disk holds a later epoch
+of it, live or an eviction snapshot (denoland/celld#311). An eviction or a cleanup stops
 its cell as `report_stopped_when_released` does, attempt after attempt: an
 eviction first captures its handoff snapshot, and a request that reaches the
 cell can take the eviction back only until that capture ends; then the final
@@ -1895,8 +1898,9 @@ The core at the pinned `main` revision fails some seeds.
     while the cell's alarm handler is running, or while its reply waits for
     the wake entry of the alarm it re-armed.
   - `occupied counter N disagrees with the walk N`: the startup scan finds
-    two live epochs of one cell on disk, which production leaves until
-    `prune_stale_live`.
+    two live epochs of one cell on disk. Production left the older until
+    `prune_stale_live`; since denoland/celld#311 a process deletes it
+    before the scan.
   - `activation waiter … is queued twice`: the same scan, for a cell that
     a request is also waiting on.
 - **A memory walk-down that wedges.** A latched node holds the latch while

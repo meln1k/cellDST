@@ -220,6 +220,8 @@ impl SimCellHost {
             },
             node,
         );
+        // As `Replication::start` does, before the core reads the disk.
+        ltx.prune_superseded_at_boot();
         Ok(Self {
             inner: Arc::new(HostInner {
                 data_dir: data_dir.to_path_buf(),
