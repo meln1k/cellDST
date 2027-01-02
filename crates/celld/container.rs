@@ -575,10 +575,12 @@ impl ContainerEngine {
             .as_ref()
             .ok_or_else(|| anyhow!("image {image} is not present in the container engine"))?;
         let key = image_key(image);
-        let (tar, _) = bucket.get(&key).await?.ok_or_else(|| {
+        // An image can be gigabytes: one request for the whole tar would
+        // outlast the bucket client's request bound, so it streams from the
+        // bucket to the engine in ranged reads.
+        let (tar, bytes) = bucket.get_stream(&key).await?.ok_or_else(|| {
             anyhow!("image {image} is not in the bucket at {key}; run `celld deploy`")
         })?;
-        let bytes = tar.len();
         let reply = self
             .docker
             .post_octets("/images/load?quiet=true", tar, "load image")

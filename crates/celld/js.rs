@@ -5872,7 +5872,7 @@ impl Worker {
         name: &str,
         id_sc: Vec<u8>,
         props_sc: Vec<u8>,
-        file: (std::path::PathBuf, bool),
+        path: std::path::PathBuf,
     ) -> Result<u64> {
         let compat = self.inner.as_ref().expect("live worker isolate").compat;
         let (mut locker, _cells) = self.lock();
@@ -5889,7 +5889,6 @@ impl Worker {
         let cs = &mut v8::ContextScope::new(hs, context);
         let tc = std::pin::pin!(v8::TryCatch::new(cs));
         let tc = &mut tc.init();
-        let (path, restored) = file;
         adopt_embedded_cell(
             tc,
             cell,
@@ -5899,7 +5898,6 @@ impl Worker {
                 id_sc,
                 props_sc,
                 path,
-                restored,
             },
             compat,
         )?;
@@ -7566,11 +7564,11 @@ fn facet_scope(class_name: &str, parent_scope: &str, owner: &str, name: &str) ->
 }
 
 /// Activate a facet's stream through the host loop, which owns the
-/// replicator, and answer its database file and whether it was restored.
+/// replicator, and answer its database file.
 async fn open_facet_file(
     parent: &storage::StorageIdentity,
     name: &str,
-) -> Result<(std::path::PathBuf, bool), String> {
+) -> Result<std::path::PathBuf, String> {
     let mut names = parent.facet_path.clone();
     names.push(name.to_string());
     let Some(sender) = FACET_TX.get() else {
@@ -7583,7 +7581,7 @@ async fn open_facet_file(
             .replace('/', "-");
         let root = std::path::Path::new(&parent.root_path);
         let file = root.file_name().unwrap().to_string_lossy();
-        return Ok((root.with_file_name(format!("{file}.{facet}.sqlite")), false));
+        return Ok(root.with_file_name(format!("{file}.{facet}.sqlite")));
     };
     let (reply, receive) = tokio::sync::oneshot::channel();
     let request = FacetReq::Open {
@@ -8327,14 +8325,14 @@ fn op_facet_delete(
         }
         Err(error) => return loader_throw(scope, &error.to_string()),
     };
-    if let Err(error) = storage::delete_legacy_facet(&parent, &name) {
+    if let Err(error) = storage::legacy_facets::delete(&parent, &name) {
         return loader_throw(scope, &format!("delete facet storage: {error}"));
     }
     let mut names = parent.facet_path.clone();
     names.push(name);
     let async_id = asyncrt::enqueue(async move {
         let Some(sender) = FACET_TX.get() else {
-            let (path, _) = open_facet_file(&parent, names.last().unwrap()).await?;
+            let path = open_facet_file(&parent, names.last().unwrap()).await?;
             let filesystem = asyncrt::fs();
             asyncrt::on_disk(move || {
                 for suffix in ["", "-wal", "-shm"] {
