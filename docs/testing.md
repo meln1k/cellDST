@@ -2507,6 +2507,8 @@ and a claim or a boot deletes (denoland/celld#311).
 disk's node held and whose owner record names another node, or none, when
 the disk is listed. A crash leaves it, and the restarted node's startup scan
 deletes it once an owner read shows the cell moved on (denoland/celld#290).
+`KeepMovedFiles` plants a discard that deletes nothing, and
+`every_planted_bug_is_caught` checks that **local-file-foreign** catches it.
 The **compaction** extra adds **local-l0-covered**, below.
 
 Until a 100k sweep on moonpool is clean, the sweep prints every finding as

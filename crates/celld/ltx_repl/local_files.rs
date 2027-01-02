@@ -101,10 +101,12 @@ impl LtxRepl {
     /// live or an eviction copy. Earlier processes left them, and nothing
     /// opens them again.
     pub(crate) fn prune_superseded_at_boot(&self) {
-        for stream in self.local_streams(None) {
-            let epochs = self.local_epochs(&stream);
-            if let Some(newest) = epochs.iter().map(|local| local.epoch).max() {
-                self.prune_below(&stream, &epochs, newest, |_| false);
+        for cell in self.subdirs(&self.watch) {
+            for stream in self.streams_of(&cell) {
+                let epochs = self.local_epochs(&stream);
+                if let Some(newest) = epochs.iter().map(|local| local.epoch).max() {
+                    self.prune_below(&stream, &epochs, newest, |_| false);
+                }
             }
         }
     }
@@ -113,29 +115,28 @@ impl LtxRepl {
     /// facets at `epoch` and below that no handle here holds, as
     /// [`Self::prune_superseded`] judges a handle held.
     pub(crate) fn discard_local(&self, cell: &str, epoch: u64) {
-        for stream in self.local_streams(Some(cell)) {
+        #[cfg(all(test, celld_internal_tests))]
+        if self.keep_discarded.load(Ordering::SeqCst) {
+            return;
+        }
+        for stream in self.streams_of(cell) {
             self.prune_superseded(&stream, epoch.saturating_add(1));
         }
     }
 
-    /// Every cell with a directory here, or only `cell` when given, and each
-    /// of its facets at any depth (`engine_api::facet_cell`).
-    fn local_streams(&self, cell: Option<&str>) -> Vec<String> {
-        let filesystem = self.ltx_host.filesystem();
-        let dirs = |path: &Path| {
-            let entries = filesystem.read_dir(path).unwrap_or_default();
-            (entries.into_iter())
-                .filter(|entry| entry.is_dir)
-                .filter_map(|entry| entry.file_name.to_str().map(str::to_owned))
-                .collect::<Vec<_>>()
-        };
+    /// Plant the simulator's bug: `discard_local` deletes nothing.
+    #[cfg(all(test, celld_internal_tests))]
+    pub(crate) fn plant_keep_discarded(&self) {
+        self.keep_discarded.store(true, Ordering::SeqCst);
+    }
+
+    /// `cell` and each of its facets at any depth
+    /// (`engine_api::facet_cell`).
+    fn streams_of(&self, cell: &str) -> Vec<String> {
         let mut streams = Vec::new();
-        let mut pending = match cell {
-            Some(cell) => vec![cell.to_string()],
-            None => dirs(&self.watch),
-        };
+        let mut pending = vec![cell.to_string()];
         while let Some(stream) = pending.pop() {
-            let facets = dirs(&self.watch.join(&stream).join("facets"));
+            let facets = self.subdirs(&self.watch.join(&stream).join("facets"));
             pending.extend(
                 facets
                     .into_iter()
@@ -144,6 +145,19 @@ impl LtxRepl {
             streams.push(stream);
         }
         streams
+    }
+
+    /// The names of the directories in `path`.
+    fn subdirs(&self, path: &Path) -> Vec<String> {
+        let entries = self
+            .ltx_host
+            .filesystem()
+            .read_dir(path)
+            .unwrap_or_default();
+        (entries.into_iter())
+            .filter(|entry| entry.is_dir)
+            .filter_map(|entry| entry.file_name.to_str().map(str::to_owned))
+            .collect()
     }
 
     /// Delete the live databases among `epochs` of `stream` below `epoch`

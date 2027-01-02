@@ -1409,6 +1409,9 @@ pub struct LtxRepl {
     /// The simulator's planted L0 GC bug, if any.
     #[cfg(all(test, celld_internal_tests))]
     l0_gc_planted: Mutex<Option<l0_gc::PlantedL0Gc>>,
+    /// The simulator's planted bug: `discard_local` deletes nothing.
+    #[cfg(all(test, celld_internal_tests))]
+    keep_discarded: AtomicBool,
     /// The cell's TRUNCATE checkpoint threshold. Passive checkpoints never
     /// shrink the WAL FILE, so after every periodic restart the capture's
     /// tail read spans the stale high-water region — ~350 KB per sync on
@@ -1651,6 +1654,8 @@ impl LtxRepl {
             l0_gc_grace_ms: config.l0_gc_grace_ms,
             #[cfg(all(test, celld_internal_tests))]
             l0_gc_planted: Mutex::new(None),
+            #[cfg(all(test, celld_internal_tests))]
+            keep_discarded: AtomicBool::new(false),
             truncate_pages: Some(config.truncate_pages),
         }
     }

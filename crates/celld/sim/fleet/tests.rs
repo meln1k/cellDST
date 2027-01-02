@@ -234,6 +234,7 @@ fn every_planted_bug_is_caught() {
         (Mutation::HideLtx, lost_record, "claim-over-lost-record"),
         (Mutation::EagerHandoffAck, drain, "handoff-unclaimed"),
         (Mutation::SilentAlarm, alarms, "alarm-lost"),
+        (Mutation::KeepMovedFiles, plain, "local-file-foreign"),
     ] {
         let options = NodeOptions {
             planted: Some(mutation),
@@ -367,26 +368,21 @@ fn nodes_delete_the_local_files_they_no_longer_need() {
             ..Posture::Fleet.into()
         },
     ] {
-        let (mut l0, mut superseded, mut foreign) = (0, 0, 0);
+        let (mut l0, mut superseded) = (0, 0);
         for seed in 0..4 {
             let fleet = fleet(seed, options);
             assert_clean(seed, &fleet, &LOCAL_KINDS);
             l0 += fleet.disks_judged.l0;
             superseded += fleet.disks_judged.superseded;
-            foreign += fleet.disks_judged.foreign;
         }
         // Clean is vacuous unless the disk listings held local L0 files of
-        // an owned epoch that a confirmed fold covered, a cell its node had
-        // held at an earlier epoch, and a cell its node had held that another
-        // node owns now.
+        // an owned epoch that a confirmed fold covered, and a cell its node
+        // had held at an earlier epoch. `KeepMovedFiles` shows that
+        // local-file-foreign judges something (`every_planted_bug_is_caught`).
         assert!(l0 > 0, "{options:?}: no owned epoch's L0 files were judged");
         assert!(
             superseded > 0,
             "{options:?}: no node held a cell at two epochs"
-        );
-        assert!(
-            foreign > 0,
-            "{options:?}: no node held a cell another node owns now"
         );
     }
 }

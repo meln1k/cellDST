@@ -30,10 +30,6 @@ pub(in super::super) struct Judged {
     /// live database can be left. A clean eviction leaves none, so this
     /// shows the check had cases, not that a prune ran.
     pub(in super::super) superseded: usize,
-    /// Cells on a disk whose node held them, by their owner records, and
-    /// whose record names another node or none when the disk was listed:
-    /// where a node can be left a live database of a cell it no longer runs.
-    pub(in super::super) foreign: usize,
 }
 
 /// Judge every disk listing of a run.
@@ -49,7 +45,7 @@ pub(super) fn check(
     for disk in disks {
         let local = LocalFiles::of(disk);
         judged.superseded += local.superseded(disk, records, &mut findings);
-        judged.foreign += local.foreign(disk, records, &mut findings);
+        local.foreign(disk, records, &mut findings);
         if extras.compaction {
             judged.l0 += local.covered(disk, ledger, records, leases, &mut findings);
         }
@@ -128,15 +124,14 @@ impl<'a> LocalFiles<'a> {
         judged
     }
 
-    /// **local-file-foreign** on `disk`, and how many of its cells the
-    /// disk's node held and no longer owns.
+    /// **local-file-foreign** on `disk`. `KeepMovedFiles` shows it judges
+    /// something (`every_planted_bug_is_caught`).
     fn foreign(
         &self,
         disk: &Disk,
         records: &BTreeMap<String, Vec<Record>>,
         findings: &mut Vec<Finding>,
-    ) -> usize {
-        let mut judged = 0;
+    ) {
         for (cell, epochs) in &self.databases {
             let history = records.get(*cell).map_or(&[][..], Vec::as_slice);
             let known = history.iter().filter(|record| record.at_ms <= disk.at_ms);
@@ -146,7 +141,6 @@ impl<'a> LocalFiles<'a> {
             if owner.node == disk.node || !known.clone().any(|record| record.node == disk.node) {
                 continue;
             }
-            judged += 1;
             for (epoch, _) in epochs.iter().filter(|(_, live)| **live) {
                 findings.push((
                     "local-file-foreign",
@@ -157,7 +151,6 @@ impl<'a> LocalFiles<'a> {
                 ));
             }
         }
-        judged
     }
 
     /// **local-l0-covered** on `disk`, and how many owned epochs it judged.

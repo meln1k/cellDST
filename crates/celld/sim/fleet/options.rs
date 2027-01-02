@@ -35,6 +35,9 @@ pub(super) enum Mutation {
     /// marking the route stale, so a recovery takes the refusal for an
     /// answer from the member whose address it reused.
     UnmarkedStaleOwner,
+    /// A node's discard of the live databases of cells that moved on
+    /// (`Effect::DiscardLocal`) deletes nothing.
+    KeepMovedFiles,
 }
 
 impl Mutation {
@@ -237,6 +240,7 @@ pub(super) fn from_environment() -> impl Fn(u64) -> NodeOptions {
             "delete-uncovered-l0" => Mutation::DeleteUncoveredL0,
             "delete-newest-l0" => Mutation::DeleteNewestL0,
             "unmarked-stale-owner" => Mutation::UnmarkedStaleOwner,
+            "keep-moved-files" => Mutation::KeepMovedFiles,
             other => panic!("no mutation {other}"),
         });
     let posture = match std::env::var("CELLD_SIM_POSTURE").as_deref() {

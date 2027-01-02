@@ -545,7 +545,7 @@ A node that stops any other way, such as a crash, a SIGKILL or a shutdown
 that runs out of time, leaves each resident cell's SQLite database on its
 disk. `CELLD_LOCAL_CACHE_MAX_BYTES` does not count these files. When the
 node restarts, it deletes the database of each cell whose owner record names
-another node. It keeps a cell it still owns, which lets a later restart find
+another node or none. It keeps a cell it still owns, which lets a later restart find
 the cell, until that cell moves or runs on the node again. A clean reload
 deletes the database of a cell that moved while the node was down.
 

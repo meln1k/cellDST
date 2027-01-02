@@ -471,14 +471,13 @@ struct Cell {
     /// owns. Like startup demand it keeps the read queued, but it wakes
     /// nothing: the read settles the cell to dormant or inactive.
     confirming: bool,
-    /// The startup scan found a live database of this cell, which only a
-    /// clean reload's resume opens again. While the record names this node
-    /// it stays, so the next restart finds the cell; the first owner read
-    /// or release that shows the record names another node, or none,
-    /// discards it (denoland/celld#290). An activation clears this: its
-    /// claim takes a later epoch, and the activation deletes the older
-    /// live databases it supersedes.
-    kept_live: bool,
+    /// The epoch of the live database the startup scan found for this
+    /// cell, which only a clean reload's resume opens again. While the
+    /// record names this node at that epoch it stays: the resume reuses it,
+    /// or it lets the next restart find the cell. The first owner read or
+    /// release that shows the record moved past it discards it
+    /// (`discard_local_live`, denoland/celld#290).
+    local_live: Option<Epoch>,
     /// When this cell's eviction was last refused, if it has been.
     ///
     /// A cell that cannot prove its replica durable goes back to residency,
@@ -670,7 +669,7 @@ impl Default for Cell {
             restore_failed: false,
             unrestored_claim: false,
             confirming: false,
-            kept_live: false,
+            local_live: None,
             isolate: None,
             generation: 0,
             swapping: false,
@@ -2184,6 +2183,7 @@ impl State {
             let mut cell = Cell {
                 resume_demand: true,
                 resume_epoch: Some(local.epoch),
+                local_live: Some(local.epoch),
                 ..Cell::default()
             };
             self.admit_or_queue_activation(&local.id, &mut cell, effects);
@@ -2212,9 +2212,10 @@ impl State {
         };
         cells.sort();
         cells.dedup();
-        let live: BTreeSet<CellId> = (cells.iter())
+        // Sorted, so the last live epoch of a cell is its newest.
+        let live: BTreeMap<CellId, Epoch> = (cells.iter())
             .filter(|local| local.live)
-            .map(|local| local.id.clone())
+            .map(|local| (local.id.clone(), local.epoch))
             .collect();
         // One cell per id, the first listed, as the cell it admits.
         cells.dedup_by(|later, first| later.id == first.id);
@@ -2227,7 +2228,7 @@ impl State {
         for local in cells {
             let mut cell = Cell {
                 confirming: true,
-                kept_live: live.contains(&local.id),
+                local_live: live.get(&local.id).copied(),
                 ..Cell::default()
             };
             self.admit_or_queue_activation(&local.id, &mut cell, effects);
@@ -2235,23 +2236,6 @@ impl State {
         }
         if self.confirming_cells.is_empty() {
             self.confirming = false;
-        }
-    }
-
-    /// The record of `id` names another node, or none, at `epoch`: discard
-    /// the live database the startup scan kept (`Cell::kept_live`).
-    fn discard_kept_live(
-        &self,
-        id: &str,
-        cell: &mut Cell,
-        epoch: Epoch,
-        effects: &mut Vec<Effect>,
-    ) {
-        if std::mem::take(&mut cell.kept_live) {
-            effects.push(Effect::DiscardLocal {
-                cell: id.to_string(),
-                epoch,
-            });
         }
     }
 
@@ -2337,7 +2321,6 @@ impl State {
                 .all(|request| self.handoff_requests.contains(request));
         debug_assert!(self.has_capacity() || dormant);
         cell.waiting_for = None;
-        cell.kept_live = false;
         let op = self.cell_op(id);
         match activation {
             Activation::Claim(claim) => {
@@ -4286,13 +4269,9 @@ impl State {
         if result.is_ok() {
             self.forget_lost_record(id);
         }
-        // Every claim here from now on takes an epoch above the record's,
-        // so the discard cannot reach the database a later activation
-        // restores.
         if let Ok(Some(record)) = &result {
-            if record.node.as_deref() != Some(self.node.as_str()) {
-                self.discard_kept_live(id, cell, record.epoch, effects);
-            }
+            let resumable = record.node.as_deref() == Some(self.node.as_str());
+            discard_local_live(id, cell, record.epoch, !resumable, effects);
         }
         if std::mem::take(&mut cell.confirming) {
             self.settle_confirmation(id);
@@ -4327,16 +4306,6 @@ impl State {
             if !current {
                 self.probe(Probe::ResumeSuperseded);
                 cell.resume_epoch = None;
-                // Only this resume would have opened the clean reload's
-                // database. A record read means any claim here takes an
-                // epoch above it; a failed read or a missing record leaves
-                // the file to the next restart's confirmation.
-                if matches!(&result, Ok(Some(_))) {
-                    effects.push(Effect::DiscardLocal {
-                        cell: id.to_string(),
-                        epoch,
-                    });
-                }
             }
         }
         // A reconcile re-reads and then acquires again: one attempt
@@ -5251,7 +5220,7 @@ impl State {
         }
         cell.releasing = None;
         if let (true, Some(released_epoch)) = (settled, released_epoch) {
-            self.discard_kept_live(&id, &mut cell, released_epoch, effects);
+            discard_local_live(&id, &mut cell, released_epoch, true, effects);
         }
         if let (Some(released_epoch), Some(adopt)) = (released_epoch, adoption) {
             set_phase(
@@ -7576,6 +7545,32 @@ pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
 
 /// The phases a clean reload's activation passes through before its runtime
 /// starts.
+/// The record of `id` is at `epoch`, and `moved` says whether it left this
+/// node. Discard the live database the startup scan found
+/// (`Cell::local_live`) once the record has moved past it: away at or after
+/// its epoch, or held here at a later one. Only a resume, which needs the
+/// record naming this node at that epoch, would open it. Every claim here
+/// takes an epoch above the record's, so the discard stays below any
+/// database a later activation restores.
+fn discard_local_live(
+    id: &str,
+    cell: &mut Cell,
+    epoch: Epoch,
+    moved: bool,
+    effects: &mut Vec<Effect>,
+) {
+    let Some(live) = cell.local_live else {
+        return;
+    };
+    if epoch > live || (moved && epoch == live) {
+        cell.local_live = None;
+        effects.push(Effect::DiscardLocal {
+            cell: id.to_string(),
+            epoch: live,
+        });
+    }
+}
+
 fn resume_in_flight(phase: &Phase) -> bool {
     matches!(
         phase,
