@@ -83,8 +83,8 @@ probes! {
     ResetWhileAlarmFiring,
     /// A reset fails an alarm handler's commit still at the gate.
     ResetFailsAlarmCommit,
-    /// The cell's local database failed an I/O call, and the core resets
-    /// the cell.
+    /// The cell's local database failed an I/O call or is failed closed,
+    /// and the core resets the cell.
     ResetOnStorageFailure,
     /// A runtime whose database failed an I/O call failed to start, and
     /// its stop discards the database instead of proving it.
@@ -222,6 +222,9 @@ probes! {
     /// A drain within its grace admitted the output gate of work it waits
     /// for, instead of queueing it behind the cell's own handoff.
     DrainGraceGateAdmitted,
+    /// A message on a WebSocket reached a resident cell whose forced swap
+    /// already cancelled its activity, and queues for the restarted runtime.
+    WebSocketAfterSwapCancel,
     /// A runtime start failed outside a swap: a cleanup stop closes the
     /// database its restore opened.
     StartFailed,
@@ -235,6 +238,9 @@ probes! {
     EvictionDeadline,
     /// A bounded stop gave up, and the runtime restarts in place.
     StopFailedRestarts,
+    /// A draining node refused to claim a cell another node or no node
+    /// owns (`refuse_new_ownership_during_drain`).
+    ClaimRefusedWhileDraining,
     /// A dormant cell's owner record was released to hand it off.
     DormantReleased,
     /// A dormant cell with WebSockets parked on it was released.
@@ -281,4 +287,8 @@ probes! {
     InitialLeaseFailed,
     /// The node fenced itself and halts.
     NodeFenced,
+    /// An adopted lease's expiry falls less than a TTL after the monotonic
+    /// clock's origin, so its anchor cannot name it, and the node fences:
+    /// a forward clock step early in uptime.
+    LeaseAnchorUnrepresentable,
 }

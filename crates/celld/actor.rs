@@ -453,7 +453,8 @@ pub enum ResidentWork {
 
 /// Where the runtime reports to the actor what it learns of a cell outside
 /// an activity's end, as a turn ends: each alarm a cell starts with or a
-/// turn moves, and each root cell whose database failed an I/O call.
+/// turn moves, and each root cell whose database failed an I/O call or is
+/// failed closed.
 #[derive(Clone)]
 pub struct CellObserver(mpsc::UnboundedSender<Message>);
 
@@ -482,8 +483,9 @@ impl CellObserver {
         });
     }
 
-    /// A root cell whose database failed an I/O call, with the epoch it was
-    /// open at. The core resets the cell (`Event::StorageFailed`).
+    /// A root cell whose database failed an I/O call, or is failed closed
+    /// after a destroyed transaction, with the epoch it was open at. The
+    /// core resets the cell (`Event::StorageFailed`).
     pub fn storage_failed(&self, cell: String, epoch: u64) {
         let _ = self.0.send(Message::StorageFailed { cell, epoch });
     }
@@ -560,8 +562,8 @@ pub enum Message {
         alarm: celld_logic::wake::AlarmSnapshot,
         alarm_covered: bool,
     },
-    /// A root cell's database failed an I/O call at `epoch`
-    /// (`storage_observer`).
+    /// A root cell's database failed an I/O call at `epoch`, or is failed
+    /// closed (`storage_observer`).
     StorageFailed {
         cell: String,
         epoch: u64,

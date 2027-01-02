@@ -123,7 +123,7 @@ impl World {
         if a.deadline.is_some() {
             // A balancing move only goes to a peer below its target.
             let receivers =
-                celld_logic::rebalance::receivers(&peers, &source, now, self.config.ttl_ms);
+                celld_logic::rebalance::receivers(&peers, &source, now, self.config.longest_ttl());
             queue.retain(|peer| receivers.contains(peer));
             queue.sort_by_key(|peer| receivers.iter().position(|r| r == peer));
         }

@@ -2278,6 +2278,7 @@ impl State {
         if !self.draining || prior == Some(self.node.as_str()) {
             return false;
         }
+        self.probe(Probe::ClaimRefusedWhileDraining);
         cell.waiting_for = None;
         set_phase(&mut self.occupied, cell, Phase::Inactive);
         self.finish_requests(id, cell, Err(RequestError::NodeUnavailable), effects);
@@ -2739,6 +2740,7 @@ impl State {
                     .saturating_add(observed_remaining)
                     .checked_sub(prior.spec.ttl_ms)
                 else {
+                    self.probe(Probe::LeaseAnchorUnrepresentable);
                     self.fence_node(HaltReason::NodeLeaseExpired, effects);
                     return;
                 };
@@ -3756,6 +3758,14 @@ impl State {
     /// outbound socket keeps its resident runtime alive, so a shutdown drain
     /// must let that socket finish its message and close handlers locally.
     /// Ordinary requests still wait for the successor once the cell quiesces.
+    ///
+    /// A forced swap admits no further message, as it admits no further gate
+    /// (`gate_request`). It cancels the cell's activity once, from a snapshot,
+    /// and then waits for the activity to end. A handler admitted after that
+    /// snapshot is work nothing cancels, and every gate it raises is refused
+    /// until the swap ends, so a handler that streams, syncs or fetches waited
+    /// for the swap while the swap waited for it. The message queues for the
+    /// restarted runtime instead.
     fn websocket_request(
         &mut self,
         request: RequestId,
@@ -3768,7 +3778,11 @@ impl State {
                 matches!(cell.phase, Phase::Resident { .. })
                     && cell.websockets.contains_key(&websocket)
             });
-        if held_resident {
+        let swap_cancelled = self.cells.get(&id).is_some_and(|cell| cell.swap_cancelled);
+        if held_resident && swap_cancelled {
+            self.probe(Probe::WebSocketAfterSwapCancel);
+        }
+        if held_resident && !swap_cancelled {
             self.complete_request(&id, request, Ok(Route::Local), effects);
         } else {
             // A hibernatable socket can outlive residency. It follows the
@@ -6860,9 +6874,11 @@ impl State {
         self.shed_one(effects);
     }
 
-    /// The cell's local database at `epoch` failed an I/O call. Serving on
-    /// it would answer from a database the node cannot read, or cannot
-    /// trust after a failed write or sync, so reset a resident cell: a
+    /// The cell's local database at `epoch` failed an I/O call, or a
+    /// destroyed transaction left it refusing every call until it reopens.
+    /// Serving on it would answer from a database the node cannot read, or
+    /// cannot trust after a failed write or sync, or only with that
+    /// refusal, so reset a resident cell: a
     /// failed proof's recovery, which restores from the bucket. In any
     /// other phase this changes nothing: the shell marks the database where
     /// it lives, so the start, proof or stop under way fails on storage by

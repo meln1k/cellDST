@@ -10,7 +10,7 @@ return (() => {
       e.code = "ERR_INVALID_ARG_TYPE";
       throw e;
     }
-    return setTimeout(() => callback(...args), 0);
+    return __celld.__setImmediate(() => callback(...args));
   };
-  return { setImmediate, clearImmediate: (handle) => clearTimeout(handle) };
+  return { setImmediate, clearImmediate: __celld.__clearImmediate };
 })()

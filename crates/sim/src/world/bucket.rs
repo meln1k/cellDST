@@ -15,7 +15,7 @@ use super::node_log::{Flushed, LogWork};
 use super::replicator::ReplicaWork;
 use super::waker::WakerReq;
 use super::{Item, Work, World, WALL_EPOCH_MS};
-use crate::store::{Chain, Load, NoBase, Row};
+use crate::store::{Chain, Listing, Load, NoBase, Row};
 use crate::{Mutation, WriteId};
 
 /// The bucket client's timeout for one attempt (`crates/celld/bucket.rs`).
@@ -117,6 +117,8 @@ pub(super) enum StoreReq {
         cell: String,
         epoch: Epoch,
         fold: bool,
+        /// The claim it restores for took the cell over (`RestoreSpec`).
+        took_over: bool,
     },
     /// One flush of a session's bundle loop, at a log epoch.
     Bundle {
@@ -219,10 +221,13 @@ impl World {
     }
 
     /// An upload of `content` into a cell epoch's prefix lands, written by
-    /// process `writer`. Every write into a prefix goes through here, so
-    /// the oracle sees each one: who wrote it, and how far the prefix grew.
+    /// process `writer` and sent from node `region`'s region: the writer's
+    /// own, or a recovery's, which uploads a dead writer's database from
+    /// its own. Every write into a prefix goes through here, so the oracle
+    /// sees each one: who wrote it, and how far the prefix grew.
     pub(super) fn land_upload(
         &mut self,
+        region: &str,
         writer: &str,
         cell: &str,
         epoch: Epoch,
@@ -231,7 +236,7 @@ impl World {
         self.checker.upload_applied(self.t, writer, cell, epoch);
         let at_ms = WALL_EPOCH_MS + self.t;
         let owner = World::node_of(writer);
-        self.store.put(cell, epoch, content, at_ms, owner);
+        (self.store).put(region, cell, epoch, content, at_ms, owner);
         self.checker.bucket_holds(self.t, cell, epoch, content);
         self.judge_discoverable(cell);
     }
@@ -270,6 +275,17 @@ impl World {
         // Too slow: the caller gives up, and the request still applies, late.
         let slow = request_ms + response_ms > timeout;
         let lost = lost.or(slow.then_some((Failure::Ambiguous, true)));
+        // Recorded, not drawn: a failed or spiked call is a fault the
+        // liveness monitors excuse on this node.
+        let spiked = request_ms.max(response_ms) > self.config.store_latency_ms.1;
+        if lost.is_some() || spiked {
+            let lasts = if lost.is_some() {
+                timeout
+            } else {
+                request_ms + response_ms
+            };
+            self.fault_window(Some(node), self.t + lasts, false);
+        }
         match lost {
             None => Fate::Answered {
                 request_ms,
@@ -377,6 +393,36 @@ impl World {
         }
     }
 
+    /// How `node`'s shell lists the bucket's LTX now: lagging other nodes'
+    /// uploads by `SimConfig::list_lag_ms`. `None` when nothing lags.
+    pub(super) fn listing(&self, node: usize) -> Option<Listing> {
+        (self.config.list_lag_ms > 0).then(|| Listing {
+            at_ms: WALL_EPOCH_MS + self.t,
+            lag_ms: self.config.list_lag_ms,
+            viewer: self.machines[node].name.clone(),
+        })
+    }
+
+    /// A restore at `epoch` lists the chain below it: judge whether the
+    /// listing lagged a write the bucket proved (`restore-listing-behind`).
+    fn listed_chain(
+        &mut self,
+        who: &str,
+        cell: &str,
+        epoch: Epoch,
+        took_over: bool,
+        listing: &Listing,
+    ) {
+        self.stats.listings.lagged += 1;
+        if let Some((listed, held)) = self.store.listed_behind(cell, epoch, listing) {
+            match took_over {
+                true => self.stats.listings.short_takeover_restores += 1,
+                false => self.stats.listings.short_restores += 1,
+            }
+            (self.checker).restore_listing_behind(self.t, who, cell, epoch, listed, held);
+        }
+    }
+
     pub(in crate::world) fn latency(&mut self) -> u64 {
         let (lo, hi) = self.config.store_latency_ms;
         self.net_rng.range(lo, hi)
@@ -409,6 +455,19 @@ impl World {
                 acks,
             } => {
                 let result = self.store.cas_lease(&guard, &record, load);
+                if let (
+                    LeaseCasOutcome::Applied { .. },
+                    Some(delay),
+                    Some(Mutation::LeaseNudgeEcho),
+                ) = (&result, answer_ms, self.config.mutation)
+                {
+                    let nudge = Event::NudgeNodeLease {
+                        now_ms: 0,
+                        now_mono_ms: 0,
+                    };
+                    let work = Work::Deliver(nudge);
+                    self.after(delay + 1, Item::Proc { node, inc, work });
+                }
                 let opened = matches!(result, LeaseCasOutcome::Applied { .. })
                     && record.log_state == Some(LogState::Open);
                 let acks = acks.filter(|_| opened);
@@ -434,7 +493,10 @@ impl World {
                 newest,
                 epoch,
             } => {
-                self.repair_owner(node, &cell, owner, newest, epoch);
+                let own = owner.as_deref() == Some(name.as_str()) && newest == epoch;
+                if !(own && self.config.mutation == Some(Mutation::OwnerRepairUnwritten)) {
+                    self.repair_owner(node, &cell, owner, newest, epoch);
+                }
                 core(Event::OwnerRepaired { op, result: Ok(()) })
             }
             StoreReq::ReadCapacityPeers { op } => core(Event::CapacityPeersRead {
@@ -459,7 +521,7 @@ impl World {
                     .store
                     .bucket_owner(&cell)
                     .and_then(|(owner, _)| owner.map(str::to_string));
-                let outcome = match self.claims_over_lost_record(&cell, &guard) {
+                let outcome = match self.claims_over_lost_record(node, &cell, &guard) {
                     true => CasOutcome::Rejected,
                     false => self.store.cas_owner(&cell, &guard, epoch, &name),
                 };
@@ -480,10 +542,26 @@ impl World {
                     result: Ok(outcome),
                 })
             }
-            StoreReq::ReleaseOwner { op, cell, epoch } => core(Event::OwnerReleased {
-                op,
-                result: Ok(self.store.release_owner(&cell, epoch, &name)),
-            }),
+            StoreReq::ReleaseOwner { op, cell, epoch } => {
+                let result = match self.store.release_owner(&cell, epoch, &name) {
+                    CasOutcome::Applied
+                        if self.config.mutation == Some(Mutation::DropReleaseReply) =>
+                    {
+                        Err(Failure::Definite)
+                    }
+                    // Its response is lost, and the shell maps the error to
+                    // a definite failure, as production's `ReleaseOwner`
+                    // maps every one.
+                    CasOutcome::Applied
+                        if self.release_misreports.fires(self.t < self.config.chaos_ms) =>
+                    {
+                        self.stats.misreported_releases += 1;
+                        Err(Failure::Definite)
+                    }
+                    outcome => Ok(outcome),
+                };
+                core(Event::OwnerReleased { op, result })
+            }
             StoreReq::Verify { op, cell, epoch } => {
                 let record = self.store.read_owner(&cell);
                 let lost = record.is_none();
@@ -518,7 +596,7 @@ impl World {
                 epoch,
                 content,
             } => {
-                self.land_upload(&sender, &cell, epoch, &content);
+                self.land_upload(World::node_of(&sender), &sender, &cell, epoch, &content);
                 Work::Replica(ReplicaWork::Uploaded {
                     cell,
                     epoch,
@@ -549,6 +627,7 @@ impl World {
                 cell,
                 epoch,
                 fold,
+                took_over,
             } => match fold.then(|| self.fold_tail(node, inc, &cell)) {
                 Some(Err(failure)) => core(Event::RestoreCompleted {
                     op,
@@ -557,27 +636,35 @@ impl World {
                 // `epoch_chain` lists every epoch and refuses a restore into
                 // an epoch some later writer already uploaded at: this
                 // claim was superseded before its restore got here.
-                _ => Work::Replica(ReplicaWork::ChainRead {
-                    op,
-                    chain: match self.store.used_since(&cell, epoch) {
-                        true => Err(Failure::Definite),
-                        false => {
-                            self.stats.passed_by_source +=
-                                self.store.passed_by_source(&cell, epoch);
-                            self.store.read_chain(&cell, epoch)
-                        }
-                        .map_err(|NoBase| {
-                            // The restore fails. Production builds such a
-                            // chain, then fails the activation when its
-                            // restore plan finds no first position
-                            // (`calc_restore_plan`).
-                            self.checker.unrestorable(self.t, &name, &cell, epoch);
-                            Failure::Definite
-                        }),
-                    },
-                    cell,
-                    epoch,
-                }),
+                _ => {
+                    let listing = self.listing(node);
+                    let used = self.store.view(listing.as_ref()).used_since(&cell, epoch);
+                    Work::Replica(ReplicaWork::ChainRead {
+                        op,
+                        chain: match used {
+                            true => Err(Failure::Definite),
+                            false => {
+                                if let Some(listing) = &listing {
+                                    self.listed_chain(&sender, &cell, epoch, took_over, listing);
+                                }
+                                let listing = listing.as_ref();
+                                self.stats.passed_by_source +=
+                                    self.store.view(listing).passed_by_source(&cell, epoch);
+                                self.store.read_chain(&cell, epoch, listing)
+                            }
+                            .map_err(|NoBase| {
+                                // The restore fails. Production builds such a
+                                // chain, then fails the activation when its
+                                // restore plan finds no first position
+                                // (`calc_restore_plan`).
+                                self.checker.unrestorable(self.t, &name, &cell, epoch);
+                                Failure::Definite
+                            }),
+                        },
+                        cell,
+                        epoch,
+                    })
+                }
             },
             StoreReq::Gc(req) => self.gc_apply(node, req),
             StoreReq::Bundle {

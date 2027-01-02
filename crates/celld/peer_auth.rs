@@ -205,7 +205,12 @@ impl PeerAuth {
             .and_then(|value| value.parse::<u64>().ok())
             .ok_or(VerifyError::Unauthorized)?;
         let now = now_ms().map_err(|_| VerifyError::Unauthorized)?;
-        if !celld_logic::peer::within_clock_window(now, timestamp, CLOCK_WINDOW_MS) {
+        let clock_window_ms = if crate::plant::on(crate::plant::Plant::NarrowClockWindow) {
+            1_000
+        } else {
+            CLOCK_WINDOW_MS
+        };
+        if !celld_logic::peer::within_clock_window(now, timestamp, clock_window_ms) {
             return Err(VerifyError::Unauthorized);
         }
         let nonce_text = header(headers, HEADER_NONCE).ok_or(VerifyError::Unauthorized)?;

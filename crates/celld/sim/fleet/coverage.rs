@@ -19,6 +19,17 @@
 //! - **bucket**: each kind of change the bucket applied, by operation and
 //!   the shape of its key. This class is open: it has no list of the kinds
 //!   there could be, so it has no never-reached line.
+//! - **fault**: each fault injected, by kind: the injector's pauses,
+//!   partitions and steps, the operator's stops and lost records, the
+//!   bucket's faulted requests, moonpool's kills by cause, its other fault
+//!   events by kind (`moonpool-<kind>`), and the processes that exited.
+//!   **fault-enabled** counts, per kind, the seeds whose configuration
+//!   enables it, so the report names each enabled kind no seed fired
+//!   (`NEVER fault`) and each that fired in fewer than half the seeds
+//!   enabling it (`THIN fault`).
+//! - **situation**: each situation a check judges, counted where the check
+//!   judges it (`SITUATIONS`), so a check over one no seed reached shows on
+//!   the `NEVER situation` line.
 //!
 //! Counting draws nothing and records nothing in the trace, so it changes
 //! no run.
@@ -70,10 +81,108 @@ pub(super) const HINTS: &[&str] = &[
     "follower append: batch synced, not answered",
     "node log: epoch published, not installed",
     "recovery: rows past a hole discarded",
+    "ltx activation: reused local snapshot",
+];
+
+/// The situations the checks judge, each named for what it feeds.
+pub(super) const SITUATIONS: &[&str] = &[
+    // lease-delete-only-tombstone
+    "lease-delete",
+    // lease-renewal-cadence: renewals judged with no excuse.
+    "renewal-judged",
+    // lease-expiry-regress: renewals after a backward step.
+    "renewal-after-back-step",
+    // cas-outcome-matches-bucket: an ambiguous lease write that applied.
+    "lease-cas-ambiguous-applied",
+    // recovery-claim-exclusive
+    "recovery-claim-taken-over",
+    // ltx-chain-links: a put into an epoch another node owned, and an L1
+    // object judged against its L0 inputs.
+    "foreign-epoch-ltx-put",
+    "l1-judged",
+    // wake-delete-retired-only
+    "wake-entry-delete",
+    // alarm-consumption-not-repeated
+    "alarm-fired",
+    // client-op-bounded-response
+    "op-judged-healed",
+    // drain-left-record-taken-over
+    "left-record-judged",
+    // drain-token-released-by-stop: a stop moonpool cut at the chaos end,
+    // which no stop check judges.
+    "stop-cut-by-chaos-end",
+    // grace-work-not-cut: a grace that ended with pre-SIGTERM work running,
+    // and work the core cut once the grace was over.
+    "grace-ended-with-work",
+    "grace-cut-long-work",
+    // A stop moonpool killed after its own deadline.
+    "stop-killed-past-deadline",
+    // wake-obsolete-entries-collected: a delete of an entry retired for two
+    // ticks or more, and an obsolete entry judged at the end.
+    "wake-obsolete-collected",
+    "wake-entry-judged-at-end",
+    // bucket-restore-holds-acks: a cell restored from the final bucket and
+    // judged, and one whose LTX lost an object after an ack.
+    "bucket-restore-judged",
+    "bucket-restore-after-gc",
+    // paged-restore-matches-full: a page map that takes a page from an
+    // object before the plan's last.
+    "paged-page-from-earlier-object",
+    // opened-db-holds-acked: a runtime start judged against acks.
+    "start-judged-against-acks",
+    // The dup extra: a late copy landed, and one landed over a newer write.
+    "dup-landed",
+    "dup-over-newer-write",
+    // follower-ack-survives-crash: a follower's reload judged against what
+    // its machine confirmed, and one excused as its fragment closed.
+    "follower-reload-judged",
+    "follower-reload-fragment-closed",
+    // fleet-ack-backed-by-ensemble: a fleet credit judged, and one on two
+    // members.
+    "fleet-credit-judged",
+    "fleet-credit-two-members",
+    // maintenance-phases-return: passes started, a phase that ran over
+    // 15 s and returned, and one past its watchdog.
+    "maintenance-pass",
+    "maintenance-phase-near-miss",
+    "maintenance-phase-stuck",
+    // own-log-publish-lands-when-healthy: writes, writes over 5 s, and
+    // writes judged once healed.
+    "own-log-write",
+    "own-log-write-near-miss",
+    "own-log-write-healed",
+    // boot-recovery-within-bound: boots judged, boots over a live
+    // predecessor lease, and the recovery ladder's refusals of one.
+    "boot-judged",
+    "boot-against-live-predecessor",
+    "boot-recovery-attempt-failed",
+    "boot-refused-live-predecessor",
+    // recovery-surface-stale and peer-auth-no-member-refused.
+    "peer-refused-recovering",
+    "peer-auth-refused",
+    // storage-fault-classified.
+    "storage-judged",
+    "storage-judged-failure",
+    "storage-lost-frames",
+    // departed-member-released (the scale extra).
+    "departure-judged",
+    "departure-unjudged",
+    // mixed-ttl-fleet-safe (the mixed-ttl extra).
+    "mixed-ttl-run",
+    // preserve-keeps-clean-reload and preserve-resume-after-claim (the
+    // preserve extra).
+    "preserve-stop",
+    "preserve-with-snapshot",
+    "preserve-ineligible",
+    "preserve-abandoned",
+    "preserve-abandoned-excused",
+    "preserve-marker-written",
+    "preserve-resumed",
+    "preserve-resume-judged",
 ];
 
 /// Every class with a closed list of names, in report order.
-fn closed_classes() -> [(&'static str, Vec<&'static str>); 8] {
+fn closed_classes() -> [(&'static str, Vec<&'static str>); 9] {
     [
         ("effect", EFFECTS.to_vec()),
         ("event", EVENTS.to_vec()),
@@ -86,6 +195,7 @@ fn closed_classes() -> [(&'static str, Vec<&'static str>); 8] {
         ("phase", PHASES.to_vec()),
         ("peer-request", PEER_REQUESTS.to_vec()),
         ("hint", HINTS.to_vec()),
+        ("situation", SITUATIONS.to_vec()),
     ]
 }
 
@@ -158,6 +268,46 @@ impl Tally {
 
 /// How many times a run reached each thing, by class and name.
 pub(super) type Coverage = BTreeMap<(&'static str, String), u64>;
+
+/// The fault kinds a run of `options` enables, which each should fire in at
+/// least half the seeds that enable them.
+pub(super) fn enabled_faults(options: super::options::NodeOptions) -> Vec<&'static str> {
+    let mut kinds = vec![
+        "pause",
+        "partition",
+        "step-back",
+        "step-forward",
+        "kill-crash",
+        "kill-crash_and_wipe",
+        "store-unavailable",
+        "store-lost-response",
+        "store-slow",
+        "store-partitioned",
+    ];
+    let extras = options.extras;
+    if extras.drain {
+        kinds.push("drain-stop");
+    }
+    if extras.lost_record {
+        kinds.push("lost-record");
+    }
+    if extras.hang {
+        kinds.push("store-hang");
+    }
+    if extras.dup {
+        kinds.push("store-duplicate");
+    }
+    if extras.stall {
+        kinds.extend(["bucket-stall", "long-pause"]);
+    }
+    if extras.preserve {
+        kinds.push("preserve-stop");
+    }
+    if extras.scale {
+        kinds.extend(["departure", "join"]);
+    }
+    kinds
+}
 
 /// The coverage of one run: every process's tally, and every change the
 /// bucket applied, as `(operation, key)`.
@@ -239,6 +389,14 @@ impl Swept {
                 rows.entry((class, name.to_string())).or_default();
             }
         }
+        // Each fault kind some seed enabled has a row, reached or not.
+        let enabled: Vec<(String, u64)> = (self.reached.iter())
+            .filter(|((class, _), _)| *class == "fault-enabled")
+            .map(|((_, name), (seeds, _))| (name.clone(), *seeds))
+            .collect();
+        for (name, _) in &enabled {
+            rows.entry(("fault", name.clone())).or_default();
+        }
         if full {
             for ((class, name), (seeds, times)) in &rows {
                 lines.push(format!("COVER\t{class}\t{name}\t{seeds}\t{times}"));
@@ -252,6 +410,20 @@ impl Swept {
                 .collect();
             lines.push(format!("NEVER {class}: {}", never.join(" ")));
         }
+        let fault = |name: &String| {
+            rows.get(&("fault", name.clone()))
+                .map_or(0, |(seeds, _)| *seeds)
+        };
+        let never: Vec<&str> = (enabled.iter())
+            .filter(|(name, _)| fault(name) == 0)
+            .map(|(name, _)| name.as_str())
+            .collect();
+        lines.push(format!("NEVER fault: {}", never.join(" ")));
+        let thin: Vec<String> = (enabled.iter())
+            .filter(|(name, seeds)| 2 * fault(name) < *seeds)
+            .map(|(name, seeds)| format!("{name} {}/{seeds}", fault(name)))
+            .collect();
+        lines.push(format!("THIN fault: {}", thin.join(" ")));
         lines
     }
 }

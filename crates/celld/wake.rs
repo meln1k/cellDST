@@ -466,6 +466,11 @@ impl WakeFlusher {
                 obsolete.insert(celld_logic::wake::entry_key(at_ms, cell, previous.id));
             }
         }
+        if crate::plant::on(crate::plant::Plant::InclusiveWakeRetire) {
+            if let Some(at_ms) = proof.0.at_ms {
+                obsolete.insert(celld_logic::wake::entry_key(at_ms, cell, proof.0.id));
+            }
+        }
         for key in obsolete {
             if let Err(error) = bucket.delete(&key).await {
                 warn!(%cell, %key, %error, "wake eager entry delete failed; collector will retry");
@@ -615,7 +620,11 @@ impl Collector {
                 };
                 let mut refresh = None;
                 for (key, entry) in entries {
-                    if record.is_some_and(|record| record.retires(entry.id)) {
+                    let retired = record.is_some_and(|record| record.retires(entry.id));
+                    let retired = retired
+                        && (!crate::plant::on(crate::plant::Plant::CollectorExactOnly)
+                            || record.is_some_and(|record| record.id == entry.id));
+                    if retired {
                         // No mutation completion changes eligibility. Failure,
                         // timeout, or task cancellation is retried by another LIST.
                         if let Err(error) = bucket.delete(&key).await {

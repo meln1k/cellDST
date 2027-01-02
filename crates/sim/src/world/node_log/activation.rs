@@ -57,6 +57,7 @@ impl World {
                     now_ms: 0,
                     now_mono_ms: 0,
                 };
+                self.machines[node].proc_mut().watch.nudges += 1;
                 self.deliver(node, 1, nudge);
             }
         }

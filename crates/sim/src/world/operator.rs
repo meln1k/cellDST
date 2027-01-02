@@ -43,8 +43,13 @@ pub(super) enum OperatorWork {
     Rebalance { cells: usize },
     /// The node adopts a new application generation.
     Deploy { max_age_ms: u64 },
-    /// A deploy's forced moves should all be done.
-    DeployDue { generation: u64, max_age_ms: u64 },
+    /// A deploy's forced moves should all be done, counting from `since`:
+    /// the deploy, or the end of the last fault that touched the node.
+    DeployDue {
+        generation: u64,
+        max_age_ms: u64,
+        since: u64,
+    },
 }
 
 impl World {
@@ -58,6 +63,7 @@ impl World {
             OperatorWork::Rebalance { .. } if !self.may_rebalance(node) => {}
             OperatorWork::Evict { cell } => self.evict(node, cell),
             OperatorWork::Nudge => {
+                self.machines[node].proc_mut().watch.nudges += 1;
                 let event = Event::NudgeNodeLease {
                     now_ms: 0,
                     now_mono_ms: 0,
@@ -69,7 +75,8 @@ impl World {
             OperatorWork::DeployDue {
                 generation,
                 max_age_ms,
-            } => self.judge_deploy(node, generation, max_age_ms),
+                since,
+            } => self.deploy_due(node, generation, max_age_ms, since),
         }
     }
 
@@ -107,13 +114,18 @@ impl World {
     }
 
     pub(super) fn operator(&mut self, act: Act) {
-        if self.t + CLIENTS_STOP_BEFORE_END_MS >= self.config.duration_ms {
+        if self.t + CLIENTS_STOP_BEFORE_END_MS >= self.config.run_ms() {
             return;
         }
         let up: Vec<usize> = (0..self.machines.len())
             .filter(|&node| self.machines[node].up())
             .collect();
-        if let Some(&node) = self.op_rng.pick(&up) {
+        // With the quiet extra, shutdowns end with the chaos: a drain or a
+        // preserve holds the fleet unsettled for a while after it.
+        let held = self.config.extras.quiet
+            && !self.in_chaos()
+            && matches!(act, Act::Drain | Act::Preserve);
+        if let Some(&node) = self.op_rng.pick(&up).filter(|_| !held) {
             let work = match act {
                 Act::Evict => {
                     let cell = format!("c{}", self.op_rng.below(self.config.cells as u64));
@@ -129,6 +141,9 @@ impl World {
                     max_age_ms: *self.op_rng.pick(&[0, 1_000, 10_000]).unwrap(),
                 }),
             };
+            if !matches!(act, Act::Nudge) {
+                self.operator_acts.insert(node, self.t);
+            }
             // Through the process's queue, so a pause holds it back.
             self.work(node, 0, work);
         }
@@ -160,10 +175,9 @@ impl World {
             now_mono_ms: 0,
             // The planted bug forces every move at once, as celld did for a
             // cell still working once its minute was up.
-            max_age_ms: if self.config.mutation == Some(Mutation::CutWorkEarly) {
-                0
-            } else {
-                max_age_ms
+            max_age_ms: match self.config.mutation {
+                Some(Mutation::CutWorkEarly) => 0,
+                _ => max_age_ms,
             },
             eager_classes: Vec::new(),
         };
@@ -172,15 +186,36 @@ impl World {
         let since = self.mono(node);
         self.machines[node].proc_mut().deploy_age = Some((since, max_age_ms));
         self.drive(node, event);
-        // Watched only for a deploy in a quiet fleet: a fault can hold a
-        // move back for as long as it lasts.
-        if self.settled() {
+        // A fault can hold a move back for as long as it lasts: the judge
+        // restarts the clock at the end of any fault that touched the node
+        // (`judge_deploy`).
+        let work = OperatorWork::DeployDue {
+            generation,
+            max_age_ms,
+            since: self.t,
+        };
+        self.work(node, max_age_ms + DEPLOY_SLACK_MS, Work::Operator(work));
+    }
+
+    /// A deploy's moves are due, counting from `since`: judge them, unless
+    /// the deploy no longer counts, or a fault that touched the node or the
+    /// bucket since ended after `since`, which starts the count again.
+    fn deploy_due(&mut self, node: usize, generation: u64, max_age_ms: u64, since: u64) {
+        let p = self.machines[node].proc();
+        if p.generation != generation || p.shutdown.is_some() || p.state.is_fenced() {
+            return;
+        }
+        if let Some(end) = (self.fault_end(node, since, self.t)).filter(|end| *end > since) {
             let work = OperatorWork::DeployDue {
                 generation,
                 max_age_ms,
+                since: end,
             };
-            self.work(node, max_age_ms + DEPLOY_SLACK_MS, Work::Operator(work));
+            let delay = end.saturating_sub(self.t) + max_age_ms + DEPLOY_SLACK_MS;
+            self.work(node, delay, Work::Operator(work));
+            return;
         }
+        self.judge_deploy(node, generation, max_age_ms);
     }
 
     /// The core admitted an eviction, or refused it at once.

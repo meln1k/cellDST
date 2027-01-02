@@ -287,3 +287,46 @@ fn a_drain_admits_the_gate_of_work_it_waits_for() {
     let (admitted, effects) = gate_admitted(&mut state);
     assert!(!admitted, "a gate after the grace: {effects:?}");
 }
+
+/// A condemned heap's forced swap cancels the cell's work once and waits for
+/// it to end. A message on a hibernatable WebSocket after that cancel queues
+/// for the restarted runtime: admitted, its handler was work nothing
+/// cancelled, whose gates the swap refuses, so each waited on the other.
+#[test]
+fn a_forced_swap_queues_a_websocket_message_after_its_cancel() {
+    let mut state = State::new("holder", config());
+    activate(&mut state, 1, "a", 1);
+    on_event(
+        &mut state,
+        Event::WebSocketOpened {
+            cell: "a".into(),
+            websocket: 1,
+            kind: WebSocketKind::Hibernatable,
+        },
+    );
+    busy(&mut state, 10, "a");
+    let effects = on_event(
+        &mut state,
+        Event::HeapsCondemned {
+            heaps: vec![isolate::HeapId::new(1)],
+            now_mono_ms: 300,
+        },
+    );
+    assert_eq!(cancelled(&effects, "a"), [10], "{effects:?}");
+    let effects = on_event(
+        &mut state,
+        Event::WebSocketRequestAt {
+            request: 11,
+            cell: "a".into(),
+            websocket: 1,
+            now_ms: 310,
+            now_mono_ms: 310,
+        },
+    );
+    assert!(
+        !(effects.iter()).any(|effect| matches!(effect, Effect::Complete { request: 11, .. })),
+        "the message reached the quiescing runtime: {effects:?}"
+    );
+    let effects = on_event(&mut state, Event::ActivityFinished { request: 10 });
+    assert!(moves(&effects, "a"), "the swap waits: {effects:?}");
+}

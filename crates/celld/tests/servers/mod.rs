@@ -258,7 +258,8 @@ fn ready(mut command: Command, announced: &str) -> Option<(Server, u16)> {
 }
 
 /// The port right after the first `prefix` in `logs`.
-fn announced_port(logs: &str, prefix: &str) -> Option<u16> {
+#[allow(dead_code)]
+pub fn announced_port(logs: &str, prefix: &str) -> Option<u16> {
     let after = &logs[logs.find(prefix)? + prefix.len()..];
     let digits = after.split(|c: char| !c.is_ascii_digit()).next()?;
     digits.parse().ok()

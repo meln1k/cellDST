@@ -193,7 +193,7 @@ impl World {
                 }
                 self.next_beat(id, gather_at);
             }
-            Step::Gather => match self.gather_session(&generation) {
+            Step::Gather => match self.gather_session(&owner, &generation, &me, now) {
                 Ok(()) => {
                     let delay = self.latency();
                     self.after(
@@ -249,8 +249,17 @@ impl World {
     /// Without a witness, a session that may have fleet acks is missing
     /// some: recovery waits for every undecided member, then declares the
     /// bounded loss, as production does. A session that never proved
-    /// anything has nothing to lose, and seals what it gathered.
-    fn gather_session(&mut self, session: &str) -> Result<(), Failure> {
+    /// anything has nothing to lose, and seals what it gathered. A loss is
+    /// declared only once a fresh heartbeat lands (`confirm_claim`).
+    fn gather_session(
+        &mut self,
+        owner: &str,
+        session: &str,
+        me: &str,
+        now: u64,
+    ) -> Result<(), Failure> {
+        // Uploaded from the recovering node's region, in the dead one's name.
+        let region = World::node_of(me).to_string();
         let entry = self.session(session);
         let (dead, proved) = (self.who_at(entry.node, entry.inc), entry.proved);
         self.judge_activated(session);
@@ -266,16 +275,20 @@ impl World {
         if verdict == FoldVerdict::Refuse {
             return Err(Failure::Ambiguous);
         }
+        let declares = matches!(verdict, FoldVerdict::DeclareLoss { .. });
+        if declares && !self.store.beat_recovery(owner, session, me, now) {
+            return Err(Failure::Ambiguous);
+        }
         for member in gathered.answering {
             let disk = &mut self.machines[member].disk.log;
             disk.sealed.insert(session.to_string());
         }
         // Every bundle of the session, then what the followers hold.
         for ((cell, epoch), content) in self.store.bundle_rows(session, None) {
-            self.land_upload(&dead, &cell, epoch, &content);
+            self.land_upload(&region, &dead, &cell, epoch, &content);
         }
         for ((cell, epoch), content) in gathered.copies {
-            self.land_upload(&dead, &cell, epoch, &content);
+            self.land_upload(&region, &dead, &cell, epoch, &content);
         }
         // Declared once what the recovery restores is in, so it forgives
         // only what it could not restore.

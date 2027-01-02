@@ -29,12 +29,13 @@ use anyhow::anyhow;
 use anyhow::Context;
 use bytes::Bytes;
 use futures_util::stream::BoxStream;
-use futures_util::StreamExt;
+use futures_util::{StreamExt, TryStreamExt};
 use object_store::aws::AmazonS3Builder;
 use object_store::aws::S3ConditionalPut;
 use object_store::azure::authority_hosts;
 use object_store::azure::AzureConfigKey;
 use object_store::azure::MicrosoftAzureBuilder;
+use object_store::buffered::BufWriter;
 use object_store::gcp::GoogleCloudStorageBuilder;
 use object_store::list::PaginatedListOptions;
 use object_store::list::PaginatedListStore;
@@ -56,11 +57,24 @@ use object_store::PutPayload;
 use object_store::RetryConfig;
 use object_store::UpdateVersion;
 use std::borrow::Cow;
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncWriteExt};
 
 /// The stored form of an empty blob key segment. See [`Bucket::blob_path`].
 const EMPTY_SEGMENT: &str = "%";
+
+/// The request size of [`Bucket::put_stream`] and [`Bucket::get_stream`]. A part
+/// must clear the stores' 5 MiB multipart floor, and 10,000 parts, the
+/// stores' ceiling, then hold 80 GiB.
+const TRANSFER_PART: usize = 8 << 20;
+
+/// The requests [`Bucket::put_stream`] and [`Bucket::get_stream`] keep in
+/// flight. They share the link, and each must finish inside the client's
+/// 15 s request bound, so two of 8 MiB still pass over a link of about
+/// 1.1 MB/s.
+const TRANSFER_CONCURRENCY: usize = 2;
 
 /// Explicit credentials for a managed installation; everything else comes
 /// from the standard `AWS_*` environment.
@@ -533,36 +547,14 @@ fn user_metadata(attributes: &Attributes) -> Vec<(String, String)> {
         .collect()
 }
 
-/// The paginated listing an injected store cannot serve.
-///
-/// A test build constructs a bucket over plain injected stores, and a
-/// paginated listing serves an operator command rather than a node
-/// decision, so no injected store reaches one. Refusing is louder than an
-/// empty page, which a caller would read as a fleet that holds no cells.
-#[cfg(celld_internal_tests)]
-#[derive(Debug)]
-struct UnpaginatedStore;
-
-#[cfg(celld_internal_tests)]
-#[async_trait::async_trait]
-impl PaginatedListStore for UnpaginatedStore {
-    async fn list_paginated(
-        &self,
-        _prefix: Option<&str>,
-        _options: PaginatedListOptions,
-    ) -> object_store::Result<object_store::list::PaginatedListResult> {
-        Err(object_store::Error::NotSupported {
-            source: "an injected store serves no paginated listing".into(),
-        })
-    }
-}
-
 impl Bucket {
-    /// Builds a bucket over injected ordinary and conditional-write stores.
+    /// Builds a bucket over injected ordinary, paginated-listing and
+    /// conditional-write stores.
     #[cfg(celld_internal_tests)]
     #[doc(hidden)]
     pub fn with_stores(
         store: Arc<dyn ObjectStore>,
+        paginated: Arc<dyn PaginatedListStore>,
         cas_store: Arc<dyn ObjectStore>,
         backend: StorageBackend,
         name: String,
@@ -570,7 +562,7 @@ impl Bucket {
     ) -> Self {
         Self {
             store,
-            paginated: Arc::new(UnpaginatedStore),
+            paginated,
             cas_store,
             backend,
             name,
@@ -957,6 +949,84 @@ impl Bucket {
             .await
             .with_context(|| format!("write {}://{}/{key}", self.scheme(), self.name))?;
         Ok(())
+    }
+
+    /// Write a body too large for one request, such as a container image
+    /// tar. The client bounds every request at 15 s and every operation's
+    /// retries at 30 s, so one `PUT` of a gigabyte fails on any link slower
+    /// than about 70 MB/s. A body under [`TRANSFER_PART`] goes out as one
+    /// `PUT`, a larger one as a multipart upload of [`TRANSFER_PART`]-sized
+    /// parts, at most [`TRANSFER_CONCURRENCY`] in flight, each its own
+    /// request.
+    ///
+    /// `commit` runs beside the copy and decides whether the object is
+    /// published: the key appears only when the body ended and `commit`
+    /// succeeded, and on any error the parts are discarded. A cancelled
+    /// write, or a failed completion, leaves an incomplete multipart upload
+    /// behind, which only an AbortIncompleteMultipartUpload lifecycle rule
+    /// removes.
+    pub async fn put_stream(
+        &self,
+        key: &str,
+        mut body: impl AsyncRead + Unpin,
+        commit: impl Future<Output = anyhow::Result<()>>,
+    ) -> anyhow::Result<()> {
+        let key = self.key(key);
+        let mut upload =
+            BufWriter::with_capacity(self.store.clone(), Path::from(key.as_str()), TRANSFER_PART)
+                .with_max_concurrency(TRANSFER_CONCURRENCY);
+        let copy = async {
+            tokio::io::copy(&mut body, &mut upload)
+                .await
+                .map_err(anyhow::Error::from)
+        };
+        let written = match tokio::try_join!(copy, commit) {
+            Ok(_) => upload.shutdown().await.map_err(anyhow::Error::from),
+            Err(error) => {
+                if let Err(error) = upload.abort().await {
+                    tracing::warn!(%error, key, "a refused streamed write could not be aborted");
+                }
+                Err(error)
+            }
+        };
+        written.with_context(|| format!("write {}://{}/{key}", self.scheme(), self.name))
+    }
+
+    /// The object at `key` as a stream of [`TRANSFER_PART`]-sized ranged
+    /// reads, at most [`TRANSFER_CONCURRENCY`] in flight, each its own
+    /// request, and its size: the read half of [`Bucket::put_stream`].
+    /// `None` when the key does not exist.
+    pub async fn get_stream(
+        &self,
+        key: &str,
+    ) -> anyhow::Result<Option<(BoxStream<'static, std::io::Result<Bytes>>, u64)>> {
+        let key = self.key(key);
+        let path = Path::from(key.as_str());
+        let label = format!("read {}://{}/{key}", self.scheme(), self.name);
+        let size = match self.store.head(&path).await {
+            Ok(meta) => meta.size,
+            Err(Error::NotFound { .. }) => return Ok(None),
+            Err(error) => return Err(anyhow!(error).context(label)),
+        };
+        let store = self.store.clone();
+        let body = futures_util::stream::iter((0..size).step_by(TRANSFER_PART))
+            .map(move |start| {
+                let (store, path) = (store.clone(), path.clone());
+                let end = size.min(start + TRANSFER_PART as u64);
+                // Each read runs as its own task. A consumer can stop
+                // reading for longer than the request bound, as the engine
+                // does while it unpacks a large layer, and a read that
+                // advanced only when polled would then time out.
+                crate::asyncrt::spawn(async move { store.get_range(&path, start..end).await })
+            })
+            .buffered(TRANSFER_CONCURRENCY)
+            .map(move |read| match read {
+                Ok(range) => range.map_err(|error| anyhow!(error)),
+                Err(panic) => Err(anyhow!(panic)),
+            })
+            .map_err(move |error| std::io::Error::other(format!("{label}: {error}")))
+            .boxed();
+        Ok(Some((body, size)))
     }
 
     /// Size plus one user-metadata value (`x-amz-meta-*` / `x-goog-meta-*`

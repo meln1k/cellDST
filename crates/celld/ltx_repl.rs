@@ -927,10 +927,14 @@ struct Cell {
     /// Notified when `synced_seq` advances (or a sync fails), waking waiters.
     ready: Notify,
     /// The database failed: a capture found frames a commit wrote gone, or
-    /// a turn failed an I/O call on it ([`LtxRepl::mark_failed`]). The node
-    /// can no longer read or trust it, so every durability wait, eviction
+    /// a turn failed an I/O call on it or left it failed closed
+    /// ([`LtxRepl::mark_failed`]). The node can no longer read or trust it,
+    /// or serve from it until it reopens, so every durability wait, eviction
     /// and release of this epoch fails from now on with
-    /// `DatabaseUnreadable`, and the core discards it. Sticky, so the core
+    /// `DatabaseUnreadable`, and the core discards it. A failed-closed
+    /// database whose file is sound is discarded too: then no path, such as
+    /// a cancelled eviction, returns the cell to service on it, and a disk
+    /// that ran full gets its space back. Sticky, so the core
     /// reaches that whichever order the turn's report and a proof's answer
     /// arrive in.
     failed: AtomicBool,
@@ -2425,6 +2429,9 @@ impl LtxRepl {
             })
             .await?
         };
+        if reused {
+            crate::asyncrt::hint!("ltx activation: reused local snapshot").await;
+        }
         let mut restored = reused;
         let mut remote_restore = None;
         let mut paged_vfs_name: Option<String> = None;
@@ -3515,10 +3522,9 @@ impl LtxRepl {
         });
     }
 
-    /// Whether a stream is resident: a stop that is retried after the stream
-    /// stopped must not stop it again.
-    /// A turn failed an I/O call on `cell`'s database at `epoch`: mark it
-    /// failed ([`Cell::failed`]). Each host calls this as the turn ends,
+    /// A turn failed an I/O call on `cell`'s database at `epoch`, or left
+    /// it refusing every request until it reopens: mark it failed
+    /// ([`Cell::failed`]). Each host calls this as the turn ends,
     /// before it reports the failure to the core.
     pub fn mark_failed(&self, cell: &str, epoch: u64) {
         let handle = (self.cells.lock().unwrap())
@@ -3540,6 +3546,8 @@ impl LtxRepl {
         }
     }
 
+    /// Whether a stream is resident: a stop that is retried after the stream
+    /// stopped must not stop it again.
     pub(crate) fn is_resident(&self, cell: &str, epoch: u64) -> bool {
         self.cells
             .lock()
@@ -4070,13 +4078,18 @@ impl LtxRepl {
             asyncrt::on_disk(move || close_replica_for_reload(&handle, &cell, epoch)).await?;
         }
         let path = self.db_path(cell, epoch);
-        anyhow::ensure!(
-            self.ltx_host
-                .metadata(&path)
-                .is_ok_and(|metadata| metadata.is_file),
-            "resident database is missing: {}",
-            path.display()
-        );
+        // A metadata call is disk work, done off the async thread as the
+        // rest of the close is.
+        let present = {
+            let (ltx_host, path) = (self.ltx_host.clone(), path.clone());
+            asyncrt::on_disk(move || {
+                ltx_host
+                    .metadata(&path)
+                    .is_ok_and(|metadata| metadata.is_file)
+            })
+            .await
+        };
+        anyhow::ensure!(present, "resident database is missing: {}", path.display());
         Ok(())
     }
 

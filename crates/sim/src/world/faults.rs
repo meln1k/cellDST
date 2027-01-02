@@ -10,7 +10,8 @@
 //! Slow follower disks, memory surges and condemned heaps have streams of
 //! their own.
 
-use super::{mono_ms, Item, World};
+use super::liveness::RESTART_LEASES_MAX;
+use super::{mono_ms, Item, Time, World};
 use crate::{Faults, Rng};
 
 /// A fault drawn per call (`Faults::start_failures` and the like): its rate,
@@ -101,7 +102,7 @@ impl World {
             let gap = self.gray_gap();
             self.after(gap, Item::Gray);
         }
-        if self.config.faults.surges > 0.0 && self.config.memory.is_some() {
+        if self.config.faults.surges > 0.0 && self.config.memory_model().is_some() {
             let gap = self.surge_gap();
             self.after(gap, Item::Surge);
         }
@@ -158,7 +159,7 @@ impl World {
             p.surge = Some((mb << 20, until));
             self.stats.surges += 1;
             self.note(|| format!("n{node}'s memory surges by {mb} MB for {duration} ms"));
-            self.disturbed_until(until);
+            self.fault_window(Some(node), until, true);
         }
         let gap = self.surge_gap();
         self.after(gap, Item::Surge);
@@ -183,7 +184,7 @@ impl World {
         self.note(|| {
             format!("n{node}'s follower disk slows by up to {latency} ms for {duration} ms")
         });
-        self.disturbed_until(self.t + duration);
+        self.fault_window(Some(node), self.t + duration, true);
         let gap = self.gray_gap();
         self.after(gap, Item::Gray);
     }
@@ -272,12 +273,12 @@ impl World {
         self.stats.pauses += 1;
         let kind = if suspend { "suspend" } else { "pause" };
         self.note(|| format!("{kind} n{node}#{inc} for {duration} ms"));
-        self.disturbed_until(self.t + duration);
+        self.fault_window(Some(node), self.t + duration, true);
         self.after(duration, Item::Resume { node, inc });
     }
 
     pub(super) fn resume(&mut self, node: usize, inc: u64) {
-        let (t, slow) = (self.t, self.config.faults.slow_mono_clock);
+        let (t, slow) = (self.t, self.slow_mono(node));
         let m = &mut self.machines[node];
         let Some(p) = m.proc.as_mut().filter(|_| m.inc == inc) else {
             return;
@@ -285,7 +286,7 @@ impl World {
         p.paused_until = None;
         if let Some(at) = p.suspended_at.take() {
             // The monotonic clock did not count the time it was suspended.
-            p.mono_base -= mono_ms(slow, t) - mono_ms(slow, at);
+            p.mono_base = (p.mono_base).wrapping_sub(mono_ms(slow, t) - mono_ms(slow, at));
         }
         self.note(|| format!("resume n{node}#{inc}"));
     }
@@ -307,7 +308,7 @@ impl World {
         let duration = self.fault_rng.range(100, max);
         self.stats.partitions += 1;
         self.note(|| format!("partition n{node} ({mode:?}) for {duration} ms"));
-        self.disturbed_until(self.t + duration);
+        self.fault_window(Some(node), self.t + duration, true);
         self.after(
             duration,
             Item::Heal {
@@ -332,18 +333,38 @@ impl World {
     /// expired by the time the new one starts, as with a real restart that
     /// takes a while. A preserved process's replacement starts at once.
     pub(super) fn schedule_restart(&mut self, node: usize) {
-        let ttl = self.config.ttl_ms;
+        let ttl = self.config.longest_ttl();
         let delay = if self.machines[node].reload.is_some() {
             // A planned replacement is already waiting to start.
             self.op_rng.range(10, 300)
         } else {
-            self.fault_rng.range(ttl, 3 * ttl)
+            self.fault_rng.range(ttl, RESTART_LEASES_MAX * ttl)
         };
-        if self.t < self.config.chaos_ms {
-            // A restart after the chaos is the system's own business, but
-            // one a fault caused is part of the fault.
-            self.disturbed_until(self.t + delay);
-        }
+        // Down until it restarts, whatever killed it. A restart after the
+        // chaos is the system's own business, but one a fault caused is part
+        // of the fault.
+        let caused = self.t < self.config.chaos_ms;
+        self.fault_window(Some(node), self.t + delay, caused);
         self.after(delay, Item::Restart { node });
+    }
+
+    /// A fault touches `node`, or the whole bucket for `None`, from now
+    /// until `until`: the per-node windows the judges excuse (`fault_end`).
+    /// One that `disturbs` the fleet also holds the probe back until then
+    /// (`disturbed_until`).
+    pub(super) fn fault_window(&mut self, node: Option<usize>, until: Time, disturbs: bool) {
+        if disturbs {
+            self.disturbed_until(until);
+        }
+        self.fault_spans.push((node, self.t, until));
+    }
+
+    /// The latest end of a fault touching `node` or the whole bucket that
+    /// overlaps `[from, to]`.
+    pub(super) fn fault_end(&self, node: usize, from: Time, to: Time) -> Option<Time> {
+        (self.fault_spans.iter())
+            .filter(|(n, start, end)| n.is_none_or(|n| n == node) && *start <= to && *end >= from)
+            .map(|(_, _, end)| *end)
+            .max()
     }
 }

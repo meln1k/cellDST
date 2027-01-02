@@ -567,8 +567,9 @@ struct AdmittedCellRequest {
 /// How a turn's report reaches the host. `drive_cell` calls it with what
 /// `take_turn_report` drained. It caches each alarm move on the cell's
 /// handle and reports a real change to the cell observer, and marks each
-/// cell's database that failed an I/O call failed (`LtxRepl::mark_failed`)
-/// before it reports that too. Both
+/// cell's database that failed an I/O call, or that a destroyed transaction
+/// left failed closed, failed (`LtxRepl::mark_failed`) before it reports
+/// that too. Both
 /// send before the turn's activity can end, so the core resets the cell
 /// before it releases what may be the cell's last activity.
 #[doc(hidden)]
@@ -2337,7 +2338,8 @@ enum Wake {
     /// call inside JavaScript so the enclosing event can catch the failure.
     PendingEventIdle,
     /// Nothing of its own is outstanding, but another event of the same cell
-    /// still could settle it. Look in and see.
+    /// still could settle it, or its `waitUntil` work has settled. Look in
+    /// and see.
     Poll,
 }
 
@@ -2375,6 +2377,11 @@ async fn wake(ops: &mut Ops, entry: &mut js::InFlight, budget: Duration) -> Wake
         adopt(ops, entry.take_handed_ops());
         if entry.io_context().take_instance_ended() {
             return Wake::InstanceEnded;
+        }
+        // Its `waitUntil` work settled, perhaps in another event's turn, and
+        // only a turn of its own can retire it (`js::Background`).
+        if entry.io_context().take_background_settled() {
+            return Wake::Poll;
         }
         // A WorkerEntrypoint call is its own PendingEvent. When no referenced
         // native operation can move it, reject that call inside JavaScript.
@@ -2472,8 +2479,15 @@ async fn wake(ops: &mut Ops, entry: &mut js::InFlight, budget: Duration) -> Wake
                     None => continue,
                 }
             };
+            // A hand-off or settled `waitUntil` work wakes this wait too;
+            // the next pass takes it, after sampling cancellation below.
+            let context = entry.io_context();
             let next = if ops.is_empty() {
-                asyncrt::sleep(CANCELLATION_TICK).await;
+                asyncrt::select_biased! {
+                    "a hand-off or settled waitUntil work wins a tie with lifecycle cancellation sampling";
+                    _ = context.handed_ready() => {},
+                    _ = asyncrt::sleep(CANCELLATION_TICK) => {},
+                }
                 None
             } else {
                 asyncrt::select_biased! {
@@ -2482,6 +2496,7 @@ async fn wake(ops: &mut Ops, entry: &mut js::InFlight, budget: Duration) -> Wake
                         Some((op, result)) => Wake::Op(op, result),
                         None => Wake::Idle,
                     }),
+                    _ = context.handed_ready() => None,
                     _ = asyncrt::sleep(CANCELLATION_TICK) => None,
                 }
             };
@@ -3032,8 +3047,8 @@ async fn drive_worker_on_cell(affiliation: crate::pool::Affiliation, job: crate:
     .await;
 }
 
-/// Report a turn's alarm moves, and the databases that failed an I/O call
-/// in it, to the host.
+/// Report a turn's alarm moves, and the databases it left failed closed,
+/// to the host.
 ///
 /// The host otherwise hears about a cell's alarm only when the request
 /// finishes, because `ActivityGuard` reports it on drop. That is too late

@@ -1,10 +1,9 @@
 //! A celld node as a moonpool process.
 
-use super::core_view::CoreView;
-use super::coverage::SharedTally;
+use super::core_view::{CoreView, HeardPeer};
 use super::options::{Mutation, NodeOptions, Posture};
 use super::run::{Bundle, Config, Run};
-use super::shutdown::{drain_and_seal, judge_stop, Shutdown};
+use super::shutdown::{drain_and_seal, judge_stop, preserve_and_seal, Shutdown, StopWindow};
 use crate::accept_backoff::AcceptBackoff;
 use crate::actor::{
     Actor, ActorHostServices, ActorIdentity, ActorServices, AdmissionLimits, AppHandle,
@@ -12,7 +11,7 @@ use crate::actor::{
 };
 use crate::asyncrt::{self, Exec, ProcessGate, ProviderExec};
 use crate::cell_host::CellHost;
-use crate::sim::io::cell_host::SimCellHost;
+use crate::sim::io::cell_host::{HostOptions, HostPlants, SimCellHost};
 use crate::sim::io::store::WorldLink;
 use crate::sim::moonpool::clock::WorldWallClock;
 use crate::sim::moonpool::wire::{self, Serving, Wire, WireHandoffTransport, WireLogTransport};
@@ -82,6 +81,11 @@ impl asyncrt::CoreObserver for Watch {
     fn hint(&self, label: &'static str) {
         self.core.tally.lock().unwrap().hint(label);
     }
+
+    fn shell(&self, note: asyncrt::ShellNote) {
+        let at_ms = crate::sim::moonpool::clock::world_wall_ms(&self.time);
+        self.core.shell.lock().unwrap().push((at_ms, note));
+    }
 }
 
 pub(super) struct CelldNode {
@@ -104,11 +108,21 @@ impl Process<Bundle> for CelldNode {
         }
         let run = Run::shared(ctx.state(), &self.config);
         let ip = ctx.my_ip().to_string();
+        // Machine `k`, whose node is `nk`, is named by its host,
+        // `10.0.1.(k+1)`, which moonpool never reuses. Without retirements
+        // that is the process's rank in its group; with the scale extra a
+        // spawned process takes the next rank of a group a retirement
+        // shrank, which can be a live node's.
+        let k = (ip.rsplit_once('.'))
+            .and_then(|(_, host)| host.parse::<usize>().ok())
+            .and_then(|host| host.checked_sub(1))
+            .expect("a machine's IP ends in its host, from 1");
         let bundle = ctx.providers().clone();
         let gate = Arc::new(ProcessGate::default());
+        let world = moonpool_sim::SimTimeProvider::new(bundle.world.clone());
+        let wall_ms = move || crate::sim::moonpool::clock::world_wall_ms(&world);
         let booted_ms = bundle.providers.time().now().as_millis() as u64;
-        let fresh_names = self.config.fresh_names;
-        let (core, clock) = run.boot(ctx.client_id(), fresh_names, &ip, booted_ms, &gate);
+        let (core, clock) = run.boot(k, &self.config, &ip, booted_ms, &gate, wall_ms());
         let node = core.node.clone();
         let process = core.process.clone();
         let disk = crate::node_disk::NodeDisk::new(bundle.providers.storage().clone());
@@ -175,6 +189,12 @@ impl Process<Bundle> for CelldNode {
         run.note(format!(
             "{process} exited {why}: {reason}; the supervisor restarts it in {delay} ms"
         ));
+        run.exited(&process, &node, wall_ms(), &reason);
+        run.tally_fault(if why == "unasked" {
+            "exit-unasked"
+        } else {
+            "exit-on-sigterm"
+        });
         // `main` exits, and the machine's supervisor starts it again. A
         // process moonpool reboots gracefully would otherwise keep its
         // tasks, its listener among them, until the grace runs out; an exit
@@ -232,6 +252,19 @@ impl Life {
         let clock = run.clock(&node);
         let node_seen_ms: crate::sim::io::cell_host::WorldClock = Arc::new(move || clock.seen_ms());
         let (messages, inbox) = mpsc::unbounded_channel();
+        let host_options = HostOptions {
+            alarms: options.extras.alarms,
+            wait_until: options.extras.drain_grace_ms > 0,
+            long_wait: options.extras.long_wait,
+            plants: HostPlants {
+                ack_before_proof: options.planted(Mutation::EarlyAck),
+                silent_alarm: options.planted(Mutation::SilentAlarm),
+                unconsumed_alarm: options.planted(Mutation::UnconsumedAlarm),
+                stuck_proof: options
+                    .planted(Mutation::StuckProof)
+                    .then_some(super::CELLS[0]),
+            },
+        };
         let host = {
             let (client, node, world_ms) = (client.clone(), node.clone(), world_ms.clone());
             let observer = crate::actor::CellObserver::new(messages.clone());
@@ -243,6 +276,7 @@ impl Life {
                     options.epoch_gc,
                     options.extras.bundles,
                     options.extras.compaction,
+                    host_options,
                     &node,
                     world_ms.clone(),
                     node_seen_ms,
@@ -252,21 +286,36 @@ impl Life {
             .await
             .expect("the cell host starts")
         };
-        host.set_wait_until(options.extras.drain_grace_ms > 0);
-        host.set_ack_before_proof(options.planted(Mutation::EarlyAck));
         if let Some(bug) = options.planted.and_then(Mutation::l0_gc) {
             host.ltx().plant_l0_gc(bug);
         }
         if options.extras.alarms {
-            host.set_alarms(true);
-            host.set_silent_alarm(options.planted(Mutation::SilentAlarm));
             // `main.rs` installs the arm gate beside the bucket client.
+            let flusher = crate::wake::WakeFlusher::new();
             crate::wake_entry::set_arm_gate(crate::wake_entry::ArmGate {
                 bucket: bucket.clone(),
-                flusher: Arc::new(crate::wake::WakeFlusher::new()),
+                flusher: Arc::new(flusher),
             });
         }
-        run.hosted(&node, &host);
+        run.hosted(&core.process, &node, &host);
+        // The planted bug that lives in the shell (`crate::plant`): each
+        // boot sets it, so no run inherits another's.
+        crate::plant::set(options.planted.and_then(Mutation::shell_plant));
+        let ttl_ms = core.ttl_ms;
+        // `main` reads the clean-reload marker its predecessor's preserve
+        // left before it builds the actor; only the preserve extra writes
+        // one, and a run without it reads nothing.
+        let resume_generation = if options.extras.preserve {
+            let node = node.clone();
+            let resume = asyncrt::on_disk(move || {
+                crate::runtime::take_clean_reload_generation(std::path::Path::new("/data"), &node)
+            })
+            .await;
+            run.resumed(&core.process, resume.is_some());
+            resume
+        } else {
+            None
+        };
         let generation = crate::machine::random_process_generation();
         let mut ownership = crate::ownership_store::BucketOwnership::new(
             bucket.clone(),
@@ -274,7 +323,7 @@ impl Life {
             node.clone(),
             generation,
         )
-        .with_lease_ttl_ms(LEASE_TTL_MS);
+        .with_lease_ttl_ms(ttl_ms);
         if options.planted(Mutation::UngappedRepair) {
             ownership = ownership.with_lost_record_epoch_gap(0);
         }
@@ -283,7 +332,7 @@ impl Life {
         let (fence, mut fenced) = mpsc::unbounded_channel();
         let peer_auth = Arc::new(crate::peer_auth::PeerAuth::new([0; 32], &node).unwrap());
         let drain_pins = DrainPinRegistry::default();
-        let actor = Actor::from_environment_with_services(
+        let mut actor = Actor::from_environment_with_services(
             AdmissionLimits {
                 resident: 4,
                 activations: 2,
@@ -307,20 +356,27 @@ impl Life {
                 advertise: advertise.clone(),
                 region: "sim".into(),
             },
-            None,
+            resume_generation,
         )
         .await
         .expect("the actor builds");
+        // `CELLD_TTL_MS` is the process's environment, which every node of
+        // a run shares: the mixed-ttl extra sets each node's here.
+        actor.lease_spec.ttl_ms = ttl_ms;
+        let actor_generation = actor.lease_spec.generation.clone();
         let shutdown = Shutdown {
             bucket: bucket.clone(),
             ownership,
             durability: Arc::default(),
             drain_grace_ms: options.extras.drain_grace_ms,
+            keep_token: options.planted(Mutation::KeepDrainToken),
+            grace_from_hand_off: options.planted(Mutation::GraceFromHandOff),
         };
         let recovered = Arc::new(AtomicBool::new(false));
         let serving = Serving {
             recovering: false,
             eager_handoff_ack: options.planted(Mutation::EagerHandoffAck),
+            no_recovery_seal_tail: options.planted(Mutation::NoRecoverySealTail),
             unmarked_stale_owner: options.planted(Mutation::UnmarkedStaleOwner),
         };
         let log = crate::node_boot::NodeLogSpec {
@@ -377,7 +433,8 @@ impl Life {
                     app,
                     serving,
                     recovered.clone(),
-                    core.tally.clone(),
+                    core.clone(),
+                    world_ms.clone(),
                 ))
                 .detach();
                 // `main` takes SIGTERM only once it has recovered its
@@ -406,12 +463,38 @@ impl Life {
         // SIGTERM drains the node while its core runs on, as `main` does.
         let stop = async {
             sigterm.cancelled().await;
+            let sigterm_ms = world_ms();
+            run.sigterm(
+                &core.process,
+                &node,
+                sigterm_ms,
+                options.extras.drain_grace_ms,
+            );
+            if run.take_preserve(&node) {
+                let generation = actor_generation.clone();
+                let preserved = preserve_and_seal(&app, &shutdown, &host, &node, &generation).await;
+                let reason = format!("preserved: {:?}", preserved.marker);
+                run.preserved(super::timeline::PreserveStop {
+                    process: core.process.clone(),
+                    node: node.clone(),
+                    sigterm_ms,
+                    exit_ms: world_ms(),
+                    preserved,
+                });
+                return reason;
+            }
             let stop = drain_and_seal(&app, &shutdown, &node).await;
             let now_ms = bundle.providers.time().now().as_millis() as u64;
             run.catch_up(&trace);
-            for finding in judge_stop(&run.store(), &node, &stop, &core, now_ms) {
+            let at = StopWindow {
+                sigterm_ms,
+                exit_ms: world_ms(),
+            };
+            let (findings, left) = judge_stop(&run.store(), &node, &stop, &core, now_ms, at);
+            for finding in findings {
                 run.watch(finding);
             }
+            left.into_iter().for_each(|left| run.left_record(left));
             stop.reason()
         };
         let reason = asyncrt::select! {
@@ -426,14 +509,15 @@ impl Life {
 }
 
 /// Serve every connection to `listener` as `main`'s internal listener does,
-/// answering only seal and tail until `recovered`, and count each peer
-/// request in `tally`.
+/// answering only seal and tail until `recovered`, count each peer request
+/// in `core`'s tally and keep each answer in its `heard`.
 async fn serve(
     listener: impl TcpListenerTrait,
     app: AppHandle,
     serving: Serving,
     recovered: Arc<AtomicBool>,
-    tally: SharedTally,
+    core: CoreView,
+    world_ms: crate::sim::io::cell_host::WorldClock,
 ) {
     let mut backoff = AcceptBackoff::new("internal", "accept_failed");
     loop {
@@ -446,18 +530,26 @@ async fn serve(
             }
         };
         backoff.accepted();
+        // A connection answers as the process stood when it accepted it,
+        // so its exchanges are judged against that too.
+        let recovered = recovered.load(Ordering::SeqCst);
         let serving = Serving {
-            recovering: !recovered.load(Ordering::SeqCst),
+            recovering: !recovered,
             ..serving
         };
-        let (app, tally) = (app.clone(), tally.clone());
+        let (app, core) = (app.clone(), core.clone());
+        let world_ms = world_ms.clone();
         asyncrt::spawn(async move {
             let seen = |path: &str| {
                 if path.starts_with("/peer/") {
-                    tally.lock().unwrap().peer_request(path);
+                    core.tally.lock().unwrap().peer_request(path);
                 }
             };
-            wire::serve_connection(&app, serving, &seen, stream).await;
+            let heard = |heard: wire::Heard<'_>| {
+                let heard = HeardPeer::of(&heard, world_ms(), recovered);
+                core.heard.lock().unwrap().push(heard);
+            };
+            wire::serve_connection(&app, serving, &seen, &heard, stream).await;
         })
         .detach();
     }

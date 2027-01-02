@@ -9,6 +9,14 @@
 //! applies, a load sample or a deploy comes due, or the run ends. What the
 //! judges remember of a process between those moments is its [`Watch`].
 
+mod authority;
+mod budget;
+mod holdings;
+mod lost_repair;
+mod memory;
+mod quiet;
+mod takeover;
+
 use std::collections::BTreeMap;
 
 use celld_logic::drain;
@@ -16,9 +24,11 @@ use celld_logic::{Epoch, Phase, WebSocketKind};
 
 use super::alarms::ALARM_SLACK_MS;
 use super::{Pending, Time, World, LOAD_SAMPLE_MS, OPERATION_DEADLINE_MS, WALL_EPOCH_MS};
+use budget::QuietMark;
 
-/// How long a quiet node may stay over its memory ceiling.
-const MEMORY_RELIEF_MS: u64 = 10_000;
+pub(super) use lost_repair::LostWatch;
+pub(super) use takeover::TakeoverWatch;
+
 /// How long a quiet degraded log may go without reopening once it could:
 /// ten maintain ticks.
 const REOPEN_MS: u64 = 10_000;
@@ -53,6 +63,32 @@ pub(super) struct Watch {
     /// Cells whose runtime this step stopped, for good: judged once the
     /// step is over, when every socket it closed has closed.
     pub(super) stopped: Vec<String>,
+    /// Cells held at an epoch the bucket's record does not name for this
+    /// node, and records naming it for cells its core does not hold: the
+    /// epoch, and for how many load samples in a row.
+    holdings: BTreeMap<String, (Epoch, u32)>,
+    unheld: BTreeMap<String, (Epoch, u32)>,
+    /// The cells the core itself would have evicted at some sample of the
+    /// current latch (`judge_memory`).
+    evictable: Vec<String>,
+    /// Lease writes the core asked for, and nudges to renew that the log
+    /// tier or an operator sent it.
+    pub(super) lease_writes: u64,
+    pub(super) nudges: u64,
+    /// Where its quiet window began, and the cells whose record it read
+    /// since: each was resident when it was read.
+    quiet: Option<QuietMark>,
+    quiet_cells: std::collections::BTreeSet<String>,
+    /// When a request for each cell last reached this process
+    /// (`judge_idle_entries`).
+    pub(super) arrived: BTreeMap<String, Time>,
+    /// The last load sample at which the process was full: at its
+    /// residency cap, or shedding (`refused`).
+    pub(super) last_full: Option<Time>,
+    /// The current latch's cuts so far, and the residents at the last
+    /// sample (`Judged::walkdowns_cleared`).
+    shed_cuts: u32,
+    shed_occupied: usize,
 }
 
 impl World {
@@ -229,7 +265,7 @@ impl World {
     /// Watched: in a quiet fleet, a process that is up holds its node
     /// lease or halts, within two lease periods and a retry or two.
     pub(super) fn judge_zombie(&mut self, node: usize) {
-        let (t, allowance) = (self.t, 2 * self.config.ttl_ms + 5_000);
+        let (t, allowance) = (self.t, 2 * self.config.longest_ttl() + 5_000);
         let settled = self.settled_from();
         let p = self.machines[node].proc_mut();
         if p.state.node_authoritative() || p.halting || p.shutdown.is_some() {
@@ -325,15 +361,18 @@ impl World {
     }
 
     /// Every runtime of a cell still served here must have moved to the
-    /// deploy's generation, unless a later deploy has superseded it.
+    /// deploy's generation, unless a later deploy has superseded it, a
+    /// shutdown or a fence ended the process, or its heap was condemned
+    /// (`condemned-heap-kept` judges that). The deploy's age counts from
+    /// `since` (`deploy_due`), and starts again at the end of any fault
+    /// that touched the node or the bucket since.
     pub(super) fn judge_deploy(&mut self, node: usize, generation: u64, max_age_ms: u64) {
+        self.stats.judged.deploys += 1;
         let p = self.machines[node].proc();
-        if p.generation != generation || p.shutdown.is_some() {
-            return;
-        }
         let stuck: Vec<(String, u64)> = p
             .published
             .keys()
+            .filter(|cell| !p.isolates.on_condemned(cell))
             .filter_map(|cell| {
                 let on = p.watch.generations.get(cell).copied().unwrap_or(0);
                 (on < generation).then(|| (cell.clone(), on))
@@ -468,27 +507,6 @@ impl World {
         let who = self.who(node);
         for (cell, idle) in kept {
             self.checker.idle_kept(self.t, &who, &cell, idle);
-        }
-    }
-
-    /// Watched: in a quiet fleet, a node that latched on memory pressure
-    /// sheds down to its resume line, 80% of the ceiling, and releases the
-    /// latch within a few samples. Shedding cuts a tenth of the residents
-    /// per sample (`release_target`), and here every cell's memory comes
-    /// back when it goes, so 10 s is plenty. A node holding a socket is
-    /// excused: a socket can pin its cell resident.
-    pub(super) fn judge_memory(&mut self, node: usize) {
-        let t = self.t;
-        let p = self.machines[node].proc_mut();
-        if !p.state.shedding() || !p.sockets.is_empty() {
-            p.watch.shedding_since = None;
-            return;
-        }
-        let since = *p.watch.shedding_since.get_or_insert(t);
-        let memory = p.memory;
-        if t >= self.settled_from() + MEMORY_RELIEF_MS && t - since > MEMORY_RELIEF_MS {
-            let who = self.who(node);
-            self.checker.memory_kept(t, &who, memory, t - since);
         }
     }
 

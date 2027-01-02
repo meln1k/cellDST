@@ -18,6 +18,7 @@
 use celld_logic::{CasGuard, Epoch, Event, OpId, LOST_RECORD_EPOCH_GAP};
 
 use super::{Item, World};
+use crate::store::Listing;
 use crate::Mutation;
 
 impl World {
@@ -47,12 +48,13 @@ impl World {
             .collect();
         if let Some(cell) = self.lost_rng.pick(&shipped).cloned() {
             if let Some((node, epoch)) = self.store.lose_owner(&cell) {
+                self.watch_lost_record(&cell, node.as_deref(), epoch);
                 self.stats.lost_records += 1;
                 self.note(|| {
                     format!("{cell}'s owner record is lost; it named {node:?} at {epoch}")
                 });
                 // A dead owner's record waits for its lease to lapse.
-                self.disturbed_until(self.t + 2 * self.config.ttl_ms);
+                self.disturbed_until(self.t + 2 * self.config.longest_ttl());
             }
         }
         let gap = self.lost_gap();
@@ -66,7 +68,14 @@ impl World {
     /// and this is a plain read.
     pub(super) fn read_owner(&mut self, node: usize, op: OpId, cell: &str) -> Event {
         let record = self.store.read_owner(cell);
-        let newest = self.store.newest_ltx_owner(cell);
+        let listing = self.listing(node);
+        let mut newest = self.store.view(listing.as_ref()).newest_ltx_owner(cell);
+        if record.is_none() && self.config.faults.lost_records > 0.0 {
+            self.lost_record_listed(listing.as_ref(), cell, newest.as_ref().map(|(e, _)| *e));
+        }
+        if self.config.mutation == Some(Mutation::HideLtx) {
+            newest = None;
+        }
         let (None, Some((newest, owner)), true) =
             (&record, newest, self.config.faults.lost_records > 0.0)
         else {
@@ -105,6 +114,7 @@ impl World {
         epoch: Epoch,
     ) {
         if self.store.repair_owner(cell, owner.clone(), epoch) {
+            self.lost_record_repaired(cell, owner.as_deref(), epoch);
             self.checker
                 .record_repaired(self.t, cell, epoch, owner.as_deref());
             self.stats.repaired_records += 1;
@@ -122,9 +132,35 @@ impl World {
     /// before a first claim (`CasGuard::Absent`) and rejects it over any
     /// (`Ownership::cas_owner` in `actor.rs`); the core then reads
     /// the record again, and that read refuses the claim.
-    pub(super) fn claims_over_lost_record(&self, cell: &str, guard: &CasGuard) -> bool {
-        self.config.faults.lost_records > 0.0
-            && matches!(guard, CasGuard::Absent)
-            && self.store.has_ltx(cell)
+    pub(super) fn claims_over_lost_record(
+        &mut self,
+        node: usize,
+        cell: &str,
+        guard: &CasGuard,
+    ) -> bool {
+        if self.config.faults.lost_records == 0.0 || !matches!(guard, CasGuard::Absent) {
+            return false;
+        }
+        let listing = self.listing(node);
+        let newest = self.store.view(listing.as_ref()).newest_ltx_owner(cell);
+        self.lost_record_listed(listing.as_ref(), cell, newest.as_ref().map(|(e, _)| *e));
+        newest.is_some() && self.config.mutation != Some(Mutation::HideLtx)
+    }
+
+    /// The shell listed `cell`'s LTX to read or guard a lost record, and
+    /// found `newest`: count a lagged listing that saw no LTX, or an older
+    /// newest epoch, than the bucket holds (`epoch-reused`).
+    fn lost_record_listed(&mut self, listing: Option<&Listing>, cell: &str, newest: Option<Epoch>) {
+        if listing.is_none() {
+            return;
+        }
+        self.stats.listings.lagged += 1;
+        match (newest, self.store.newest_ltx_epoch(cell)) {
+            (None, Some(_)) => self.stats.listings.ltx_unlisted += 1,
+            (Some(listed), Some(held)) if listed < held => {
+                self.stats.listings.ltx_listed_stale += 1
+            }
+            _ => {}
+        }
     }
 }

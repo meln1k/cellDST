@@ -26,10 +26,27 @@ impl Kills {
     }
 }
 
+/// How far moonpool's other fault events have been read.
+#[derive(Default)]
+pub(super) struct SimFaults(Cell<usize>);
+
+impl SimFaults {
+    /// The kind of each fault event moonpool injected since the last call,
+    /// but a kill ([`Kills`] reads those): a clog, a partition, a storage
+    /// fault, a graceful shutdown.
+    pub(super) fn since(&self, trace: &dyn TraceQuery) -> Vec<String> {
+        (trace.since(SIM_FAULT_EVENT_NAME, &self.0).iter())
+            .filter_map(|event| event.str("kind"))
+            .filter(|kind| *kind != "process_force_kill")
+            .map(str::to_string)
+            .collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::coverage::PHASES;
-    use crate::core_audit::{emit, Applied, Fact, EFFECTS, EVENTS, NAMES, TIMERS};
+    use crate::core_audit::{emit, Applied, Fact, LeaseCasOutcome, EFFECTS, EVENTS, NAMES, TIMERS};
     use celld_logic::Probe;
     use moonpool_sim::{SimulationLayer, TraceEvent, TraceQuery};
     use std::cell::Cell;
@@ -63,6 +80,29 @@ mod tests {
                 cell: text("cell")?,
                 epoch: event.u64("epoch")?,
                 in_place: event.bool("in_place")?,
+            },
+            "core_cas_node_lease" => Fact::CasNodeLease {
+                op: event.u64("op")?,
+            },
+            "core_node_lease_cas_completed" => Fact::NodeLeaseCasCompleted {
+                op: event.u64("op")?,
+                outcome: match event.str("outcome")? {
+                    "rejected" => LeaseCasOutcome::Rejected,
+                    "not-committed" => LeaseCasOutcome::NotCommitted,
+                    "ambiguous" => LeaseCasOutcome::Ambiguous,
+                    applied => LeaseCasOutcome::Applied {
+                        etag: applied.strip_prefix("applied ")?.to_string(),
+                    },
+                },
+            },
+            "core_cancel_cell_activity" => Fact::CancelCellActivity {
+                cell: text("cell")?,
+                with_requests: event.bool("with_requests")?,
+            },
+            "core_stop_runtime" => Fact::StopRuntime {
+                cell: text("cell")?,
+                epoch: event.u64("epoch")?,
+                reset: event.bool("reset")?,
             },
             "core_event" => {
                 let names = |key, known: &[&'static str]| -> Option<Vec<&'static str>> {
@@ -139,6 +179,26 @@ mod tests {
                 cell: "app/c4".into(),
                 epoch: 6,
                 in_place: true,
+            },
+            Fact::CasNodeLease { op: 9 },
+            Fact::NodeLeaseCasCompleted {
+                op: 9,
+                outcome: LeaseCasOutcome::Applied {
+                    etag: "\"e1\"".into(),
+                },
+            },
+            Fact::NodeLeaseCasCompleted {
+                op: 10,
+                outcome: LeaseCasOutcome::NotCommitted,
+            },
+            Fact::CancelCellActivity {
+                cell: "app/c5".into(),
+                with_requests: true,
+            },
+            Fact::StopRuntime {
+                cell: "app/c6".into(),
+                epoch: 7,
+                reset: true,
             },
             Fact::Applied(Applied {
                 event: "TimerFired",

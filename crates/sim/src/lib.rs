@@ -15,13 +15,25 @@
 
 mod checks;
 pub mod coverage;
+mod extra;
 pub mod known;
+mod mutation;
+mod outcome;
+pub mod reach;
 mod rng;
 mod store;
+mod swarm;
 mod world;
 
-pub use checks::Violation;
+pub use checks::{Violation, Watched};
+pub use extra::{
+    CalmCrash, Extra, ExtraPlan, LaggedMemory, ManyCells, ScaleIn, ScaleOut, SlowMono, Streams,
+};
+pub use mutation::Mutation;
+pub use outcome::{Answer, ExtraStats, Judged, Listings, Outcome, Stats};
 pub use rng::Rng;
+
+pub(crate) use extra::{departure_bound_ms, member_fate_ms, TAIL_STOP_MS};
 
 /// One committed write. Every write in a run gets its own id, so whether a
 /// write survived is a question of membership.
@@ -110,6 +122,26 @@ pub struct SimConfig {
     /// (`CELLD_LTX_PAGED`): the epoch continues the chain below it from the
     /// restored position instead of opening at the first one.
     pub paged: f64,
+    /// How far a node's listing of the bucket's LTX lags uploads made from
+    /// other nodes, as a multi-region bucket's LIST may (`docs/guarantees.md`):
+    /// a listing at t sees each prefix as other nodes' uploads left it at
+    /// t − lag, and its own node's at once. Only the shell's listings lag:
+    /// a restore's chain, the lost-record read and the first-claim re-list,
+    /// never epoch GC's nor the oracle's. Zero lags nothing. Opt-in
+    /// (`--list-lag`), never drawn by `swarm`: it breaks enforced
+    /// properties today.
+    pub list_lag_ms: u64,
+    /// Each node's own lease TTL (`CELLD_TTL_MS`), by node index, for a
+    /// fleet whose nodes disagree; empty when every node uses `ttl_ms`.
+    /// `swarm` mixes TTLs in a quarter of the seeds (`SimConfig::mixed_ttl`),
+    /// `--mixed-ttl` in every seed.
+    pub node_ttl_ms: Vec<u64>,
+    /// The workload and clock additions this run makes, each with its
+    /// settings (`ExtraPlan`): `swarm` draws them, and `--extras` forces
+    /// some on (`SimConfig::with_extras`). The world draws what they need
+    /// while it runs from streams of their own, so a run without them keeps
+    /// its trace.
+    pub extras: ExtraPlan,
     /// A bug planted in the simulated shell or bucket.
     pub mutation: Option<Mutation>,
     /// Keep a human-readable line for every event and effect.
@@ -148,224 +180,6 @@ impl Memory {
             cell,
         }
     }
-}
-
-/// A known bug planted in the simulated shell or bucket, never in the core.
-/// Each one breaks a promise the core relies on, so the check that guards
-/// the matching property must fire. A check that stays quiet under its
-/// mutation proves nothing when it stays quiet on real code.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Mutation {
-    /// The bucket applies every owner write whatever its guard, so two
-    /// nodes can both win one epoch. Caught by `two-writers`.
-    IgnoreCasGuard,
-    /// An owner write answers `Applied` but never reaches the bucket. Caught
-    /// by `unclaimed-runtime`.
-    PhantomClaim,
-    /// `Publish` answers success without registering the runtime. Caught by
-    /// `local-without-runtime`.
-    SkipPublish,
-    /// `AwaitDurable` answers at once, before any upload. Caught by
-    /// `ack-before-durable` and `read-before-durable`.
-    AckBeforeUpload,
-    /// A restore reads the prefix below the newest one, missing the last
-    /// owner's writes. Caught by `lost-write`.
-    StaleRestore,
-    /// A read answers without telling the gate what it saw, so it can
-    /// reveal writes that are not durable. Caught by `read-before-durable`.
-    ReadsBypassGate,
-    /// `VerifyOwnership` answers `Ok` without reading the owner record, so a
-    /// node that lost the cell still acknowledges into its old epoch.
-    /// Caught by `unverified-ack`, and by `late-ack` once a successor has
-    /// opened.
-    BlindVerify,
-    /// The bucket rejects every owner write: nothing is unsafe, but no cell
-    /// is ever served. Caught by `liveness`.
-    RejectClaims,
-    /// A restore loses the first write of its chain: a hole no database
-    /// ever held. Caught by `torn-restore`.
-    TornRestore,
-    /// An owner write keeps the epoch the record already had. Caught by
-    /// `epoch-reused`.
-    StaleEpoch,
-    /// The shell reuses a successful ownership read for later outputs in
-    /// that cell epoch, even after a peer took over. Caught by `stale-read`.
-    ReuseOwnershipProof,
-    /// A WebSocket the core asks to close is reported closed but stays
-    /// open. Caught by `evicted-pinned` when a drain then evicts its cell.
-    PhantomSocketClose,
-    /// The shell never tells the core about a cell's alarm: every report
-    /// and every restore says there is none. Caught by `alarm-not-fired`.
-    AlarmsUnreported,
-    /// A follower confirms as many writes as it was sent, but fsyncs a
-    /// different last write. Caught by `unverified-ack` and
-    /// `fleet-proof-unbacked`, which compare what the fleet holds write for
-    /// write, not only its length.
-    FollowerCorrupts,
-    /// A handler's error answer goes straight to its client, past the
-    /// output gate, as it did before `FailedInTurn`. Caught by
-    /// `read-before-durable`.
-    ErrorsBypassGate,
-    /// A wake entry write answers success but writes nothing. Caught by
-    /// `uncovered-alarm` when the cell is then evicted, and by
-    /// `crash-uncovered-alarm` when its process dies.
-    LostWakeEntry,
-    /// An eviction stops the runtime but leaves it in the registry. Caught
-    /// by `evicted-but-serving`.
-    StaleRegistry,
-    /// `RecoverNodeLog` answers at once without recovering anything, so a
-    /// takeover restores a bucket that lacks the dead owner's fleet-acked
-    /// writes. Caught by `lost-write`.
-    SkipLogRecovery,
-    /// A follower accepts appends after recovery sealed it. Fresh output
-    /// ownership checks can prevent a late ack, but the follower contract
-    /// itself must still be checked. Caught by `append-after-seal`.
-    FollowerIgnoresSeal,
-    /// A peer answers a handoff offer that it accepted the moment the offer
-    /// arrives, at the next epoch, without claiming the cell. Caught by
-    /// `unclaimed-handoff`.
-    AcceptUnclaimed,
-    /// A retirement certificate is raised to the alarm the core settled on
-    /// without its proof: durable in the bucket, and owned. Its entries
-    /// below go while the bucket may still hold an older alarm. Caught by
-    /// `alarm-undiscoverable`.
-    RetireUnproven,
-    /// A restore opens the newest eviction snapshot of any earlier epoch,
-    /// even after a takeover, so it misses what other owners wrote since.
-    /// Caught by `lost-write`.
-    StaleSnapshot,
-    /// Epoch GC plans as if the owner's own epoch were the restore chain's
-    /// base, without the listing that proves it, so it can delete the base a
-    /// restore still needs. Caught by `base-deleted`.
-    GcUnlisted,
-    /// The collector deletes every wake entry it lists, retired or not.
-    /// Caught by `alarm-undiscoverable`.
-    CollectUnretired,
-    /// A bundle flush counts as durable without the re-read that proves
-    /// the session's log was still open when it landed, so a fenced leader
-    /// releases writes no recovery drains. Caught by `bundle-credit-unheld`
-    /// at the credit. A read released on it later fails
-    /// `read-before-durable`, but only on schedules too fragile to pin.
-    CreditAfterSeal,
-    /// A degraded shipper reopens its log before the bucket holds what it
-    /// shipped, so the new epoch's recovery finds no witness to the old
-    /// epoch's fleet acks and needs none. Caught by `lost-write`.
-    ReopenUntiered,
-    /// Recovery declares a bounded loss without waiting for the followers
-    /// that might come back, forgiving writes their disks still hold.
-    /// Caught by `unjustified-loss`.
-    LossWithoutWaiting,
-    /// A fleet proof credits the gate as soon as the followers confirm,
-    /// without waiting for the lease write that marks the record as maybe
-    /// having fleet acks. Caught by `credit-before-activation`.
-    CreditBeforeActivation,
-    /// Bundle GC deletes every bundle of its session, covered or not.
-    /// Caught by `bundle-deleted-uncovered`.
-    GcUncovered,
-    /// A restore takes the newest epoch that opens at the first position
-    /// for the whole chain, and drops the paged epochs that continue it.
-    /// Caught by `lost-write`.
-    NewestBase,
-    /// Epoch GC plans as if the chain's newest epoch were its base, as it
-    /// could when no epoch continued a chain, and deletes what a paged
-    /// epoch continues. Caught by `unrestorable`.
-    GcChainHead,
-    /// A donor claims the drain token over another's live claim. Caught by
-    /// `donors-overlap`.
-    IgnoreDrainToken,
-    /// The readiness gate reads another node's released claim as live.
-    /// Caught by `ready-stuck`.
-    GateReadsReleasedClaim,
-    /// The readiness gate stops asking after one unsettled read. Caught by
-    /// `ready-stuck`.
-    GateStopsAsking,
-    /// The shell drops the lease renewal timer the core arms while it holds
-    /// no lease, so a process whose first lease write failed never asks
-    /// again, and never halts. Caught by `zombie-process`.
-    DropLeaseRetry,
-    /// The shell stamps an alarm timer's firing a second late on the wall
-    /// clock, so the core takes an alarm a second early for due. Caught by
-    /// `alarm-not-due`.
-    AlarmClockAhead,
-    /// The shell drops the core's release of a handler's call to a third
-    /// party, so the call waits forever. Caught by `unresolved`.
-    LostFetchRelease,
-    /// An alarm handler that does not re-arm commits without consuming its
-    /// alarm, so the alarm fires again and its call goes out twice. Caught
-    /// by `alarm-call-repeated`.
-    KeepConsumedAlarm,
-    /// The shell repairs a lost owner record past the gap at the first read
-    /// that finds it gone and answers the read with it, so the core never
-    /// checks the owner's lease, while the owner's ownership read still
-    /// vouches for its outputs. Caught by `answer-after-repair`.
-    RepairUnderLiveOwner,
-    /// The shell condemns heaps but never tells the core, so their cells
-    /// stay in them. Caught by `condemned-heap-kept`.
-    CondemnedHeapsUnreported,
-    /// The core gets no drain grace and a deploy maximum age of zero, so it
-    /// cuts the work a drain or a deploy finds running, as celld did.
-    /// Caught by `work-cut-early`.
-    CutWorkEarly,
-    /// A start fails on a database with a bad sector without saying it
-    /// failed on storage (`RuntimeFailure::Failed`), as when a rollback's
-    /// error hid the I/O error (celld a786d81). The core cleans the cell up instead of discarding
-    /// it, and the cleanup's capture, which reads the WAL and not that
-    /// page, keeps the database as a local base. Caught by
-    /// `kept-unreadable-base`.
-    StartFailureUnreported,
-    /// A cleanup whose final capture cannot read its database retries
-    /// forever instead of reporting `RuntimeStopFailed`, as celld did
-    /// before its release named the storage error. The cell never leaves
-    /// `Cleaning`. Caught by `liveness`.
-    CleanupRetriesUnreadable,
-}
-
-impl Mutation {
-    pub const ALL: [Mutation; 43] = [
-        Mutation::IgnoreCasGuard,
-        Mutation::PhantomClaim,
-        Mutation::SkipPublish,
-        Mutation::AckBeforeUpload,
-        Mutation::StaleRestore,
-        Mutation::ReadsBypassGate,
-        Mutation::BlindVerify,
-        Mutation::RejectClaims,
-        Mutation::TornRestore,
-        Mutation::StaleEpoch,
-        Mutation::ReuseOwnershipProof,
-        Mutation::StaleRegistry,
-        Mutation::PhantomSocketClose,
-        Mutation::LostWakeEntry,
-        Mutation::AlarmsUnreported,
-        Mutation::SkipLogRecovery,
-        Mutation::FollowerIgnoresSeal,
-        Mutation::ErrorsBypassGate,
-        Mutation::FollowerCorrupts,
-        Mutation::AcceptUnclaimed,
-        Mutation::RetireUnproven,
-        Mutation::StaleSnapshot,
-        Mutation::GcUnlisted,
-        Mutation::CollectUnretired,
-        Mutation::CreditAfterSeal,
-        Mutation::ReopenUntiered,
-        Mutation::LossWithoutWaiting,
-        Mutation::CreditBeforeActivation,
-        Mutation::GcUncovered,
-        Mutation::NewestBase,
-        Mutation::GcChainHead,
-        Mutation::IgnoreDrainToken,
-        Mutation::GateReadsReleasedClaim,
-        Mutation::GateStopsAsking,
-        Mutation::DropLeaseRetry,
-        Mutation::AlarmClockAhead,
-        Mutation::LostFetchRelease,
-        Mutation::KeepConsumedAlarm,
-        Mutation::RepairUnderLiveOwner,
-        Mutation::CondemnedHeapsUnreported,
-        Mutation::CutWorkEarly,
-        Mutation::StartFailureUnreported,
-        Mutation::CleanupRetriesUnreadable,
-    ];
 }
 
 /// What happens to a node besides its requests and its faults, and how
@@ -488,6 +302,17 @@ pub struct Faults {
     /// full collection. It takes no new cell and frees once its last cell
     /// has left. Only in the chaos window.
     pub condemns: f64,
+    /// Chance per forward the peer admits: the connection back to the
+    /// ingress breaks after the handler started, so the ingress hears an
+    /// error it cannot place (`Attempt::Ambiguous`) while the handler runs
+    /// on. Only in the chaos window.
+    pub ambiguous_forwards: f64,
+    /// Chance per release of an owner record the bucket applied: its
+    /// response is lost, and the shell reports `Err(Definite)`, as
+    /// production maps every release error (`ReleaseOwner` in `actor.rs`).
+    /// Only in the chaos window. Drawn by `swarm` in a quarter of the
+    /// seeds; `--misreported-releases` sets it in every seed.
+    pub misreported_releases: f64,
 }
 
 impl SimConfig {
@@ -538,6 +363,9 @@ impl SimConfig {
             memory: None,
             epoch_gc_grace_ms: None,
             paged: 0.0,
+            list_lag_ms: 0,
+            node_ttl_ms: Vec::new(),
+            extras: ExtraPlan::default(),
             mutation: None,
             trace: false,
         }
@@ -595,344 +423,70 @@ impl SimConfig {
             ..Self::crashing(3.0)
         }
     }
+}
 
-    /// One configuration drawn from the seed (swarm testing). Each seed
-    /// turns on a different subset of faults at different strengths, and
-    /// sizes the fleet and the core differently, so a sweep reaches
-    /// combinations that one fixed mix would rarely produce: a run with
-    /// only partitions finds what a run full of crashes hides.
-    ///
-    /// The draw uses its own stream, so the run itself replays exactly as
-    /// it would with the same config passed by hand.
-    pub fn swarm(seed: u64) -> Self {
-        let mut rng = Rng::new(seed ^ 0x5357_4152_4d00_0000);
-        let r = &mut rng;
-        let ttl_ms = *r.pick(&[2_000, 3_000, 5_000, 10_000]).unwrap();
-        let mut faults = Faults::draw(r, ttl_ms);
-        // Each of these is drawn from a stream of its own (`drawn`), so that
-        // every other draw of a seed stays what it was before it was added.
-        // Slow followers:
-        if let Some(mut gray) = drawn(seed, 0x4752_4159_0000_0000) {
-            faults.gray_followers = gray.range(1, 6) as f64;
-            faults.max_gray_ms = gray.range(2_000, 15_000);
-            faults.gray_latency_ms = gray.range(30, 3_000);
-        }
-        // Memory surges.
-        if let Some(mut surging) = drawn(seed, 0x5355_5247_0000_0000) {
-            faults.surges = *surging.pick(&[3.0, 10.0]).unwrap();
-            faults.max_surge_mb = *surging.pick(&[100, 400]).unwrap();
-        }
-        // Failed swap restarts.
-        if let Some(mut starting) = drawn(seed, 0x5354_4152_5400_0000) {
-            faults.start_failures = *starting.pick(&[0.1, 0.5]).unwrap();
-        }
-        // Failed starts of any other kind.
-        if let Some(mut cold) = drawn(seed, 0x434f_4c44_5354_0000) {
-            faults.cold_start_failures = *cold.pick(&[0.05, 0.2]).unwrap();
-        }
-        // Slow starts.
-        if let Some(mut slow) = drawn(seed, 0x534c_4f57_0000_0000) {
-            faults.slow_starts = *slow.pick(&[0.02, 0.1]).unwrap();
-            faults.max_slow_start_ms = *slow.pick(&[20_000, 30_000]).unwrap();
-        }
-        // Failed publishes.
-        if let Some(mut publishing) = drawn(seed, 0x5055_424c_0000_0000) {
-            faults.publish_failures = *publishing.pick(&[0.02, 0.1]).unwrap();
-        }
-        // Failed reuses of a local database.
-        if let Some(mut reusing) = drawn(seed, 0x5245_5553_4500_0000) {
-            faults.reuse_failures = *reusing.pick(&[0.1, 0.5]).unwrap();
-        }
-        // Unreadable local databases.
-        if let Some(mut failing) = drawn(seed, 0x4549_4f00_0000_0000) {
-            faults.storage_failures = *failing.pick(&[0.002, 0.02]).unwrap();
-        }
-        // Lost owner records.
-        if let Some(mut losing) = drawn(seed, 0x4c4f_5354_0000_0000) {
-            faults.lost_records = *losing.pick(&[2.0, 6.0]).unwrap();
-        }
-        // Condemned heaps.
-        if let Some(mut condemning) = drawn(seed, 0x4845_4150_0000_0000) {
-            faults.condemns = *condemning.pick(&[2.0, 6.0]).unwrap();
-        }
-        // A drain grace: an operator's setting.
-        let drain_grace_ms = drawn(seed, 0x4752_4143_4500_0000)
-            .map_or(0, |mut grace| *grace.pick(&[2_000, 10_000]).unwrap());
-        // A low log recovery limit: an operator's setting.
-        let log_recovery_attempts = drawn(seed, 0x5245_434f_5600_0000)
-            .map_or(240, |mut recovering| *recovering.pick(&[1, 3]).unwrap());
-        // Background alarm writes.
-        let background_alarms = drawn(seed, 0x4241_434b_0000_0000).map_or(0.0, |mut background| {
-            *background.pick(&[0.05, 0.2]).unwrap()
-        });
-        // Production's alarm residency, with alarms set far ahead: a cell
-        // armed for later in the window stays resident, and idle eviction
-        // must pass over it to the cells that are not.
-        let (alarm_resident_ms, far_alarms) = drawn(seed, 0x414c_4152_4d00_0000).map_or(
-            (Self::QUICK_ALARM_RESIDENT_MS, 0.0),
-            |mut window| {
-                (
-                    *window.pick(&[60_000, 3_600_000]).unwrap(),
-                    *window.pick(&[0.2, 0.5]).unwrap(),
-                )
-            },
-        );
-        // Paging.
-        let paged = drawn(seed, 0x5041_4745_0000_0000)
-            .map_or(0.0, |mut paging| *paging.pick(&[0.3, 1.0]).unwrap());
+impl SimConfig {
+    /// This configuration with `extras` on (`ExtraPlan::draw`).
+    pub fn with_extras(self, seed: u64, extras: &[Extra]) -> Self {
         Self {
-            nodes: r.range(2, 5) as usize,
-            cells: r.range(2, 10) as usize,
-            ttl_ms,
-            faults,
-            store_latency_ms: (1, *r.pick(&[10, 40, 120]).unwrap()),
-            request_gap_ms: (2, r.range(20, 120)),
-            max_resident: r.range(2, 8) as usize,
-            max_activations: r.range(1, 4) as usize,
-            sticky_eviction: r.chance(0.5),
-            idle_evict_ms: r.chance(0.3).then(|| r.range(500, 5_000)),
-            alarm_resident_ms,
-            far_alarms,
-            drain_grace_ms,
-            log_recovery_attempts,
-            background_alarms,
-            // Drawn last, so the draws above keep the shapes they had.
-            cancel_probability: *r.pick(&[0.0, 0.02, 0.1]).unwrap(),
-            // A quarter of the seeds: see `chaos`.
-            websocket_probability: *r.pick(&[0.0, 0.0, 0.0, 0.005]).unwrap(),
-            effect_probability: *r.pick(&[0.0, 0.1, 0.5]).unwrap(),
-            worker_probability: *r.pick(&[0.0, 0.1, 0.3]).unwrap(),
-            alarm_probability: *r.pick(&[0.0, 0.05, 0.2]).unwrap(),
-            operator: Operator::draw(r),
-            fleet: r.chance(0.5),
-            memory: r.chance(0.5).then(|| Memory::with_room(r.range(1, 4))),
-            error_probability: *r.pick(&[0.0, 0.05, 0.2]).unwrap(),
-            epoch_gc_grace_ms: r.chance(0.5).then(|| *r.pick(&[0, 2_000, 10_000]).unwrap()),
-            cells_per_heap: *r.pick(&[1, 2, 3, 32]).unwrap(),
-            paged,
-            // The same 20 s of faults and 25 s of calm as `crashing`.
-            ..Self::crashing(0.0)
+            extras: ExtraPlan::draw(seed, extras, self.nodes, self.chaos_ms),
+            ..self
         }
     }
-}
 
-/// A draw of `SimConfig::swarm` added after the rest: from a stream of its
-/// own, keyed by `salt`, so adding it moves no other draw of a seed. Half
-/// the seeds turn it on, and draw its settings from the stream returned.
-fn drawn(seed: u64, salt: u64) -> Option<Rng> {
-    let mut rng = Rng::new(seed ^ salt);
-    rng.chance(0.5).then_some(rng)
-}
+    /// How long the run lasts: `duration_ms`, or longer for an extra that
+    /// needs the fleet calm for a while after it settles.
+    pub fn run_ms(&self) -> u64 {
+        let ttl = self.longest_ttl();
+        let settled = world::latest_settle_ms(self.chaos_ms, ttl);
+        self.extras.run_ms(self.duration_ms, settled, ttl)
+    }
 
-impl Faults {
-    /// Whether these faults let clocks disagree by more than a lease's
-    /// ownership margin: skewed, stepped, slowed or suspended. A read the
-    /// core released on its lease may then be stale (`docs/guarantees.md`).
+    /// The memory model the run simulates, if any: `memory`, or the one
+    /// lagged memory turns on.
+    pub fn memory_model(&self) -> Option<Memory> {
+        self.extras.memory(self.memory)
+    }
+
+    /// The lease TTL node `node` runs with. A node that joins mid-run, past
+    /// `node_ttl_ms`, runs with the longest.
+    pub fn ttl_of(&self, node: usize) -> u64 {
+        (self.node_ttl_ms.get(node).copied()).unwrap_or_else(|| self.longest_ttl())
+    }
+
+    /// The longest lease TTL of any node: judges' windows and restarts use
+    /// it.
+    pub fn longest_ttl(&self) -> u64 {
+        self.node_ttl_ms
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(self.ttl_ms)
+    }
+
+    /// The shortest lease TTL of any node: clock excuses use it.
+    pub fn shortest_ttl(&self) -> u64 {
+        self.node_ttl_ms
+            .iter()
+            .copied()
+            .min()
+            .unwrap_or(self.ttl_ms)
+    }
+
+    /// Whether clocks may disagree by more than the ownership margin of the
+    /// shortest lease: skewed by at least the margin between two machines,
+    /// stepped, slowed, or suspended. A read the core released on its lease
+    /// may then be stale (`docs/guarantees.md`). Each machine's fixed skew
+    /// is within `max_skew_ms` either way, so two disagree by less than
+    /// twice that; a suspend happens only to a paused process; one slow
+    /// machine (`Extra::SlowMono`) slows its own leases.
     pub fn clocks_can_disagree(&self) -> bool {
-        self.max_skew_ms > 0
-            || self.clock_steps > 0.0
-            || self.suspend_probability > 0.0
-            || self.slow_mono_clock
-    }
-
-    /// A fault mix for one swarm seed: each fault on in about half the
-    /// seeds, at a drawn strength. Pauses and partitions last up to three
-    /// lease lifetimes, long enough for a peer to take cells over.
-    fn draw(r: &mut Rng, ttl_ms: u64) -> Self {
-        let maybe = |r: &mut Rng, lo: u64, hi: u64| {
-            let rate = r.range(lo, hi) as f64;
-            if r.chance(0.5) {
-                rate
-            } else {
-                0.0
-            }
-        };
-        let either = |r: &mut Rng, p: f64| if r.chance(0.5) { p } else { 0.0 };
-        Self {
-            crashes: maybe(r, 1, 6),
-            wipe_probability: either(r, 0.3),
-            pauses: maybe(r, 1, 8),
-            max_pause_ms: ttl_ms * r.range(1, 3),
-            suspend_probability: either(r, 0.5),
-            partitions: maybe(r, 1, 6),
-            max_partition_ms: ttl_ms * r.range(1, 3),
-            clock_steps: maybe(r, 1, 4),
-            max_clock_step_ms: r.range(100, 3_000),
-            max_skew_ms: *r.pick(&[0, 50, 300]).unwrap(),
-            // Keep the existing swarm configurations and random draws.
-            slow_mono_clock: false,
-            store_definite: either(r, 0.02),
-            store_lost_request: either(r, 0.02),
-            store_lost_response: either(r, 0.03),
-            store_spike_probability: either(r, 0.02),
-            store_spike_ms: r.range(500, 4_000),
-            gray_followers: 0.0,
-            max_gray_ms: 0,
-            gray_latency_ms: 0,
-            surges: 0.0,
-            max_surge_mb: 0,
-            start_failures: 0.0,
-            cold_start_failures: 0.0,
-            slow_starts: 0.0,
-            max_slow_start_ms: 0,
-            publish_failures: 0.0,
-            reuse_failures: 0.0,
-            storage_failures: 0.0,
-            lost_records: 0.0,
-            condemns: 0.0,
-        }
-    }
-}
-
-impl Operator {
-    /// An operator for one swarm seed: each act on in about half the
-    /// seeds, at a drawn rate.
-    fn draw(r: &mut Rng) -> Self {
-        let mut maybe = |lo: u64, hi: u64| {
-            let rate = r.range(lo, hi) as f64;
-            if r.chance(0.5) {
-                rate
-            } else {
-                0.0
-            }
-        };
-        Self {
-            evictions: maybe(1, 30),
-            nudges: maybe(1, 30),
-            drains: maybe(1, 4),
-            rebalances: maybe(1, 30),
-            preserves: maybe(1, 4),
-            deploys: maybe(1, 6),
-        }
-    }
-}
-
-/// Counts of what a run did. A check that never had anything to look at
-/// proves nothing, so the tests read these too.
-#[derive(Clone, Debug, Default)]
-pub struct Stats {
-    pub events: u64,
-    pub requests: u64,
-    /// Requests whose response was released to the client.
-    pub answered: u64,
-    /// Requests the core refused, or whose response it refused to release.
-    pub failed: u64,
-    /// Requests whose client gave up first.
-    pub cancelled: u64,
-    /// Writes a client was told succeeded.
-    pub acked_writes: u64,
-    /// Requests an ingress forwarded to another node.
-    pub forwarded: u64,
-    /// Forwards that came back without running: stale, full, unreachable.
-    pub bounced: u64,
-    pub crashes: u64,
-    pub pauses: u64,
-    pub partitions: u64,
-    /// Bucket calls that failed, timed out or lost their answer.
-    pub store_failures: u64,
-    /// Databases restored from the bucket: each one is checked for lost
-    /// writes.
-    pub restored: u64,
-    /// Of those, the ones that paged their cell.
-    pub paged: u64,
-    /// Epochs holding objects that restores' chain walks passed over,
-    /// because a paged epoch's marker named an older source.
-    pub passed_by_source: u64,
-    /// Clean stop attempts that failed and tried again, and evictions a
-    /// request took back before they published.
-    pub stop_retries: u64,
-    pub stops_abandoned: u64,
-    /// Memory surges a process took.
-    pub surges: u64,
-    /// Owner records lost, and lost records a shell repaired.
-    pub lost_records: u64,
-    pub repaired_records: u64,
-    /// Drains that claimed the drain token, drains that gave up waiting
-    /// for it, and processes whose readiness opened.
-    pub drain_claims: u64,
-    pub drain_bypasses: u64,
-    pub ready: u64,
-    /// Databases opened from an eviction snapshot instead of the bucket.
-    pub reused: u64,
-    /// Evictions an operator asked for, and those that evicted.
-    pub evictions: u64,
-    pub evicted: u64,
-    /// Graceful shutdowns, and cells a peer acquired from their donor.
-    pub drains: u64,
-    pub handed_off: u64,
-    /// Planned replacements, and databases a replacement resumed in place.
-    pub preserves: u64,
-    pub resumed: u64,
-    /// Alarm writes background tasks made.
-    pub background_alarms: u64,
-    /// WebSockets handlers opened.
-    pub sockets: u64,
-    /// New application generations nodes adopted.
-    pub deploys: u64,
-    /// Handlers' calls to third parties the gate let out.
-    pub effects: u64,
-    /// Worker requests, and those that ran in a resident cell's isolate.
-    pub workers: u64,
-    pub workers_resident: u64,
-    /// Alarms handlers set, alarms that fired and were consumed, handler
-    /// commits the gate proved, and the wake hints scans sent.
-    pub alarms_set: u64,
-    pub alarms_fired: u64,
-    pub alarms_proven: u64,
-    pub wake_hints: u64,
-    /// Durability proofs the fleet gave, logs recovered after their leader
-    /// died, and acknowledged writes lost to a declared bounded loss: every
-    /// follower of a session gone with its disk.
-    pub fleet_proofs: u64,
-    pub log_recoveries: u64,
-    pub fleet_losses: u64,
-    /// Recoveries that waited behind another node's live claim, and claims
-    /// taken over once their heartbeat went stale.
-    pub recovery_waits: u64,
-    pub recovery_takeovers: u64,
-    /// Epoch prefixes epoch GC deleted.
-    pub epochs_deleted: u64,
-    /// Compaction rounds that folded bundle rows into a prefix, and
-    /// bundles bundle GC deleted.
-    pub compactions: u64,
-    pub bundles_deleted: u64,
-    /// Handlers' error answers that reached their clients.
-    pub errors: u64,
-    /// Load samples after which a node was shedding on memory pressure.
-    pub shedding_samples: u64,
-}
-
-/// What a run produced.
-#[derive(Debug)]
-pub struct Outcome {
-    pub seed: u64,
-    /// A hash of every event and effect, in order, with its time. Two runs
-    /// of one seed must produce the same hash.
-    pub trace_hash: u64,
-    pub trace: Vec<String>,
-    /// Processes that halted (self-fenced), as `node#incarnation`. A calm
-    /// run has none.
-    pub halts: Vec<String>,
-    /// Nodes that held a live node lease when the run ended.
-    pub authoritative: Vec<String>,
-    /// A panic anywhere in the run, in a core or in the simulated shell,
-    /// with its seed and time. A failed `State::validate` is one.
-    pub panic: Option<String>,
-    pub violations: Vec<Violation>,
-    /// Hits on properties that are watched, not enforced: they never fail
-    /// a run. See `checks.rs`.
-    pub watched: Vec<Violation>,
-    pub stats: Stats,
-    /// The phase transitions the cores took (`coverage.rs`).
-    pub coverage: coverage::Coverage,
-    /// How many times the cores took each code probe, in `Probe::ALL`
-    /// order (`celld_logic::Probe`).
-    pub probes: [u64; celld_logic::Probe::COUNT],
-}
-
-impl Outcome {
-    pub fn passed(&self) -> bool {
-        self.panic.is_none() && self.violations.is_empty()
+        let faults = &self.faults;
+        2 * faults.max_skew_ms >= self.shortest_ttl() / 3
+            || faults.clock_steps > 0.0
+            || (faults.suspend_probability > 0.0 && faults.pauses > 0.0)
+            || faults.slow_mono_clock
+            || self.extras.slow_mono.is_some()
     }
 }
 

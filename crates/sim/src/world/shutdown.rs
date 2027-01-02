@@ -104,7 +104,7 @@ impl World {
         };
         p.shutdown = Some(Shutdown { phase, deadline });
         // Until the restart that follows it is over, the fleet is disturbed.
-        self.disturbed_until(deadline + 3 * self.config.ttl_ms);
+        self.disturbed_until(deadline + 3 * self.config.longest_ttl());
         let who = self.who(node);
         match mode {
             Mode::Drain => {

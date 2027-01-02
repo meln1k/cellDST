@@ -105,9 +105,10 @@ pub type HttpChunkStream =
 pub struct WsTarget {
     pub id: u64,
     pub scope: String,
-    /// A parked tunneled 101 on the calling node (`peer_tunnel::splice`).
-    /// The id is meaningful only in the process that parked it, but it must
-    /// survive the isolate round trip, so it serializes.
+    /// A parked tunneled 101 on the calling node (`park_tunnel_upgrade`),
+    /// which a returned 101 splices to its client and an accepted socket
+    /// speaks to. The id is meaningful only in the process that parked it,
+    /// but it must survive the isolate round trip, so it serializes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tunnel: Option<u64>,
 }

@@ -34,6 +34,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
+use tokio::io::AsyncReadExt;
 
 mod python;
 #[cfg(test)]
@@ -861,23 +862,39 @@ fn resolve_fence_image(platform: Option<&str>) -> anyhow::Result<String> {
 /// Save the image to the bucket under its content key unless it is there.
 /// Saving by the reference writes the tag into the tar, so a node's load
 /// holds the image under the same name.
+///
+/// An image can be gigabytes, so the tar streams from `docker save` into
+/// the bucket in parts rather than through memory and one request. It is
+/// published only if `docker save` exits cleanly: the key names the
+/// content, so a truncated tar under it would never be replaced.
 async fn ensure_image_tar(bucket: &Bucket, image: &str) -> anyhow::Result<()> {
     let key = crate::container::image_key(image);
     if bucket.head(&key).await?.is_some() {
         return Ok(());
     }
-    let output = Command::new(engine_cli())
+    // Killed when the upload fails first and this returns.
+    let mut save = tokio::process::Command::new(engine_cli())
         .args(["save", image])
         .stdin(std::process::Stdio::null())
-        .output()
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
         .context("save container image")?;
-    if !output.status.success() {
-        bail!(
-            "save container image failed:\n{}",
-            String::from_utf8_lossy(&output.stderr).trim_end()
-        );
-    }
-    bucket.put(&key, output.stdout).await
+    let tar = save.stdout.take().context("docker save stdout")?;
+    let mut stderr = save.stderr.take().context("docker save stderr")?;
+    let saved = async {
+        let mut message = Vec::new();
+        stderr.read_to_end(&mut message).await?;
+        if !save.wait().await?.success() {
+            bail!(
+                "save container image failed:\n{}",
+                String::from_utf8_lossy(&message).trim_end()
+            );
+        }
+        Ok(())
+    };
+    bucket.put_stream(&key, tar, saved).await
 }
 
 pub async fn write(bucket: &Bucket, built: &Built) -> anyhow::Result<()> {

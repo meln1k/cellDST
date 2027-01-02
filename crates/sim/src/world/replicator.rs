@@ -345,6 +345,10 @@ impl World {
             return self.deliver(node, delay, Event::RuntimeStopped { op });
         }
         if let Some(replica) = self.machines[node].proc_mut().replicas.remove(&key) {
+            if self.config.mutation == Some(Mutation::RetainedOnClose) {
+                self.machines[node].proc_mut().retained += 1;
+            }
+            self.lag_memory(node);
             // Its proofs can no longer be given here.
             for waiter in &replica.waiters {
                 let event = waiter.answer(Err(Failure::Ambiguous), false);
@@ -434,6 +438,7 @@ impl World {
                 cell,
                 epoch,
                 fold,
+                took_over: spec.took_over,
             };
             self.store_call(node, req);
         }
@@ -722,7 +727,7 @@ impl World {
                     epoch,
                     op,
                 });
-                let delay = self.agenda_ms(deadline - mono);
+                let delay = self.agenda_ms(node, deadline - mono);
                 let key = self.work(node, delay, work);
                 self.replica_mut(node, &cell, epoch)
                     .deadlines

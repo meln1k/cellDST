@@ -16,7 +16,8 @@
 //! `RemoteRouteRetry`, which spends the shared budget of
 //! `celld_logic::routing::Dispatcher`.
 
-use celld_logic::routing::{Attempt, Dispatcher};
+mod route;
+
 use std::collections::VecDeque;
 
 use celld_logic::{
@@ -25,17 +26,18 @@ use celld_logic::{
 
 use super::faults::Partition;
 use super::replicator::Sector;
-use super::{alarms, Item, Pending, Time, Work, World, OPERATION_DEADLINE_MS};
+use super::{alarms, Item, Pending, Time, Work, World};
 use crate::checks::Reveal;
-use crate::{Mutation, WriteId};
+use crate::{Answer, Mutation, WriteId};
+
+use route::RouteRetry;
+pub(super) use route::{Bounce, Via};
 
 /// When clients start sending. Nodes need a few round trips for their
 /// leases first; a request before that is refused, which proves nothing.
 const CLIENTS_START_MS: u64 = 200;
 /// When clients stop, so that requests in flight can finish before the end.
 pub(super) const CLIENTS_STOP_BEFORE_END_MS: u64 = 2_000;
-/// How long the ingress paces a retry after a capacity candidate refused.
-const CAPACITY_REFUSED_WAIT_MS: u64 = 25;
 /// The longest a client that gives up waits first.
 const MAX_PATIENCE_MS: u64 = 500;
 /// How long a forward waits to connect before giving up
@@ -59,122 +61,6 @@ pub(super) struct Op {
     socket: Option<WebSocketId>,
     /// Its handler upgrades it to a WebSocket.
     upgrade: bool,
-}
-
-/// Why a forward came back without running.
-#[derive(Clone, Copy, Debug)]
-pub(super) enum Bounce {
-    /// The peer answered `409 stale route`: it does not own the cell, or,
-    /// asked to take an unowned cell, has no room.
-    Stale,
-    /// No process was listening: the connection was never established.
-    Unreachable,
-}
-
-/// How a request reached the node it is on.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Via {
-    /// From its client, through the load balancer.
-    Client,
-    /// Forwarded by the ingress to the cell's owner at this epoch.
-    Owner(Epoch),
-    /// Forwarded by the ingress to a peer with room, to take an unowned
-    /// cell. The peer must refuse at once if it has none.
-    Capacity,
-}
-
-impl Via {
-    /// The route a forward follows. Epoch zero names a capacity candidate,
-    /// not an owner, as it does in the core's `Route::Remote`.
-    fn forward(epoch: Epoch) -> Self {
-        match epoch {
-            0 => Via::Capacity,
-            epoch => Via::Owner(epoch),
-        }
-    }
-}
-
-/// The ingress's retry state for one request: `RemoteRouteRetry` in
-/// `crates/celld/main.rs`. It keeps the shared one-retry budget, but does
-/// not spend that retry on an owner a peer already rejected. Instead it
-/// waits, with backoff, for the route to change.
-struct RouteRetry {
-    dispatcher: Dispatcher,
-    /// The `(node, epoch)` route the budget belongs to.
-    generation: Option<(String, Epoch)>,
-    blocked: bool,
-    deadline: Time,
-    next_wait_ms: u64,
-}
-
-impl RouteRetry {
-    const INITIAL_WAIT_MS: u64 = 10;
-    const MAX_WAIT_MS: u64 = 250;
-
-    fn new(now: Time) -> Self {
-        Self {
-            dispatcher: Dispatcher::default(),
-            generation: None,
-            blocked: false,
-            deadline: now + OPERATION_DEADLINE_MS,
-            next_wait_ms: Self::INITIAL_WAIT_MS,
-        }
-    }
-
-    /// True when this route is already known not to be usable. A new route
-    /// gets a fresh budget.
-    fn observe(&mut self, node: &str, epoch: Epoch) -> bool {
-        let changed = self
-            .generation
-            .as_ref()
-            .is_none_or(|(n, e)| n != node || *e != epoch);
-        if changed {
-            self.generation = Some((node.to_string(), epoch));
-            self.blocked = false;
-            self.dispatcher = Dispatcher::default();
-            self.next_wait_ms = Self::INITIAL_WAIT_MS;
-        }
-        self.blocked
-    }
-
-    /// A forward on the current route came back without running: how long
-    /// to wait before resolving again, or `None` to give up. Production's
-    /// `RemoteRouteRetry::failed` and `wait`, plus the capacity refusal
-    /// that `dispatch_do_call` handles before them.
-    fn failed(&mut self, why: Bounce, now: Time) -> Option<u64> {
-        let (_, epoch) = self.generation.as_ref().expect("a route was tried");
-        match (why, Via::forward(*epoch)) {
-            // A capacity candidate's refusal spends no budget and has no
-            // deadline: invalidate, pace, retry.
-            (Bounce::Stale, Via::Capacity) => Some(CAPACITY_REFUSED_WAIT_MS),
-            // The owner said it is not the owner. Spend the one retry, and
-            // do not send to that same route again until it changes.
-            (Bounce::Stale, _) => {
-                if !self.dispatcher.redispatch(Attempt::NotOwner) {
-                    return None;
-                }
-                self.blocked = true;
-                self.wait(now)
-            }
-            // Nobody listened, so nothing ran: one retry, at once.
-            (Bounce::Unreachable, _) => self
-                .dispatcher
-                .redispatch(Attempt::NeverConnected)
-                .then_some(0),
-        }
-    }
-
-    /// How long to wait before resolving again, or `None` once the
-    /// deadline has passed.
-    fn wait(&mut self, now: Time) -> Option<u64> {
-        let remaining = self.deadline.saturating_sub(now);
-        if remaining == 0 {
-            return None;
-        }
-        let wait = remaining.min(self.next_wait_ms);
-        self.next_wait_ms = (self.next_wait_ms * 2).min(Self::MAX_WAIT_MS);
-        Some(wait)
-    }
 }
 
 /// One delivery of a client request to one node's core.
@@ -234,6 +120,8 @@ pub(super) enum ClientWork {
     End { request: RequestId },
     /// The ingress resolves a forwarded request's route again.
     Redispatch { op: u64 },
+    /// A streaming handler sends its next output (`extras.rs`).
+    Stream { handler: RequestId },
 }
 
 impl World {
@@ -243,7 +131,21 @@ impl World {
             ClientWork::Effect { request } => self.handler_effect(node, request),
             ClientWork::End { request } => self.handler_end(node, request),
             ClientWork::Redispatch { op } => self.redispatch(op),
+            ClientWork::Stream { handler } => self.stream_step(node, handler),
         }
+    }
+
+    /// Request `op`'s ingress and cell.
+    pub(super) fn op_route(&self, op: u64) -> (usize, String) {
+        let entry = &self.ops[&op];
+        (entry.ingress, entry.cell.clone())
+    }
+
+    /// A client's request `op`, not a liveness goal's, still waiting: its
+    /// ingress, its cell and when it was sent.
+    pub(super) fn op_quiet(&self, op: u64) -> Option<(usize, String, Time)> {
+        let entry = self.ops.get(&op).filter(|entry| entry.goal.is_none())?;
+        Some((entry.ingress, entry.cell.clone(), entry.sent_at))
     }
 
     pub(super) fn start_clients(&mut self) {
@@ -262,12 +164,16 @@ impl World {
             }
         } else {
             let write = self.work_rng.chance(self.config.write_probability);
-            self.send(cell, write, ingress, None);
+            // A read of a tail cell, now and then (`Extra::ManyCells`).
+            match self.tail_cell() {
+                Some(tail) => self.send(tail, false, ingress, None),
+                None => self.send(cell, write, ingress, None),
+            }
         }
 
         let (lo, hi) = self.config.request_gap_ms;
         let gap = self.work_rng.range(lo, hi);
-        if self.t + gap + CLIENTS_STOP_BEFORE_END_MS < self.config.duration_ms {
+        if self.t + gap + CLIENTS_STOP_BEFORE_END_MS < self.config.run_ms() {
             self.after(gap, Item::ClientNew);
         }
     }
@@ -398,6 +304,9 @@ impl World {
             }
             return;
         }
+        self.authoritative_request(node, &cell);
+        let t = self.t;
+        (self.machines[node].proc_mut().watch.arrived).insert(cell.clone(), t);
         let shutdown = self.machines[node].proc().shutdown.is_some();
         if (via == Via::Client && socket.is_none() && shutdown) || self.preserving(node) {
             // A shutting-down node admits no new public request
@@ -481,8 +390,9 @@ impl World {
                 self.machines[node].proc_mut().take_client(request);
                 self.bounce(op, Bounce::Stale);
             }
-            Err(_) => {
+            Err(error) => {
                 self.machines[node].proc_mut().take_client(request);
+                self.refused(node, op, error);
                 self.settle(op, false);
             }
         }
@@ -509,6 +419,7 @@ impl World {
             .position(|m| m.name == owner)
             .expect("routes name fleet nodes");
         self.stats.forwarded += 1;
+        self.forwarded_cell(op);
         let delay = self.net_rng.range(1, 5);
         self.after(
             delay,
@@ -538,6 +449,14 @@ impl World {
         let t = self.t;
         let Some(entry) = self.ops.get_mut(&op) else {
             return;
+        };
+        // The planted bug takes a broken forward for one that never
+        // connected.
+        let why = match why {
+            Bounce::Ambiguous if self.config.mutation == Some(Mutation::RetryAmbiguousForward) => {
+                Bounce::Unreachable
+            }
+            why => why,
         };
         match entry.retry.failed(why, t) {
             Some(wait) => self.redispatch_after(op, wait),
@@ -594,6 +513,15 @@ impl World {
     /// left for the core to release or refuse.
     pub(super) fn abort_requests(&mut self, node: usize, requests: Vec<RequestId>) {
         for request in requests {
+            if self.stream_aborted(node, request) {
+                // Its client hears a failure unless it heard the answer.
+                let p = self.machines[node].proc_mut();
+                if p.client(request).is_some_and(|req| !req.answered) {
+                    let req = p.take_client(request).unwrap();
+                    self.settle(req.op, false);
+                }
+                continue;
+            }
             let p = self.machines[node].proc_mut();
             let Some(req) = p.client(request) else {
                 continue;
@@ -603,7 +531,13 @@ impl World {
             }
             let routed = req.epoch.is_some();
             let req = p.take_client(request).unwrap();
-            self.settle(req.op, false);
+            // The planted bug answers the ingress of a forward whose
+            // handler runs `409 stale route`.
+            let stale = self.config.mutation == Some(Mutation::AbortBouncesStale);
+            match routed && stale && req.via != Via::Client {
+                true => self.bounce(req.op, Bounce::Stale),
+                false => self.settle(req.op, false),
+            }
             let delay = self.net_rng.range(0, 3);
             if routed {
                 let cell = req.cell;
@@ -617,8 +551,11 @@ impl World {
     /// The client stops waiting. Nobody is told the request worked, or
     /// that it failed.
     pub(super) fn give_up(&mut self, op: u64) {
-        if self.ops.remove(&op).is_some() {
+        if let Some(entry) = self.ops.remove(&op) {
             self.stats.cancelled += 1;
+            if entry.goal.is_none() {
+                self.answers.push((op, Answer::Cancelled));
+            }
             self.cancel_routes(op);
         }
     }
@@ -681,6 +618,9 @@ impl World {
         let t = self.t;
         let req = self.machines[node].proc_mut().client_mut(request).unwrap();
         (req.epoch, req.admitted) = (Some(epoch), t);
+        let via = req.via;
+        let who = self.who(node);
+        self.checker.handler_admitted(t, op, &who);
         let commit = self.work_rng.range(0, 10);
         let end = commit + self.work_rng.range(1, 30);
         if write {
@@ -707,6 +647,19 @@ impl World {
                 .error = true;
         }
         self.work(node, end, Work::Client(ClientWork::End { request }));
+        // The connection back to the ingress breaks while the handler runs.
+        let chaos = self.in_chaos();
+        if via != Via::Client && self.forward_breaks.fires(chaos) {
+            self.stats.ambiguous_forwards += 1;
+            let at = self.forward_breaks.rng.range(0, end - 1);
+            self.bounce_after(op, Bounce::Ambiguous, at);
+        }
+        // A client's handler may stream (`Extra::Streams`).
+        let req = self.machines[node].proc().client(request).unwrap();
+        let client = self.ops.get(&op).is_some_and(|o| o.goal.is_none());
+        if client && !req.error && !req.upgrade {
+            self.draw_stream(node, request);
+        }
     }
 
     /// The handler's write goes into the open database, and the replicator
@@ -762,6 +715,7 @@ impl World {
 
     /// The handler threw: the request fails and its activity ends.
     fn handler_failed(&mut self, node: usize, request: RequestId) {
+        self.drop_stream(node, request);
         let req = self.machines[node].proc_mut().take_client(request).unwrap();
         self.settle(req.op, false);
         self.activity_done(node, request, &req.cell);
@@ -802,7 +756,9 @@ impl World {
                 now_mono_ms: 0,
             },
         );
-        self.activity_done(node, request, &cell);
+        if !self.stream_owns_activity(node, request) {
+            self.activity_done(node, request, &cell);
+        }
     }
 
     /// The gate released or refused the response: the client hears back.
@@ -819,7 +775,10 @@ impl World {
             }
             return self.gate_released(node, request, result);
         }
-        assert_eq!(channel, Channel::Response, "handlers answer or fetch");
+        // A streaming handler's chunk or sync is a gate request of its own.
+        if channel != Channel::Response || self.machines[node].proc().gate(request).is_some() {
+            return self.gate_released(node, request, result);
+        }
         let p = self.machines[node].proc_mut();
         if let Some(req) = p.client_mut(request) {
             if let (Ok(basis), ArmGate::Pending { .. }) = (result, req.arm_gate) {
@@ -834,6 +793,10 @@ impl World {
         let Some(req) = p.take_client(request) else {
             return;
         };
+        if let Err(error) = result {
+            self.refused(node, req.op, error);
+        }
+        self.stream_head_settled(node, request, result.is_ok());
         match (result, req.error, req.arm_gate) {
             // An error goes out after the arm gate whether it landed or not
             // (`fail_with_arm_gates`).
@@ -917,7 +880,17 @@ impl World {
     /// The client hears its answer. Only the first one counts: a request
     /// whose ingress died has already failed, whatever happens to it later.
     fn settle(&mut self, op: u64, answered: bool) {
+        let error = self.op_errors.remove(&op);
         if let Some(entry) = self.ops.remove(&op) {
+            if entry.goal.is_none() {
+                let answer = match (answered, error) {
+                    (true, _) => Answer::Ok,
+                    (false, Some(error)) => Answer::Refused(error),
+                    (false, None) => Answer::Failed,
+                };
+                self.answers.push((op, answer));
+                self.stats.extras.quiet_answers += u64::from(self.quiet_sent(entry.sent_at));
+            }
             self.answer(entry.goal, answered);
         }
     }

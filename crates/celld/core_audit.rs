@@ -89,8 +89,61 @@ pub enum Fact {
         epoch: u64,
         in_place: bool,
     },
+    /// `Effect::CasNodeLease`: the core writes the node's lease, as
+    /// operation `op`.
+    CasNodeLease { op: u64 },
+    /// `Event::NodeLeaseCasCompleted`: the shell reported how lease write
+    /// `op` ended.
+    NodeLeaseCasCompleted { op: u64, outcome: LeaseCasOutcome },
+    /// `Effect::CancelCellActivity`. `with_requests`: it cancels running
+    /// requests, not only sockets or an alarm.
+    CancelCellActivity { cell: String, with_requests: bool },
+    /// `Effect::StopRuntime`. `reset`: its cause is `StopCause::Reset`.
+    StopRuntime {
+        cell: String,
+        epoch: u64,
+        reset: bool,
+    },
     /// The event itself.
     Applied(Applied),
+}
+
+/// How the shell reported a lease write ended
+/// (`Event::NodeLeaseCasCompleted::result`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LeaseCasOutcome {
+    Applied {
+        etag: String,
+    },
+    Rejected,
+    /// `Failure::Definite`: the write did not commit.
+    NotCommitted,
+    Ambiguous,
+}
+
+impl LeaseCasOutcome {
+    fn of(result: &Result<celld_logic::LeaseCasOutcome, celld_logic::Failure>) -> Self {
+        match result {
+            Ok(celld_logic::LeaseCasOutcome::Applied { etag }) => {
+                Self::Applied { etag: etag.clone() }
+            }
+            Ok(celld_logic::LeaseCasOutcome::Rejected) => Self::Rejected,
+            Err(celld_logic::Failure::Definite) => Self::NotCommitted,
+            Err(celld_logic::Failure::Ambiguous) => Self::Ambiguous,
+        }
+    }
+}
+
+/// `applied <etag>`, `rejected`, `not-committed` or `ambiguous`.
+impl fmt::Display for LeaseCasOutcome {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Applied { etag } => write!(formatter, "applied {etag}"),
+            Self::Rejected => formatter.write_str("rejected"),
+            Self::NotCommitted => formatter.write_str("not-committed"),
+            Self::Ambiguous => formatter.write_str("ambiguous"),
+        }
+    }
 }
 
 /// An applied event: what it was, what the core returned, and the state
@@ -134,6 +187,12 @@ pub fn facts(state: &State, event: &Event, effects: &[Effect]) -> Vec<Fact> {
             node: adopted.node.clone(),
             epoch: adopted.epoch,
         }),
+        Event::NodeLeaseCasCompleted { op, result, .. } => {
+            facts.push(Fact::NodeLeaseCasCompleted {
+                op: *op,
+                outcome: LeaseCasOutcome::of(result),
+            })
+        }
         _ => {}
     }
     for effect in effects {
@@ -166,6 +225,18 @@ pub fn facts(state: &State, event: &Event, effects: &[Effect]) -> Vec<Fact> {
                 cell: cell.clone(),
                 epoch: *epoch,
                 in_place: state.restarts_in_place(cell),
+            }),
+            Effect::CasNodeLease { op, .. } => Some(Fact::CasNodeLease { op: *op }),
+            Effect::CancelCellActivity { cell, requests, .. } => Some(Fact::CancelCellActivity {
+                cell: cell.clone(),
+                with_requests: !requests.is_empty(),
+            }),
+            Effect::StopRuntime {
+                cell, epoch, cause, ..
+            } => Some(Fact::StopRuntime {
+                cell: cell.clone(),
+                epoch: *epoch,
+                reset: matches!(cause, celld_logic::StopCause::Reset),
             }),
             _ => None,
         });
@@ -235,6 +306,24 @@ pub fn emit(facts: &[Fact]) {
                 target: "celld::core_audit",
                 cell = %cell, epoch, in_place, "core_start_runtime"
             ),
+            Fact::CasNodeLease { op } => {
+                tracing::info!(target: "celld::core_audit", op, "core_cas_node_lease")
+            }
+            Fact::NodeLeaseCasCompleted { op, outcome } => tracing::info!(
+                target: "celld::core_audit",
+                op, outcome = %outcome, "core_node_lease_cas_completed"
+            ),
+            Fact::CancelCellActivity {
+                cell,
+                with_requests,
+            } => tracing::info!(
+                target: "celld::core_audit",
+                cell = %cell, with_requests, "core_cancel_cell_activity"
+            ),
+            Fact::StopRuntime { cell, epoch, reset } => tracing::info!(
+                target: "celld::core_audit",
+                cell = %cell, epoch, reset, "core_stop_runtime"
+            ),
             Fact::Applied(applied) => tracing::info!(
                 target: "celld::core_audit",
                 event = applied.event,
@@ -258,6 +347,10 @@ pub const NAMES: &[&str] = &[
     "core_cas_owner",
     "core_read_owner",
     "core_start_runtime",
+    "core_cas_node_lease",
+    "core_node_lease_cas_completed",
+    "core_cancel_cell_activity",
+    "core_stop_runtime",
     "core_event",
 ];
 
