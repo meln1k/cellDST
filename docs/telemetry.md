@@ -76,6 +76,13 @@ clear, and celld exports no span. Without telemetry, or when the sampler
 drops a request that arrived without a `traceparent`, the handler sees the
 caller's headers unchanged.
 
+A Worker handler also reads its span from `ctx.tracing.getActiveSpan()`, as
+on Cloudflare. `spanContext()` returns the trace id, span id and trace flags
+of the span celld exports for the handler. When
+celld records no span, with telemetry off or for an unsampled request, the
+span's `isTraced` is false and its context is all zeros. celld records no
+attributes, status, links or exceptions set on the span.
+
 The sampler decides at the start of a request, and an unsampled request
 records nothing. A ratio of `0` records no traces and `1` records all. An
 intermediate ratio makes the same trace-id decision on each node. celld keeps

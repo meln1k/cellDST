@@ -9490,6 +9490,7 @@ const __WorkflowCell = (() => {
     const ctx = {
       waitUntil: __registerWaitUntil,
       passThroughOnException() {},
+      tracing: __tracing,
     };
     (async () => new cls(ctx, __cell.env).run(event, step))().then(
       (value) => driver.finish({ kind: "complete", value }),
@@ -11325,6 +11326,43 @@ const __registerWaitUntil = __celld.__registerWaitUntil = (promise) => {
   });
   __wait_until(tracked);
 };
+// `ctx.tracing`, as workerd's user tracing API (src/cloudflare/internal/
+// tracing.d.ts). getActiveSpan() names the span celld records the handler
+// in. celld records no user spans or attributes yet, so the mutators chain
+// and drop their input, as workerd's do on a span it does not record.
+const __ZERO_SPAN_CONTEXT = Object.freeze({
+  traceId: "0".repeat(32),
+  spanId: "0".repeat(16),
+  traceFlags: 0,
+});
+class __TracingSpan {
+  #context;
+  // `traceparent` is undefined when nothing is recorded; the span is then
+  // workerd's no-op span, with an all-zero context that must not propagate.
+  constructor(traceparent) {
+    const [, traceId, spanId, flags] = traceparent?.split("-") ?? [];
+    this.#context = traceparent === undefined
+      ? __ZERO_SPAN_CONTEXT
+      : Object.freeze({ traceId, spanId, traceFlags: parseInt(flags, 16) });
+  }
+  get isTraced() { return this.#context !== __ZERO_SPAN_CONTEXT; }
+  spanContext() { return { ...this.#context }; }
+  setAttribute() { return this; }
+  setAttributes() { return this; }
+  recordException() {}
+  updateName() { return this; }
+  setStatus() { return this; }
+  addLink() { return this; }
+  addLinks() { return this; }
+  end() {}
+}
+const __tracing = Object.freeze({
+  // Undefined outside an invocation, as in workerd.
+  getActiveSpan() {
+    if (__io_context_id() === "") return undefined;
+    return new __TracingSpan(__active_trace());
+  },
+});
 // `props` are the per-stub props a loopback service stub carries
 // (ctx.props); `exports` is built once, on first access.
 const __defaultProps = {};
@@ -11333,6 +11371,7 @@ const __entrypointContext = (props = __defaultProps) => ({
   passThroughOnException() {},
   abort: __ctxAbortCurrent,
   props,
+  tracing: __tracing,
   get exports() { return __ctxExports(); },
 });
 const __beginEvent = __celld.__beginEvent = (props = __defaultProps) => {

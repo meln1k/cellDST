@@ -6483,6 +6483,7 @@ ops! { OP_NAMES, install_op_functions,
         "__isolate_condemn" => op_isolate_condemn,
         "__timer_alloc" => op_timer_alloc,
         "__io_context_id" => op_io_context_id,
+        "__active_trace" => op_active_trace,
         "__with_input_gate_context" => op_with_input_gate_context,
         "__gate_acquire" => op_gate_acquire,
         "__gate_may_ride" => op_gate_may_ride,
@@ -9271,6 +9272,21 @@ fn op_timer_unrefed(
         Ok(String::new())
     });
     rv.set(promise_for(scope, id));
+}
+
+/// `__active_trace()` — the W3C traceparent of the span celld records the
+/// running handler in, backing `ctx.tracing.getActiveSpan()`. `undefined`
+/// when nothing is recorded: telemetry off, or an unsampled request.
+fn op_active_trace(
+    scope: &mut v8::PinScope,
+    _args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let Some(trace) = current_trace_context(scope).filter(|trace| trace.sampled) else {
+        return;
+    };
+    let traceparent = crate::telemetry::traceparent(&trace);
+    rv.set(v8::String::new(scope, &traceparent).unwrap().into());
 }
 
 /// `__io_context_id(operationDriver = false)` — return the live context id.
