@@ -148,11 +148,13 @@ enum Added {
 }
 
 /// A swarm seed's configuration as it was before `added`: without it and
-/// everything added since. Each draws from streams of its own, so without
-/// them the seed runs exactly as it did when it was found. A new draw is a
-/// new last variant, undone here.
+/// everything added since, always including the extras, mixed TTLs and
+/// misreported releases, the newest (`SimConfig::swarm_without_extras`).
+/// Each draws from streams of its own, so without them the seed runs
+/// exactly as it did when it was found. A new draw is a new last variant,
+/// undone here.
 fn swarm_before(seed: u64, added: Added) -> SimConfig {
-    let mut config = SimConfig::swarm(seed);
+    let mut config = SimConfig::swarm_without_extras(seed);
     if added <= Added::SlowStarts {
         config.faults.slow_starts = 0.0;
     }
@@ -372,7 +374,7 @@ fn a_covered_report_of_the_held_alarm_keeps_an_eviction_proof() {
     // proves it durable (147, 433). It is no new demand, so the eviction
     // goes on (`AlarmConfirmedEviction`).
     for seed in [147, 433] {
-        let outcome = run(seed, &SimConfig::swarm(seed));
+        let outcome = run(seed, &SimConfig::swarm_without_extras(seed));
         assert!(outcome.passed(), "{seed}: {:?}", outcome.violations);
         let confirmed = outcome.probes[celld_logic::Probe::AlarmConfirmedEviction as usize];
         assert!(confirmed > 0, "{seed} no longer confirms an eviction");
@@ -1023,7 +1025,7 @@ fn every_planted_bug_is_caught_by_its_check() {
             },
             // Only a node over its memory ceiling sheds: a swarm draw with the
             // memory model, ten cells and room for few of them.
-            Mutation::RetainedOnClose => SimConfig::swarm(15),
+            Mutation::RetainedOnClose => SimConfig::swarm_without_extras(15),
             Mutation::LeaseNudgeEcho => SimConfig::calm(),
             // Only a streaming handler sends chunks after its answer.
             Mutation::StreamOneTicket | Mutation::TwoTicketsOneKey => {

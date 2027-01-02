@@ -763,18 +763,19 @@ core, not to the simulator or to the property itself.
   restore may lose an unacknowledged write; **lost-write** and
   **stale-read** judge the acknowledged ones.
 
-Three faults are opt-in and never drawn by `--swarm`, because each breaks
-enforced properties of the core today or moves seeds off their lines in
-`known-failures.txt`, which does not list runs under them:
+Three more faults. `--swarm` draws two of them, misreported releases and
+mixed TTLs, each in a quarter of its seeds from a stream of its own
+(`SimConfig::swarm`), so `known-failures.txt` lists runs under them; their
+flags force them on in every seed, to bisect a failure. List lag stays
+opt-in (`--list-lag`), because it breaks the enforced **lost-write** today:
 
-- `--misreported-releases RATE` (`Faults::misreported_releases`): that
+- `--misreported-releases RATE` (`Faults::misreported_releases`; the swarm
+  draws a rate of 0.1 or 0.5): that
   share of the owner record releases the bucket applied answer
   `Err(Definite)`, as production's `ReleaseOwner` maps every error, so the
   core keeps the cell dormant over a record that no longer names it
   (**held-cell-unrecorded**). Without it the core DST answers an applied
-  release only with `Err(Ambiguous)`. In the swarm it moved swarm 942
-  onto the known `handoffs 3 exceeds release ceiling 2` panic and swarm 110
-  off it.
+  release only with `Err(Ambiguous)`.
 
 - `--list-lag MS` (`SimConfig::list_lag_ms`): a node's listings of LTX see
   other nodes' uploads `MS` after they land, and its own at once, as a
@@ -797,17 +798,23 @@ enforced properties of the core today or moves seeds off their lines in
   (`mixed-ttl-fleet-safe`). Judges' windows use the longest TTL, and clock
   excuses the shortest.
 
-Workload and clock additions are opt-in too, as extras:
-`--extras NAME[,NAME…]` or `--extras all` (`SimConfig::extras`,
+Workload and clock additions are extras (`SimConfig::extras`,
 `SimConfig::with_extras`, the core twin of the system DST's
-`CELLD_SIM_EXTRAS`). Named, an extra is on in every seed; its settings come
-from a stream keyed by the seed and its own salt, and what it draws while
-the run goes on from another (`world/extras.rs`), so a run without extras
-keeps its trace (swarm 0..300 hash for hash) and one extra moves no draw of
-another. `--swarm` never draws them: they move seeds off their lines in
-`known-failures.txt`. A run that needs the fleet calm for a while after it
-settles is made longer. `Outcome::extras` names them, and the `REACH`
-lines below judge each extra's situation among the seeds run with it.
+`CELLD_SIM_EXTRAS`). `--swarm` turns each on in its share of the seeds,
+from a stream keyed by the seed and the extra's salt (`Extra::swarm_share`):
+many-cells in a tenth, scale-in in a fifth, every other one in a quarter.
+Those two are rarer because they mostly raise the rate of the known
+`exceeds release ceiling` panic, fivefold and threefold in swarm 0..300,
+and many cells make a run slower. `--extras NAME[,NAME…]` or `--extras all`
+forces the named ones on as well, in every seed. An extra's settings come
+from a stream of its own, and what it draws while the run goes on from
+another (`world/extras.rs`), so a seed that draws no extra, mixed TTLs or
+misreported releases keeps the trace it had before they joined the swarm
+(`SimConfig::swarm_without_extras`, which the suite's pinned seeds replay),
+and one extra moves no draw of another. A run that needs the fleet calm
+for a while after it settles is made longer. `Outcome::extras` names them,
+and the `REACH` lines below judge each extra's situation among the seeds
+run with it.
 
 - **streams** (`streamed-chunk-gated`): 10 or 30% of client handlers stream.
   Their answer is the head; once the gate releases it, the handler writes
@@ -2806,7 +2813,10 @@ read stale: a node reads each owner record as it last wrote it.
 
 A run generates more when `CELLD_SIM_EXTRAS` names an *extra*; `all` turns
 every one on, and `swarm` gives each seed its own subset, drawn from a
-stream seeded by the seed. An extra draws from the run's stream only while
+stream seeded by the seed: each of the first nine below with even odds, and
+dup, stall, preserve, scale and mixed-ttl, added later, each in a quarter of
+the seeds from a second stream, so a seed that draws none of those five
+keeps its earlier trace. An extra draws from the run's stream only while
 it is on, so a seed without it is the run it was before the extra existed.
 The extras so far:
 
@@ -3109,7 +3119,7 @@ The extras so far:
   production (faden-prod, December 2026) each about every seven minutes,
   up to 15 GB a day. The planted bug `RereadEvictedBundles` restores that
   download, and the run catches it. No sweep with this extra has run yet.
-- **dup** (only by name, not in `all` or `swarm`): an unconditional PUT or
+- **dup**: an unconditional PUT or
   DELETE whose response is lost lands again 0 to 30 s later
   (`StoreFaults::duplicate_late`), as a request that a client's retry
   overtook lands late with `object_store`'s retries (`bucket.rs`). The copy
@@ -3121,7 +3131,7 @@ The extras so far:
   `dup-over-newer-write` (a copy landed after another domain wrote its
   key).
 
-- **stall** (only by name): once, 3 to 30 s in, one node's next bucket
+- **stall**: once, 3 to 30 s in, one node's next bucket
   listing (the node-log maintenance phases list) is held for 70 s and then
   fails (a `stall` request), past the maintenance watchdog's 60 s, as a
   call without its client's timeout would be; and once, 2 to 8 s in, one node pauses for 31 to 40 s, past
@@ -3131,7 +3141,7 @@ The extras so far:
   plus the boot ladder's longest backoff, three of its TTLs, and the run's
   time budget grows by the 70 s hold and that backoff.
 
-- **preserve** (only by name): one to three times, an operator preserves
+- **preserve**: one to three times, an operator preserves
   a node: SIGTERM in `main.rs`'s `ShutdownMode::Preserve`, which the
   harness mirrors in order (`shutdown::preserve_and_seal`):
   `BeginPreserve` and `drain.preserve()` with no token claim, poll until
@@ -3152,7 +3162,7 @@ The extras so far:
   started a kept cell at or below the kept epoch, or before its own claim
   of that epoch applied).
 
-- **scale** (only by name): 5 to 20 s in, the clients' workload retires
+- **scale**: 5 to 20 s in, the clients' workload retires
   one node (moonpool's `Deployment::retire`: killed, never restarted; its
   process ends there in the timeline), and 10 to 30 s later spawns one.
   moonpool gives a spawned process the next rank of the shrunk group,
@@ -3164,7 +3174,7 @@ The extras so far:
   **departed-in-ensemble** (an open log's ensemble names it; planted bug
   `MemberNeverLongDead`) and, with **alarms**, **departed-lease-kept**.
 
-- **mixed-ttl** (only by name): each node's lease TTL from a stream of its
+- **mixed-ttl**: each node's lease TTL from a stream of its
   own, 2, 5, 10 or 30 s (`BucketOwnership::with_lease_ttl_ms` and the
   actor's `lease_spec.ttl_ms`, since `CELLD_TTL_MS` is the shared process
   environment). In a run whose TTLs differ, each loss finding is repeated

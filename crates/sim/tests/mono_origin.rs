@@ -25,7 +25,7 @@ fn outcomes_do_not_depend_on_the_monotonic_origin() {
     let mut differ = Vec::new();
     let mut fenced = 0;
     for seed in 0..24 {
-        let high = SimConfig::swarm(seed);
+        let high = SimConfig::swarm_without_extras(seed);
         let low = high.clone().with_extras(seed, &[Extra::LowMono]);
         assert_eq!(high.duration_ms, low.duration_ms, "low-mono draws no time");
         let (a, b) = (run(seed, &high), run(seed, &low));

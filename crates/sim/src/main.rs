@@ -14,9 +14,11 @@
 //! lease TTL of its own (`SimConfig::mixed_ttl`), and
 //! `--misreported-releases` reports that share of applied releases as
 //! failed (`Faults::misreported_releases`), and `--extras` makes the named
-//! workload and clock additions (`Extra`, `SimConfig::with_extras`). None
-//! is ever drawn by `--swarm`: each moves runs off the known failures, so a
-//! seed's listed failures do not hold under them.
+//! workload and clock additions (`Extra`, `SimConfig::with_extras`), in
+//! every seed. `--swarm` draws each of the last three in a share of its
+//! seeds (`SimConfig::swarm`); these flags force them on, to bisect a
+//! failure, and then a seed's listed failures do not hold. `--list-lag` is
+//! never drawn: it breaks an enforced property today.
 //! `--coverage` prints every phase transition a range took, and every code
 //! probe of the core (`celld_logic::Probe`), with how many seeds took it. A
 //! range always ends with the phases and probes none of its seeds reached.
@@ -105,22 +107,18 @@ fn main() {
         }
     }
     let config_for = |seed| {
-        let base = if swarm {
-            SimConfig::swarm(seed)
-        } else {
-            config.clone()
-        };
-        let mut base = match mixed_ttl {
+        let with_ttl = |base: SimConfig| match mixed_ttl {
             true => base.mixed_ttl(seed),
             false => base,
+        };
+        let mut base = match swarm {
+            true => with_ttl(SimConfig::swarm_forcing(seed, &extras)),
+            // TTLs first: an extra's run length depends on the TTL.
+            false => with_ttl(config.clone()).with_extras(seed, &extras),
         };
         if misreported_releases > 0.0 {
             base.faults.misreported_releases = misreported_releases;
         }
-        let base = match extras.is_empty() {
-            true => base,
-            false => base.with_extras(seed, &extras),
-        };
         SimConfig {
             trace,
             mutation,

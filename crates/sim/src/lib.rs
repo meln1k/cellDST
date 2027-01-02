@@ -122,11 +122,11 @@ pub struct SimConfig {
     pub list_lag_ms: u64,
     /// Each node's own lease TTL (`CELLD_TTL_MS`), by node index, for a
     /// fleet whose nodes disagree; empty when every node uses `ttl_ms`.
-    /// Opt-in (`--mixed-ttl`, `SimConfig::mixed_ttl`), never drawn by
-    /// `swarm`.
+    /// `swarm` mixes TTLs in a quarter of the seeds (`SimConfig::mixed_ttl`),
+    /// `--mixed-ttl` in every seed.
     pub node_ttl_ms: Vec<u64>,
-    /// The workload and clock additions this run makes (`Extra`,
-    /// `--extras`), never drawn by `swarm`. Each sets the fields below
+    /// The workload and clock additions this run makes (`Extra`): `swarm`
+    /// draws them, and `--extras` forces some on. Each sets the fields below
     /// from a stream of its own (`SimConfig::with_extras`), and the world
     /// draws what they need while it runs from streams of their own too,
     /// so a run without them keeps its trace.
@@ -471,11 +471,11 @@ impl Mutation {
     ];
 }
 
-/// A workload or clock addition a run makes only when named
-/// (`--extras NAME[,NAME…|all]`, `SimConfig::with_extras`), never drawn by
-/// `swarm`: each moves runs off the known failures, so a seed's listed
-/// failures do not hold under it. Named, an extra is on in every seed, at
-/// settings drawn from a stream of its own.
+/// A workload or clock addition a run may make (`SimConfig::with_extras`).
+/// `swarm` turns each on in its share of the seeds (`Extra::swarm_share`);
+/// `--extras NAME[,NAME…|all]` forces the named ones on in every seed, to
+/// bisect a failure. On, an extra takes its settings from a stream of its
+/// own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Extra {
     /// Handlers that stream, write after their answer left, and call
@@ -550,8 +550,21 @@ impl Extra {
         Ok(extras)
     }
 
+    /// The share of seeds `swarm` turns this extra on in. The ones that
+    /// cost most, or mostly raise the rate of a known core bug, less often:
+    /// many cells make runs slower and multiply `exceeds release ceiling`
+    /// fivefold, a departure triples it.
+    fn swarm_share(self) -> f64 {
+        match self {
+            Extra::ManyCells => 0.1,
+            Extra::ScaleIn => 0.2,
+            _ => 0.25,
+        }
+    }
+
     /// The salt of this extra's streams: its settings', and, xor-ed with
-    /// one more bit, the run's.
+    /// one more bit, the run's, and, xor-ed with another, `swarm`'s choice
+    /// of it.
     fn salt(self) -> u64 {
         0x4558_5452_4100_0000 + ((self as u64) << 8)
     }
@@ -690,8 +703,8 @@ pub struct Faults {
     /// Chance per release of an owner record the bucket applied: its
     /// response is lost, and the shell reports `Err(Definite)`, as
     /// production maps every release error (`ReleaseOwner` in `actor.rs`).
-    /// Only in the chaos window. Opt-in (`--misreported-releases`), never
-    /// drawn by `swarm`: it moves seeds the known failures list.
+    /// Only in the chaos window. Drawn by `swarm` in a quarter of the
+    /// seeds; `--misreported-releases` sets it in every seed.
     pub misreported_releases: f64,
 }
 
@@ -822,6 +835,19 @@ impl SimConfig {
     /// The draw uses its own stream, so the run itself replays exactly as
     /// it would with the same config passed by hand.
     pub fn swarm(seed: u64) -> Self {
+        Self::swarm_forcing(seed, &[])
+    }
+
+    /// `swarm`'s configuration of `seed` with `forced` on as well as the
+    /// extras it drew (`--swarm --extras`), to bisect a failure.
+    pub fn swarm_forcing(seed: u64, forced: &[Extra]) -> Self {
+        Self::swarm_without_extras(seed).with_swarm_extras(seed, forced)
+    }
+
+    /// `swarm`'s draw before it turns on extras (`Extra`), mixed TTLs and
+    /// misreported releases: how a seed the suite pins from before they
+    /// joined the swarm runs.
+    pub fn swarm_without_extras(seed: u64) -> Self {
         let mut rng = Rng::new(seed ^ 0x5357_4152_4d00_0000);
         let r = &mut rng;
         let ttl_ms = *r.pick(&[2_000, 3_000, 5_000, 10_000]).unwrap();
@@ -938,6 +964,28 @@ impl SimConfig {
 }
 
 impl SimConfig {
+    /// This configuration with what `swarm` draws last, each from a stream
+    /// of its own, so a seed that draws none of them runs as
+    /// `swarm_without_extras`: mixed TTLs and misreported releases in a
+    /// quarter of the seeds each, and each extra in its share, or `forced`.
+    fn with_swarm_extras(self, seed: u64, forced: &[Extra]) -> Self {
+        let extras: Vec<Extra> = (Extra::ALL.into_iter())
+            .filter(|extra| {
+                let drawn = Rng::new(seed ^ extra.salt() ^ 0x40).chance(extra.swarm_share());
+                drawn || forced.contains(extra)
+            })
+            .collect();
+        let mut config = match Rng::new(seed ^ 0x4d49_5854_5357_0000).chance(0.25) {
+            true => self.mixed_ttl(seed),
+            false => self,
+        };
+        let mut misreporting = Rng::new(seed ^ 0x4d49_5352_4550_0000);
+        if misreporting.chance(0.25) {
+            config.faults.misreported_releases = *misreporting.pick(&[0.1, 0.5]).unwrap();
+        }
+        config.with_extras(seed, &extras)
+    }
+
     /// This configuration with a TTL of its own for each node: node 0 a
     /// long one, node 1 a short one, and every other node either, drawn
     /// from `seed`'s own stream, so the draw moves nothing else. A finder

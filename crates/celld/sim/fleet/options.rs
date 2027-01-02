@@ -206,23 +206,22 @@ pub(super) struct Extras {
     /// Every node runs additive L1 compaction, and with it L0 GC.
     pub(super) compaction: bool,
     /// An unconditional PUT or DELETE whose response is lost lands again
-    /// 0 to 30 s later (`StoreFaults::duplicate_late`). Only by name: not
-    /// in `all` or `swarm`, so their seeds keep their traces.
+    /// 0 to 30 s later (`StoreFaults::duplicate_late`).
     pub(super) dup: bool,
     /// The `stall` extra: once, one bucket request of one node is held for
     /// 70 s, past the 60 s maintenance watchdog, as a call without its
     /// timeout would be; and once, one node pauses for 31 to 40 s, past the
-    /// 30 s recovery-claim TTL. Only by name.
+    /// 30 s recovery-claim TTL.
     pub(super) stall: bool,
     /// The `preserve` extra: an operator preserves nodes (`main.rs`'s
     /// `ShutdownMode::Preserve`), and each replacement boots from the
-    /// clean-reload marker its predecessor wrote. Only by name.
+    /// clean-reload marker its predecessor wrote.
     pub(super) preserve: bool,
     /// The `scale` extra: one node leaves for good mid-run (moonpool
-    /// retires it), and later a node of a new name joins. Only by name.
+    /// retires it), and later a node of a new name joins.
     pub(super) scale: bool,
     /// The `mixed-ttl` extra: each node's lease TTL (`CELLD_TTL_MS`), from
-    /// a stream of its own; 0 is the default. Only by name.
+    /// a stream of its own; 0 is the default.
     pub(super) ttl_ms: [u64; 3],
 }
 
@@ -238,6 +237,13 @@ impl Extras {
         "bundles",
         "compaction",
     ];
+
+    /// The extras added after `NAMES`. `swarm` draws them from a stream of
+    /// their own, after `NAMES`' draws, so a seed that draws none of them
+    /// keeps the subset and the trace it had before they joined the swarm.
+    /// Each is on in a quarter of the seeds: a stall or a scale-in makes a
+    /// run slower to judge and noisier, and most seeds should run without.
+    const LATER_NAMES: [&'static str; 5] = ["dup", "stall", "preserve", "scale", "mixed-ttl"];
 
     fn set(&mut self, name: &str, seed: u64) {
         match name {
@@ -269,25 +275,35 @@ impl Extras {
                 self.drain_grace_ms = if rng.gen_bool(0.5) { 2_000 } else { 10_000 };
             }
             other => panic!(
-                "no extra {other}; there are {:?}, dup, stall, preserve, scale and mixed-ttl",
-                Self::NAMES
+                "no extra {other}; there are {:?} and {:?}",
+                Self::NAMES,
+                Self::LATER_NAMES
             ),
         }
     }
 
     /// The extras `spec` asks for in the run of `seed`: a comma-separated
     /// list of names, `all`, or `swarm`, which gives each seed its own
-    /// subset, each extra with even odds.
+    /// subset: each of `NAMES` with even odds, each of `LATER_NAMES` in a
+    /// quarter of the seeds.
     pub(super) fn parse(spec: &str, seed: u64) -> Self {
         use rand::{Rng as _, SeedableRng as _};
         let mut extras = Self::default();
         match spec {
             "" => {}
-            "all" => Self::NAMES.iter().for_each(|name| extras.set(name, seed)),
+            "all" => (Self::NAMES.iter())
+                .chain(&Self::LATER_NAMES)
+                .for_each(|name| extras.set(name, seed)),
             "swarm" => {
                 let mut rng = rand::rngs::StdRng::seed_from_u64(seed ^ 0x5a17_e87a);
                 for name in Self::NAMES {
                     if rng.gen_bool(0.5) {
+                        extras.set(name, seed);
+                    }
+                }
+                let mut later = rand::rngs::StdRng::seed_from_u64(seed ^ 0x1a7e_5a17);
+                for name in Self::LATER_NAMES {
+                    if later.gen_bool(0.25) {
                         extras.set(name, seed);
                     }
                 }
