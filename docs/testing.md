@@ -107,7 +107,10 @@ epoch, claims the next epoch and reuses the database as that epoch's
 eviction snapshot. An idle eviction or a cleanup
 keeps the closed database on its node as an eviction snapshot, and the
 node's next activation of the cell opens it instead of reading the bucket,
-unless that activation took the cell over. An eviction or a cleanup stops
+unless that activation took the cell over. A database a crash or a fence
+left live goes once nothing opens it again: when the node opens a later
+epoch of the cell, or when a process starts and the disk holds a later epoch
+of it, live or an eviction snapshot (denoland/celld#311). An eviction or a cleanup stops
 its cell as `report_stopped_when_released` does, attempt after attempt: an
 eviction first captures its handoff snapshot, and a request that reaches the
 cell can take the eviction back only until that capture ends; then the final
@@ -1895,8 +1898,9 @@ The core at the pinned `main` revision fails some seeds.
     while the cell's alarm handler is running, or while its reply waits for
     the wake entry of the alarm it re-armed.
   - `occupied counter N disagrees with the walk N`: the startup scan finds
-    two live epochs of one cell on disk, which production leaves until
-    `prune_stale_live`.
+    two live epochs of one cell on disk. Production left the older until
+    `prune_stale_live`; since denoland/celld#311 a process deletes it
+    before the scan.
   - `activation waiter … is queued twice`: the same scan, for a cell that
     a request is also waiting on.
 - **A memory walk-down that wedges.** A latched node holds the latch while
@@ -2487,6 +2491,14 @@ it left:
   **wake-entry-unclassified** (a node put a wake entry that
   `wake::parse_entry_key` rejects, so no collector pass deletes it).
 
+Once the clients are done, they list every file under each machine's data
+directory through moonpool's storage provider, unless the run has storage or
+hang faults, and `props/disk.rs` judges what a node keeps on its disk:
+**local-epoch-superseded** (watched) is a live database of a cell below a
+later epoch of that cell on the same disk, which a crash or a fence leaves
+and a claim or a boot deletes (denoland/celld#311). The **compaction** extra
+adds **local-l0-covered**, below.
+
 Until a 100k sweep on moonpool is clean, the sweep prints every finding as
 `WATCH`, the enforced ones too, and so are moonpool's own: a panic no task
 observed, a stall, a failed always-assertion. A `LOSS` line names each log
@@ -2847,6 +2859,13 @@ The extras so far:
     or the one before.
   - **l0-tip-deleted** (`DeleteNewestL0`): a node deleted the newest L0
     object of such an epoch.
+  - **local-l0-covered**: once the clients are done, the owner's disk keeps
+    local L0 files of the epoch it runs at or below a fold of its process,
+    other than the newest (denoland/celld#311). A fold is confirmed as for
+    **l0-covered**, by a later L1 object above it, with no wait: the round
+    that uploaded it deleted the local files before the next round began.
+    Before the fix, every owner kept a file per transaction: seed 0 of the
+    bucket posture left 29 to 119 on each owner.
 
   With this extra, a delete of an L0 object in such an epoch is L0 GC's,
   and only one that these checks flag is also a **gc-kept-epoch** hit: a pass confirms

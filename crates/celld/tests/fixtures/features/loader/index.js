@@ -1,4 +1,8 @@
-import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
+import { DurableObject, WorkerEntrypoint, env as importedEnv } from "cloudflare:workers";
+
+// A Durable Object binding read at module scope, where workerd already
+// holds the env.
+const HOST = importedEnv.HOST;
 
 // Modules with a relative import and a named entrypoint that reads props.
 const MODULES = {
@@ -125,6 +129,21 @@ export default {
           return new Response(String(error), { status: 500 });
         }
       }
+      case "/module-do":
+        return Response.json(HOST === env.HOST);
+      case "/module-env":
+        // A loaded Worker's importable env holds the env its loader gave it,
+        // at module scope too.
+        return env.LOADER.load({
+          compatibilityDate: "2026-01-01",
+          mainModule: "main.js",
+          modules: {
+            "main.js": `import { env } from "cloudflare:workers";
+const atLoad = env.LABEL;
+export default { fetch(request, handlerEnv) { return Response.json([atLoad, handlerEnv.LABEL]); } };`,
+          },
+          env: { LABEL: "module scope" },
+        }).getEntrypoint().fetch(request);
       case "/dispose": {
         const stub = env.LOADER.get("disposable", () => code("disposable"));
         const before = await (await stub.getEntrypoint().fetch(request)).text();

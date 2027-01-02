@@ -31,6 +31,7 @@ use anyhow::Result;
 use celld_logic::isolate::HeapId;
 use celld_logic::isolate::IsolateId;
 use celld_logic::isolate::IsolateLoad;
+use celld_logic::isolate::Keep;
 use celld_logic::isolate::Placement;
 use celld_logic::isolate::PoolLimits;
 use celld_logic::isolate::PoolLoad;
@@ -121,6 +122,10 @@ pub struct Slot {
     /// in this heap. Nothing else collects it: an isolate collects as it
     /// allocates, and one whose cells went quiet does not allocate.
     released: AtomicBool,
+    /// A request was placed or a turn ended here, run or abandoned, since the
+    /// last stateless maintenance pass took the mark: that pass keeps the
+    /// isolate. Only [`Slot::observe_pass`] reads it.
+    active: AtomicBool,
     retiring: AtomicBool,
     /// Retired by [`Slot::condemn`] rather than by maintenance or a
     /// generation swap: its heap failed, so the core must move its cells.
@@ -148,8 +153,21 @@ impl Slot {
             requests: self.requests.load(Ordering::Relaxed),
             cells: self.cells.load(Ordering::Relaxed),
             retiring: self.retiring.load(Ordering::Relaxed),
+            active: false,
             heap_crowded: self.heap.as_ref().is_some_and(|heap| heap.crowded()),
         }
+    }
+
+    /// [`observe`](Self::observe) for a stateless maintenance pass, which
+    /// takes the activity mark rather than reading it: a turn that ends
+    /// while the pass decides counts toward the next interval.
+    fn observe_pass(&self) -> IsolateLoad {
+        let mut load = self.observe();
+        // A turn marks its slot before its count drops (Release), so a turn
+        // this snapshot saw end is in the mark taken after it.
+        std::sync::atomic::fence(Ordering::Acquire);
+        load.active = self.active.swap(false, Ordering::Relaxed);
+        load
     }
 
     /// Enter the isolate for one turn and run `f` inside it.
@@ -173,7 +191,8 @@ impl Slot {
         struct Counted<'a>(&'a Slot);
         impl Drop for Counted<'_> {
             fn drop(&mut self) {
-                self.0.turns.fetch_sub(1, Ordering::Relaxed);
+                self.0.active.store(true, Ordering::Relaxed);
+                self.0.turns.fetch_sub(1, Ordering::Release);
             }
         }
         self.turns.fetch_add(1, Ordering::Relaxed);
@@ -228,6 +247,7 @@ impl Slot {
     /// life, including while it is suspended, because its promise stays in
     /// this heap and every later turn must come back here.
     pub fn affiliate(self: &Arc<Self>) -> Affiliation {
+        self.active.store(true, Ordering::Relaxed);
         self.requests.fetch_add(1, Ordering::Relaxed);
         Affiliation(self.clone())
     }
@@ -257,6 +277,7 @@ impl Slot {
             cells: AtomicUsize::new(0),
             adopted_cells: AtomicUsize::new(0),
             released: AtomicBool::new(false),
+            active: AtomicBool::new(false),
             retiring: AtomicBool::new(false),
             condemned: AtomicBool::new(false),
             heap: None,
@@ -285,6 +306,7 @@ impl Slot {
             cells: AtomicUsize::new(0),
             adopted_cells: AtomicUsize::new(0),
             released: AtomicBool::new(false),
+            active: AtomicBool::new(false),
             retiring: AtomicBool::new(false),
             condemned: AtomicBool::new(false),
             heap: None,
@@ -473,9 +495,13 @@ impl Pool {
     }
 
     fn load(&self) -> PoolLoad {
+        self.load_by(Slot::observe)
+    }
+
+    fn load_by(&self, observe: fn(&Slot) -> IsolateLoad) -> PoolLoad {
         let slots = self.slots.read().expect("pool poisoned");
         PoolLoad {
-            isolates: slots.iter().map(|s| s.observe()).collect(),
+            isolates: slots.iter().map(|slot| observe(slot)).collect(),
             limits: self.limits,
         }
     }
@@ -537,6 +563,7 @@ impl Pool {
             cells: AtomicUsize::new(0),
             adopted_cells: AtomicUsize::new(0),
             released: AtomicBool::new(false),
+            active: AtomicBool::new(false),
             retiring: AtomicBool::new(self.retired.load(Ordering::Relaxed)),
             condemned: AtomicBool::new(false),
             heap,
@@ -656,16 +683,17 @@ impl Pool {
     /// which is the whole reason `celld_logic::isolate::retire` exists —
     /// and, until this existed, the reason it was dead code hiding a leak.
     ///
-    /// Retire at most one isolate, and never the last live one (`retire`'s
-    /// `keep_live`). Stateless pools use this paced maintenance so a quiet
-    /// interval does not discard every warm compiled Worker.
+    /// Retire at most one isolate, and only one the interval since the last
+    /// pass did not use ([`Keep::Warm`]). Stateless pools use this paced
+    /// maintenance so neither a quiet interval nor the lull between two
+    /// bursts discards a warm compiled Worker.
     pub fn reap(&self) {
         // Maintenance runs on a Tokio worker. Skip this pass when a blocking
         // cell start is compiling an isolate instead of blocking the worker.
         let Ok(_maintenance) = self.maintenance.try_write() else {
             return;
         };
-        self.retire_one(1);
+        self.retire_one(&self.load_by(Slot::observe_pass), Keep::Warm);
         self.free_retired();
     }
 
@@ -702,7 +730,7 @@ impl Pool {
             );
             return;
         };
-        while self.retire_one(0) {}
+        while self.retire_one(&self.load(), Keep::Housed) {}
         self.free_retired();
         for slot in self.slots.read().expect("pool poisoned").iter() {
             if !slot.is_retiring() && slot.released.swap(false, Ordering::Relaxed) {
@@ -747,9 +775,9 @@ impl Pool {
             .all(|slot| slot.worker.try_lock().is_ok_and(|worker| worker.is_none()))
     }
 
-    /// Retire one isolate, never leaving fewer than `keep_live` live.
-    fn retire_one(&self, keep_live: usize) -> bool {
-        let Some(id) = celld_logic::isolate::retire(&self.load(), keep_live) else {
+    /// Retire one isolate of `load`, leaving what `keep` names.
+    fn retire_one(&self, load: &PoolLoad, keep: Keep) -> bool {
+        let Some(id) = celld_logic::isolate::retire(load, keep) else {
             return false;
         };
         let slot = self.get(id);
@@ -866,29 +894,66 @@ mod tests {
     use super::*;
     use crate::js::{Worker, WorkerConfig, WorkerConfigOptions};
 
+    /// A pool a burst grew to two isolates, both idle now.
+    fn burst_pool() -> Pool {
+        crate::js::Engine::init();
+        let config = Arc::new(WorkerConfig::new(WorkerConfigOptions::for_test(
+            "export default { fetch() { return new Response('ok'); } };",
+            "reap-test",
+        )));
+        let pool = Pool::new(
+            crate::runtime::pool_limits(),
+            std::time::Duration::from_millis(10),
+            Box::new(move || Worker::load_config(config.clone())),
+        );
+        pool.grow(None).unwrap();
+        pool.grow(None).unwrap();
+        assert_eq!(pool.live(), 2);
+        pool
+    }
+
     #[test]
     fn a_quiet_reap_keeps_the_last_live_isolate() {
         crate::asyncrt::test_runtime().block_on(async {
-            crate::js::Engine::init();
-            let config = Arc::new(WorkerConfig::new(WorkerConfigOptions::for_test(
-                "export default { fetch() { return new Response('ok'); } };",
-                "reap-test",
-            )));
-            let pool = Pool::new(
-                crate::runtime::pool_limits(),
-                std::time::Duration::from_millis(10),
-                Box::new(move || Worker::load_config(config.clone())),
-            );
-            // A burst grew the pool to two isolates, and both are idle.
-            pool.grow(None).unwrap();
-            pool.grow(None).unwrap();
-            assert_eq!(pool.live(), 2);
+            let pool = burst_pool();
             // The first quiet pass gives the burst's isolate back; no later
             // one takes the last, which the next request would rebuild.
             for _ in 0..3 {
                 pool.reap();
                 assert_eq!(pool.live(), 1);
             }
+        });
+    }
+
+    #[test]
+    fn a_reap_keeps_every_isolate_traffic_used_since_the_last_pass() {
+        crate::asyncrt::test_runtime().block_on(async {
+            let pool = burst_pool();
+            // Two bursts ago and in the lull since: no turn in flight, but
+            // that interval's traffic ran turns in both isolates.
+            for id in 0..2 {
+                pool.get(id).turn(|_| ()).await;
+            }
+            pool.reap();
+            assert_eq!(pool.live(), 2);
+            // The next interval's traffic used only the newer isolate, so the
+            // older one goes and the one traffic reaches stays warm.
+            pool.get(1).turn(|_| ()).await;
+            pool.reap();
+            assert!(pool.get(0).is_retiring());
+            assert!(!pool.get(1).is_retiring());
+        });
+    }
+
+    #[test]
+    fn a_reap_keeps_an_isolate_a_request_was_just_placed_on() {
+        crate::asyncrt::test_runtime().block_on(async {
+            let pool = burst_pool();
+            pool.get(0).turn(|_| ()).await;
+            // Placed, and its first turn not yet begun.
+            let _request = pool.get(1).affiliate();
+            pool.reap();
+            assert_eq!(pool.live(), 2);
         });
     }
 }

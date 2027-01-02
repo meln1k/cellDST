@@ -1,4 +1,4 @@
-import { WorkerEntrypoint, RpcTarget } from "cloudflare:workers";
+import { WorkerEntrypoint, RpcTarget, env as importedEnv } from "cloudflare:workers";
 import { connect } from "cloudflare:sockets";
 // `(module (func (export "add") (param i32 i32) (result i32)
 //   local.get 0 local.get 1 i32.add))`, compiled.
@@ -32,6 +32,13 @@ export class MathService extends WorkerEntrypoint {
   }
 }
 
+// Bindings read at module scope, where workerd already holds them.
+const atLoad = {
+  greeting: importedEnv.GREETING,
+  kv: importedEnv.KV,
+  math: importedEnv.MATH,
+};
+
 const hex = (buffer) =>
   [...new Uint8Array(buffer)].map((b) => b.toString(16).padStart(2, "0")).join("");
 
@@ -52,6 +59,14 @@ export default {
           entrypointFetch: await (await env.MATH.fetch("http://internal/m")).text(),
           add: await env.MATH.add(2, 3),
           tally: await tally.add(5),
+        });
+      }
+      case "/module-env": {
+        await atLoad.kv.put(q("key"), atLoad.greeting);
+        return answer({
+          same: atLoad.kv === env.KV && atLoad.math === env.MATH,
+          add: await atLoad.math.add(2, 3),
+          stored: await env.KV.get(q("key")),
         });
       }
       case "/inner":

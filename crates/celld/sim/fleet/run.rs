@@ -99,6 +99,20 @@ struct RunState {
     over: CancellationToken,
     /// How far moonpool's kills have been read.
     kills: audit::Kills,
+    /// Each machine's files once the clients were done.
+    disks: Vec<Disk>,
+}
+
+/// The files under one machine's data directory, as the clients listed
+/// them once they were done.
+#[derive(Clone, Debug)]
+pub(super) struct Disk {
+    /// The node the machine's process ran as last.
+    pub(super) node: String,
+    /// When the listing began, on the simulation's wall clock.
+    pub(super) at_ms: i64,
+    /// Every file, by its path under the data directory.
+    pub(super) files: Vec<String>,
 }
 
 impl Machine {
@@ -261,6 +275,24 @@ impl Run {
         }
     }
 
+    /// Each machine whose process runs cells' host now, by its node and its
+    /// IP. A machine that is down keeps what its next boot deletes.
+    pub(super) fn machines(&self) -> Vec<(String, std::net::IpAddr)> {
+        let state = self.0.lock().unwrap();
+        (state.machines.values())
+            .filter(|machine| machine.host.as_ref().is_some_and(HostView::alive))
+            .filter_map(|machine| {
+                let ip = machine.addr.rsplit_once(':')?.0.parse().ok()?;
+                Some((machine.node()?.to_string(), ip))
+            })
+            .collect()
+    }
+
+    /// The clients listed a machine's data directory.
+    pub(super) fn listed(&self, disk: Disk) {
+        self.0.lock().unwrap().disks.push(disk);
+    }
+
     /// Where `node` listens, once it has booted.
     pub(super) fn addr_of(&self, node: &str) -> Option<String> {
         let state = self.0.lock().unwrap();
@@ -309,6 +341,7 @@ impl Run {
             faults: state.faults.clone(),
             history,
             arms: state.arms.clone(),
+            disks: state.disks.clone(),
         }
     }
 }

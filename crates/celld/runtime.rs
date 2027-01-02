@@ -454,7 +454,9 @@ pub fn pool_limits() -> celld_logic::isolate::PoolLimits {
         .unwrap_or(4);
     celld_logic::isolate::PoolLimits {
         // These thresholds form one hysteresis policy, so they are constants
-        // rather than two independently configurable values.
+        // rather than two independently configurable values. The stateless
+        // reap widens it: it keeps every isolate used since its last pass
+        // (`isolate::Keep::Warm`), whatever the turn level reads then.
         grow_at: GROW_AT,
         shrink_under: SHRINK_UNDER,
         max_stateless: env_usize("CELLD_MAX_STATELESS_ISOLATES").unwrap_or(cores),

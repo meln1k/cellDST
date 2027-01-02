@@ -71,6 +71,12 @@ pub struct IsolateLoad {
     /// The shell has stopped affiliating new work and is draining this
     /// isolate.
     pub retiring: bool,
+    /// The isolate took a request or ended a turn since the pool's last
+    /// stateless maintenance pass: that interval's traffic used it. A request
+    /// that awaited I/O for the whole interval does not count, because new
+    /// work does not need its isolate, and it still finishes wherever it is.
+    /// Reported only to that pass ([`Keep::Warm`]); `false` elsewhere.
+    pub active: bool,
     /// The heap is fuller than placement may add to: it was past the
     /// shell's placement share when the isolate's last turn ended, or it is
     /// over its limit. Cells share their isolate's heap, and one that fills
@@ -332,15 +338,31 @@ pub fn may_free(load: &IsolateLoad) -> bool {
     load.retiring && load.turns == 0 && load.requests == 0 && load.cells == 0
 }
 
+/// What a maintenance pass must leave a pool.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Keep {
+    /// A stateless pool's warm capacity: one live isolate, and every isolate
+    /// the last interval's traffic used or that has a turn in flight. Each
+    /// retired isolate is a script load a later request pays, so only one
+    /// that interval did not use is worth giving back. A pool therefore
+    /// holds as many isolates as its busiest moment of each interval needed,
+    /// up to `max_stateless`.
+    Warm,
+    /// A cell pool's realms, and nothing else: an empty cell heap holds no
+    /// capacity a later request reuses, so it goes at once.
+    Housed,
+}
+
 /// Which isolate to retire, if any.
 ///
 /// Worth starting only when the rest of the pool can absorb the current turns
 /// without immediately wanting to grow again.
 ///
 /// The victim is cheapest to empty: fewer affiliated requests, then the
-/// newest, so a pool that grew for a burst gives back what the burst added.
-/// An isolate empties itself as its requests finish, so the shell only has
-/// to stop sending it work and wait.
+/// highest id, the one placement reaches last when turns tie, so a pool that
+/// grew for a burst gives back what the burst added. An isolate empties
+/// itself as its requests finish, so the shell only has to stop sending it
+/// work and wait.
 ///
 /// This returns a candidate, not a command. The shell still stops affiliating
 /// new work and lets outstanding requests finish before the isolate goes
@@ -357,13 +379,18 @@ pub fn may_free(load: &IsolateLoad) -> bool {
 /// uses this filter to reclaim empty heaps after eviction while preserving
 /// every isolate that still holds a realm.
 ///
-/// **Never below `keep_live` live isolates.** A stateless pool keeps one:
-/// retiring its only isolate on a quiet pass handed the next request the
-/// whole script load `warm` exists to keep off it, over a second for an
-/// 11 MB worker. A cell pool keeps none, because an empty cell heap holds
-/// no warm capacity a later request reuses.
-pub fn retire(load: &PoolLoad, keep_live: usize) -> Option<IsolateId> {
+/// **A stateless pool keeps what its traffic uses ([`Keep::Warm`]).** Never
+/// its last live isolate: retiring that on a quiet pass handed the next
+/// request the whole script load `warm` exists to keep off it, over a second
+/// for an 11 MB worker. Nor an isolate that took work since the last pass,
+/// or has a turn in flight now. The turn level above is one instant, and
+/// between two bursts it reads zero, so a pool whose traffic kept two
+/// isolates busy gave one back every pass and built a cold one for the next
+/// burst: module compile, top-level evaluation and module-scope state, every
+/// 30 s (denoland/celld#332).
+pub fn retire(load: &PoolLoad, keep: Keep) -> Option<IsolateId> {
     let live = load.live().count();
+    let keep_live = usize::from(keep == Keep::Warm);
     if live <= keep_live {
         return None;
     }
@@ -376,6 +403,7 @@ pub fn retire(load: &PoolLoad, keep_live: usize) -> Option<IsolateId> {
 
     load.live()
         .filter(|(_, l)| l.cells == 0)
+        .filter(|(_, l)| keep == Keep::Housed || (!l.active && l.turns == 0))
         .min_by_key(|(id, l)| (l.requests, std::cmp::Reverse(*id)))
         .map(|(id, _)| id)
 }
@@ -448,5 +476,40 @@ mod tests {
         // At `max_stateless` it queues on the least busy, crowded or not.
         let full = pool(vec![crowded(serving(3, 3)), crowded(serving(1, 1))]);
         assert_eq!(place(&full), Placement::Existing(1));
+    }
+
+    fn active(load: IsolateLoad) -> IsolateLoad {
+        IsolateLoad {
+            active: true,
+            ..load
+        }
+    }
+
+    #[test]
+    fn a_stateless_pass_keeps_every_isolate_its_traffic_used() {
+        // Between two bursts: no turn in flight, both isolates served.
+        let between = pool(vec![active(serving(0, 0)), active(serving(0, 0))]);
+        assert_eq!(retire(&between, Keep::Warm), None);
+        // The older isolate went quiet; the newer one served.
+        let load = pool(vec![serving(0, 0), active(serving(0, 0))]);
+        assert_eq!(retire(&load, Keep::Warm), Some(0));
+        // A queued turn is traffic too, even before it has run.
+        let queued = pool(vec![serving(0, 1), serving(1, 1)]);
+        assert_eq!(retire(&queued, Keep::Warm), Some(0));
+    }
+
+    #[test]
+    fn a_stateless_pass_may_retire_an_isolate_whose_requests_only_await() {
+        // Isolate 0 holds a request that ran no turn all interval; isolate 1
+        // took the interval's traffic.
+        let load = pool(vec![serving(0, 1), active(serving(0, 0))]);
+        assert_eq!(retire(&load, Keep::Warm), Some(0));
+    }
+
+    #[test]
+    fn a_cell_pass_retires_an_empty_heap_its_last_cell_just_used() {
+        let load = pool(vec![active(cells(1)), active(serving(0, 0))]);
+        assert_eq!(retire(&load, Keep::Housed), Some(1));
+        assert_eq!(retire(&load, Keep::Warm), None);
     }
 }

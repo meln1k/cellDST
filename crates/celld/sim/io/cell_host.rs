@@ -102,6 +102,11 @@ impl HostView {
         self.fired.lock().unwrap().clone()
     }
 
+    /// Whether the host's process still runs.
+    pub fn alive(&self) -> bool {
+        self.host.strong_count() > 0
+    }
+
     /// Whether the host lives and runs a cell now.
     pub fn runs_cells(&self) -> bool {
         (self.host.upgrade()).is_some_and(|host| !host.cells.lock().unwrap().is_empty())
@@ -220,6 +225,8 @@ impl SimCellHost {
             },
             node,
         );
+        // As `Replication::start` does, before the core reads the disk.
+        ltx.prune_superseded_at_boot();
         Ok(Self {
             inner: Arc::new(HostInner {
                 data_dir: data_dir.to_path_buf(),

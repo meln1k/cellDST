@@ -43,7 +43,8 @@
 //!   FFI): only matters when *all* connections close and SQLite
 //!   would delete the WAL; the capture path keeps its own connection open.
 //! - The background monitor loop, `ensure_exists`, `sync_status`, `sync_and_wait`,
-//!   retention, and retry behavior are not implemented.
+//!   and retry behavior are not implemented. Local L0 retention is
+//!   [`Db::retain_l0_above`], which the host calls after a compaction.
 //! - A `loom` model of the lock protocol.
 
 use crate::error::{new_ltx_error, Error, Result};
@@ -347,6 +348,10 @@ pub struct Db {
     wal_file: Option<crate::HostFile>,
     /// Last L0 `FileInfo` (db.go:99-102; only L0 is tracked in the one-shot).
     max_l0_file_info: Option<ltx::FileInfo>,
+    /// The highest TXID whose local L0 file [`Db::retain_l0_above`] may
+    /// have deleted. [`Db::local_l0_after`] starts above it. A cleared L0
+    /// directory starts a new chain, which may start lower, so it resets.
+    l0_deleted_through: TXID,
 }
 
 /// DDL for the replication control tables managed inside each database:
@@ -560,6 +565,7 @@ impl Db {
             l0_dir_ready: false,
             wal_file: None,
             max_l0_file_info: None,
+            l0_deleted_through: TXID(0),
         };
 
         // Recover before any DDL can rewrite a torn header with reused salts,
@@ -657,8 +663,15 @@ impl Db {
         ltx_file_path(&self.meta_path.to_string_lossy(), level, min_txid, max_txid)
     }
 
-    /// Reads one local LTX file through the host filesystem.
-    pub fn read_ltx_file(&self, level: u32, min_txid: TXID, max_txid: TXID) -> Result<Vec<u8>> {
+    /// Reads one local LTX file through the host filesystem. Outside the
+    /// crate, local L0 files are read through [`Db::local_l0_after`], which
+    /// skips the ones [`Db::retain_l0_above`] deleted.
+    pub(crate) fn read_ltx_file(
+        &self,
+        level: u32,
+        min_txid: TXID,
+        max_txid: TXID,
+    ) -> Result<Vec<u8>> {
         let path = self.ltx_path(level, min_txid, max_txid);
         Ok(self.host.read(Path::new(&path))?)
     }
@@ -963,6 +976,57 @@ impl Db {
         self.pos_cache = None;
     }
 
+    /// The local L0 file of each TXID above `after` through `through`, in
+    /// order, as a capture wrote it, starting above what
+    /// [`Db::retain_l0_above`] deleted: a higher level of the replica holds
+    /// those rows.
+    pub fn local_l0_after(
+        &self,
+        after: TXID,
+        through: TXID,
+    ) -> impl Iterator<Item = (TXID, Result<Vec<u8>>)> + '_ {
+        let from = after.max(self.l0_deleted_through).0 + 1;
+        (from..=through.0).map(|txid| (TXID(txid), self.read_ltx_file(0, TXID(txid), TXID(txid))))
+    }
+
+    /// Deletes the local L0 files whose rows the replica holds in a higher
+    /// level through `covered`, and returns how many went.
+    ///
+    /// The capture writes one L0 file per transaction, and nothing else
+    /// removes one while the epoch stays open, so a hot cell's L0 directory
+    /// grew until the disk ran out of inodes (denoland/celld#311).
+    /// Litestream deletes local L0 files once they are replicated; here the
+    /// caller names what a compaction folded. The newest file always stays:
+    /// [`Db::pos`] and `verify` read it. Readers of the others go through
+    /// [`Db::local_l0_after`], which starts above `covered` from now on. A
+    /// failed delete ends the pass; the next one deletes the rest.
+    pub fn retain_l0_above(&mut self, covered: TXID) -> Result<usize> {
+        self.l0_deleted_through = self.l0_deleted_through.max(covered);
+        let dir = self.ltx_level_dir(0);
+        let entries = match self.host.read_dir(Path::new(&dir)) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(e) => return Err(e.into()),
+        };
+        let files: Vec<(PathBuf, TXID)> = entries
+            .into_iter()
+            .filter(|entry| !entry.is_dir)
+            .filter_map(|entry| {
+                let (_, max) = ltx::parse_filename(&entry.file_name.to_string_lossy()).ok()?;
+                Some((entry.path, max))
+            })
+            .collect();
+        let newest = files.iter().map(|(_, max)| *max).max();
+        let mut deleted = 0;
+        for (path, max) in &files {
+            if *max <= covered && Some(*max) != newest {
+                self.host.remove_file(path)?;
+                deleted += 1;
+            }
+        }
+        Ok(deleted)
+    }
+
     /// Removes local LTX files, forcing a fresh snapshot on the next sync.
     /// Ported from `DB.ResetLocalState` (db.go:309-328).
     pub fn reset_local_state(&mut self) -> Result<()> {
@@ -972,6 +1036,7 @@ impl Db {
             Err(e) => return Err(e.into()),
         }
         self.max_l0_file_info = None;
+        self.l0_deleted_through = TXID(0);
         self.invalidate_pos_cache();
         Ok(())
     }
@@ -997,6 +1062,7 @@ impl Db {
             Err(e) => return Err(e.into()),
         }
         self.max_l0_file_info = None;
+        self.l0_deleted_through = TXID(0);
         self.invalidate_pos_cache();
         self.host.create_dir_all(Path::new(&l0_dir))?;
 

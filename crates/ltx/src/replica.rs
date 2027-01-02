@@ -222,7 +222,9 @@ impl<C: ReplicaClient> Replica<C> {
     /// Ported from `Replica.Sync` (replica.go:132-180). A divergence error clears
     /// the cached position so the next sync recomputes it from the replica; a
     /// transient error keeps it (see [`pos_untrustworthy`]). Requires an
-    /// attached database.
+    /// attached database. It reads every local L0 file above its position,
+    /// so it must not run on a database whose files
+    /// [`crate::db::Db::retain_l0_above`] deletes.
     pub async fn sync(&mut self) -> Result<()> {
         match self.sync_inner().await {
             Ok(()) => Ok(()),

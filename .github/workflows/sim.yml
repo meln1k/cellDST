@@ -3,11 +3,12 @@ name: Simulation
 # The deterministic simulator of the coordination core (`crates/sim`).
 #
 # The image build already runs every crate's tests, but in the release
-# profile, where `State::validate` is compiled out. The `sim` job runs the
-# simulator in the dev profile, so the core's invariants are checked after
-# every event of every run. The `sweep` job runs swarm seeds 0..10000 in both
-# modes and fails on any seed that does not fail exactly as
-# `crates/sim/known-failures.txt` lists. A seed replays exactly:
+# profile, where `State::validate` is compiled out, and only when a release
+# is built. The `sim` job lints and tests the core (`crates/logic`) and
+# runs the simulator in the dev profile, so the core's invariants are
+# checked after every event of every run. The `sweep` job runs swarm seeds
+# 0..10000 in both modes and fails on any seed that does not fail exactly
+# as `crates/sim/known-failures.txt` lists. A seed replays exactly:
 # `celld-sim --swarm --seed N --trace`.
 on:
   push:
@@ -55,11 +56,14 @@ jobs:
       - name: Lint
         run: |
           set -euo pipefail
-          cargo fmt -p celld-sim -- --check
-          cargo clippy -p celld-sim --all-targets --locked -- -D warnings
+          cargo fmt -p celld-logic -p celld-sim -- --check
+          cargo clippy -p celld-logic -p celld-sim --all-targets --locked -- -D warnings
 
       - name: Test
-        run: cargo test -p celld-sim --locked
+        run: |
+          set -euo pipefail
+          cargo test -p celld-logic --locked
+          cargo test -p celld-sim --locked
 
   sweep:
     name: Sweep the core (${{ matrix.mode }})

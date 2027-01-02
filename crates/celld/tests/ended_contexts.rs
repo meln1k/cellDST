@@ -27,7 +27,9 @@
 //! cargo test -p celld --test ended_contexts
 //! ```
 //!
-//! The ignored test deploys through S3 and starts a production server.
+//! The ignored test deploys through S3 and starts two production servers,
+//! so that in fleet durability the second follows the first's writes; one
+//! node alone waits for the bucket, as in bucket durability.
 //! Supply a VersityGW v1.11.0 binary (https://github.com/versity/versitygw/releases):
 //!
 //! ```sh
@@ -49,16 +51,24 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const shared = { kick: null, attempts: 0, last: "none", writes: 0, error: "none" };
 
 export class Other extends DurableObject {
+  // Slow responses by URL, shared by every turn that asks for one.
+  models = {};
   ping(value) { return "pong " + value; }
   // A WebSocket that echoes, as a tool server does, or, on
-  // /waituntil-transactions, the reproduction of denoland/celld#300.
+  // /waituntil-transactions and /waituntil-fetches, the two shapes of
+  // denoland/celld#300.
   fetch(request) {
     const [client, server] = Object.values(new WebSocketPair());
     server.accept();
-    if (new URL(request.url).pathname === "/waituntil-transactions") {
+    const path = new URL(request.url).pathname;
+    if (path === "/waituntil-transactions") {
       server.addEventListener("message", (event) => {
         if (event.data === "start") this.ctx.waitUntil(this.transactions(server));
         else if (event.data === "complete") this.resume();
+      });
+    } else if (path === "/waituntil-fetches") {
+      server.addEventListener("message", (event) => {
+        this.ctx.waitUntil(this.turn(server, JSON.parse(event.data)));
       });
     } else {
       server.addEventListener("message", (event) => server.send(event.data));
@@ -82,6 +92,39 @@ export class Other extends DurableObject {
     } catch (error) {
       socket.send(JSON.stringify({ error: error.message }));
     }
+  }
+  // denoland/celld#300's first shape: a message's waitUntil() work waits
+  // for a slow HTTP response, as an agent waits for its model, then
+  // persists the reply in two transactions. Four sockets of one object ask
+  // for the same URL in each round, and the first message's request serves
+  // all four, so the other three resume on another event's I/O. Each turn
+  // reports whether it joined a request that was still on its way.
+  async turn(socket, { turn, url }) {
+    try {
+      let model = this.models[url];
+      if (model === undefined) {
+        model = this.models[url] = { pending: true };
+        model.reply = fetch(url).then(async (response) => {
+          model.pending = false;
+          const text = await response.text();
+          if (text !== "reply") throw new Error(`the model answered ${response.status}`);
+          return text;
+        });
+      }
+      const joined = model.pending;
+      const reply = await model.reply;
+      await this.ctx.storage.transaction(async (tx) => { await tx.put(`reply:${turn}`, reply); });
+      await this.ctx.storage.transaction(async (tx) => {
+        await tx.put("turns", ((await tx.get("turns")) ?? 0) + 1);
+      });
+      socket.send(JSON.stringify({ turn, joined }));
+    } catch (error) {
+      socket.send(JSON.stringify({ turn, error: error.message }));
+    }
+  }
+  async turns() {
+    const replies = await this.ctx.storage.list({ prefix: "reply:" });
+    return `turns=${(await this.ctx.storage.get("turns")) ?? 0} replies=${replies.size}`;
   }
 }
 
@@ -470,6 +513,51 @@ export default {
         socket.send("complete");
         return new Response(await Promise.race([report, sleep(5000).then(() => "no answer")]));
       }
+      // A model that answers late.
+      case "/slow":
+        await sleep(100);
+        return new Response("reply");
+      // The client of denoland/celld#300's first shape: four sockets to one
+      // object, five rounds of a turn on each. Answers each turn that
+      // failed, each round in which more than one turn did not join another's
+      // request, then what the object committed, waiting at most 10 s a round.
+      case "/waituntil-fetches": {
+        const other = env.OTHER.getByName("fetches");
+        const slow = `${new URL(request.url).origin}/slow`;
+        const sockets = await Promise.all([0, 1, 2, 3].map(async () => {
+          const response = await other.fetch("http://other/waituntil-fetches", {
+            headers: { Upgrade: "websocket" },
+          });
+          response.webSocket.accept();
+          return response.webSocket;
+        }));
+        const failed = [];
+        for (let round = 0; round < 5; round++) {
+          const late = sleep(10000);
+          const replies = sockets.map((socket, index) => {
+            const turn = `${index}-${round}`;
+            const reply = new Promise((resolve) => {
+              const answer = (event) => {
+                const data = JSON.parse(event.data);
+                if (data.turn !== turn) return;
+                socket.removeEventListener("message", answer);
+                resolve(data);
+              };
+              socket.addEventListener("message", answer);
+            });
+            socket.send(JSON.stringify({ turn, url: `${slow}?round=${round}` }));
+            return Promise.race([reply, late.then(() => ({ turn, error: "no answer" }))]);
+          });
+          let alone = 0;
+          for (const reply of await Promise.all(replies)) {
+            if (reply.error !== undefined) failed.push(`${reply.turn}: ${reply.error}`);
+            else if (!reply.joined) alone++;
+          }
+          if (alone > 1) failed.push(`round ${round}: ${alone} turns did not join the pending request`);
+        }
+        for (const socket of sockets) socket.close();
+        return new Response([...failed, await other.turns()].join("\n"));
+      }
     }
     return env.PARENT.getByName("only").fetch(request);
   },
@@ -696,6 +784,10 @@ fn check_background(port: u16) {
         body(port, "/waituntil-transactions"),
         r#"{"first":1,"second":2}"#
     );
+    // Its first shape: four sockets' work, resumed each round by the slow
+    // HTTP response one socket's event fetched, 20 turns of two
+    // transactions in all.
+    assert_eq!(body(port, "/waituntil-fetches"), "turns=20 replies=20");
     assert_eq!(body(port, "/arm-transaction"), "armed");
     assert_eq!(body(port, "/resume-transaction"), "resumed");
     assert_eq!(settled_transaction(port), "committed");
@@ -872,7 +964,7 @@ fn an_ended_cron_runs_promises_never_settle() {
 }
 
 #[test]
-#[ignore = "requires VERSITYGW; starts a local S3 server and a production celld node"]
+#[ignore = "requires VERSITYGW; starts a local S3 server and two production celld nodes"]
 fn an_aborted_runs_leftover_work_does_no_io_on_s3() {
     let binary = std::env::var_os("CELLD_ENDED_TEST_BINARY")
         .map(std::path::PathBuf::from)
@@ -880,8 +972,16 @@ fn an_aborted_runs_leftover_work_does_no_io_on_s3() {
     let durability =
         std::env::var("CELLD_ENDED_TEST_DURABILITY").unwrap_or_else(|_| "bucket".to_string());
     let bucket = servers::Bucket::deploy("aborted-leftover", binary, WRANGLER, WORKER);
-    let (_node, port) = bucket.node("leftover-test", &durability);
-    eprintln!("production node, durability={durability}");
+    let (node, port) = bucket.node("leftover-test", &durability);
+    let (_follower, _) = bucket.node("leftover-follower", &durability);
+    // The node takes its follower in the background; until then its writes
+    // still wait for the bucket.
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while durability == "fleet" && !node.logs().contains("fleet acks enabled") {
+        assert!(std::time::Instant::now() < deadline, "no follower joined");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    eprintln!("two production nodes, durability={durability}");
     check_background(port);
     check(port);
     check_requests(port);

@@ -145,15 +145,48 @@ impl L0Ledger {
         if !extras.compaction || extras.storage || extras.network || extras.hang {
             return Vec::new();
         }
-        let owners = (records.iter()).filter_map(|(cell, history)| {
-            let record = history.last().filter(|record| !record.node.is_empty())?;
-            let alive = (leases.get(&record.node))
-                .is_some_and(|(_, expires_ms, _)| *expires_ms as i64 >= end_ms);
-            let (_, since) = self.incarnations.get(&record.node).filter(|_| alive)?;
-            Some((cell, record.epoch, (*since).max(record.at_ms)))
-        });
-        (owners.filter_map(|(cell, epoch, from_ms)| self.covered(cell, epoch, from_ms, end_ms)))
+        (self.owners(records, leases, end_ms).into_iter())
+            .filter_map(|(cell, _, epoch, from_ms)| self.covered(cell, epoch, from_ms, end_ms))
             .collect()
+    }
+
+    /// Each cell whose record names a node whose lease still runs at
+    /// `at_ms`: the cell, that node, the epoch, and when the node began to
+    /// run it, which is when the record last changed or the node's process
+    /// started, whichever came later.
+    pub(super) fn owners<'a>(
+        &self,
+        records: &'a BTreeMap<String, Vec<super::Record>>,
+        leases: &BTreeMap<String, (String, u64, serde_json::Value)>,
+        at_ms: i64,
+    ) -> Vec<(&'a str, &'a str, u64, i64)> {
+        (records.iter())
+            .filter_map(|(cell, history)| {
+                let record = history.last().filter(|record| !record.node.is_empty())?;
+                let alive = (leases.get(&record.node))
+                    .is_some_and(|(_, expires_ms, _)| *expires_ms as i64 >= at_ms);
+                let (_, since) = self.incarnations.get(&record.node).filter(|_| alive)?;
+                let from_ms = (*since).max(record.at_ms);
+                Some((cell.as_str(), record.node.as_str(), record.epoch, from_ms))
+            })
+            .collect()
+    }
+
+    /// The highest txid that a confirmed fold of `cell`'s `epoch` reached
+    /// by `at_ms`, among the L1 objects that landed from `from_ms` on. A
+    /// fold is confirmed as in [`L0Ledger::covered`], by a later L1 object
+    /// above it: the round that uploaded it deleted its local L0 files
+    /// before the next round began, so no wait is needed.
+    pub(super) fn folded(&self, cell: &str, epoch: u64, from_ms: i64, at_ms: i64) -> Option<u64> {
+        let l1: Vec<((u64, u64), i64)> = (self.epoch(cell, epoch).into_iter())
+            .filter(|(level, _, landed_ms)| *level == 1 && *landed_ms <= at_ms)
+            .map(|(_, range, landed_ms)| (range, landed_ms))
+            .collect();
+        let last_min = l1.iter().map(|((min, _), _)| *min).max()?;
+        (l1.iter())
+            .filter(|((_, max), landed_ms)| from_ms <= *landed_ms && *max < last_min)
+            .map(|((_, max), _)| *max)
+            .max()
     }
 
     /// **l0-covered**: at `end_ms`, `cell`'s `epoch`, which its owner ran
