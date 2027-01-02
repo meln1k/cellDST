@@ -83,8 +83,8 @@ probes! {
     ResetWhileAlarmFiring,
     /// A reset fails an alarm handler's commit still at the gate.
     ResetFailsAlarmCommit,
-    /// The cell's local database failed an I/O call, and the core resets
-    /// the cell.
+    /// The cell's local database failed an I/O call or is failed closed,
+    /// and the core resets the cell.
     ResetOnStorageFailure,
     /// A runtime whose database failed an I/O call failed to start, and
     /// its stop discards the database instead of proving it.

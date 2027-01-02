@@ -927,10 +927,14 @@ struct Cell {
     /// Notified when `synced_seq` advances (or a sync fails), waking waiters.
     ready: Notify,
     /// The database failed: a capture found frames a commit wrote gone, or
-    /// a turn failed an I/O call on it ([`LtxRepl::mark_failed`]). The node
-    /// can no longer read or trust it, so every durability wait, eviction
+    /// a turn failed an I/O call on it or left it failed closed
+    /// ([`LtxRepl::mark_failed`]). The node can no longer read or trust it,
+    /// or serve from it until it reopens, so every durability wait, eviction
     /// and release of this epoch fails from now on with
-    /// `DatabaseUnreadable`, and the core discards it. Sticky, so the core
+    /// `DatabaseUnreadable`, and the core discards it. A failed-closed
+    /// database whose file is sound is discarded too: then no path, such as
+    /// a cancelled eviction, returns the cell to service on it, and a disk
+    /// that ran full gets its space back. Sticky, so the core
     /// reaches that whichever order the turn's report and a proof's answer
     /// arrive in.
     failed: AtomicBool,
@@ -3518,10 +3522,9 @@ impl LtxRepl {
         });
     }
 
-    /// Whether a stream is resident: a stop that is retried after the stream
-    /// stopped must not stop it again.
-    /// A turn failed an I/O call on `cell`'s database at `epoch`: mark it
-    /// failed ([`Cell::failed`]). Each host calls this as the turn ends,
+    /// A turn failed an I/O call on `cell`'s database at `epoch`, or left
+    /// it refusing every request until it reopens: mark it failed
+    /// ([`Cell::failed`]). Each host calls this as the turn ends,
     /// before it reports the failure to the core.
     pub fn mark_failed(&self, cell: &str, epoch: u64) {
         let handle = (self.cells.lock().unwrap())
@@ -3543,6 +3546,8 @@ impl LtxRepl {
         }
     }
 
+    /// Whether a stream is resident: a stop that is retried after the stream
+    /// stopped must not stop it again.
     pub(crate) fn is_resident(&self, cell: &str, epoch: u64) -> bool {
         self.cells
             .lock()

@@ -15,7 +15,9 @@ fn the_write_fault_fails_writes_until_disarmed() {
         .execute_batch("CREATE TABLE t(v INTEGER); INSERT INTO t VALUES (1);")
         .unwrap();
 
-    let faulted = under_write_fault(|| connection.execute("INSERT INTO t VALUES (2)", []));
+    let faulted = under_write_fault(BAD_WRITE, || {
+        connection.execute("INSERT INTO t VALUES (2)", [])
+    });
     assert!(faulted.is_err(), "a write under the fault succeeded");
 
     connection.execute("INSERT INTO t VALUES (3)", []).unwrap();
@@ -32,17 +34,24 @@ fn the_write_fault_fails_writes_until_disarmed() {
 }
 
 /// The write fault is process-wide: a test that writes through the fault
-/// VFS holds its turn from its first write to its last.
+/// VFS holds its turn from its first write to its last, whether it arms
+/// the fault or not.
 fn turn() -> std::sync::MutexGuard<'static, ()> {
     static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
     TURN.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// Run `write` with the write fault armed.
-fn under_write_fault<T>(write: impl FnOnce() -> T) -> T {
-    crate::sim::io::sqlite_fault::set_write_fault(true);
+/// A failed write's error.
+const BAD_WRITE: std::ffi::c_int = rusqlite::ffi::SQLITE_IOERR_WRITE;
+
+/// What SQLite's unix VFS answers a write that finds the disk full.
+const DISK_FULL: std::ffi::c_int = rusqlite::ffi::SQLITE_FULL;
+
+/// Run `write` with the write fault armed with `code`.
+fn under_write_fault<T>(code: std::ffi::c_int, write: impl FnOnce() -> T) -> T {
+    crate::sim::io::sqlite_fault::set_write_fault(code);
     let result = write();
-    crate::sim::io::sqlite_fault::set_write_fault(false);
+    crate::sim::io::sqlite_fault::set_write_fault(rusqlite::ffi::SQLITE_OK);
     result
 }
 
@@ -79,8 +88,9 @@ fn a_wake_installation_whose_write_fails_reports_the_io_error() {
     connection
         .execute_batch("PRAGMA journal_mode=DELETE; BEGIN; INSERT INTO t VALUES (1);")
         .unwrap();
-    let installed =
-        under_write_fault(|| crate::storage::wake_record::initialize(&connection, "cell", 2));
+    let installed = under_write_fault(BAD_WRITE, || {
+        crate::storage::wake_record::initialize(&connection, "cell", 2)
+    });
     let error = installed.expect_err("the installation wrote under the fault");
     assert!(connection.is_autocommit(), "SQLite kept the transaction");
     assert!(crate::storage::is_io_failure(&error), "{error:#}");
@@ -94,7 +104,7 @@ fn an_io_failure_outlives_the_statements_after_it() {
     let _turn = turn();
     let directory = tempfile::tempdir().unwrap();
     let connection = cell_database(&directory);
-    let written = under_write_fault(|| {
+    let written = under_write_fault(BAD_WRITE, || {
         crate::storage::atomically(&connection, |c| {
             c.execute("INSERT INTO t VALUES (1)", [])?;
             Ok(())
@@ -147,10 +157,11 @@ fn reported_failures(scope: &str) -> Vec<(String, u64)> {
 }
 
 /// A cursor's step that meets a bad sector reports the cell's storage
-/// failure, though the step runs outside `with` (celld 871e77e).
+/// failure (celld 871e77e).
 #[test]
 fn a_cursor_step_that_fails_a_read_reports_the_cell() {
     let directory = tempfile::tempdir().unwrap();
+    let _writes = turn();
     let cells = crate::storage::Cells::default();
     let _turn = cells.install();
     reopened_cell(&directory, "cursor", PAGES_OF_ROWS);
@@ -166,6 +177,7 @@ fn a_cursor_step_that_fails_a_read_reports_the_cell() {
 #[test]
 fn a_d1_batch_that_fails_a_read_reports_the_cell() {
     let directory = tempfile::tempdir().unwrap();
+    let _writes = turn();
     let cells = crate::storage::Cells::default();
     let _turn = cells.install();
     reopened_cell(&directory, "batch", PAGES_OF_ROWS);
@@ -183,6 +195,7 @@ fn a_d1_batch_that_fails_a_read_reports_the_cell() {
 #[test]
 fn an_alarm_read_that_fails_reports_the_cell() {
     let directory = tempfile::tempdir().unwrap();
+    let _writes = turn();
     let cells = crate::storage::Cells::default();
     let _turn = cells.install();
     reopened_cell(
@@ -203,6 +216,7 @@ fn an_alarm_read_that_fails_reports_the_cell() {
 #[test]
 fn a_failed_fetch_outside_a_transaction_fails_only_the_read() {
     let directory = tempfile::tempdir().unwrap();
+    let _writes = turn();
     let cells = crate::storage::Cells::default();
     let _turn = cells.install();
     reopened_cell(&directory, "fetch", PAGES_OF_ROWS);
@@ -224,6 +238,7 @@ fn a_failed_fetch_outside_a_transaction_fails_only_the_read() {
 #[test]
 fn a_failed_fetch_that_destroys_a_transaction_reports_the_cell() {
     let directory = tempfile::tempdir().unwrap();
+    let _writes = turn();
     let cells = crate::storage::Cells::default();
     let _turn = cells.install();
     reopened_cell(&directory, "poisoned", PAGES_OF_ROWS);
@@ -235,4 +250,25 @@ fn a_failed_fetch_that_destroys_a_transaction_reports_the_cell() {
     });
     assert!(response.contains(r#""error""#), "{response}");
     assert_eq!(reported_failures("poisoned"), vec![("poisoned".into(), 2)]);
+}
+
+/// A full disk that destroys a storage transaction at its commit leaves the
+/// cell refusing every request, reads included, until it reopens, though
+/// the disk may have room again a moment later. So it reports the cell, and
+/// the core resets it (denoland/celld#291).
+#[test]
+fn a_full_disk_that_destroys_a_transaction_reports_the_cell() {
+    let directory = tempfile::tempdir().unwrap();
+    let _writes = turn();
+    let cells = crate::storage::Cells::default();
+    let _turn = cells.install();
+    reopened_cell(&directory, "full", PAGES_OF_ROWS);
+    crate::storage::transaction_control("full", "start", false, "").unwrap();
+    crate::storage::sql_exec("full", "INSERT INTO t VALUES (zeroblob(4000))", &[]).unwrap();
+    let committed = under_write_fault(DISK_FULL, || {
+        crate::storage::transaction_control("full", "commit", false, "")
+    });
+    let error = committed.expect_err("the commit wrote to a full disk");
+    assert!(error.contains("database or disk is full"), "{error}");
+    assert_eq!(reported_failures("full"), vec![("full".into(), 2)]);
 }

@@ -1382,49 +1382,72 @@ __celld.__makeR2Bucket = (binding, bucketName) => ({
   },
 });
 // A host timer op resolves once, so an interval arms a new one after every
-// round. `__timers` maps the id the caller holds to the op that is armed
-// right now: for a timeout that is the same id, and for an interval it is a
-// fresh id each round. Clearing therefore cancels the armed op, not the id.
-const __timers = new Map();
-const __clearTimer = (id) => {
-  const armed = __timers.get(id);
-  if (armed === undefined) return;
-  __timers.delete(id);
-  __timer_cancel(armed);
-};
-globalThis.setTimeout = (cb, ms, ...a) => {
-  const id = __timer_alloc();
-  __timers.set(id, id);
-  __op_timer(id, ms | 0).then(() => {
-    if (!__timers.delete(id)) return;
-    cb(...a);
-  });
-  return id;
-};
-globalThis.setInterval = (cb, ms, ...a) => {
-  const id = __timer_alloc();
-  const delay = ms | 0;
-  const arm = (armed) => {
-    __timers.set(id, armed);
-    __op_timer(armed, delay).then(() => {
-      // Cancelling drops the entry and cancelling then re-arming replaces
-      // it, so a round whose op is no longer the armed one is dead and
-      // stops here. A cancelled op still resolves, which is why this test
-      // is on identity and not on the op alone.
-      if (__timers.get(id) !== armed) return;
-      // Arm the next round before the callback runs. A `clearInterval`
-      // inside the callback must end the interval, and arming after the
-      // callback would undo it.
-      arm(__timer_alloc());
+// round. `armed` maps the id the caller holds to the op that is armed right
+// now: for a timeout that is the same id, and for an interval it is a fresh
+// id each round. Clearing therefore cancels the armed op, not the id. One id
+// space and one cancel per table, because a caller can cross the two.
+const __timerTable = () => {
+  const armed = new Map();
+  const clear = (id) => {
+    const op = armed.get(id);
+    if (op === undefined) return;
+    armed.delete(id);
+    __timer_cancel(op);
+  };
+  const timeout = (cb, ms, ...a) => {
+    const id = __timer_alloc();
+    armed.set(id, id);
+    __op_timer(id, ms | 0).then(() => {
+      if (!armed.delete(id)) return;
       cb(...a);
     });
+    return id;
   };
-  arm(id);
-  return id;
+  const interval = (cb, ms, ...a) => {
+    const id = __timer_alloc();
+    const delay = ms | 0;
+    const arm = (op) => {
+      armed.set(id, op);
+      __op_timer(op, delay).then(() => {
+        // Cancelling drops the entry and cancelling then re-arming replaces
+        // it, so a round whose op is no longer the armed one is dead and
+        // stops here. A cancelled op still resolves, which is why this test
+        // is on identity and not on the op alone.
+        if (armed.get(id) !== op) return;
+        // Arm the next round before the callback runs. A `clearInterval`
+        // inside the callback must end the interval, and arming after the
+        // callback would undo it.
+        arm(__timer_alloc());
+        cb(...a);
+      });
+    };
+    arm(id);
+    return id;
+  };
+  return { timeout, interval, clear };
 };
-// One id space and one cancel, because a caller can cross the two.
-globalThis.clearTimeout = __clearTimer;
-globalThis.clearInterval = __clearTimer;
+// Engine code, here and in the other internal scripts through `__celld`,
+// arms and clears its timers in a table of its own, never through the
+// globals: a Worker can replace `setTimeout`, or clear every id it can
+// count to, and neither may stall a queue flush or a workflow's suspension.
+const __engineTimers = __timerTable();
+const __setTimer = __celld.__setTimer = __engineTimers.timeout;
+const __clearTimer = __celld.__clearTimer = __engineTimers.clear;
+const __workerTimers = __timerTable();
+globalThis.setTimeout = __workerTimers.timeout;
+globalThis.setInterval = __workerTimers.interval;
+globalThis.clearTimeout = __workerTimers.clear;
+globalThis.clearInterval = __workerTimers.clear;
+// Immediates hand the Worker ids too, so they get a table of their own, and
+// `clearTimeout` and `clearImmediate` cannot cross, as in Node.
+const __immediates = __timerTable();
+__celld.__setImmediate = (cb) => __immediates.timeout(cb, 0);
+__celld.__clearImmediate = __immediates.clear;
+if (!globalThis.queueMicrotask)
+  globalThis.queueMicrotask = (f) => Promise.resolve().then(f);
+// WebSocket and MessagePort delivery queue through this, not the global,
+// which fake-timer libraries replace along with `setTimeout`.
+const __queueMicrotask = __celld.__queueMicrotask = globalThis.queueMicrotask;
 
 const __sqlCursorFinalizer = typeof FinalizationRegistry === "function"
   ? new FinalizationRegistry((cursorId) => __sql_cursor_close(cursorId))
@@ -3344,9 +3367,9 @@ const __wrapServiceResponse = (res, url) => {
       // of its own it fell through to the close branch and tore the pair down
       // instead of delivering the frame.
       if (frame[0] === "send")
-        queueMicrotask(() => client._dispatchMessage(frame[1]));
+        __queueMicrotask(() => client._dispatchMessage(frame[1]));
       else if (frame[0] === "send-binary")
-        queueMicrotask(() => {
+        __queueMicrotask(() => {
           const data = frame[1];
           client._dispatchMessage(
             data instanceof ArrayBuffer ? data : data.buffer.slice(
@@ -3356,7 +3379,7 @@ const __wrapServiceResponse = (res, url) => {
           );
         });
       else
-        queueMicrotask(
+        __queueMicrotask(
           () => client._dispatchClose(frame[1], frame[2], true));
     }
   }
@@ -6897,7 +6920,7 @@ class __QueueCell {
       timer: null,
     };
     this._producerGroup = group;
-    group.timer = setTimeout(() => {
+    group.timer = __setTimer(() => {
       void this._flushProducerGroup(group);
     }, __queueLimits().producerGroupMs);
     return group;
@@ -6908,7 +6931,7 @@ class __QueueCell {
     group.flushing = true;
     if (this._producerGroup === group) this._producerGroup = null;
     if (group.timer !== null) {
-      clearTimeout(group.timer);
+      __clearTimer(group.timer);
       group.timer = null;
     }
 
@@ -8564,7 +8587,7 @@ const __wfEnterStep = (name, fn) => {
 // discarded and the timeout counts as a failed attempt, as upstream.
 const __wfTimeout = (promise, ms, name, attempt) =>
   new Promise((resolve, reject) => {
-    const timer = setTimeout(
+    const timer = __setTimer(
       () =>
         reject(new Error(
           `step ${JSON.stringify(name)} timed out after ${ms} ms (attempt ${attempt})`,
@@ -8572,8 +8595,8 @@ const __wfTimeout = (promise, ms, name, attempt) =>
       ms,
     );
     promise.then(
-      (value) => { clearTimeout(timer); resolve(value); },
-      (error) => { clearTimeout(timer); reject(error); },
+      (value) => { __clearTimer(timer); resolve(value); },
+      (error) => { __clearTimer(timer); reject(error); },
     );
   });
 
@@ -8625,7 +8648,7 @@ const __wfNewDriver = (storage, generation) => {
     stallTimer: undefined,
     clearStall() {
       if (this.stallTimer !== undefined) {
-        clearTimeout(this.stallTimer);
+        __clearTimer(this.stallTimer);
         this.stallTimer = undefined;
       }
     },
@@ -8650,7 +8673,7 @@ const __wfNewDriver = (storage, generation) => {
   driver.check = () => {
     if (driver.checkQueued || driver.finished) return;
     driver.checkQueued = true;
-    setTimeout(() => {
+    __setTimer(() => {
       driver.checkQueued = false;
       if (driver.finished || driver.running !== 0) return;
       if (driver.pauseRequested) {
@@ -8673,7 +8696,7 @@ const __wfNewDriver = (storage, generation) => {
       // run() from the top anyway, so losing the timer loses nothing --
       // the replay re-enters the same stall and re-arms its own grace.
       if (driver.stallTimer !== undefined) return;
-      driver.stallTimer = setTimeout(() => {
+      driver.stallTimer = __setTimer(() => {
         driver.stallTimer = undefined;
         if (driver.finished || driver.running !== 0 || driver.blocked.length > 0) {
           return;
@@ -10790,15 +10813,15 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
     if (!peer) return;
     for (const frame of this._pending.splice(0)) {
       if (frame[0] === "send") {
-        queueMicrotask(() => peer._dispatchMessage(frame[1]));
+        __queueMicrotask(() => peer._dispatchMessage(frame[1]));
       } else if (frame[0] === "send-binary") {
         const data = frame[1];
         const bytes = data instanceof ArrayBuffer
           ? data
           : data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength);
-        queueMicrotask(() => peer._dispatchMessage(bytes));
+        __queueMicrotask(() => peer._dispatchMessage(bytes));
       } else {
-        queueMicrotask(() => peer._dispatchClose(frame[1], frame[2], true));
+        __queueMicrotask(() => peer._dispatchClose(frame[1], frame[2], true));
       }
     }
   }
@@ -10860,7 +10883,7 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
       const message = binary
         ? (data instanceof ArrayBuffer ? data.slice(0) : data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength))
         : text;
-      queueMicrotask(() => peer._dispatchMessage(message));
+      __queueMicrotask(() => peer._dispatchMessage(message));
       return;
     }
     // The pending queue belongs to an inbound pair socket that has been
@@ -10918,7 +10941,7 @@ globalThis.WebSocket = class WebSocket extends EventTarget {
     this.readyState = 3;
     if (this._loopback) {
       const peer = this._loopback;
-      queueMicrotask(() => peer._dispatchClose(code, reason, true));
+      __queueMicrotask(() => peer._dispatchClose(code, reason, true));
       return;
     }
     if (this._accepted && !this._target) {
@@ -11112,11 +11135,9 @@ if (!globalThis.navigator) globalThis.navigator = {
   userAgent: "Cloudflare-Workers", hardwareConcurrency: 1,
   language: "en", languages: ["en"],
 };
-if (!globalThis.queueMicrotask)
-  globalThis.queueMicrotask = (f) => Promise.resolve().then(f);
 if (!globalThis.scheduler)
   globalThis.scheduler = {
-    wait: (ms) => new Promise((resolve) => setTimeout(resolve, Number(ms) || 0)),
+    wait: (ms) => new Promise((resolve) => __setTimer(resolve, Number(ms) || 0)),
   };
 if (!globalThis.structuredClone) {
   const hostBrand = Symbol("Cells.structuredCloneHost");

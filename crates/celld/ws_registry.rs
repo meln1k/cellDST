@@ -26,16 +26,10 @@ pub struct OutboundWsReq {
     /// A `fetch()` upgrade wants the whole handshake outcome, including the
     /// ordinary response a server that declines to upgrade sent instead.
     pub want_response: bool,
-    /// A socket already upgraded in this process, which this request joins
-    /// instead of dialing `url`. It is the cell end of a Durable Object
-    /// subrequest whose caller kept the client end, so there is no handshake
-    /// to run and no connection to open: the host only has to carry frames
-    /// between two isolates.
-    pub target: Option<WsTarget>,
-    /// The loaded Worker socket that `target` names, taken from the joining
-    /// request. Its isolate polls it, so the pipe carries frames isolate to
-    /// isolate instead of dispatching them into a cell.
-    pub worker: Option<WorkerWebSocket>,
+    /// The server end of a subrequest's upgrade that this request joins
+    /// instead of dialing `url`, because its caller accepted the client end.
+    /// There is no handshake to run: the host only carries frames.
+    pub bind: Option<WsBind>,
     /// The facet that dialed, when `scope` names a Durable Object facet. The
     /// op derives it from the running event, so the socket routes through
     /// the facet's root and never names the facet as a cell.
@@ -45,6 +39,18 @@ pub struct OutboundWsReq {
     /// sockets or already-upgraded local pipes.
     pub origin: Option<crate::storage::RuntimeLife>,
     pub reply: tokio::sync::oneshot::Sender<Result<OutboundWsOpen>>,
+}
+
+/// The server end that a caller's `accept()` joins.
+pub enum WsBind {
+    /// A loaded Worker's socket, taken from the joining request. Its isolate
+    /// polls it, so frames go isolate to isolate.
+    Worker(WorkerWebSocket),
+    /// A Durable Object's socket in this process.
+    Cell(WsTarget),
+    /// A Durable Object's socket on another node: the owner's connection
+    /// behind a tunneled 101, claimed from the joining request.
+    Tunnel(hyper::upgrade::OnUpgrade),
 }
 
 /// The ordinary HTTP response a server sent instead of upgrading. `fetch()`
@@ -391,6 +397,16 @@ pub fn ws_pull_register(id: u64, rx: WsPullReceiver) {
         .lock()
         .unwrap()
         .insert(id, Arc::new(tokio::sync::Mutex::new(rx)));
+}
+
+/// Forget the queue `id` names once its reader has read the terminal frame
+/// from it, unless `id` names another queue by then.
+pub fn ws_pull_release(id: u64, queue: &Arc<tokio::sync::Mutex<WsPullReceiver>>) {
+    let pulls = ws_pull();
+    let mut pulls = pulls.lock().unwrap();
+    if pulls.get(&id).is_some_and(|held| Arc::ptr_eq(held, queue)) {
+        pulls.remove(&id);
+    }
 }
 
 pub fn ws_pull_unregister(id: u64) {

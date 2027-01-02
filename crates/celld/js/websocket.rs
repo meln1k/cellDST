@@ -437,8 +437,7 @@ pub(super) fn op_ws_upgrade(
                 pull,
                 headers,
                 want_response: true,
-                target: None,
-                worker: None,
+                bind: None,
                 facet,
                 origin,
                 reply: tx,
@@ -491,12 +490,15 @@ pub(super) fn op_ws_next(
         let Some(queue) = queue else {
             return Ok(WsPull::Close(1006, "socket is not registered".into(), false).encode());
         };
-        let mut queue = queue.lock().await;
-        Ok(queue
-            .recv()
-            .await
-            .unwrap_or_else(|| WsPull::Close(1006, String::new(), false))
-            .encode())
+        let frame = queue.lock().await.recv().await;
+        let frame = frame.unwrap_or_else(|| WsPull::Close(1006, String::new(), false));
+        // The reader forgets its queue, not the writer: a writer that did
+        // would race the read of the close it had just queued, and this
+        // reader would see an unregistered socket instead.
+        if matches!(frame, WsPull::Close(..)) {
+            ws_pull_release(id, &queue);
+        }
+        Ok(frame.encode())
     });
     rv.set(promise_for(scope, async_id));
 }
@@ -555,8 +557,7 @@ pub(super) fn op_ws_connect(
                 pull,
                 headers: Vec::new(),
                 want_response: false,
-                target: None,
-                worker: None,
+                bind: None,
                 facet,
                 origin,
                 reply: tx,
@@ -581,9 +582,10 @@ pub(super) fn op_ws_connect(
 }
 
 /// Join this isolate's client socket to a Durable Object socket that a
-/// subrequest already upgraded. The cell end lives in another isolate, so
-/// the host carries each direction: it is the same route an external client
-/// takes, with a pull queue in place of a TCP connection.
+/// subrequest already upgraded. The cell end lives in another isolate, or on
+/// another node behind a tunneled 101, so the host carries each direction:
+/// it is the same route an external client takes, with a pull queue in place
+/// of a TCP connection.
 ///
 /// Called from `accept()`, never from the upgrade itself. A Worker that
 /// passes the response straight back out never accepts the socket, and the
@@ -615,13 +617,21 @@ pub(super) fn op_ws_bind_target(
         Err(error) => return loader_throw(scope, &error),
     };
     // A loaded Worker's socket joins through the pipe that takes it from this
-    // request; a cell's routes by its scope.
-    let worker = match target.is_worker() {
-        false => None,
-        true => match transfer_worker_websocket_handoff(target.id) {
-            Some(worker) => Some(worker),
+    // request, and a tunneled 101's parked connection leaves this request's
+    // hold with its claim; a cell's socket routes by its scope.
+    let target_scope = target.scope.clone();
+    let bind = if target.is_worker() {
+        match transfer_worker_websocket_handoff(target.id) {
+            Some(worker) => WsBind::Worker(worker),
             None => return loader_throw(scope, "WebSocket target is not this request's"),
-        },
+        }
+    } else if let Some(parked) = target.tunnel {
+        match tunnel_upgrade::claim_held(&event_context(scope), parked) {
+            Some(upgrade) => WsBind::Tunnel(upgrade),
+            None => return loader_throw(scope, "WebSocket target is gone"),
+        }
+    } else {
+        WsBind::Cell(target)
     };
     let (pull_tx, pull_rx) = ws_pull_channel();
     ws_pull_register(id, pull_rx);
@@ -637,15 +647,14 @@ pub(super) fn op_ws_bind_target(
     let sent = outbound_ws_tx().is_some_and(|sender| {
         sender
             .send(OutboundWsReq {
-                scope: target.scope.clone(),
+                scope: target_scope,
                 id,
                 url: String::new(),
                 protocols: Vec::new(),
                 pull: Some(pull_tx),
                 headers: Vec::new(),
                 want_response: false,
-                target: Some(target),
-                worker,
+                bind: Some(bind),
                 // `scope` names the target, which keeps its own route.
                 facet: None,
                 origin: None,

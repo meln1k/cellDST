@@ -349,9 +349,13 @@ async fn dispatch_local_fetch(
                 // path, so the caller's `stub.fetch()` rejects whichever
                 // node the caller runs on.
                 anyhow::ensure!(upgrade, "TypeError: {WEBSOCKET_WITHOUT_UPGRADE}");
-                let (cell, hibernatable) = crate::js::ws_core_registration(target);
-                let opening = WebSocketOpening::Inbound { hibernatable };
-                app.websocket_opened(cell, target.id, opening).await?;
+                // A tunneled 101 that the object forwards names a socket its
+                // own owner registered.
+                if target.tunnel.is_none() {
+                    let (cell, hibernatable) = crate::js::ws_core_registration(target);
+                    let opening = WebSocketOpening::Inbound { hibernatable };
+                    app.websocket_opened(cell, target.id, opening).await?;
+                }
             }
             Ok(response)
         })

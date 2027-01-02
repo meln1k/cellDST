@@ -4,10 +4,12 @@
 //!
 //! A thin wrapper over SQLite's default VFS. Every method forwards, except
 //! `xOpen`, which labels the file with the connection role in force on the
-//! opening thread, `xWrite`, which fails with `SQLITE_IOERR_WRITE` while
-//! the write fault is armed, and `xRead`, which fails with the code the
-//! calling thread's read fault names ([`under_read_fault`]):
-//! `SQLITE_IOERR_READ` for a bad sector, or a paged read's failed fetch. A
+//! opening thread, `xWrite`, which fails with the code the write fault
+//! names while it is armed ([`set_write_fault`]): `SQLITE_IOERR_WRITE` for
+//! a failed write, or `SQLITE_FULL` for a full disk, and `xRead`, which
+//! fails with the code the calling thread's read fault names
+//! ([`under_read_fault`]): `SQLITE_IOERR_READ` for a bad sector, or a
+//! paged read's failed fetch. A
 //! role names who opened a connection, so a test can tell the cell's own
 //! connection from celld's replication connections.
 
@@ -15,7 +17,7 @@ use rusqlite::ffi;
 use std::cell::RefCell;
 use std::ffi::{c_void, CString};
 use std::os::raw::{c_char, c_int};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::OnceLock;
 
 /// The name the fault VFS registers under.
@@ -24,7 +26,8 @@ pub const VFS_NAME: &str = "celld-fault";
 /// The role of a connection opened outside [`with_connection_role`].
 pub const DEFAULT_ROLE: &str = "cell";
 
-static WRITE_FAULT: AtomicBool = AtomicBool::new(false);
+/// The code every write fails with, or `SQLITE_OK`.
+static WRITE_FAULT: AtomicI32 = AtomicI32::new(ffi::SQLITE_OK);
 
 thread_local! {
     static ROLE: RefCell<&'static str> = const { RefCell::new(DEFAULT_ROLE) };
@@ -47,15 +50,10 @@ pub fn under_read_fault<T>(code: c_int, read: impl FnOnce() -> T) -> T {
     read()
 }
 
-/// Arm or disarm the write fault: while armed, every write through the fault
-/// VFS fails.
-pub fn set_write_fault(enabled: bool) {
-    WRITE_FAULT.store(enabled, Ordering::SeqCst);
-}
-
-/// Whether the write fault is armed.
-pub fn write_fault() -> bool {
-    WRITE_FAULT.load(Ordering::SeqCst)
+/// Arm the write fault with `code`, or disarm it with `SQLITE_OK`: while
+/// armed, every write through the fault VFS fails with `code`.
+pub fn set_write_fault(code: c_int) {
+    WRITE_FAULT.store(code, Ordering::SeqCst);
 }
 
 /// Run `open` with `role` as the role of every file it opens.
@@ -168,8 +166,9 @@ unsafe extern "C" fn x_write(
     amt: c_int,
     ofst: ffi::sqlite3_int64,
 ) -> c_int {
-    if write_fault() {
-        return ffi::SQLITE_IOERR_WRITE;
+    let fault = WRITE_FAULT.load(Ordering::SeqCst);
+    if fault != ffi::SQLITE_OK {
+        return fault;
     }
     ((*base_methods(file)).xWrite.unwrap())(base_file(file), buf, amt, ofst)
 }
