@@ -764,6 +764,10 @@ returns, the contract any shell relies on (`checks/contract.rs`):
 - **route-unclaimed**: the core routed a request to a node at an epoch that
   no claim of that node installed. Epoch zero, a capacity placement, names
   no owner.
+- **route-unproven**: the core refused a request's route with
+  `DurabilityUnproven`. An unrouted request has run nothing whose proof
+  could fail. A reset refused this way every request queued behind its stop
+  (#179).
 - **evicted-unproven**: the core stopped a runtime for an eviction outside
   the step that took the successful durability proof of that cell epoch.
 - **runtime-duplicated**: the core started a cell's runtime while the one

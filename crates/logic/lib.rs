@@ -5336,11 +5336,13 @@ impl State {
             // the moment to stop assuming this node still holds the cell, and
             // the re-read costs one GET on a path that was already failing.
             //
-            // The requests queued behind the stop never reached the discarded
-            // runtime: those it ran lost it in `reset_cell`. They take that
-            // re-read now, and the restored cell serves them. Failed here
-            // with `DurabilityUnproven`, they were refused for a write they
-            // never made (#179).
+            // `cell.requests` holds only requests never routed: a local route
+            // takes a request out of it. So the ones queued behind the stop
+            // ran nothing on the discarded runtime, and take that re-read now
+            // so that the restored cell serves them. Failed here with
+            // `DurabilityUnproven`, they were refused for a write they never
+            // made (#179). A draining node takes no cell back, so it turns
+            // them away as it does any request for an inactive cell.
             StopCause::Reset => {
                 set_phase(&mut self.occupied, &mut cell, Phase::Inactive);
                 if let Some(AlarmState::Firing { op, .. }) = cell.alarm {
@@ -5349,7 +5351,14 @@ impl State {
                 cell.alarm = None;
                 cell.alarm_wake = false;
                 cell.websockets.clear();
-                if !cell.requests.is_empty() {
+                if self.draining {
+                    self.finish_requests(
+                        &id,
+                        &mut cell,
+                        Err(RequestError::NodeUnavailable),
+                        effects,
+                    );
+                } else if !cell.requests.is_empty() {
                     self.probe(Probe::ResetStopWithQueuedRequests);
                     self.admit_or_queue_activation(&id, &mut cell, effects);
                 }
@@ -5445,8 +5454,8 @@ impl State {
     /// eviction's stop failed on storage: nothing on the database is the
     /// only copy of an acknowledged write, so the core discards it with a
     /// reset stop, as a failed proof does. The next activation
-    /// restores from the bucket, and the requests that waited on the failed
-    /// start are served by it.
+    /// restores from the bucket, and the requests queued behind the stop are
+    /// served by it.
     fn runtime_stop_failed(
         &mut self,
         op: OpId,
