@@ -36,3 +36,139 @@ fn is_io_failure_counts_only_device_errors_on_the_database() {
     let fetch = celld_ltx::paged_vfs::SQLITE_IOERR_FETCH;
     assert!(!super::is_io_failure(&sqlite(fetch)));
 }
+
+use rusqlite::Connection;
+
+/// A root database as celld 0.5.1 left it, whose facet `["child"]` holds
+/// the rows `a1` and `a2`, after `pad_bytes` of the root's own data.
+fn legacy_root(pad_bytes: usize) -> Connection {
+    let facet = Connection::open_in_memory().unwrap();
+    facet
+        .execute_batch(
+            "CREATE TABLE items(id INTEGER PRIMARY KEY, v TEXT NOT NULL);
+             INSERT INTO items(v) VALUES ('a1'), ('a2');",
+        )
+        .unwrap();
+    let image = facet
+        .serialize(rusqlite::DatabaseName::Main)
+        .unwrap()
+        .to_vec();
+    let root = Connection::open_in_memory().unwrap();
+    super::schema(&root).unwrap();
+    root.execute_batch("CREATE TABLE pad(b BLOB NOT NULL)")
+        .unwrap();
+    for _ in 0..pad_bytes / 65536 {
+        root.execute("INSERT INTO pad(b) VALUES (randomblob(65536))", [])
+            .unwrap();
+    }
+    root.execute(
+        "INSERT INTO _cf_FACETS(scope, path, image) VALUES ('Root:1', '[\"child\"]', ?1)",
+        [&image],
+    )
+    .unwrap();
+    root
+}
+
+fn parent(root_path: &std::path::Path, root_vfs: Option<&str>) -> super::StorageIdentity {
+    super::StorageIdentity {
+        root_path: root_path.to_string_lossy().into_owned(),
+        root_vfs: root_vfs.map(str::to_string),
+        root_scope: "Root:1".to_string(),
+        facet_path: Vec::new(),
+        epoch: 1,
+        root_position: 0,
+        root_observed: None,
+    }
+}
+
+fn items(facet_path: &std::path::Path) -> Vec<String> {
+    let facet = Connection::open(facet_path).unwrap();
+    let mut statement = facet.prepare("SELECT v FROM items ORDER BY id").unwrap();
+    let rows = statement.query_map([], |row| row.get(0)).unwrap();
+    rows.collect::<rusqlite::Result<_>>().unwrap()
+}
+
+/// A facet that celld 0.5.1 kept as an image in its root's `_cf_FACETS`
+/// takes that image the first time it opens (meln1k/cellDST#138,
+/// denoland/celld#292), although replication's capture opened its file
+/// first and made it non-empty. It takes it only that once: a later open
+/// keeps what the facet wrote since.
+#[test]
+fn a_legacy_facet_image_imports_once_behind_capture() {
+    let directory = tempfile::tempdir().unwrap();
+    let root_path = directory.path().join("root.sqlite");
+    let facet_path = directory.path().join("facet.sqlite");
+    legacy_root(0)
+        .backup(rusqlite::DatabaseName::Main, &root_path, None)
+        .unwrap();
+    let parent = parent(&root_path, None);
+
+    let cells = super::Cells::default();
+    let _installed = cells.install();
+    // As `LtxRepl::activate_with` does, capture opens the file before storage.
+    let mut capture = celld_ltx::db::Db::open(&facet_path).unwrap();
+    super::open_embedded("Child:1", &parent, "child", &facet_path, false).unwrap();
+    assert_eq!(items(&facet_path), ["a1", "a2"]);
+    // The import replaced capture's control tables; capture goes on.
+    capture.sync().unwrap();
+
+    Connection::open(&facet_path)
+        .unwrap()
+        .execute("DELETE FROM items WHERE v = 'a1'", [])
+        .unwrap();
+    super::close("Child:1");
+    super::open_embedded("Child:2", &parent, "child", &facet_path, false).unwrap();
+    assert_eq!(items(&facet_path), ["a2"]);
+    capture.sync().unwrap();
+    super::close("Child:2");
+}
+
+/// Serves an image's pages one at a time, as a paged restore's bucket does.
+struct Pages(Vec<u8>);
+
+impl celld_ltx::paged_vfs::PageReader for Pages {
+    fn page_size(&self) -> u32 {
+        4096
+    }
+    fn commit(&self) -> u32 {
+        (self.0.len() / 4096) as u32
+    }
+    fn read_run(&self, pgno: u32) -> celld_ltx::error::Result<Vec<(u32, Vec<u8>)>> {
+        let start = (pgno as usize - 1) * 4096;
+        Ok(self
+            .0
+            .get(start..start + 4096)
+            .map(|page| vec![(pgno, page.to_vec())])
+            .unwrap_or_default())
+    }
+}
+
+/// A paged root's local file holds only the pages the root faulted in, so
+/// the facet reads the image through the root's paged VFS.
+#[test]
+fn a_legacy_facet_image_imports_from_a_paged_root() {
+    let directory = tempfile::tempdir().unwrap();
+    let root_path = directory.path().join("root.sqlite");
+    let facet_path = directory.path().join("facet.sqlite");
+    // Past the image's pages, so none of them are in the local file.
+    let image = legacy_root(4 << 20)
+        .serialize(rusqlite::DatabaseName::Main)
+        .unwrap()
+        .to_vec();
+    let vfs = celld_ltx::paged_vfs::next_registration_name();
+    celld_ltx::paged_vfs::register_paged_vfs(
+        &vfs,
+        None,
+        &root_path,
+        std::sync::Arc::new(Pages(image)),
+    )
+    .unwrap();
+
+    let cells = super::Cells::default();
+    let _installed = cells.install();
+    let parent = parent(&root_path, Some(&vfs));
+    super::open_embedded("Child:1", &parent, "child", &facet_path, false).unwrap();
+    assert_eq!(items(&facet_path), ["a1", "a2"]);
+    super::close("Child:1");
+    celld_ltx::paged_vfs::unregister_paged_vfs(&vfs).unwrap();
+}

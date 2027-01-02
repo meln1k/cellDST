@@ -22,6 +22,7 @@ use std::ops::Bound;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+pub(crate) mod legacy_facets;
 pub(crate) mod wake_record;
 
 #[cfg(test)]
@@ -105,6 +106,9 @@ struct OpenCell {
 enum StorageBacking {
     File {
         path: String,
+        /// The VFS the cell's database opened through, such as paged
+        /// restore's: see [`StorageIdentity::root_vfs`].
+        vfs: Option<String>,
         root_scope: String,
         facet_path: Vec<String>,
     },
@@ -113,6 +117,7 @@ enum StorageBacking {
     Embedded {
         stream: String,
         root_path: String,
+        root_vfs: Option<String>,
         root_scope: String,
         facet_path: Vec<String>,
         /// Unique to this opening of the facet within the process. A facet
@@ -128,6 +133,9 @@ enum StorageBacking {
 #[derive(Clone)]
 pub(crate) struct StorageIdentity {
     pub root_path: String,
+    /// The VFS the root's database opened through. A paged root's local
+    /// file is sparse, so only its paged VFS reads the root's pages.
+    pub root_vfs: Option<String>,
     pub root_scope: String,
     pub facet_path: Vec<String>,
     pub epoch: u64,
@@ -731,6 +739,15 @@ pub fn open_with_compat(scope: &str, path: &str, sqlite_vec: bool) -> anyhow::Re
 /// activation. A paged restore leaves the file sparse behind a fault-in VFS,
 /// so the activation's `vfs` must reach every connection: a plain open reads
 /// the holes as zeros and SQLite reports a malformed database.
+/// A connection to the database at `path`, through `vfs` when it opened
+/// through one, such as paged restore's.
+fn open_db(path: &str, vfs: Option<&str>) -> rusqlite::Result<Connection> {
+    match vfs {
+        Some(vfs) => Connection::open_with_flags_and_vfs(path, rusqlite::OpenFlags::default(), vfs),
+        None => Connection::open(path),
+    }
+}
+
 pub(crate) fn open_at_epoch(
     scope: &str,
     path: &str,
@@ -740,12 +757,7 @@ pub(crate) fn open_at_epoch(
     sqlite_vec: bool,
 ) -> anyhow::Result<()> {
     anyhow::ensure!(epoch > 0, "a cell activation epoch must be positive");
-    let connection = match vfs {
-        Some(vfs) => {
-            Connection::open_with_flags_and_vfs(path, rusqlite::OpenFlags::default(), vfs)?
-        }
-        None => Connection::open(path)?,
-    };
+    let connection = open_db(path, vfs)?;
     finish_open(
         scope,
         connection,
@@ -754,6 +766,7 @@ pub(crate) fn open_at_epoch(
         sqlite_vec,
         StorageBacking::File {
             path: path.to_string(),
+            vfs: vfs.map(str::to_string),
             root_scope: scope.to_string(),
             facet_path: Vec::new(),
         },
@@ -1060,14 +1073,16 @@ pub(crate) fn storage_identity(scope: &str) -> anyhow::Result<Option<StorageIden
     let observed = observed_position(scope, sample);
     Ok(dbs(|databases| {
         databases.borrow().get(scope).map(|cell| {
-            let (root_path, root_scope, facet_path, root_position, root_observed) =
+            let (root_path, root_vfs, root_scope, facet_path, root_position, root_observed) =
                 match &cell.backing {
                     StorageBacking::File {
                         path,
+                        vfs,
                         root_scope,
                         facet_path,
                     } => (
                         path.clone(),
+                        vfs.clone(),
                         root_scope.clone(),
                         facet_path.clone(),
                         sample.unwrap_or(0),
@@ -1075,6 +1090,7 @@ pub(crate) fn storage_identity(scope: &str) -> anyhow::Result<Option<StorageIden
                     ),
                     StorageBacking::Embedded {
                         root_path,
+                        root_vfs,
                         root_scope,
                         facet_path,
                         root_position,
@@ -1082,6 +1098,7 @@ pub(crate) fn storage_identity(scope: &str) -> anyhow::Result<Option<StorageIden
                         ..
                     } => (
                         root_path.clone(),
+                        root_vfs.clone(),
                         root_scope.clone(),
                         facet_path.clone(),
                         *root_position,
@@ -1090,6 +1107,7 @@ pub(crate) fn storage_identity(scope: &str) -> anyhow::Result<Option<StorageIden
                 };
             StorageIdentity {
                 root_path,
+                root_vfs,
                 root_scope,
                 facet_path,
                 epoch: cell.epoch,
@@ -1187,29 +1205,14 @@ pub(crate) fn refresh_embedded_root(scope: &str, parent: &StorageIdentity) {
     });
 }
 
-fn owned_sqlite_data(bytes: &[u8]) -> anyhow::Result<rusqlite::serialize::OwnedData> {
-    let pointer = unsafe { rusqlite::ffi::sqlite3_malloc64(bytes.len() as u64) }.cast::<u8>();
-    let pointer = std::ptr::NonNull::new(pointer)
-        .ok_or_else(|| anyhow::anyhow!("allocate an embedded facet database"))?;
-    unsafe {
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), pointer.as_ptr(), bytes.len());
-        Ok(rusqlite::serialize::OwnedData::from_raw_nonnull(
-            pointer,
-            bytes.len(),
-        ))
-    }
-}
-
 /// Open a facet's own database file, which `crate::facet_streams`
-/// activated at `path`. A facet from before facets had streams of their own
-/// kept its database as an image in a row of its root's `_cf_FACETS`; a
-/// stream replication did not restore takes that image as its first content.
+/// activated at `path`. A facet celld 0.5.1 wrote takes its image first
+/// ([`legacy_facets::import`]).
 pub(crate) fn open_embedded(
     scope: &str,
     parent: &StorageIdentity,
     name: &str,
     path: &std::path::Path,
-    restored: bool,
     sqlite_vec: bool,
 ) -> anyhow::Result<()> {
     anyhow::ensure!(parent.facet_path.len() < 3, "Facet nesting depth limit exceeded. The maximum depth including the root Durable Object is 4.");
@@ -1217,29 +1220,7 @@ pub(crate) fn open_embedded(
     facet_path.push(name.to_string());
     let stream = crate::engine_api::facet_cell(&parent.root_scope, &facet_path);
     let mut connection = Connection::open(path)?;
-    let empty = connection.query_row("PRAGMA page_count", [], |row| row.get::<_, u64>(0))? == 0;
-    if !restored && empty {
-        let legacy = serde_json::to_string(&facet_path)?;
-        let root = Connection::open(&parent.root_path)?;
-        let image = root
-            .query_row(
-                "SELECT image FROM _cf_FACETS WHERE scope=?1 AND path=?2",
-                rusqlite::params![parent.root_scope, legacy],
-                |row| row.get::<_, Vec<u8>>(0),
-            )
-            .optional()?;
-        if let Some(image) = image {
-            let mut source = Connection::open_in_memory()?;
-            source.deserialize(
-                rusqlite::DatabaseName::Main,
-                owned_sqlite_data(&image)?,
-                true,
-            )?;
-            rusqlite::backup::Backup::new(&source, &mut connection)?
-                .run_to_completion(i32::MAX, std::time::Duration::ZERO, None)
-                .context("import the facet's legacy image")?;
-        }
-    }
+    legacy_facets::import(&mut connection, parent, &facet_path, &stream)?;
     schema(&connection)?;
     // Each run of a facet has its own scope, so a continuation from an
     // aborted instance cannot enter its replacement. The database is one
@@ -1260,37 +1241,13 @@ pub(crate) fn open_embedded(
             stream,
             opening: NEXT_FACET_OPENING.fetch_add(1, Ordering::Relaxed),
             root_path: parent.root_path.clone(),
+            root_vfs: parent.root_vfs.clone(),
             root_scope: parent.root_scope.clone(),
             facet_path,
             root_position: parent.root_position,
             root_observed: parent.root_observed,
         },
     )
-}
-
-/// Delete the legacy `_cf_FACETS` images of a facet and every facet below it,
-/// so a deleted facet cannot import its old image when it is recreated.
-pub(crate) fn delete_legacy_facet(parent: &StorageIdentity, name: &str) -> anyhow::Result<()> {
-    let mut facet_path = parent.facet_path.clone();
-    facet_path.push(name.to_string());
-    let mut root = Connection::open(&parent.root_path)?;
-    let paths = {
-        let mut statement = root.prepare("SELECT path FROM _cf_FACETS WHERE scope=?1")?;
-        let rows = statement.query_map([&parent.root_scope], |row| row.get::<_, String>(0))?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()?
-    };
-    let transaction = root.transaction()?;
-    for path in paths {
-        let candidate: Vec<String> = serde_json::from_str(&path)?;
-        if candidate.starts_with(&facet_path) {
-            transaction.execute(
-                "DELETE FROM _cf_FACETS WHERE scope=?1 AND path=?2",
-                rusqlite::params![parent.root_scope, path],
-            )?;
-        }
-    }
-    transaction.commit()?;
-    Ok(())
 }
 
 static NEXT_BATCH_SAVEPOINT: AtomicU64 = AtomicU64::new(1);
