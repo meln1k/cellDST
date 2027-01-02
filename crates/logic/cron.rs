@@ -145,7 +145,8 @@ enum DayOfMonth {
     /// `L-<n>W` — the weekday closest to `n` days before the last day, and
     /// `LW`, the last weekday of the month, as `n` = 0.
     LastOffsetWeekday(u32),
-    /// `<d>W` — the weekday closest to day `d`, inside the same month.
+    /// `<d>W` — the weekday closest to day `d`, inside the same month, and
+    /// none in a month without day `d`.
     ClosestWeekday(u32),
 }
 
@@ -462,12 +463,6 @@ fn day_matches(cron: &Cron, day: i64) -> bool {
     }
 }
 
-/// Saturday and Sunday. `W` moves off these two and onto the nearest of the
-/// other five, which is the whole content of the character.
-fn is_weekend(day_of_week: u32) -> bool {
-    day_of_week == 0 || day_of_week == 6
-}
-
 fn days_in_month(year: i64, month: u32) -> u32 {
     match month {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
@@ -486,16 +481,15 @@ fn days_in_month(year: i64, month: u32) -> u32 {
 /// The `W` arms below follow saffron, Cloudflare's parser. `W` never leaves
 /// the month: the day it names moves back to Friday or forward to Monday.
 ///
-/// `LW` and `L-<n>W` resolve their one day the way saffron's
-/// `find_next_day_of_month` does, which is the day Cloudflare fires on.
-/// saffron's `contains_date` matches both the Friday and the Monday around a
-/// Saturday `L-<n>W` target, and a Monday the 1st or 2nd when the target is
-/// before the 1st; that is not copied, nor is saffron still asking
-/// `contains_date` about the day a search starts on, which lets a schedule
-/// re-armed on such a Monday fire there on Cloudflare.
-///
-/// `<d>W` copies `contains_date` condition for condition, and the arms that
-/// look redundant there catch a month which begins or ends on a weekend.
+/// `<d>W`, `LW` and `L-<n>W` resolve their one day the way saffron's
+/// `find_next_day_of_month` does, which is the day Cloudflare fires on, and
+/// a month without the target day has none. saffron's `contains_date` also
+/// matches the Friday and the Monday around a Saturday `L-<n>W` target, a
+/// Monday the 1st or 2nd when the target is before the 1st, and a month's
+/// last day when it is a Friday and the `<d>W` target is the day after it;
+/// that is not copied, nor is saffron still asking `contains_date` about the
+/// day a search starts on, which lets a schedule re-armed on such a Monday
+/// fire there on Cloudflare.
 fn day_of_month_matches(field: &DayOfMonth, day: u32, weekday: u32, last: u32) -> bool {
     match *field {
         DayOfMonth::All => true,
@@ -506,16 +500,9 @@ fn day_of_month_matches(field: &DayOfMonth, day: u32, weekday: u32, last: u32) -
         DayOfMonth::LastOffsetWeekday(offset) => {
             offset < last && day == nearest_weekday(last - offset, day, weekday, last)
         }
+        // A month without the target day has no day, as with `L-<n>W`.
         DayOfMonth::ClosestWeekday(target) => {
-            (!is_weekend(weekday) && day == target)
-                || (weekday == 1 && day > 1 && day - 1 == target)
-                // The 1st falls on a Saturday and the 2nd on a Sunday, so the
-                // nearest weekday inside the month is Monday the 3rd.
-                || (weekday == 1 && day == 3 && target == 1)
-                || (weekday == 5 && day + 1 == target)
-                // The target is the last day of the month and falls on a
-                // Sunday, so the move back is two days rather than one.
-                || (weekday == 5 && day + 2 == target && target == last)
+            target <= last && day == nearest_weekday(target, day, weekday, last)
         }
     }
 }

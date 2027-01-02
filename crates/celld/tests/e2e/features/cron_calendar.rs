@@ -1,18 +1,23 @@
 //! Cron Triggers on the calendar, on two production nodes whose clock
 //! libfaketime sets to a chosen minute. `0 0 L-2W * *` in August 2026,
 //! whose 29th is a Saturday, fires on Friday the 28th and not again on
-//! Monday the 31st (meln1k/cellDST#148, denoland/celld#323).
+//! Monday the 31st (meln1k/cellDST#148, denoland/celld#323). `0 0 29W * *`
+//! does not fire in February 2025, which has no 29th though its 28th is a
+//! Friday (meln1k/cellDST#177).
 //!
 //! The nodes run twice: up to the Friday fire, then again from the Sunday
 //! night before the Monday, until the `0 0 31 8 *` control fires. It shares
 //! its minute with the Monday `L-2W` would wrongly take, so a node that
-//! armed that minute judged `L-2W` at it.
+//! armed that minute judged `L-2W` at it. February 2025 runs once more, in
+//! a bucket of its own, until the `0 0 28 2 *` control fires at the minute
+//! `29W` would wrongly take. In the first bucket its nodes would go back in
+//! time, and a node that wakes after downtime runs one missed occurrence.
 //!
 //! Their requests reach the S3 server through `resign::Proxy`, because VersityGW
 //! refuses a request signed months from its own clock. It still stamps
-//! objects with the real time, months after the nodes' clock, so every node
-//! record reads as recent; both runs use the same two node names, so no
-//! stale record is left to mislead them.
+//! objects with the real time, which must come after the nodes' clock, so
+//! every node record reads as recent; the runs in one bucket use the same
+//! two node names, so no stale record is left to mislead them.
 //!
 //! libfaketime is found in `LIBFAKETIME`, which the Nix dev shell sets.
 
@@ -25,6 +30,8 @@ use crate::{copy_project, eventually, now_ms, resign};
 const FRIDAY: u64 = 1_787_875_200_000;
 /// 2026-08-31T00:00Z, the Monday after it.
 const MONDAY: u64 = FRIDAY + 3 * 86_400_000;
+/// 2025-02-28T00:00Z, a Friday and the last day of February.
+const FEBRUARY_28: u64 = 1_740_700_800_000;
 /// How far before a fire the nodes' clock starts: enough for both to
 /// become ready first, one after the other.
 const LEAD_MS: u64 = 60_000;
@@ -42,12 +49,7 @@ fn fleet() {
 }
 
 fn scenario(durability: &str) {
-    let mut bucket = Bucket::start("e2e-cron-calendar", env!("CARGO_BIN_EXE_celld").into());
-    let proxy = resign::Proxy::start(&bucket);
-    bucket.set_var("S3_ENDPOINT", proxy.endpoint.clone());
-    let project = copy_project("tests/fixtures/features/cron-calendar");
-    bucket.deploy_project(project.path());
-
+    let (bucket, _proxy) = deployed("e2e-cron-calendar");
     let friday = run(&bucket, durability, FRIDAY - LEAD_MS, |ticks| {
         ticks.contains(&(FRIDAY, "0 0 L-2W * *".to_string()))
     });
@@ -65,6 +67,26 @@ fn scenario(durability: &str) {
         [FRIDAY],
         "L-2W fires once in August 2026, on Friday the 28th: {friday:?} {monday:?}"
     );
+
+    let (bucket, _proxy) = deployed("e2e-cron-calendar-29w");
+    let february = run(&bucket, durability, FEBRUARY_28 - LEAD_MS, |ticks| {
+        ticks.contains(&(FEBRUARY_28, "0 0 28 2 *".to_string()))
+    });
+    assert!(
+        !february.contains(&(FEBRUARY_28, "0 0 29W * *".to_string())),
+        "29W does not fire in February 2025, which has no 29th: {february:?}"
+    );
+}
+
+/// A bucket named `name` that the fixture is deployed to, reached through
+/// the proxy that re-signs the nodes' requests.
+fn deployed(name: &str) -> (Bucket, resign::Proxy) {
+    let mut bucket = Bucket::start(name, env!("CARGO_BIN_EXE_celld").into());
+    let proxy = resign::Proxy::start(&bucket);
+    bucket.set_var("S3_ENDPOINT", proxy.endpoint.clone());
+    let project = copy_project("tests/fixtures/features/cron-calendar");
+    bucket.deploy_project(project.path());
+    (bucket, proxy)
 }
 
 /// Start two nodes whose clock reads `at` and keep them until the cron
