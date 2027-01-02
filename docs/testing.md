@@ -2088,18 +2088,6 @@ The core at the pinned `main` revision fails some seeds.
   as zero yield (swarm 34741, after a pause). Most wedges left, 34 of 38 in
   100,000 seeds, never take the futility stop, and are not traced yet
   (swarm 2515).
-- **A condemned heap's swap that waits on work it admitted after its
-  cancel** (**liveness**, and **condemned-heap-kept** watched; swarm 3546,
-  with the streams extra). A condemned heap forces its cells' swap, which
-  cancels the cell's work once, from a snapshot (`pump_swap`), and then
-  waits for the cell's activity to end (`swap_safe_point`). A message on a
-  hibernatable WebSocket still reaches a handler on the quiescing cell
-  (`websocket_request` checks only that the cell is resident), and once the
-  swap has cancelled, every gate request is refused until it finishes
-  (`gate_request`). A handler that streams, calls `storage.sync()` or
-  fetches waits on a gate the swap holds shut, and the swap waits on the
-  handler, so the cell is never served again. A fix would refuse such a
-  message on a quiescing cell, so that it queues for the new runtime.
 
 Three shell bugs fail no check, and the simulator models each as production
 behaves.

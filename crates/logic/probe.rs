@@ -220,7 +220,7 @@ probes! {
     /// for, instead of queueing it behind the cell's own handoff.
     DrainGraceGateAdmitted,
     /// A message on a WebSocket reached a resident cell whose forced swap
-    /// already cancelled its activity.
+    /// already cancelled its activity, and queues for the restarted runtime.
     WebSocketAfterSwapCancel,
     /// A runtime start failed outside a swap: a cleanup stop closes the
     /// database its restore opened.
