@@ -2717,6 +2717,7 @@ async fn await_arm_gates(gates: Vec<ArmGateRx>) -> Result<(), String> {
     }
 }
 
+/// [`send_after_arm_gates`], whose errors keep nothing of a refused answer.
 fn send_answer_after_arm_gates<T: Send + 'static>(
     reply: tokio::sync::oneshot::Sender<Result<T>>,
     value: Result<T>,
@@ -2725,9 +2726,9 @@ fn send_answer_after_arm_gates<T: Send + 'static>(
     send_after_arm_gates(reply, value, gates, |_, error| error)
 }
 
-/// [`send_answer_after_arm_gates`], where `failed` turns an answer the gates
-/// refuse into the error sent instead, so the error can keep what the
-/// answer carried.
+/// Send `value` once every arm gate has opened. An answer a gate refuses, or
+/// a cancellation ends, becomes an error, which `failed` builds from the
+/// answer so it can keep what the answer carried.
 fn send_after_arm_gates<T: Send + 'static>(
     mut reply: tokio::sync::oneshot::Sender<Result<T>>,
     value: Result<T>,
@@ -3108,23 +3109,18 @@ impl InFlight {
 
     /// Fail the event of a handler that threw, inside its turn.
     ///
-    /// What a Durable Object's handler started is the object's, as when it
-    /// answers, and a later request may await it (#139). An alarm's claim is
-    /// already settled (`settle`), so the alarm it left stands: it answers
-    /// that, as a returned alarm does, and its caller does not wait for the
-    /// I/O the object keeps (denoland/celld#228).
+    /// An alarm's claim is already settled (`settle`), so the alarm it left
+    /// stands: it answers that, as a returned alarm does, and its caller does
+    /// not wait for the I/O the object keeps (denoland/celld#228).
     fn fail_thrown(&mut self, error: anyhow::Error) {
-        self.object_owns_io = self.scope.is_some();
-        match self.reply.take() {
-            Some(Answer::Alarm(reply)) => {
-                self.record_failure(&error);
-                self.gated_reply = self.answer_alarm(reply);
-            }
-            reply => {
-                self.reply = reply;
-                self.fail_in_turn(error);
-            }
+        if !matches!(self.reply, Some(Answer::Alarm(_))) {
+            return self.fail_in_turn(error);
         }
+        let Some(Answer::Alarm(reply)) = self.reply.take() else {
+            unreachable!("checked above");
+        };
+        self.record_failure(&error);
+        self.gated_reply = self.answer_alarm(reply);
     }
 
     /// Answer an alarm whose claim is settled with the alarm it left armed,
@@ -5373,9 +5369,11 @@ fn settle(tc: &mut v8::PinScope, entry: &mut InFlight) {
                 // or a disconnect, which `fail` records as not counting.
                 entry.settle_alarm(false, true);
                 let background = end_event_context(tc).ok().flatten();
-                // A Durable Object keeps the `waitUntil` work of a handler
-                // that threw, as of one that returned (`fail_thrown`).
+                // What a Durable Object's handler started is the object's,
+                // its `waitUntil` work included, whether the handler returns
+                // or throws, and a later request may await it (#139).
                 if entry.scope.is_some() {
+                    entry.object_owns_io = true;
                     entry.background = background.map(|promise| v8::Global::new(tc, promise));
                 } else {
                     entry.context.seal_wait_until();

@@ -258,15 +258,15 @@ fn check(nodes: &[Node], [first, second]: [Via; 2], label: &str) -> Vec<String> 
             First::Throws,
             "origin answered, request 2, aborted 0",
         ),
-        ("rpc-throw", First::Throws, "timer fired, request 2"),
         // Controls, which kept the work before the fix too: `waitUntil`,
-        // and an RPC call whose caller disconnects.
+        // and an RPC call whose caller disconnects or whose method throws.
         (
             "wait-until",
             First::GivesUp,
             "timer fired, request 2, aborted 1",
         ),
         ("rpc-timer", First::GivesUp, "timer fired, request 2"),
+        ("rpc-throw", First::Throws, "timer fired, request 2"),
     ] {
         let object = format!("{label}-{kind}");
         let through = activate(nodes, &object);
