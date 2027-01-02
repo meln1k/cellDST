@@ -301,7 +301,7 @@ their answer, or arrive late, and gray log followers, which stay up but
 for a while write appends and answer probes late, in order, sometimes
 past the append deadline.
 
-The checks, in `crates/sim/src/checks.rs`:
+The checks, in `crates/sim/src/checks.rs` and `checks/`:
 
 - **two-writers**: two processes ran one cell epoch, or uploaded into its
   prefix.
@@ -801,8 +801,9 @@ opt-in (`--list-lag`), because it breaks the enforced **lost-write** today:
   (`mixed-ttl-fleet-safe`). Judges' windows use the longest TTL, and clock
   excuses the shortest.
 
-Workload and clock additions are extras (`SimConfig::extras`,
-`SimConfig::with_extras`, the core twin of the system DST's
+Workload and clock additions are extras (`SimConfig::extras`, an
+`ExtraPlan` of each extra's settings, `SimConfig::with_extras`, the core
+twin of the system DST's
 `CELLD_SIM_EXTRAS`). `--swarm` turns each on in its share of the seeds,
 from a stream keyed by the seed and the extra's salt (`Extra::swarm_share`):
 many-cells in a tenth, scale-in in a fifth, every other one in a quarter.
@@ -811,13 +812,13 @@ Those two are rarer because they mostly raise the rate of the known
 and many cells make a run slower. `--extras NAME[,NAME…]` or `--extras all`
 forces the named ones on as well, in every seed. An extra's settings come
 from a stream of its own, and what it draws while the run goes on from
-another (`world/extras.rs`), so a seed that draws no extra, mixed TTLs or
+another (`world/extras/`), so a seed that draws no extra, mixed TTLs or
 misreported releases keeps the trace it had before they joined the swarm
-(`SimConfig::swarm_without_extras`, which the suite's pinned seeds replay),
+(the suite's pinned seeds replay it: `Added::Extras` in `tests/common`),
 and one extra moves no draw of another. A run that needs the fleet calm
-for a while after it settles is made longer. `Outcome::extras` names them,
-and the `REACH` lines below judge each extra's situation among the seeds
-run with it.
+for a while after it settles is made longer (`SimConfig::run_ms`).
+`Outcome::extras` names them, and the `REACH` lines below judge each
+extra's situation among the seeds run with it.
 
 - **streams** (`streamed-chunk-gated`): 10 or 30% of client handlers stream.
   Their answer is the head; once the gate releases it, the handler writes
@@ -870,7 +871,7 @@ run with it.
   is due gets no calm crash: it would fall in the probe (swarm 6677 and
   8110, where the slow-mono node with the short TTL kept halting).
 - **slow-mono** (`clock-envelope-enforced`): one machine's monotonic clock
-  runs at a quarter speed (`SimConfig::slow_mono_node`; the older
+  runs at a quarter speed (`ExtraPlan::slow_mono`; the older
   `Faults::slow_mono_clock` slows every machine's, and then no node keeps a
   lease: each halts `NodeLeaseExpired` a few seconds after it starts, and
   the probe fails **liveness**). Its leased releases are judged with the
@@ -911,7 +912,7 @@ run with it.
   of client requests read one of 1,000 tail cells `t0..`, by a log-uniform
   rank; a tail cell's handler leaves no background alarm write. Watched, in
   every run: **idle-entries-unbounded**, a settled
-  core keeping more idle cell entries (`LedgerCell::idle`: `Inactive`, or
+  core keeping more idle cell entries (`State::idle_cells`: `Inactive`, or
   `Remote` with a cache it would not reuse, with no alarm, wake, resume
   epoch, resume demand, confirmation, request, operation, refusal or
   socket) than the workload's hot cells plus the cells a request reached it
@@ -2869,9 +2870,10 @@ served again (liveness).
 A run generates more when `CELLD_SIM_EXTRAS` names an *extra*; `all` turns
 every one on, and `swarm` gives each seed its own subset, drawn from a
 stream seeded by the seed: each of the first ten below with even odds, and
-dup, stall, preserve, scale and mixed-ttl, added later, each in a quarter of
-the seeds from a second stream, so a seed that draws none of those five
-keeps its earlier trace. An extra draws from the run's stream only while
+dup, stall, preserve, scale, mixed-ttl and long-wait, added later, each in a
+quarter of the seeds from a second stream, so a seed that draws none of
+those six keeps its earlier trace; a new one is appended to that stream, so
+each earlier one keeps its draw. An extra draws from the run's stream only while
 it is on, so a seed without it is the run it was before the extra existed.
 The extras so far:
 
@@ -3075,13 +3077,11 @@ The extras so far:
   rather than through the variable. With **drain**, it
   reaches `Timer::DrainGrace` and the shutdown path's grace, which the
   default of 900 s, longer than a run, never did. With it an append leaves
-  `waitUntil` work running after its answer: 1 s, shorter than the
-  shortest grace, or in one append of four a length drawn up to 15 s,
-  longer than the longest, so a grace can end with work running and the
-  core cancels it (`end_drain_grace`; the situation `grace-cut-long-work`).
-  The draw is a simulator change: it moved the trace hashes of runs with
-  the extra (seeds 0..6: fleet with epoch GC and swarm, seeds 2, 3 and 5;
-  every seed of `all`). **grace-work-cut** now also judges longer work: it
+  1 s of `waitUntil` work running after its answer, shorter than the
+  shortest grace, and draws nothing; with **long-wait** too, one append in
+  four draws a length up to 15 s, longer than the longest, so a grace can
+  end with work running and the core cancels it (`end_drain_grace`; the
+  situation `grace-cut-long-work`). **grace-work-cut** also judges longer work: it
   may be cut only once the grace is over. A work item is cut by the first
   stop of the runtime it ran on, or a cancel of its cell before that; a
   runtime the core reset (a refused ownership read, as a partition that
@@ -3240,15 +3240,23 @@ The extras so far:
   **departed-in-ensemble** (an open log's ensemble names it; planted bug
   `MemberNeverLongDead`) and, with **alarms**, **departed-lease-kept**.
 
-- **mixed-ttl**: each node's lease TTL from a stream of its
-  own, 2, 5, 10 or 30 s (`BucketOwnership::with_lease_ttl_ms` and the
-  actor's `lease_spec.ttl_ms`, since `CELLD_TTL_MS` is the shared process
-  environment). In a run whose TTLs differ, each loss finding is repeated
-  as **mixed-ttl-unsafe**. **renewal-late** judges each node with its own
-  TTL. The fleet claims safety only while clocks agree within a third of
-  the smallest TTL (`docs/guarantees.md`), so with this extra a clock step
-  is clamped to keep each node's offset within a sixth of the smallest
-  TTL; it draws nothing more.
+- **mixed-ttl**: each machine's lease TTL, drawn for its rank from a
+  stream of its own, 2, 5, 10 or 30 s (`Extras::ttl_ms`;
+  `BucketOwnership::with_lease_ttl_ms` and the actor's
+  `lease_spec.ttl_ms`, since `CELLD_TTL_MS` is the shared process
+  environment). Every process of a machine runs its TTL, under a fresh
+  name too, and the scale extra's joiner draws its own. In a run whose
+  TTLs differ, each loss finding is repeated as **mixed-ttl-unsafe**.
+  **renewal-late** judges each node with its own TTL. The fleet claims
+  safety only while clocks agree within a third of the smallest TTL
+  (`docs/guarantees.md`), so with this extra a clock step is clamped to
+  keep each node's offset within a sixth of the smallest TTL of a machine
+  that booted; it draws nothing more.
+- **long-wait**: with **grace**, one append in four leaves `waitUntil`
+  work of a length drawn up to 15 s (see **grace**). It was part of
+  **grace**, where every append's draw moved the trace of every seed with
+  that extra; on its own, a seed with **grace** and without it keeps the
+  trace it had before the draw.
 
 `CELLD_LOG_WINDOW` is not set by any extra: the stream it enables needs an
 upgradable connection, which the simulated wire does not carry.

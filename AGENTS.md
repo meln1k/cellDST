@@ -150,12 +150,15 @@ what the harness does not run.
 - Every property lives in `checks.rs`, or, when it judges one core alone,
   in `checks/contract.rs` (its events and effects) or `checks/ledger.rs`
   (its bookkeeping, `State::ledger`), or, when it judges a cell's epochs,
-  in `checks/epochs.rs`, or, when it reads the fleet's state at a moment,
-  in `world/judges.rs`.
+  in `checks/epochs.rs`, or, when it judges the node log or alarms, in
+  `checks/fleet.rs` or `checks/alarms.rs`, or, when it reads the fleet's
+  state at a moment, in `world/judges.rs` and `world/judges/`. A watched
+  kind is a `Watched` variant (`checks/watched.rs`).
 - A new property starts as *watched* (`Checker::watch`): it prints but fails
   nothing. Enforce it only once every hit in a 100k sweep traces to the core.
 - An enforced check needs a planted bug (`Mutation` in `crates/sim/src/lib.rs`)
-  that it catches, listed in `every_planted_bug_is_caught_by_its_check`.
+  that it catches, listed in `every_planted_bug_is_caught_by_its_check`
+  (`crates/sim/tests/planted.rs`).
 
 ## Known core bugs
 
