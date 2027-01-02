@@ -424,11 +424,11 @@ impl World {
         took_over: bool,
         listing: &Listing,
     ) {
-        self.stats.lagged_listings += 1;
+        self.stats.listings.lagged += 1;
         if let Some((listed, held)) = self.store.listed_behind(cell, epoch, listing) {
             match took_over {
-                true => self.stats.short_takeover_restores += 1,
-                false => self.stats.short_restores += 1,
+                true => self.stats.listings.short_takeover_restores += 1,
+                false => self.stats.listings.short_restores += 1,
             }
             (self.checker).restore_listing_behind(self.t, who, cell, epoch, listed, held);
         }

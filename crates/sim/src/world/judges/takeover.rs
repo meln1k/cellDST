@@ -93,7 +93,7 @@ impl World {
             }
             !served
         });
-        self.stats.takeovers_judged += judged;
+        self.stats.judged.takeovers += judged;
     }
 
     /// Watched: **a dead owner's cell is served elsewhere** within a lease
@@ -130,7 +130,7 @@ impl World {
         }
         for (i, ingress, first) in hits.into_iter().rev() {
             let watch = self.takeovers.remove(i);
-            self.stats.takeovers_judged += 1;
+            self.stats.judged.takeovers += 1;
             let detail = format!(
                 "{} of dead {} at epoch {} unserved {} ms after the first request past its \
                  lease reached n{ingress}",
@@ -158,7 +158,7 @@ impl World {
         if disturbed {
             return;
         }
-        self.stats.departures_judged += 1;
+        self.stats.judged.departures += 1;
         let (node, name) = (d.node, self.machines[d.node].name.clone());
         let mut hits = Vec::new();
         for cell in self.cell_names.iter().chain(&self.tail_names) {

@@ -34,6 +34,7 @@ impl World {
         let (ingress, cell) = self.op_route(op);
         let cells = self.forwarded_cells.entry(ingress).or_default();
         cells.insert(cell);
-        self.stats.forwarded_cells = self.stats.forwarded_cells.max(cells.len() as u64);
+        self.stats.extras.forwarded_cells =
+            self.stats.extras.forwarded_cells.max(cells.len() as u64);
     }
 }

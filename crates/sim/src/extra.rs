@@ -272,3 +272,22 @@ impl ExtraPlan {
             .map(|lagged| Memory::with_room(lagged.room)))
     }
 }
+
+/// The many-cells tail reads nothing this long before the run ends, so the
+/// tail's last reads settle before the judges look.
+pub(crate) const TAIL_STOP_MS: u64 = 45_000;
+
+/// How long after a node with a lease of `ttl_ms` leaves for good the
+/// fleet takes its member fate as decided: production's member-fate grace,
+/// `max(3·ttl, 20 s)` past the departed lease's expiry (`node_log.rs`).
+pub(crate) fn member_fate_ms(ttl_ms: u64) -> u64 {
+    ttl_ms + (3 * ttl_ms).max(20_000)
+}
+
+/// How long after a node leaves for good its cells must be served
+/// elsewhere and no live ensemble may name it (`departed-member-held`):
+/// its member fate (`member_fate_ms`), one maintenance tick, and ten
+/// seconds.
+pub(crate) fn departure_bound_ms(ttl_ms: u64) -> u64 {
+    member_fate_ms(ttl_ms) + 30_000 + 10_000
+}

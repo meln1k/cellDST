@@ -82,8 +82,8 @@ impl World {
         });
         for (node, after) in landed {
             if owner == Some(self.machines[node].name.as_str()) {
-                self.stats.lost_repairs_judged += 1;
-                self.stats.lost_repairs_slow += u64::from(after > bound / 2);
+                self.stats.judged.lost_repairs += 1;
+                self.stats.judged.lost_repairs_slow += u64::from(after > bound / 2);
             }
         }
     }
@@ -127,7 +127,7 @@ impl World {
             if !still || disturbed || named {
                 continue;
             }
-            self.stats.lost_repairs_judged += 1;
+            self.stats.judged.lost_repairs += 1;
             let who = self.who_at(watch.node, watch.inc);
             let recorded = self.store.recorded_owner(&watch.cell);
             let detail = format!(

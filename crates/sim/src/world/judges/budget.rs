@@ -89,7 +89,7 @@ impl World {
             let write_budget = 3 * leases + nudges + 2;
             let read_budget = residents * (write_budget + 1);
             let who = self.who(node);
-            self.stats.quiet_windows_judged += 1;
+            self.stats.judged.quiet_windows += 1;
             if writes > write_budget || reads > read_budget {
                 let detail = format!(
                     "{who} made {writes} lease writes (budget {write_budget}) and {reads} \

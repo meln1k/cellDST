@@ -28,8 +28,8 @@ impl World {
             if let Some(since) = p.watch.shedding_since.filter(|_| !p.state.shedding()) {
                 // The latch cleared: a walk-down that took at least two
                 // cuts, and one that took more than five seconds.
-                self.stats.walkdowns_cleared += u64::from(p.watch.shed_cuts >= 2);
-                self.stats.walkdowns_slow += u64::from(t - since > MEMORY_RELIEF_MS / 2);
+                self.stats.judged.walkdowns_cleared += u64::from(p.watch.shed_cuts >= 2);
+                self.stats.judged.walkdowns_slow += u64::from(t - since > MEMORY_RELIEF_MS / 2);
             }
             p.watch.shedding_since = None;
             p.watch.evictable.clear();
@@ -57,7 +57,7 @@ impl World {
                 self.checker
                     .walkdown_wedged(t, &who, memory, t - since, cells);
             }
-            self.stats.walkdowns_judged += 1;
+            self.stats.judged.walkdowns += 1;
         }
     }
 }

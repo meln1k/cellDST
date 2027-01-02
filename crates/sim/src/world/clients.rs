@@ -27,7 +27,7 @@ use super::faults::Partition;
 use super::replicator::Sector;
 use super::{alarms, Item, Pending, Time, Work, World, OPERATION_DEADLINE_MS};
 use crate::checks::Reveal;
-use crate::{Mutation, WriteId};
+use crate::{Answer, Mutation, WriteId};
 
 /// When clients start sending. Nodes need a few round trips for their
 /// leases first; a request before that is refused, which proves nothing.
@@ -670,7 +670,7 @@ impl World {
         if let Some(entry) = self.ops.remove(&op) {
             self.stats.cancelled += 1;
             if entry.goal.is_none() {
-                self.answers.push((op, "cancelled"));
+                self.answers.push((op, Answer::Cancelled));
             }
             self.cancel_routes(op);
         }
@@ -999,13 +999,13 @@ impl World {
         let error = self.op_errors.remove(&op);
         if let Some(entry) = self.ops.remove(&op) {
             if entry.goal.is_none() {
-                let kind = if answered {
-                    "ok"
-                } else {
-                    error.unwrap_or("failed")
+                let answer = match (answered, error) {
+                    (true, _) => Answer::Ok,
+                    (false, Some(error)) => Answer::Refused(error),
+                    (false, None) => Answer::Failed,
                 };
-                self.answers.push((op, kind));
-                self.stats.quiet_answers += u64::from(self.quiet_sent(entry.sent_at));
+                self.answers.push((op, answer));
+                self.stats.extras.quiet_answers += u64::from(self.quiet_sent(entry.sent_at));
             }
             self.answer(entry.goal, answered);
         }

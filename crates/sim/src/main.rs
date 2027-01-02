@@ -314,11 +314,11 @@ fn main() {
          without LTX {}, with a stale newest epoch {}",
         stats.ambiguous_forwards,
         stats.misreported_releases,
-        stats.lagged_listings,
-        stats.short_restores,
-        stats.short_takeover_restores,
-        stats.ltx_unlisted,
-        stats.ltx_listed_stale
+        stats.listings.lagged,
+        stats.listings.short_restores,
+        stats.listings.short_takeover_restores,
+        stats.listings.ltx_unlisted,
+        stats.listings.ltx_listed_stale
     );
     if !outcome.extras.is_empty() {
         println!(
@@ -327,18 +327,18 @@ fn main() {
              quiet answers {}, walk-downs cleared after 2+ cuts {} (slow {}), \
              most cells one ingress forwarded {}",
             outcome.extras.iter().map(|e| e.name()).collect::<Vec<_>>(),
-            stats.chunks,
-            stats.syncs,
-            stats.streams_written,
-            stats.departures,
-            stats.departures_judged,
-            stats.joins,
-            stats.calm_crashes,
-            stats.takeovers_judged,
-            stats.quiet_answers,
-            stats.walkdowns_cleared,
-            stats.walkdowns_slow,
-            stats.forwarded_cells
+            stats.extras.chunks,
+            stats.extras.syncs,
+            stats.extras.streams_written,
+            stats.extras.departures,
+            stats.judged.departures,
+            stats.extras.joins,
+            stats.extras.calm_crashes,
+            stats.judged.takeovers,
+            stats.extras.quiet_answers,
+            stats.judged.walkdowns_cleared,
+            stats.judged.walkdowns_slow,
+            stats.extras.forwarded_cells
         );
     }
     for w in &outcome.watched {

@@ -154,10 +154,12 @@ impl World {
         if listing.is_none() {
             return;
         }
-        self.stats.lagged_listings += 1;
+        self.stats.listings.lagged += 1;
         match (newest, self.store.newest_ltx_epoch(cell)) {
-            (None, Some(_)) => self.stats.ltx_unlisted += 1,
-            (Some(listed), Some(held)) if listed < held => self.stats.ltx_listed_stale += 1,
+            (None, Some(_)) => self.stats.listings.ltx_unlisted += 1,
+            (Some(listed), Some(held)) if listed < held => {
+                self.stats.listings.ltx_listed_stale += 1
+            }
             _ => {}
         }
     }

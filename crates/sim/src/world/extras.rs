@@ -101,23 +101,7 @@ impl World {
     /// client hears it (`Outcome::answers`), and the quiet-failure judge
     /// looks at it.
     pub(super) fn refused(&mut self, node: usize, op: u64, error: RequestError) {
-        self.op_errors.insert(op, error_kind(error));
+        self.op_errors.insert(op, error);
         self.judge_quiet_failure(node, op, error);
-    }
-}
-
-/// A refusal's kind, for `Outcome::answers`.
-fn error_kind(error: RequestError) -> &'static str {
-    match error {
-        RequestError::NodeUnavailable => "NodeUnavailable",
-        RequestError::ResolveFailed => "ResolveFailed",
-        RequestError::AcquireFailed => "AcquireFailed",
-        RequestError::RestoreFailed => "RestoreFailed",
-        RequestError::RuntimeFailed => "RuntimeFailed",
-        RequestError::PublishFailed => "PublishFailed",
-        RequestError::NodeFenced => "NodeFenced",
-        RequestError::PeerIncompatible => "PeerIncompatible",
-        RequestError::CapacityExhausted => "CapacityExhausted",
-        RequestError::DurabilityUnproven => "DurabilityUnproven",
     }
 }

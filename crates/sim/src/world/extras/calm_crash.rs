@@ -15,7 +15,7 @@ impl World {
         let Some(&node) = self.extra_rngs.calm.pick(&up) else {
             return;
         };
-        self.stats.calm_crashes += 1;
+        self.stats.extras.calm_crashes += 1;
         self.note(|| format!("n{node} crashes in the calm window"));
         self.crash(node, false);
     }

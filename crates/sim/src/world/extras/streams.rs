@@ -27,7 +27,7 @@ pub(in crate::world) struct Stream {
     sync: bool,
     /// Outputs released on its response channel so far, the answer
     /// included, whether it wrote after the answer, and whether it was
-    /// counted (`Stats::streams_written`).
+    /// counted (`ExtraStats::streams_written`).
     released: u32,
     wrote: bool,
     counted: bool,
@@ -154,7 +154,7 @@ impl World {
         self.checker
             .chunk_unticketed(t, &who, &reveal.cell, handler);
         (self.checker).response_released(t, &self.store, &who, &reveal);
-        self.stats.chunks += 1;
+        self.stats.extras.chunks += 1;
         let stream = self.machines[node].proc_mut().streams.get_mut(&handler);
         let stream = stream.expect("streaming");
         stream.left -= 1;
@@ -261,10 +261,10 @@ impl World {
         let counted = channel == Channel::Response && stream.wrote && !stream.counted;
         stream.counted |= counted;
         match channel {
-            Channel::Sync => self.stats.syncs += 1,
-            _ => self.stats.chunks += 1,
+            Channel::Sync => self.stats.extras.syncs += 1,
+            _ => self.stats.extras.chunks += 1,
         }
-        self.stats.streams_written += u64::from(counted);
+        self.stats.extras.streams_written += u64::from(counted);
         let stream = self.machines[node].proc_mut().streams.get_mut(&handler);
         let stream = stream.expect("streaming");
         if self.config.mutation == Some(Mutation::TwoTicketsOneKey) {

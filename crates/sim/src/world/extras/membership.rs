@@ -44,7 +44,7 @@ impl World {
         let m = &mut self.machines[node];
         m.retired = true;
         m.gone_from = Some(gone);
-        self.stats.departures += 1;
+        self.stats.extras.departures += 1;
         let how = if drain {
             "drains and leaves"
         } else {
@@ -84,7 +84,7 @@ impl World {
         let skew = self.config.faults.max_skew_ms;
         let offset = self.extra_rngs.scale_out.range(0, 2 * skew) as i64 - skew as i64;
         self.machines.push(Machine::new(node, offset));
-        self.stats.joins += 1;
+        self.stats.extras.joins += 1;
         self.note(|| format!("n{node} joins the fleet"));
         self.restart(node);
     }

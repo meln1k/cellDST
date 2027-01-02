@@ -62,15 +62,15 @@ use std::fmt::Write as _;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use celld_logic::{
-    on_event, pressure, Config, Epoch, Event, OpId, OwnershipOnEvict, Probe, RequestId, State,
-    Timer, WebSocketId,
+    on_event, pressure, Config, Epoch, Event, OpId, OwnershipOnEvict, Probe, RequestError,
+    RequestId, State, Timer, WebSocketId,
 };
 
 use self::judges::{LostWatch, TakeoverWatch, Watch};
 use crate::checks::Checker;
 use crate::coverage::{self, Coverage};
 use crate::store::Store;
-use crate::{Mutation, Outcome, Rng, SimConfig, Stats, WriteId};
+use crate::{Answer, Mutation, Outcome, Rng, SimConfig, Stats, WriteId};
 
 use alarms::{AlarmWork, ProcAlarms};
 use bucket::StoreReq;
@@ -641,9 +641,9 @@ pub struct World {
     /// excuse.
     operator_acts: BTreeMap<usize, Time>,
     /// The error kind each client request failed with, until it settles.
-    op_errors: BTreeMap<u64, &'static str>,
+    op_errors: BTreeMap<u64, RequestError>,
     /// How every client request ended (`Outcome::answers`).
-    answers: Vec<(u64, &'static str)>,
+    answers: Vec<(u64, Answer)>,
 }
 
 impl World {

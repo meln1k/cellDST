@@ -11,11 +11,11 @@ mod common;
 use std::collections::BTreeSet;
 
 use celld_logic::Probe;
-use celld_sim::{run, Extra, Outcome};
+use celld_sim::{run, Answer, Extra, Outcome};
 use common::{swarm_before, Added};
 
 /// What a run's clients and checks saw, apart from clock readings.
-fn seen(outcome: &Outcome) -> (Vec<(u64, &'static str)>, BTreeSet<&'static str>, bool) {
+fn seen(outcome: &Outcome) -> (Vec<(u64, Answer)>, BTreeSet<&'static str>, bool) {
     let kinds = (outcome.violations.iter().chain(&outcome.watched))
         .map(|v| v.kind)
         .collect();

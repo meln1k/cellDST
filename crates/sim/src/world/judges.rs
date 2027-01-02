@@ -86,7 +86,7 @@ pub(super) struct Watch {
     /// residency cap, or shedding (`refused`).
     pub(super) last_full: Option<Time>,
     /// The current latch's cuts so far, and the residents at the last
-    /// sample (`Stats::walkdowns_cleared`).
+    /// sample (`Judged::walkdowns_cleared`).
     shed_cuts: u32,
     shed_occupied: usize,
 }
@@ -367,7 +367,7 @@ impl World {
     /// `since` (`deploy_due`), and starts again at the end of any fault
     /// that touched the node or the bucket since.
     pub(super) fn judge_deploy(&mut self, node: usize, generation: u64, max_age_ms: u64) {
-        self.stats.deploys_judged += 1;
+        self.stats.judged.deploys += 1;
         let p = self.machines[node].proc();
         let stuck: Vec<(String, u64)> = p
             .published
