@@ -333,10 +333,7 @@ fn every_planted_bug_is_caught() {
             })
         });
         eprintln!("{mutation:?}: {check} caught it at seed {caught:?}");
-        assert!(
-            caught.is_some(),
-            "{mutation:?} passed {check} for 24 seeds"
-        );
+        assert!(caught.is_some(), "{mutation:?} passed {check} for 24 seeds");
     }
     // Without its gap the repair releases the cell at the newest epoch with
     // LTX, and an epoch that shipped nothing is given out again. Only a
@@ -372,7 +369,10 @@ fn every_planted_bug_is_caught() {
     // 10,000 seeds with the bug planted (`CELLD_SIM_MUTATION=
     // stale-recovery-claim`) hits these on 7 and 20 seeds; 982 and 620 are
     // the first, and the same sweep without it hits neither there.
-    for (seed, check) in [(982, "recovery-after-takeover"), (620, "boot-recovery-slow")] {
+    for (seed, check) in [
+        (982, "recovery-after-takeover"),
+        (620, "boot-recovery-slow"),
+    ] {
         let kinds = |options: NodeOptions| {
             let fleet = fleet(seed, options);
             (fleet.violations.iter().chain(&fleet.watched))
