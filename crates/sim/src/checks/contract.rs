@@ -81,6 +81,9 @@ pub(super) struct Core {
     runtimes: Runtimes,
     evictions: Evictions,
     ops: Ops,
+    /// The newest epoch through which the core discarded each cell's live
+    /// databases (`Effect::DiscardLocal`).
+    discarded: BTreeMap<String, Epoch>,
 }
 
 impl Core {
@@ -241,7 +244,25 @@ impl Core {
                     self.runtimes.handler_ended(cell, *op);
                 }
             }
-            Effect::Restore { cell, spec, .. } => fleet.restored(who, cell, spec.epoch, hits),
+            Effect::Restore { cell, spec, .. } => {
+                // A resume reuses the database at the epoch below its claim:
+                // one the core discarded is gone, or goes while it opens.
+                let below = spec.epoch.checked_sub(1);
+                if spec.resume_local && below.is_some_and(|e| self.discarded.get(cell) >= Some(&e))
+                {
+                    hits.hit("resume-discarded", format!("{who} {cell}"), || {
+                        format!(
+                            "{who} resumes {cell} at epoch {} over the database it discarded",
+                            spec.epoch
+                        )
+                    });
+                }
+                fleet.restored(who, cell, spec.epoch, hits)
+            }
+            Effect::DiscardLocal { cell, epoch } => {
+                let through = self.discarded.entry(cell.clone()).or_default();
+                *through = (*through).max(*epoch);
+            }
             Effect::EnsureDurable {
                 op, cell, epoch, ..
             } => {
@@ -281,7 +302,6 @@ impl Core {
             | Effect::ReadSelfNodeLease { .. }
             | Effect::CasNodeLease { .. }
             | Effect::ReadLocalCells
-            | Effect::DiscardLocal { .. }
             | Effect::ReadOwner { .. }
             | Effect::RepairOwner { .. }
             | Effect::ReadNodeLease { .. }
@@ -869,6 +889,21 @@ mod tests {
                 peer_protocol: 1,
             }),
         };
+        let discard = Effect::DiscardLocal {
+            cell: "c0".to_string(),
+            epoch: 1,
+        };
+        let resume = Effect::Restore {
+            op: 2,
+            cell: "c0".to_string(),
+            spec: RestoreSpec {
+                epoch: 2,
+                fresh: false,
+                took_over: false,
+                resume_local: true,
+                prior: Some("n0".to_string()),
+            },
+        };
         let finished = Effect::EvictionFinished {
             request: 9,
             result: Ok(EvictSuccess::Evicted),
@@ -935,6 +970,10 @@ mod tests {
                 )],
             ),
             ("alarm-overlap", vec![(request(1), vec![fire(1), fire(2)])]),
+            (
+                "resume-discarded",
+                vec![(request(1), vec![discard]), (request(2), vec![resume])],
+            ),
             ("fence-incomplete", vec![(request(1), vec![halt.clone()])]),
             (
                 "fence-incomplete",

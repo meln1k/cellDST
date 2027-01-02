@@ -476,7 +476,8 @@ struct Cell {
     /// record names this node at that epoch it stays: the resume reuses it,
     /// or it lets the next restart find the cell. The first owner read or
     /// release that shows the record moved past it discards it
-    /// (`discard_local_live`, denoland/celld#290).
+    /// (`discard_local_live`, denoland/celld#290). A failed read or a
+    /// missing record leaves it for a later read: nothing shows it moved.
     local_live: Option<Epoch>,
     /// When this cell's eviction was last refused, if it has been.
     ///
@@ -2217,6 +2218,18 @@ impl State {
             .filter(|local| local.live)
             .map(|local| (local.id.clone(), local.epoch))
             .collect();
+        // A request that came before the scan already made the cell known
+        // here: mark its file too, and judge it at once against the record
+        // a remote route read, since no confirmation reads it again.
+        for (id, live) in &live {
+            let Some(cell) = self.cells.get_mut(id) else {
+                continue;
+            };
+            cell.local_live = Some(*live);
+            if let Phase::Remote { epoch, .. } = cell.phase {
+                discard_local_live(id, cell, epoch, false, effects);
+            }
+        }
         // One cell per id, the first listed, as the cell it admits.
         cells.dedup_by(|later, first| later.id == first.id);
         cells.retain(|local| {
@@ -4269,9 +4282,17 @@ impl State {
         if result.is_ok() {
             self.forget_lost_record(id);
         }
-        if let Ok(Some(record)) = &result {
-            let resumable = record.node.as_deref() == Some(self.node.as_str());
-            discard_local_live(id, cell, record.epoch, !resumable, effects);
+        let reconciling_claim = match &cell.phase {
+            Phase::ReconcilingAcquire { claim, .. } => Some(claim.clone()),
+            _ => None,
+        };
+        // A resume claim being reconciled reads its own record one epoch
+        // above the file, and its restore reuses the file: keep it.
+        let resuming =
+            (reconciling_claim.as_ref()).is_some_and(|claim| self.resumes_local(cell, claim));
+        if let (Ok(Some(record)), false) = (&result, resuming) {
+            let owner_here = record.node.as_deref() == Some(self.node.as_str());
+            discard_local_live(id, cell, record.epoch, owner_here, effects);
         }
         if std::mem::take(&mut cell.confirming) {
             self.settle_confirmation(id);
@@ -4293,10 +4314,6 @@ impl State {
                 return false;
             }
         }
-        let reconciling_claim = match &cell.phase {
-            Phase::ReconcilingAcquire { claim, .. } => Some(claim.clone()),
-            _ => None,
-        };
         // A clean reload's record no longer names this node at its
         // database's epoch: a peer took the cell, or it moved on. The local
         // copy is stale; the cell resolves as any other does.
@@ -4330,8 +4347,7 @@ impl State {
                     took_over: reconciling_claim
                         .as_ref()
                         .is_some_and(|claim| claim.takeover),
-                    resume_local: (reconciling_claim.as_ref())
-                        .is_some_and(|claim| self.resumes_local(cell, claim)),
+                    resume_local: resuming,
                     // The ambiguous acquire applied after all, so the prior
                     // owner it displaced is the one the claim carried — the
                     // takeover interlock must see it exactly as if the CAS
@@ -4341,6 +4357,10 @@ impl State {
                         .and_then(|claim| claim.prior.clone()),
                 };
                 self.record_acquisition(&spec);
+                if spec.resume_local {
+                    // The restore consumes the clean reload's database.
+                    cell.local_live = None;
+                }
                 cell.unrestored_claim = spec.prior.as_deref() == Some(self.node.as_str());
                 let ownership_only = !cell.requests.is_empty()
                     && cell
@@ -4885,6 +4905,10 @@ impl State {
                     prior: claim.prior.clone(),
                 };
                 self.record_acquisition(&spec);
+                if spec.resume_local {
+                    // The restore consumes the clean reload's database.
+                    cell.local_live = None;
+                }
                 cell.unrestored_claim = spec.prior.as_deref() == Some(self.node.as_str());
                 let ownership_only = !cell.requests.is_empty()
                     && cell
@@ -5219,8 +5243,10 @@ impl State {
             self.adopting_cells.insert(id.clone());
         }
         cell.releasing = None;
-        if let (true, Some(released_epoch)) = (settled, released_epoch) {
-            discard_local_live(&id, &mut cell, released_epoch, true, effects);
+        if settled {
+            if let Some(released_epoch) = released_epoch {
+                discard_local_live(&id, &mut cell, released_epoch, false, effects);
+            }
         }
         if let (Some(released_epoch), Some(adopt)) = (released_epoch, adoption) {
             set_phase(
@@ -7543,26 +7569,26 @@ pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
     effects
 }
 
-/// The phases a clean reload's activation passes through before its runtime
-/// starts.
-/// The record of `id` is at `epoch`, and `moved` says whether it left this
-/// node. Discard the live database the startup scan found
-/// (`Cell::local_live`) once the record has moved past it: away at or after
-/// its epoch, or held here at a later one. Only a resume, which needs the
-/// record naming this node at that epoch, would open it. Every claim here
-/// takes an epoch above the record's, so the discard stays below any
-/// database a later activation restores.
+/// The record of `id` is at `epoch`, naming this node when `owner_here`.
+/// Discard the live database the startup scan found (`Cell::local_live`)
+/// unless the record still names this node at exactly its epoch, where a
+/// resume reuses it or a later restart finds the cell by it. A record below
+/// its epoch leaves it too. Every claim here takes an epoch above the
+/// record's, so the discard stays below any database a later activation
+/// restores; a resume claim, whose restore reads the epoch below its own,
+/// keeps the file (`resolve_owner_read`) and clears the mark when it
+/// restores.
 fn discard_local_live(
     id: &str,
     cell: &mut Cell,
     epoch: Epoch,
-    moved: bool,
+    owner_here: bool,
     effects: &mut Vec<Effect>,
 ) {
     let Some(live) = cell.local_live else {
         return;
     };
-    if epoch > live || (moved && epoch == live) {
+    if epoch > live || (epoch == live && !owner_here) {
         cell.local_live = None;
         effects.push(Effect::DiscardLocal {
             cell: id.to_string(),
@@ -7571,6 +7597,8 @@ fn discard_local_live(
     }
 }
 
+/// The phases a clean reload's activation passes through before its runtime
+/// starts.
 fn resume_in_flight(phase: &Phase) -> bool {
     matches!(
         phase,
