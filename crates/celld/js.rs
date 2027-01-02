@@ -2718,9 +2718,21 @@ async fn await_arm_gates(gates: Vec<ArmGateRx>) -> Result<(), String> {
 }
 
 fn send_answer_after_arm_gates<T: Send + 'static>(
+    reply: tokio::sync::oneshot::Sender<Result<T>>,
+    value: Result<T>,
+    gates: Vec<ArmGateRx>,
+) -> Option<GatedReplyRx> {
+    send_after_arm_gates(reply, value, gates, |_, error| error)
+}
+
+/// [`send_answer_after_arm_gates`], where `failed` turns an answer the gates
+/// refuse into the error sent instead, so the error can keep what the
+/// answer carried.
+fn send_after_arm_gates<T: Send + 'static>(
     mut reply: tokio::sync::oneshot::Sender<Result<T>>,
     value: Result<T>,
     gates: Vec<ArmGateRx>,
+    failed: impl FnOnce(T, anyhow::Error) -> anyhow::Error + Send + 'static,
 ) -> Option<GatedReplyRx> {
     if gates.is_empty() {
         drop(reply.send(value));
@@ -2759,7 +2771,7 @@ fn send_answer_after_arm_gates<T: Send + 'static>(
         let value = match gate_wait {
             GateWait::Completed(gate_result) => match (value, gate_result) {
                 (value, Ok(())) => value,
-                (Ok(_), Err(error)) => Err(anyhow!("wake-entry gate: {error}")),
+                (Ok(value), Err(error)) => Err(failed(value, anyhow!("wake-entry gate: {error}"))),
                 (Err(primary), Err(error)) => {
                     tracing::error!(
                         event = "wake_entry_gate_failed_after_handler_error",
@@ -2783,7 +2795,7 @@ fn send_answer_after_arm_gates<T: Send + 'static>(
             // already over. A successful answer becomes a disconnect error,
             // while an existing handler error remains the primary failure.
             GateWait::Cancelled => match value {
-                Ok(_) => Err(anyhow!("The client has disconnected")),
+                Ok(value) => Err(failed(value, anyhow!("The client has disconnected"))),
                 Err(primary) => Err(primary),
             },
             // Dropping the driver drops both halves of its completion handle.
@@ -2873,14 +2885,14 @@ pub struct InFlight {
     /// request stays in flight until it settles, as the single-request loop
     /// keeps driving it.
     background: Option<v8::Global<v8::Promise>>,
-    /// A Durable Object event that answered, or whose client disconnected,
-    /// keeps every referenced native operation alive: its timers and
-    /// subrequests belong to the object, not to the request. Workerd does not
-    /// require `waitUntil` for this I/O, and a promise the object kept for
-    /// later requests, such as a lazily started resource, settles only
-    /// through it. A handler that threw, ran past its budget or hit a fatal
-    /// SQL error still drops it, as do a cancelled alarm and shutdown
-    /// (#139).
+    /// A Durable Object event that answered, threw, or whose client
+    /// disconnected keeps every referenced native operation alive: its
+    /// timers and subrequests belong to the object, not to the request.
+    /// Workerd does not require `waitUntil` for this I/O, and a promise the
+    /// object kept for later requests, such as a lazily started resource,
+    /// settles only through it (#139). A handler that ran past its budget,
+    /// hit a fatal SQL error or was terminated still drops it, as do a
+    /// cancelled alarm, an ended instance and shutdown.
     object_owns_io: bool,
     /// Ops this request is waiting on, so a completion can be attributed to
     /// the request whose context must be current while its continuation runs.
@@ -2935,11 +2947,9 @@ impl InFlight {
         if let Some(error) = self.scope.as_deref().and_then(storage::sql_critical_error) {
             let _ = end_event_context(tc);
             self.context.seal_wait_until();
-            if self.trace.is_some_and(|trace| trace.sampled) {
-                self.failure = Some(crate::telemetry::cap_error(error.to_string()));
-            }
-            self.gated_reply =
-                reply.fail_with_arm_gates(anyhow!(error), self.context.take_arm_gates());
+            let error = anyhow!(error);
+            self.record_failure(&error);
+            self.gated_reply = reply.fail_with_arm_gates(error, self.context.take_arm_gates());
             return;
         }
         self.object_owns_io = self.scope.is_some();
@@ -3027,21 +3037,12 @@ impl InFlight {
                 // and meant an eviction waiting for the cell to go quiet
                 // never got its turn.
                 self.settle_alarm(true, false);
-                // Read what stands *after* that cleanup, and take the delta
-                // last so it covers the cleanup's own commit — which is the
-                // write the core must prove durable before it settles the
-                // alarm.
-                let alarm = self
-                    .scope
-                    .as_deref()
-                    .map(|cell| observe_alarm(cell, storage::get_alarm(cell)))
-                    .unwrap_or_else(|| celld_logic::wake::AlarmSnapshot::without_wake(None));
-                send_and_end(
-                    tc,
-                    &self.context,
-                    reply,
-                    self.write_delta().map(|write| (alarm, write)),
-                )
+                // Read what stands *after* that cleanup.
+                let background = end_event_context(tc)
+                    .ok()
+                    .flatten()
+                    .map(|promise| v8::Global::new(tc, promise));
+                (background, self.answer_alarm(reply))
             }
         };
         self.background = background;
@@ -3075,7 +3076,7 @@ impl InFlight {
     /// the drive loop's `owes_alarm` turn records it as not counting
     /// against the retry limit, because a failure here is not the
     /// handler's. A handler that threw is recorded by `settle`, which
-    /// knows that it did, before it reaches this.
+    /// knows that it did, and answers through `fail_thrown`.
     ///
     /// For the same reason the error leaves here without the position the
     /// handler's commits reached: `fail_in_turn` is the half that can sample
@@ -3093,11 +3094,64 @@ impl InFlight {
                 // leave frames for the turn-end flush to publish.
                 ws_capture_discard(&self.context);
             }
-            if self.trace.is_some_and(|trace| trace.sampled) {
-                self.failure = Some(crate::telemetry::cap_error(error.to_string()));
-            }
+            self.record_failure(&error);
             self.gated_reply = reply.fail_with_arm_gates(error, self.context.take_arm_gates());
         }
+    }
+
+    /// Keep why the event failed for its span, when a sampled trace wants it.
+    fn record_failure(&mut self, error: &anyhow::Error) {
+        if self.trace.is_some_and(|trace| trace.sampled) {
+            self.failure = Some(crate::telemetry::cap_error(error.to_string()));
+        }
+    }
+
+    /// Fail the event of a handler that threw, inside its turn.
+    ///
+    /// What a Durable Object's handler started is the object's, as when it
+    /// answers, and a later request may await it (#139). An alarm's claim is
+    /// already settled (`settle`), so the alarm it left stands: it answers
+    /// that, as a returned alarm does, and its caller does not wait for the
+    /// I/O the object keeps (denoland/celld#228).
+    fn fail_thrown(&mut self, error: anyhow::Error) {
+        self.object_owns_io = self.scope.is_some();
+        match self.reply.take() {
+            Some(Answer::Alarm(reply)) => {
+                self.record_failure(&error);
+                self.gated_reply = self.answer_alarm(reply);
+            }
+            reply => {
+                self.reply = reply;
+                self.fail_in_turn(error);
+            }
+        }
+    }
+
+    /// Answer an alarm whose claim is settled with the alarm it left armed,
+    /// and the delta that covers the claim's own commit, which the core
+    /// must prove durable before it settles the alarm.
+    ///
+    /// The answer waits for the event's arm gates. If one fails, or a
+    /// shutdown cancels the wait, the error carries the delta instead, as a
+    /// failed handler's does, so the core still holds a barrier for it.
+    fn answer_alarm(
+        &mut self,
+        reply: tokio::sync::oneshot::Sender<
+            Result<(celld_logic::wake::AlarmSnapshot, Option<u64>)>,
+        >,
+    ) -> Option<GatedReplyRx> {
+        let alarm = self
+            .scope
+            .as_deref()
+            .map(|cell| observe_alarm(cell, storage::get_alarm(cell)))
+            .unwrap_or_else(|| celld_logic::wake::AlarmSnapshot::without_wake(None));
+        let value = self.write_delta().map(|write| (alarm, write));
+        send_after_arm_gates(
+            reply,
+            value,
+            self.context.take_arm_gates(),
+            |(_, write), error| fail_in_turn_error(error, (write, None)),
+        )
     }
 
     /// Fail the event from inside its isolate turn, where the cell's storage
@@ -3108,10 +3162,9 @@ impl InFlight {
     /// while a crash could still lose it. A handler that only read carries the
     /// observed position for the same reason: the message it throws with can
     /// quote what it read, and the error answer reveals that state as a
-    /// response body does. An alarm that rejected settled its claim before
-    /// this, so the delta covers its retry record too; one that failed any
-    /// other way still owes that record, and `turn_finish_alarm` samples again
-    /// after writing it.
+    /// response body does. An alarm that rejected answers through
+    /// `fail_thrown` instead; one that failed any other way still owes its
+    /// retry record, and `turn_finish_alarm` samples again after writing it.
     fn fail_in_turn(&mut self, error: anyhow::Error) {
         let error = match self.gate_positions() {
             Ok(positions) => fail_in_turn_error(error, positions),
@@ -3310,7 +3363,7 @@ impl InFlight {
     ///
     /// A detached reply gate is host work. It cannot keep handler operations
     /// alive after the handler ends. A Durable Object event that answered,
-    /// or whose client disconnected, keeps its pending I/O without
+    /// threw, or whose client disconnected keeps its pending I/O without
     /// `waitUntil`, as Workerd does (`object_owns_io` names the
     /// exceptions). An operation that
     /// owns the event's `IoContext` and a block that holds or is queued to
@@ -5319,13 +5372,19 @@ fn settle(tc: &mut v8::PinScope, entry: &mut InFlight) {
                 // counts against its retry limit — unlike a budget overrun
                 // or a disconnect, which `fail` records as not counting.
                 entry.settle_alarm(false, true);
-                let _ = end_event_context(tc);
-                entry.context.seal_wait_until();
+                let background = end_event_context(tc).ok().flatten();
+                // A Durable Object keeps the `waitUntil` work of a handler
+                // that threw, as of one that returned (`fail_thrown`).
+                if entry.scope.is_some() {
+                    entry.background = background.map(|promise| v8::Global::new(tc, promise));
+                } else {
+                    entry.context.seal_wait_until();
+                }
                 if let Some(request_id) = entry.active_request_id {
                     finish_incoming_request(tc, request_id, None);
                 }
                 drop(guard);
-                entry.fail_in_turn(anyhow!("rejected: {reason}"));
+                entry.fail_thrown(anyhow!("rejected: {reason}"));
             }
         }
     }

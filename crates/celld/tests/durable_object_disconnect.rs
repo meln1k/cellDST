@@ -2,9 +2,9 @@
 // origin it fetches from, outside the execution boundary.
 #![allow(clippy::disallowed_methods)]
 
-//! A timer or fetch a Durable Object starts outlives the request that
-//! started it when that request's client disconnects (meln1k/cellDST#139,
-//! upstream denoland/celld#294). The object keeps the promise for later
+//! A timer or fetch a Durable Object starts outlives the request or alarm
+//! that started it, when that request's client disconnects or its handler
+//! throws (meln1k/cellDST#139, upstream denoland/celld#294). The object keeps the promise for later
 //! requests, as a lazily started resource does (`this.ready ??= init()`);
 //! dropping the work with the request left that promise pending, so every
 //! later request to the object hung.
@@ -36,6 +36,8 @@ const WORK: Duration = Duration::from_millis(2500);
 /// When the first client gives up, well after the object has started the
 /// work and well before the work ends.
 const CANCEL_AFTER: Duration = Duration::from_millis(700);
+/// How long a request that must answer may take.
+const ANSWER_WITHIN: Duration = Duration::from_secs(10);
 
 const WORKER: &str = r#"
 import { DurableObject } from "cloudflare:workers";
@@ -46,6 +48,8 @@ export class Lazy extends DurableObject {
   requests = 0;
   // How many of the object's requests saw their client disconnect.
   aborted = 0;
+  // When each run of `alarm()` started.
+  alarmRuns = [];
 
   async fetch(request) {
     const url = new URL(request.url);
@@ -65,6 +69,29 @@ export class Lazy extends DurableObject {
         this.ready ??= sleep(work);
         this.ctx.waitUntil(this.ready);
         break;
+      case "/timer-throw":
+        this.ready ??= sleep(work);
+        if (request_number === 1) throw new Error("the first request throws");
+        break;
+      case "/fetch-throw":
+        this.ready ??= fetch(this.env.ORIGIN_URL).then((r) => r.text());
+        if (request_number === 1) throw new Error("the first request throws");
+        break;
+      case "/arm":
+        await this.ctx.storage.put("ms", work);
+        await this.ctx.storage.setAlarm(Date.now());
+        return new Response("armed");
+      case "/after-alarm": {
+        // Waits for the alarm's retry, then for the work its first run
+        // started.
+        const deadline = Date.now() + 30000;
+        while (this.alarmRuns.length < 2 && Date.now() < deadline) await sleep(50);
+        if (this.alarmRuns.length < 2) {
+          return new Response(`the alarm ran ${this.alarmRuns.length} times`, { status: 500 });
+        }
+        const gap = this.alarmRuns[1] - this.alarmRuns[0];
+        return new Response(`${await this.ready}, retry ${gap < 10000 ? "prompt" : `after ${gap} ms`}`);
+      }
       default:
         return new Response("not found", { status: 404 });
     }
@@ -74,10 +101,22 @@ export class Lazy extends DurableObject {
 
   // The `/timer` work, reached through an RPC call instead of `fetch`. An
   // RPC call has no `request.signal`.
-  async timer(work) {
+  async timer(work, throwFirst) {
     const request_number = ++this.requests;
     this.ready ??= sleep(work);
+    if (throwFirst && request_number === 1) throw new Error("the first call throws");
     return `${await this.ready}, request ${request_number}`;
+  }
+
+  // Starts the work and throws, once; its retry, due 2 s later, finds the
+  // work started. The 30 s timer is work the object keeps past the retry:
+  // a caller that waited for it before it retried would hold the retry past
+  // the 15 s operation deadline (denoland/celld#228).
+  async alarm() {
+    this.alarmRuns.push(Date.now());
+    this.ready ??= sleep(Number(await this.ctx.storage.get("ms")));
+    this.kept ??= sleep(30000);
+    if (this.alarmRuns.length === 1) throw new Error("the alarm throws");
   }
 }
 
@@ -85,8 +124,9 @@ export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     const stub = env.LAZY.get(env.LAZY.idFromName(url.searchParams.get("object")));
-    if (url.pathname === "/rpc-timer") {
-      return new Response(await stub.timer(Number(url.searchParams.get("ms"))));
+    const rpc = { "/rpc-timer": false, "/rpc-throw": true }[url.pathname];
+    if (rpc !== undefined) {
+      return new Response(await stub.timer(Number(url.searchParams.get("ms")), rpc));
     }
     return stub.fetch(request);
   },
@@ -157,55 +197,131 @@ enum Via {
     Peer,
 }
 
+/// How the request that starts the work ends.
+#[derive(Clone, Copy, PartialEq)]
+enum First {
+    /// Its client gives up after [`CANCEL_AFTER`].
+    GivesUp,
+    /// Its handler throws, and the client gets a 500.
+    Throws,
+}
+
+/// Activate a fresh object named `object`, and return the public port of
+/// the node a request goes through to reach it: the node that holds it, or
+/// its peer (the same node when there is only one).
+fn activate(nodes: &[Node], object: &str) -> impl Fn(Via) -> u16 {
+    let (status, id) = servers::get(nodes[0].public, &format!("/warm?object={object}"))
+        .expect("the object activates");
+    assert_eq!(status, 200, "{object}: warm-up answered {id}");
+    let owners: Vec<_> = nodes.iter().filter(|node| holds(**node, &id)).collect();
+    let [owner] = owners[..] else {
+        panic!("{object}: {} nodes hold {id}", owners.len());
+    };
+    let owner = owner.public;
+    let peer = (nodes.iter())
+        .map(|node| node.public)
+        .find(|port| *port != owner)
+        .unwrap_or(owner);
+    move |via| match via {
+        Via::Owner => owner,
+        Via::Peer => peer,
+    }
+}
+
 /// For each kind of shared work, on a fresh object: the first request,
-/// through `first`, starts the work and its client gives up before the work
-/// ends; a second request, through `second`, must get the work's result
-/// from the same instance, which the body's request count shows.
+/// through `first`, starts the work and its client gives up, or its handler
+/// throws, before the work ends; a second request, through `second`, must
+/// get the work's result from the same instance, which the body's request
+/// count shows.
 ///
 /// `label` keeps the objects of separate calls apart. Returns what went
 /// wrong, one line per kind of work.
 fn check(nodes: &[Node], [first, second]: [Via; 2], label: &str) -> Vec<String> {
     let ms = WORK.as_millis();
     let mut failures = Vec::new();
-    for (kind, expected) in [
+    for (kind, how, expected) in [
         // The object saw the first client leave, so the disconnect reached
         // it and did not take the work with it.
-        ("timer", "timer fired, request 2, aborted 1"),
-        ("fetch", "origin answered, request 2, aborted 1"),
+        ("timer", First::GivesUp, "timer fired, request 2, aborted 1"),
+        (
+            "fetch",
+            First::GivesUp,
+            "origin answered, request 2, aborted 1",
+        ),
+        (
+            "timer-throw",
+            First::Throws,
+            "timer fired, request 2, aborted 0",
+        ),
+        (
+            "fetch-throw",
+            First::Throws,
+            "origin answered, request 2, aborted 0",
+        ),
+        ("rpc-throw", First::Throws, "timer fired, request 2"),
         // Controls, which kept the work before the fix too: `waitUntil`,
-        // and an RPC call.
-        ("wait-until", "timer fired, request 2, aborted 1"),
-        ("rpc-timer", "timer fired, request 2"),
+        // and an RPC call whose caller disconnects.
+        (
+            "wait-until",
+            First::GivesUp,
+            "timer fired, request 2, aborted 1",
+        ),
+        ("rpc-timer", First::GivesUp, "timer fired, request 2"),
     ] {
         let object = format!("{label}-{kind}");
-        let (status, id) = servers::get(nodes[0].public, &format!("/warm?object={object}"))
-            .expect("the object activates");
-        assert_eq!(status, 200, "{label} {kind}: warm-up answered {id}");
-        let owners: Vec<_> = nodes.iter().filter(|node| holds(**node, &id)).collect();
-        let [owner] = owners[..] else {
-            panic!("{label} {kind}: {} nodes hold {id}", owners.len());
-        };
-        let peer = nodes
-            .iter()
-            .find(|node| node.public != owner.public)
-            .unwrap_or(owner);
-        let through = |via| match via {
-            Via::Owner => owner.public,
-            Via::Peer => peer.public,
-        };
+        let through = activate(nodes, &object);
         let path = format!("/{kind}?object={object}&ms={ms}");
         let started = Instant::now();
-        let first_answer = servers::get_within(through(first), &path, CANCEL_AFTER);
-        assert_eq!(
-            first_answer, None,
-            "{label} {kind}: the first client gives up"
+        let first_answer = servers::get_within(
+            through(first),
+            &path,
+            match how {
+                First::GivesUp => CANCEL_AFTER,
+                First::Throws => ANSWER_WITHIN,
+            },
         );
-        let answer = servers::get_within(through(second), &path, Duration::from_secs(10));
+        let first_ok = matches!(
+            (how, &first_answer),
+            (First::GivesUp, None) | (First::Throws, Some((500, _)))
+        );
+        if !first_ok {
+            failures.push(format!(
+                "{label} /{kind}: the first request answered {first_answer:?}"
+            ));
+            continue;
+        }
+        let answer = servers::get_within(through(second), &path, ANSWER_WITHIN);
         let waited = started.elapsed();
         eprintln!("{label} /{kind}: {answer:?} after {waited:?} from the first request");
         if answer != Some((200, expected.to_string())) {
             failures.push(format!("{label} /{kind}: {answer:?} after {waited:?}"));
         }
+    }
+    // An alarm that starts the work and throws: a request through `second`
+    // waits for the alarm's retry, then gets the work's result.
+    let object = format!("{label}-alarm-throw");
+    let through = activate(nodes, &object);
+    let armed = servers::get(through(first), &format!("/arm?object={object}&ms={ms}"));
+    assert_eq!(
+        armed,
+        Some((200, "armed".to_string())),
+        "{label}: the alarm is set"
+    );
+    let started = Instant::now();
+    let answer = servers::get_within(
+        through(second),
+        &format!("/after-alarm?object={object}"),
+        Duration::from_secs(45),
+    );
+    eprintln!(
+        "{label} alarm-throw: {answer:?} after {:?}",
+        started.elapsed()
+    );
+    if answer != Some((200, "timer fired, retry prompt".to_string())) {
+        failures.push(format!(
+            "{label} alarm-throw: {answer:?} after {:?}",
+            started.elapsed()
+        ));
     }
     failures
 }

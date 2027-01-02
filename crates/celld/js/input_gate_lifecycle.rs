@@ -182,8 +182,8 @@ pub(crate) enum CellProgress {
 }
 
 impl InFlight {
-    /// A cell event that answered, or whose client disconnected, keeps its
-    /// detached I/O (`object_owns_io` names the exceptions). Recheck after adoption because unreferenced operations
+    /// A cell event that answered, threw, or whose client disconnected keeps
+    /// its detached I/O (`object_owns_io` names the exceptions). Recheck after adoption because unreferenced operations
     /// alone cannot keep the driver alive.
     ///
     /// `finished` does not look in the mailbox. Such an event's

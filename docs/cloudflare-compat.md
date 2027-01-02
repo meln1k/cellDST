@@ -79,9 +79,10 @@ Only the binding types in the [services table](#services) are available.
 
 - `passThroughOnException()` has no effect because celld has no CDN fallback.
 - `ctx.facets` is available only inside a Durable Object.
-- A Durable Object request whose handler throws drops the timers and
-  subrequests it started, so a later request awaiting one of their promises
-  hangs. A request whose client disconnects keeps them, as on Cloudflare.
+- A Durable Object request that runs past celld's handler budget drops the
+  timers and subrequests it started, so a later request awaiting one of
+  their promises hangs. One that throws, or whose client disconnects, keeps
+  them, as on Cloudflare.
 
 ### [Handlers](https://developers.cloudflare.com/workers/runtime-apis/handlers/)
 
