@@ -120,16 +120,15 @@ impl Process<Bundle> for CelldNode {
         }
         let run = Run::shared(ctx.state(), &self.config);
         let ip = ctx.my_ip().to_string();
-        // Process `k` of the group is machine `k`, whose node is `nk`. With
-        // the scale extra a spawned process takes the next rank of a group a
-        // retirement shrank, which can be a live node's: there the machine
-        // is named by its host, `10.0.1.(k+1)`, which moonpool never reuses.
-        let k = match ctx.my_ip().to_string().rsplit_once('.') {
-            Some((_, host)) if self.config.options.extras.scale => {
-                host.parse::<usize>().unwrap_or(1) - 1
-            }
-            _ => ctx.client_id(),
-        };
+        // Machine `k`, whose node is `nk`, is named by its host,
+        // `10.0.1.(k+1)`, which moonpool never reuses. Without retirements
+        // that is the process's rank in its group; with the scale extra a
+        // spawned process takes the next rank of a group a retirement
+        // shrank, which can be a live node's.
+        let k = (ip.rsplit_once('.'))
+            .and_then(|(_, host)| host.parse::<usize>().ok())
+            .and_then(|host| host.checked_sub(1))
+            .expect("a machine's IP ends in its host, from 1");
         let bundle = ctx.providers().clone();
         let gate = Arc::new(ProcessGate::default());
         let world = moonpool_sim::SimTimeProvider::new(bundle.world.clone());
