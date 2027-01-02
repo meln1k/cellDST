@@ -181,12 +181,16 @@ mod tests {
         // first, then the repair.
         checker.superseded_read(40, "n0#1", "c0", 2, 35, false);
         checker.superseded_read(40, "n0#1", "c0", 1, 35, false);
-        let kinds: Vec<_> = checker.violations.iter().map(|v| v.kind).collect();
+        let kinds: Vec<_> = checker.reports.violations.iter().map(|v| v.kind).collect();
         assert_eq!(kinds, ["answer-after-repair", "answer-after-repair"]);
-        assert!(checker.watched.is_empty(), "{:?}", checker.watched);
+        assert!(
+            checker.reports.watched.is_empty(),
+            "{:?}",
+            checker.reports.watched
+        );
         // Sent before the repair, epoch 1 was only superseded by a claim.
         checker.superseded_read(40, "n0#1", "c0", 1, 25, false);
-        assert_eq!(checker.watched.len(), 1);
-        assert_eq!(checker.watched[0].kind, "superseded-read");
+        assert_eq!(checker.reports.watched.len(), 1);
+        assert_eq!(checker.reports.watched[0].kind, "superseded-read");
     }
 }

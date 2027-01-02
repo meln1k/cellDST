@@ -60,15 +60,31 @@ impl World {
         }
     }
 
-    /// Whether the fleet settled `after` ago; if not, `item` comes again
-    /// then.
-    fn calm_for(&mut self, after: u64, item: Item) -> bool {
+    /// Whether an extra that acts `after` the fleet settled may act now.
+    /// If the fleet settled less than `after` ago, `item` comes again then.
+    /// If it settled too late, the act would fall in the probe, which
+    /// judges a fleet no fault disturbs, and it never comes: a departed
+    /// node's recovery claims hold its log for longer than the probe waits
+    /// (swarm 208), and a slow-mono node crashed then fences again and
+    /// again (swarm 6677).
+    fn calm_window_open(&mut self, after: u64, item: Item) -> bool {
         let due = self.settled_from() + after;
         if self.t < due {
             self.after(due - self.t, item);
             return false;
         }
-        true
+        self.t < self.config.run_ms()
+    }
+
+    /// The nodes an extra may take down in the calm window: up, not
+    /// retired and not shutting down.
+    fn calm_candidates(&self) -> Vec<usize> {
+        (0..self.machines.len())
+            .filter(|&n| {
+                let m = &self.machines[n];
+                m.up() && !m.retired && m.proc().shutdown.is_none()
+            })
+            .collect()
     }
 
     // -----------------------------------------------------------------------

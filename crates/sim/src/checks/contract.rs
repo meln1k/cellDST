@@ -61,12 +61,7 @@ impl Checker {
             installed: &self.installed,
             restorers: &mut self.restorers,
         };
-        let mut hits = Hits {
-            at_ms: t,
-            violations: &mut self.violations,
-            watched: &mut self.watched,
-            keys: &mut self.watched_keys,
-        };
+        let mut hits = self.reports.at(t);
         for effect in effects {
             core.answered(who, &mut fleet, ledger, asked, effect, &mut hits);
         }
@@ -87,12 +82,7 @@ impl Checker {
         let Some(core) = self.cores.get(who) else {
             return;
         };
-        let mut hits = Hits {
-            at_ms: t,
-            violations: &mut self.violations,
-            watched: &mut self.watched,
-            keys: &mut self.watched_keys,
-        };
+        let mut hits = self.reports.at(t);
         ledger::live_work(who, ledger, &core.runtime_ops, &mut hits);
     }
 }

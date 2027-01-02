@@ -11,7 +11,7 @@
 //! their own.
 
 use super::liveness::RESTART_LEASES_MAX;
-use super::{mono_ms, Item, World};
+use super::{mono_ms, Item, Time, World};
 use crate::{Faults, Rng};
 
 /// A fault drawn per call (`Faults::start_failures` and the like): its rate,
@@ -159,8 +159,7 @@ impl World {
             p.surge = Some((mb << 20, until));
             self.stats.surges += 1;
             self.note(|| format!("n{node}'s memory surges by {mb} MB for {duration} ms"));
-            self.disturbed_until(until);
-            self.fault_span(Some(node), until);
+            self.fault_window(Some(node), until, true);
         }
         let gap = self.surge_gap();
         self.after(gap, Item::Surge);
@@ -185,8 +184,7 @@ impl World {
         self.note(|| {
             format!("n{node}'s follower disk slows by up to {latency} ms for {duration} ms")
         });
-        self.disturbed_until(self.t + duration);
-        self.fault_span(Some(node), self.t + duration);
+        self.fault_window(Some(node), self.t + duration, true);
         let gap = self.gray_gap();
         self.after(gap, Item::Gray);
     }
@@ -275,8 +273,7 @@ impl World {
         self.stats.pauses += 1;
         let kind = if suspend { "suspend" } else { "pause" };
         self.note(|| format!("{kind} n{node}#{inc} for {duration} ms"));
-        self.disturbed_until(self.t + duration);
-        self.fault_span(Some(node), self.t + duration);
+        self.fault_window(Some(node), self.t + duration, true);
         self.after(duration, Item::Resume { node, inc });
     }
 
@@ -311,8 +308,7 @@ impl World {
         let duration = self.fault_rng.range(100, max);
         self.stats.partitions += 1;
         self.note(|| format!("partition n{node} ({mode:?}) for {duration} ms"));
-        self.disturbed_until(self.t + duration);
-        self.fault_span(Some(node), self.t + duration);
+        self.fault_window(Some(node), self.t + duration, true);
         self.after(
             duration,
             Item::Heal {
@@ -344,13 +340,31 @@ impl World {
         } else {
             self.fault_rng.range(ttl, RESTART_LEASES_MAX * ttl)
         };
-        if self.t < self.config.chaos_ms {
-            // A restart after the chaos is the system's own business, but
-            // one a fault caused is part of the fault.
-            self.disturbed_until(self.t + delay);
-        }
-        // Down until it restarts, whatever killed it.
-        self.fault_span(Some(node), self.t + delay);
+        // Down until it restarts, whatever killed it. A restart after the
+        // chaos is the system's own business, but one a fault caused is part
+        // of the fault.
+        let caused = self.t < self.config.chaos_ms;
+        self.fault_window(Some(node), self.t + delay, caused);
         self.after(delay, Item::Restart { node });
+    }
+
+    /// A fault touches `node`, or the whole bucket for `None`, from now
+    /// until `until`: the per-node windows the judges excuse (`fault_end`).
+    /// One that `disturbs` the fleet also holds the probe back until then
+    /// (`disturbed_until`).
+    pub(super) fn fault_window(&mut self, node: Option<usize>, until: Time, disturbs: bool) {
+        if disturbs {
+            self.disturbed_until(until);
+        }
+        self.fault_spans.push((node, self.t, until));
+    }
+
+    /// The latest end of a fault touching `node` or the whole bucket that
+    /// overlaps `[from, to]`.
+    pub(super) fn fault_end(&self, node: usize, from: Time, to: Time) -> Option<Time> {
+        (self.fault_spans.iter())
+            .filter(|(n, start, end)| n.is_none_or(|n| n == node) && *start <= to && *end >= from)
+            .map(|(_, _, end)| *end)
+            .max()
     }
 }

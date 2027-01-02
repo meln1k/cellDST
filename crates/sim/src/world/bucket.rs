@@ -295,7 +295,7 @@ impl World {
             } else {
                 request_ms + response_ms
             };
-            self.fault_span(Some(node), self.t + lasts);
+            self.fault_window(Some(node), self.t + lasts, false);
         }
         match lost {
             None => Fate::Answered {

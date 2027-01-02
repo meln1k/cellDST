@@ -812,21 +812,6 @@ impl World {
         }
     }
 
-    /// A fault touches `node`, or the whole bucket for `None`, from now
-    /// until `until`: the per-node windows the liveness monitors excuse.
-    pub(super) fn fault_span(&mut self, node: Option<usize>, until: Time) {
-        self.fault_spans.push((node, self.t, until));
-    }
-
-    /// The latest end of a fault touching `node` or the whole bucket that
-    /// overlaps `[from, to]`.
-    pub(super) fn fault_end(&self, node: usize, from: Time, to: Time) -> Option<Time> {
-        (self.fault_spans.iter())
-            .filter(|(n, start, end)| n.is_none_or(|n| n == node) && *start <= to && *end >= from)
-            .map(|(_, _, end)| *end)
-            .max()
-    }
-
     /// Someone deleted `cell`'s record, which named `owner` at `epoch`. If
     /// that owner is up, holds the cell resident at that epoch with an
     /// ownership proof its refresh reads again, and its lease vouches, its

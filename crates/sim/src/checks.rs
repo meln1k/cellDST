@@ -52,12 +52,30 @@ pub struct Reveal {
     pub leased: bool,
 }
 
+/// What the checks found: broken properties, and hits on watched ones.
+#[derive(Default)]
+pub struct Reports {
+    pub violations: Vec<Violation>,
+    /// Hits on watched properties, the first per kind and subject.
+    pub watched: Vec<Violation>,
+    /// The kinds and subjects `Hits` recorded, each once.
+    keys: BTreeSet<(&'static str, String)>,
+}
+
+impl Reports {
+    /// Where a judge reports what it finds at `at_ms`.
+    fn at(&mut self, at_ms: u64) -> Hits<'_> {
+        Hits {
+            at_ms,
+            reports: self,
+        }
+    }
+}
+
 /// Where a judge reports its hits on watched properties at one instant.
 struct Hits<'a> {
     at_ms: u64,
-    violations: &'a mut Vec<Violation>,
-    watched: &'a mut Vec<Violation>,
-    keys: &'a mut BTreeSet<(&'static str, String)>,
+    reports: &'a mut Reports,
 }
 
 impl Hits<'_> {
@@ -65,8 +83,8 @@ impl Hits<'_> {
     /// every step hits the same subject again and again, so the detail is
     /// written only for the hit that is recorded.
     fn hit(&mut self, kind: Watched, subject: String, detail: impl FnOnce() -> String) {
-        if self.keys.insert((kind.name(), subject)) {
-            self.watched.push(Violation {
+        if self.reports.keys.insert((kind.name(), subject)) {
+            self.reports.watched.push(Violation {
                 at_ms: self.at_ms,
                 kind: kind.name(),
                 detail: detail(),
@@ -77,8 +95,8 @@ impl Hits<'_> {
     /// Record a broken enforced property, once per kind and `subject`, as
     /// [`hit`](Self::hit) records a watched one.
     fn broke(&mut self, kind: &'static str, subject: String, detail: impl FnOnce() -> String) {
-        if self.keys.insert((kind, subject)) {
-            self.violations.push(Violation {
+        if self.reports.keys.insert((kind, subject)) {
+            self.reports.violations.push(Violation {
                 at_ms: self.at_ms,
                 kind,
                 detail: detail(),
@@ -147,16 +165,13 @@ pub struct Checker {
     /// were acknowledged: (process, cell, epoch, write). A declared loss of
     /// that process's log may lose them, and nothing else.
     fleet_acked: BTreeSet<(String, String, Epoch, WriteId)>,
-    pub violations: Vec<Violation>,
+    pub reports: Reports,
     /// The first call each alarm installation's handler released, by the
     /// cell and the write that set the alarm: the commit that consumed it,
     /// and the process that ran it.
     alarm_calls: BTreeMap<(String, WriteId), (WriteId, String)>,
     /// Every wake entry the bucket ever took: (cell, due instant).
     wakes: BTreeSet<(String, i64)>,
-    /// Hits on watched properties, the first per kind and subject.
-    pub watched: Vec<Violation>,
-    watched_keys: BTreeSet<(&'static str, String)>,
     /// The run's clocks can disagree by more than a lease's ownership
     /// margin (`SimConfig::clocks_can_disagree`).
     clocks_faulty: bool,
@@ -191,7 +206,7 @@ impl Checker {
     }
 
     fn violation(&mut self, at_ms: u64, kind: &'static str, detail: String) {
-        self.violations.push(Violation {
+        self.reports.violations.push(Violation {
             at_ms,
             kind,
             detail,
@@ -224,18 +239,13 @@ impl Checker {
     }
 
     fn hits(&mut self, at_ms: u64) -> Hits<'_> {
-        Hits {
-            at_ms,
-            violations: &mut self.violations,
-            watched: &mut self.watched,
-            keys: &mut self.watched_keys,
-        }
+        self.reports.at(at_ms)
     }
 
     #[cfg(test)]
     fn watched_kinds(&self) -> Vec<&'static str> {
-        assert!(self.violations.is_empty(), "these are watched");
-        self.watched.iter().map(|hit| hit.kind).collect()
+        assert!(self.reports.violations.is_empty(), "these are watched");
+        self.reports.watched.iter().map(|hit| hit.kind).collect()
     }
 
     /// Watched: **donors hand off one at a time.** Two processes began

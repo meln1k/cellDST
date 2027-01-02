@@ -367,9 +367,13 @@ pub(super) mod tests {
             let mut checker = Checker::default();
             let offers = offers.iter().copied().collect();
             judge("n0#1", &self.ledger(), &offers, &mut checker.hits(0));
-            (checker.violations.iter().chain(&checker.watched))
-                .map(|hit| hit.kind)
-                .collect()
+            (checker
+                .reports
+                .violations
+                .iter()
+                .chain(&checker.reports.watched))
+            .map(|hit| hit.kind)
+            .collect()
         }
     }
 
@@ -388,9 +392,9 @@ pub(super) mod tests {
             &BTreeSet::new(),
             &mut checker.hits(0),
         );
-        let broken: Vec<_> = checker.violations.iter().map(|v| v.kind).collect();
+        let broken: Vec<_> = checker.reports.violations.iter().map(|v| v.kind).collect();
         assert_eq!(broken, ["stranded-in-queue"]);
-        assert!(checker.watched.is_empty());
+        assert!(checker.reports.watched.is_empty());
     }
 
     #[test]

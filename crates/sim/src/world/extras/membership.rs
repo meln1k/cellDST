@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use super::super::shutdown::{Mode, ShutdownWork};
 use super::super::{Item, Machine, Time, Work, World};
-use crate::departure_bound_ms;
+use crate::{departure_bound_ms, member_fate_ms};
 
 /// A node that left for good, while its departure is judged.
 pub(in crate::world) struct Departure {
@@ -22,21 +22,10 @@ impl World {
     /// crashes, or drains and exits, and no supervisor starts it again.
     pub(in crate::world) fn depart(&mut self) {
         let after = self.config.extras.scale_in.expect("scale-in").after_ms;
-        if !self.calm_for(after, Item::Depart) {
+        if !self.calm_window_open(after, Item::Depart) {
             return;
         }
-        if self.t >= self.config.run_ms() {
-            // The fleet settled too late for it: the departure would fall
-            // in the probe, and a crashed node's recovery claims hold its
-            // log for longer than the probe waits (swarm 208).
-            return;
-        }
-        let up: Vec<usize> = (0..self.machines.len())
-            .filter(|&n| {
-                let m = &self.machines[n];
-                m.up() && !m.retired && m.proc().shutdown.is_none()
-            })
-            .collect();
+        let up = self.calm_candidates();
         // Someone must stay, and someone who can keep a lease: the
         // slow-mono node cannot (swarm 4434). Without a slow-mono node
         // this keeps every node up.
@@ -51,7 +40,7 @@ impl World {
         let node = *r.pick(&up).unwrap();
         let drain = r.chance(0.5);
         let ttl = self.config.ttl_of(node);
-        let gone = self.t + ttl + (3 * ttl).max(20_000);
+        let gone = self.t + member_fate_ms(ttl);
         let m = &mut self.machines[node];
         m.retired = true;
         m.gone_from = Some(gone);
@@ -63,7 +52,7 @@ impl World {
         };
         self.note(|| format!("n{node} {how} for good; its fate is decided at {gone}"));
         // Whatever touches it from now on is excused by its absence.
-        self.fault_span(Some(node), Time::MAX);
+        self.fault_window(Some(node), Time::MAX, false);
         match drain {
             true => {
                 let work = Work::Shutdown(ShutdownWork::Begin(Mode::Drain));

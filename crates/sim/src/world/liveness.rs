@@ -82,10 +82,7 @@ impl World {
     fn tail_in_flight(&self) -> bool {
         self.config.extras.many_cells.is_some()
             && self.t < self.config.run_ms() + TAIL_DRAIN_MAX_MS
-            && self
-                .ops
-                .values()
-                .any(|op| self.tail_names.contains(&op.cell))
+            && self.ops.values().any(|op| self.tail_cell_named(&op.cell))
     }
 
     fn audit_window(&self) -> u64 {
