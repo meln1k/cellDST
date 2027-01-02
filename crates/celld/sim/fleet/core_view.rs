@@ -3,7 +3,7 @@
 
 use super::coverage::SharedTally;
 use super::History;
-use crate::core_audit::Fact;
+use crate::core_audit::{Fact, LeaseCasOutcome};
 use std::sync::{Arc, Mutex};
 
 /// What one process did to hand its cells off, as its core saw it.
@@ -107,52 +107,11 @@ pub(super) struct LeaseCas {
     pub(super) op: u64,
     pub(super) issued_ms: i64,
     pub(super) completed_ms: Option<i64>,
-    /// `applied <etag>`, `rejected`, `not-committed` or `ambiguous`.
-    pub(super) outcome: Option<String>,
+    pub(super) outcome: Option<LeaseCasOutcome>,
 }
 
 /// Each lease write a process's core issued, in order.
 pub(super) type LeaseCasLog = Arc<Mutex<Vec<LeaseCas>>>;
-
-/// The lease writes a core's applied event issues and completes, read from
-/// its `Debug` detail (`core_audit::Applied::detail`).
-fn lease_cas(detail: &str, at_ms: i64, log: &mut Vec<LeaseCas>) {
-    let op_after = |text: &str, marker: &str| -> Vec<u64> {
-        (text.match_indices(marker))
-            .filter_map(|(at, _)| {
-                let rest = &text[at + marker.len()..];
-                rest[..rest.find(|c: char| !c.is_ascii_digit())?]
-                    .parse()
-                    .ok()
-            })
-            .collect()
-    };
-    let (event, effects) = detail.split_once(" => ").unwrap_or((detail, ""));
-    for op in op_after(event, "NodeLeaseCasCompleted { op: ") {
-        let result = (event.split_once("result: ")).map_or("", |(_, rest)| rest);
-        let outcome = if let Some(rest) = result.strip_prefix("Ok(Applied { etag: \"") {
-            format!("applied {}", rest.split('"').next().unwrap_or_default())
-        } else if result.starts_with("Ok(Rejected") {
-            "rejected".into()
-        } else if result.starts_with("Err(Definite") {
-            "not-committed".into()
-        } else {
-            "ambiguous".into()
-        };
-        if let Some(cas) = log.iter_mut().rev().find(|cas| cas.op == op) {
-            cas.completed_ms = Some(at_ms);
-            cas.outcome = Some(outcome);
-        }
-    }
-    for op in op_after(effects, "CasNodeLease { op: ") {
-        log.push(LeaseCas {
-            op,
-            issued_ms: at_ms,
-            completed_ms: None,
-            outcome: None,
-        });
-    }
-}
 
 /// What one process's core did, as its audit facts say: its coverage,
 /// its handoffs, the runtimes it starts and, in the run's `history`, every
@@ -249,37 +208,32 @@ impl CoreView {
                 in_place: *in_place,
                 at_ms,
             }),
+            Fact::NodeLeaseCasCompleted { op, outcome } => {
+                let mut leases = self.leases.lock().unwrap();
+                if let Some(cas) = leases.iter_mut().rev().find(|cas| cas.op == *op) {
+                    cas.completed_ms = Some(at_ms);
+                    cas.outcome = Some(outcome.clone());
+                }
+            }
+            Fact::CasNodeLease { op } => self.leases.lock().unwrap().push(LeaseCas {
+                op: *op,
+                issued_ms: at_ms,
+                completed_ms: None,
+                outcome: None,
+            }),
+            // Within a drain's grace the core cancels a cell's sockets
+            // alone, with no request: that cuts no work.
+            Fact::CancelCellActivity {
+                cell,
+                with_requests: true,
+            } => self.cancels.lock().unwrap().push((cell.clone(), at_ms)),
+            Fact::StopRuntime {
+                cell,
+                epoch,
+                reset: true,
+            } => self.resets.lock().unwrap().push((cell.clone(), *epoch)),
             Fact::Applied(applied) => {
                 self.tally.lock().unwrap().observe(applied);
-                if applied.detail.contains("NodeLease") {
-                    lease_cas(&applied.detail, at_ms, &mut self.leases.lock().unwrap());
-                }
-                const CANCEL: &str = "CancelCellActivity { cell: \"";
-                for (at, _) in applied.detail.match_indices(CANCEL) {
-                    let rest = &applied.detail[at + CANCEL.len()..];
-                    // Within a drain's grace the core cancels a cell's
-                    // sockets alone, with no request: that cuts no work.
-                    let cut = |rest: &str| !rest.starts_with(", requests: [],");
-                    if let Some((cell, _)) = rest.split_once('"').filter(|(_, r)| cut(r)) {
-                        (self.cancels.lock().unwrap()).push((cell.to_string(), at_ms));
-                    }
-                }
-                const STOP: &str = "StopRuntime { op: ";
-                for (at, _) in applied.detail.match_indices(STOP) {
-                    let rest = &applied.detail[at + STOP.len()..];
-                    let field = |name: &str| {
-                        let (_, value) = rest.split_once(name)?;
-                        Some(value.split([',', '"']).next()?.trim().to_string())
-                    };
-                    let cell = (rest.split_once("cell: \""))
-                        .and_then(|(_, rest)| rest.split_once('"'))
-                        .map(|(cell, _)| cell.to_string());
-                    let epoch = field("epoch: ").and_then(|epoch| epoch.parse().ok());
-                    let reset = field("cause: ").is_some_and(|cause| cause == "Reset");
-                    if let (Some(cell), Some(epoch), true) = (cell, epoch, reset) {
-                        self.resets.lock().unwrap().push((cell, epoch));
-                    }
-                }
                 (self.history.lock().unwrap()).push(format!("{}: {}", self.node, applied.detail));
             }
             _ => {}

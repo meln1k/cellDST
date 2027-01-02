@@ -30,6 +30,7 @@
 use super::super::core_view::CoreView;
 use super::super::timeline::{FaultKind, Timeline};
 use super::Finding;
+use crate::core_audit::LeaseCasOutcome;
 use crate::sim::io::store::{Failed, Mutation};
 use bytes::Bytes;
 use std::collections::BTreeMap;
@@ -247,15 +248,20 @@ fn lease_outcomes(core: &CoreView, changes: &[(Mutation, Option<Bytes>)], judged
         let applied_between = (changes.iter()).any(|(change, body)| {
             own(change, body) && cas.issued_ms <= change.at_ms && change.at_ms <= done_ms
         });
-        let finding = if let Some(etag) = outcome.strip_prefix("applied ") {
-            let landed = (changes.iter())
-                .any(|(change, _)| change.path == key && change.e_tag.as_deref() == Some(etag));
-            (!landed).then(|| format!("no write of etag {etag} landed"))
-        } else if outcome == "ambiguous" {
-            judged.ambiguous_applied += u64::from(applied_between);
-            None
-        } else {
-            applied_between.then(|| "a write of its own landed in its window".to_string())
+        let finding = match outcome {
+            LeaseCasOutcome::Applied { etag } => {
+                let landed = (changes.iter()).any(|(change, _)| {
+                    change.path == key && change.e_tag.as_deref() == Some(etag.as_str())
+                });
+                (!landed).then(|| format!("no write of etag {etag} landed"))
+            }
+            LeaseCasOutcome::Ambiguous => {
+                judged.ambiguous_applied += u64::from(applied_between);
+                None
+            }
+            LeaseCasOutcome::Rejected | LeaseCasOutcome::NotCommitted => {
+                applied_between.then(|| "a write of its own landed in its window".to_string())
+            }
         };
         if let Some(finding) = finding {
             judged.findings.push((
