@@ -4982,14 +4982,16 @@ impl NodeLogManager {
             ) {
                 log_tier::FoldVerdict::Fold => {}
                 log_tier::FoldVerdict::Refuse => {
-                    // A sweep's next pass is a maintenance tick away, as
-                    // long as the claim's lifetime: holding it in between
-                    // left a boot of this log waiting out the whole claim. A
-                    // boot keeps its claim through its backoff and resumes
-                    // it, so no sweeping peer takes the log from under it.
-                    if mode == RecoverMode::Sweep {
-                        self.release_claim(dead).await;
-                    }
+                    // Release in either mode. A sweep's next pass is a
+                    // maintenance tick away, as long as the claim's
+                    // lifetime: holding it left a boot of this log waiting
+                    // out the whole claim. A boot that cannot seal may be
+                    // the one node that cannot reach the members (its clock
+                    // outside their window, say), and a peer that can
+                    // should take the log over rather than wait behind it:
+                    // keeping the claim wedged the log in the system DST
+                    // (`NarrowClockWindow`, fleet seed 0).
+                    self.release_claim(dead).await;
                     anyhow::bail!(
                         "node-log recovery for {dead}: no complete true witness among {:?} and \
                          {inconclusive} member(s) undecided; refusing to seal while \

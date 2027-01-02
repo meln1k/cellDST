@@ -181,8 +181,9 @@ impl NodeLogManager {
         anyhow::bail!("node-log recovery for {dead}: could not confirm the claim")
     }
 
-    /// Give up this node's claim after a sweep that refused to seal, so a
-    /// boot waiting behind it takes over at once. Best effort: a claim left
+    /// Give up this node's claim after a pass that refused to seal, so a
+    /// node waiting behind it, or one that can reach the members, takes
+    /// over at once. Best effort: a claim left
     /// in place still goes stale after `RECOVERY_CLAIM_TTL`.
     pub(super) async fn release_claim(&self, dead: &str) {
         if plant::on(Plant::StaleRecoveryClaim) {
