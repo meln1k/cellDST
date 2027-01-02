@@ -506,9 +506,9 @@ every attempt fails, and a stop that kept retrying would hold its cell in
 cleanup whose capture may be the first read to hit the bad sector, as
 system DST seed 91 found. So a cleanup reports `RuntimeStopFailed` at once
 when its capture cannot read the database, and the core answers with a
-reset stop that discards it (probe `CleanupUnreadableDiscards`); requests
-waiting on the cell get `DurabilityUnproven`, and the next activation
-restores from the bucket. `LtxRepl::release` names the failure
+reset stop that discards it (probe `CleanupUnreadableDiscards`). The next
+activation restores from the bucket and serves the requests waiting on
+the cell. `LtxRepl::release` names the failure
 (`DatabaseUnreadable`) when the final barrier fails on a device error on
 the database, which `storage::is_io_failure` decides: an SQLite I/O
 error, an `EIO` from an ltx read of the database's files or lost frames,

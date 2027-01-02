@@ -5335,6 +5335,12 @@ impl State {
             // ownership record. A proof that could not be completed is exactly
             // the moment to stop assuming this node still holds the cell, and
             // the re-read costs one GET on a path that was already failing.
+            //
+            // The requests queued behind the stop never reached the discarded
+            // runtime: those it ran lost it in `reset_cell`. They take that
+            // re-read now, and the restored cell serves them. Failed here
+            // with `DurabilityUnproven`, they were refused for a write they
+            // never made (#179).
             StopCause::Reset => {
                 set_phase(&mut self.occupied, &mut cell, Phase::Inactive);
                 if let Some(AlarmState::Firing { op, .. }) = cell.alarm {
@@ -5345,13 +5351,8 @@ impl State {
                 cell.websockets.clear();
                 if !cell.requests.is_empty() {
                     self.probe(Probe::ResetStopWithQueuedRequests);
+                    self.admit_or_queue_activation(&id, &mut cell, effects);
                 }
-                self.finish_requests(
-                    &id,
-                    &mut cell,
-                    Err(RequestError::DurabilityUnproven),
-                    effects,
-                );
             }
             StopCause::Evict { rebalance }
                 if cell.requests.is_empty() || (self.draining && rebalance) =>
@@ -5445,7 +5446,7 @@ impl State {
     /// only copy of an acknowledged write, so the core discards it with a
     /// reset stop, as a failed proof does. The next activation
     /// restores from the bucket, and the requests that waited on the failed
-    /// start get `DurabilityUnproven`.
+    /// start are served by it.
     fn runtime_stop_failed(
         &mut self,
         op: OpId,
