@@ -635,8 +635,8 @@ impl World {
     /// a bad sector; its record is lost (`Faults::lost_records`, held a
     /// lease before a repair); in the fleet posture, a fault touched any
     /// machine, which may follow the logs a restore folds; two live
-    /// machines' wall clocks are a third of a lease
-    /// apart, which lets a peer take a live owner's cell; or, for
+    /// machines' wall clocks are a third of the shortest lease apart, which
+    /// lets a peer take a live owner's cell; or, for
     /// `CapacityExhausted`, the refusing node was
     /// full or shedding at a load sample since the request was sent, as a
     /// request waiting for capacity is (an approximation: a request that
@@ -692,13 +692,14 @@ impl World {
             && p.watch
                 .last_full
                 .is_some_and(|at| at + LOAD_SAMPLE_MS >= sent_at);
-        // Clocks a step or skew left apart by the ownership margin, as
-        // after the chaos they stay: a peer may take a live owner's cell.
+        // Clocks a step or skew left apart by the ownership margin of the
+        // shortest lease, as after the chaos they stay: a peer may take a
+        // live owner's cell.
         let offsets = (self.machines.iter())
             .filter(|m| m.up())
             .map(|m| m.wall_offset_ms);
         let (low, high) = offsets.fold((i64::MAX, i64::MIN), |(l, h), o| (l.min(o), h.max(o)));
-        let apart = high.saturating_sub(low) >= (self.config.longest_ttl() / 3) as i64;
+        let apart = high.saturating_sub(low) >= (self.config.shortest_ttl() / 3) as i64;
         let lost = self.store.is_lost(&cell);
         if faulted || operated || sector || full || apart || lost {
             return;
