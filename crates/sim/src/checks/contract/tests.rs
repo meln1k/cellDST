@@ -222,6 +222,10 @@ fn each_broken_effect_is_watched() {
         cell: "c0".to_string(),
         epoch: 1,
     };
+    let unproven_route = Effect::Complete {
+        request: 1,
+        result: Err(RequestError::DurabilityUnproven),
+    };
     let unproven = Event::DurabilityChecked {
         op: 3,
         result: Err(RuntimeFailure::Failed),
@@ -237,6 +241,7 @@ fn each_broken_effect_is_watched() {
             vec![(request(1), vec![local(1), local(1)])],
         ),
         ("route-unclaimed", vec![(request(1), vec![remote(2)])]),
+        ("route-unproven", vec![(request(1), vec![unproven_route])]),
         (
             "release-unheld",
             vec![(request(1), vec![local(1), release(1)])],

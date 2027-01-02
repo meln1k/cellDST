@@ -98,6 +98,9 @@ probes! {
     /// A cleanup's final capture could not read its database, and the core
     /// discards it with a reset stop instead.
     CleanupUnreadableDiscards,
+    /// A reset's stop landed with requests queued behind it, which never
+    /// reached the discarded runtime.
+    ResetStopWithQueuedRequests,
 
     // Alarms.
     /// A handler's commit finished after its cell left the epoch it fired at.

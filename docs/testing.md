@@ -506,9 +506,9 @@ every attempt fails, and a stop that kept retrying would hold its cell in
 cleanup whose capture may be the first read to hit the bad sector, as
 system DST seed 91 found. So a cleanup reports `RuntimeStopFailed` at once
 when its capture cannot read the database, and the core answers with a
-reset stop that discards it (probe `CleanupUnreadableDiscards`); requests
-waiting on the cell get `DurabilityUnproven`, and the next activation
-restores from the bucket. `LtxRepl::release` names the failure
+reset stop that discards it (probe `CleanupUnreadableDiscards`). The next
+activation restores from the bucket and serves the requests waiting on
+the cell. `LtxRepl::release` names the failure
 (`DatabaseUnreadable`) when the final barrier fails on a device error on
 the database, which `storage::is_io_failure` decides: an SQLite I/O
 error, an `EIO` from an ltx read of the database's files or lost frames,
@@ -948,6 +948,10 @@ returns, the contract any shell relies on (`checks/contract.rs`):
 - **route-unclaimed**: the core routed a request to a node at an epoch that
   no claim of that node installed. Epoch zero, a capacity placement, names
   no owner.
+- **route-unproven**: the core refused a request's route with
+  `DurabilityUnproven`. An unrouted request has run nothing whose proof
+  could fail. A reset refused this way every request queued behind its stop
+  (#179).
 - **evicted-unproven**: the core stopped a runtime for an eviction outside
   the step that took the successful durability proof of that cell epoch.
 - **runtime-duplicated**: the core started a cell's runtime while the one

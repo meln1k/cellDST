@@ -97,6 +97,7 @@ pub enum Watched {
     /// route past the expiry of the lease the node published.
     RouteAfterPublishedExpiry,
     RouteUnclaimed,
+    RouteUnproven,
     RuntimeDuplicated,
     SocketOutlivesRuntime,
     StaleOp,
@@ -192,6 +193,7 @@ impl Watched {
             Watched::ResumedSuperseded => "resumed-superseded",
             Watched::RouteAfterPublishedExpiry => "route-after-published-expiry",
             Watched::RouteUnclaimed => "route-unclaimed",
+            Watched::RouteUnproven => "route-unproven",
             Watched::RuntimeDuplicated => "runtime-duplicated",
             Watched::SocketOutlivesRuntime => "socket-outlives-runtime",
             Watched::StaleOp => "stale-op",

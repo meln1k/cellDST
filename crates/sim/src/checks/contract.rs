@@ -13,8 +13,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use celld_logic::{
-    CasGuard, Effect, Epoch, Event, EvictionAdmission, Ledger, OpId, Phase, RequestId, Route,
-    StopCause,
+    CasGuard, Effect, Epoch, Event, EvictionAdmission, Ledger, OpId, Phase, RequestError,
+    RequestId, Route, StopCause,
 };
 
 mod books;
@@ -225,6 +225,16 @@ impl Core {
                     }
                     (Ok(Route::Remote { node, epoch, .. }), Some(cell)) => {
                         fleet.routed(who, *request, cell, node, *epoch, hits);
+                    }
+                    // **A refused route names no failed proof**: an unrouted
+                    // request has run nothing, so nothing of it awaits a
+                    // durability proof. A reset that fails the requests
+                    // queued behind its stop this way refuses work the
+                    // restored cell could serve (#179).
+                    (Err(RequestError::DurabilityUnproven), _) => {
+                        hits.hit(Watched::RouteUnproven, format!("{who} {request}"), || {
+                            format!("{who} refused request {request}'s route as unproven")
+                        });
                     }
                     (Ok(Route::Local | Route::Remote { .. }), None) | (Err(_), _) => {}
                 }
