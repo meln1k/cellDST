@@ -255,6 +255,7 @@ impl Life {
         let host_options = HostOptions {
             alarms: options.extras.alarms,
             wait_until: options.extras.drain_grace_ms > 0,
+            long_wait: options.extras.long_wait,
             plants: HostPlants {
                 ack_before_proof: options.planted(Mutation::EarlyAck),
                 silent_alarm: options.planted(Mutation::SilentAlarm),

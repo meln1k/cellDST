@@ -43,14 +43,14 @@ use script::{answer, append_log, moved, read_alarm, write_position};
 pub const EPOCH_HEADER: &str = "x-sim-epoch";
 
 /// How long an append's work runs on after its answer, with a drain grace,
-/// mostly: shorter than the shortest grace, so a drain that waits its
-/// grace out never cuts it.
+/// unless it is long: shorter than the shortest grace, so a drain that
+/// waits its grace out never cuts it.
 const WAIT_UNTIL_MS: u64 = 1_000;
 
-/// The longest an append's work runs on: one append in four draws its
-/// length up to this, longer than the longest grace, so a drain's grace
-/// can end with work running and the core cancels it
-/// (`end_drain_grace`).
+/// The longest an append's work runs on with `HostOptions::long_wait`:
+/// one append in four draws its length up to this, longer than the longest
+/// grace, so a drain's grace can end with work running and the core
+/// cancels it (`end_drain_grace`).
 const LONG_WAIT_UNTIL_MS: u64 = 15_000;
 
 /// One node's scripted cell host. Clones share the node.
@@ -112,6 +112,10 @@ pub struct HostOptions {
     /// `waitUntil` does. The `grace` extra turns it on, so a drain or a
     /// move has work to wait for.
     pub wait_until: bool,
+    /// With `wait_until`, one append in four draws its work's length up to
+    /// `LONG_WAIT_UNTIL_MS`. The `long-wait` extra turns it on, so a
+    /// drain's grace can end with work running.
+    pub long_wait: bool,
     pub plants: HostPlants,
 }
 
@@ -403,14 +407,18 @@ impl SimCellHost {
     ) -> anyhow::Result<crate::engine_api::HttpResponse> {
         // With the `grace` extra, an append leaves work running after its
         // answer, as a `waitUntil` does, so a drain or a move has work to
-        // wait for: mostly shorter than the shortest grace, sometimes longer
-        // than the longest. Without the extra no task is spawned and no
-        // length drawn, and the run's trace does not change.
+        // wait for: shorter than the shortest grace, and with the
+        // `long-wait` extra sometimes longer than the longest. Without the
+        // `grace` extra no task is spawned, and without `long-wait` no
+        // length is drawn, so neither changes the run's trace while off.
         if request.method == "POST" && self.inner.options.wait_until {
             let began_ms = (self.inner.world_ms)();
-            let wait_ms = match moonpool_sim::sim_random_range_or_default(0..4_u64) {
-                0 => moonpool_sim::sim_random_range_or_default(WAIT_UNTIL_MS..LONG_WAIT_UNTIL_MS),
-                _ => WAIT_UNTIL_MS,
+            let long = self.inner.options.long_wait
+                && moonpool_sim::sim_random_range_or_default(0..4_u64) == 0;
+            let wait_ms = if long {
+                moonpool_sim::sim_random_range_or_default(WAIT_UNTIL_MS..LONG_WAIT_UNTIL_MS)
+            } else {
+                WAIT_UNTIL_MS
             };
             let epoch = self.published(&cell).ok().map(|resident| resident.epoch);
             (self.inner.lifecycle.lock().unwrap().work).push(Work {

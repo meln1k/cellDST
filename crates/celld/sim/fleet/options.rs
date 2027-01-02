@@ -245,6 +245,10 @@ pub(super) struct Extras {
     /// The `mixed-ttl` extra: the seed of the stream each machine's lease
     /// TTL (`CELLD_TTL_MS`) is drawn from ([`Extras::ttl_ms`]).
     pub(super) mixed_ttl: Option<u64>,
+    /// The `long-wait` extra: with `grace`, one append in four leaves
+    /// `waitUntil` work of a drawn length up to 15 s, longer than the
+    /// longest grace (`HostOptions::long_wait`).
+    pub(super) long_wait: bool,
     /// The `far-alarms` extra, which turns on `alarms` too: a tenth of the
     /// arms are due past year 9999, as a `setAlarm` of a far JavaScript
     /// `Date` is.
@@ -270,7 +274,15 @@ impl Extras {
     /// keeps the subset and the trace it had before they joined the swarm.
     /// Each is on in a quarter of the seeds: a stall or a scale-in makes a
     /// run slower to judge and noisier, and most seeds should run without.
-    const LATER_NAMES: [&'static str; 5] = ["dup", "stall", "preserve", "scale", "mixed-ttl"];
+    /// A new one is appended, so each earlier one keeps its draw.
+    const LATER_NAMES: [&'static str; 6] = [
+        "dup",
+        "stall",
+        "preserve",
+        "scale",
+        "mixed-ttl",
+        "long-wait",
+    ];
 
     fn set(&mut self, name: &str, seed: u64) {
         match name {
@@ -287,6 +299,7 @@ impl Extras {
             "preserve" => self.preserve = true,
             "scale" => self.scale = true,
             "mixed-ttl" => self.mixed_ttl = Some(seed),
+            "long-wait" => self.long_wait = true,
             // Far alarms are alarms: without them there is nothing to move.
             "far-alarms" => (self.alarms, self.far_alarms) = (true, true),
             // From a stream of its own.
