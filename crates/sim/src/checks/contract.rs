@@ -13,8 +13,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use celld_logic::{
-    CasGuard, Effect, Epoch, Event, EvictionAdmission, Ledger, OpId, Phase, RequestId, Route,
-    StopCause,
+    CasGuard, Effect, Epoch, Event, EvictionAdmission, Ledger, OpId, Phase, RequestError,
+    RequestId, Route, StopCause,
 };
 
 use super::{ledger, Checker, Hits, Installed};
@@ -187,6 +187,16 @@ impl Core {
                     }
                     (Ok(Route::Remote { node, epoch, .. }), Some(cell)) => {
                         fleet.routed(who, *request, cell, node, *epoch, hits);
+                    }
+                    // **A refused route names no failed proof**: an unrouted
+                    // request has run nothing, so nothing of it awaits a
+                    // durability proof. A reset that fails the requests
+                    // queued behind its stop this way refuses work the
+                    // restored cell could serve (#179).
+                    (Err(RequestError::DurabilityUnproven), _) => {
+                        hits.hit("route-unproven", format!("{who} {request}"), || {
+                            format!("{who} refused request {request}'s route as unproven")
+                        });
                     }
                     (Ok(Route::Local | Route::Remote { .. }), None) | (Err(_), _) => {}
                 }
@@ -880,6 +890,10 @@ mod tests {
             cell: "c0".to_string(),
             epoch: 1,
         };
+        let unproven_route = Effect::Complete {
+            request: 1,
+            result: Err(RequestError::DurabilityUnproven),
+        };
         let unproven = Event::DurabilityChecked {
             op: 3,
             result: Err(RuntimeFailure::Failed),
@@ -895,6 +909,7 @@ mod tests {
                 vec![(request(1), vec![local(1), local(1)])],
             ),
             ("route-unclaimed", vec![(request(1), vec![remote(2)])]),
+            ("route-unproven", vec![(request(1), vec![unproven_route])]),
             (
                 "release-unheld",
                 vec![(request(1), vec![local(1), release(1)])],
