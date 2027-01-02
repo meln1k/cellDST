@@ -3,7 +3,7 @@
 // Injected lazily into the generated stub module, so an isolate that never
 // imports it pays nothing.
 (() => {
-  const withSignal = (ms, value, options, schedule) =>
+  const setTimeout_ = (ms, value, options) =>
     new Promise((resolve, reject) => {
       const signal = options && options.signal;
       if (signal && signal.aborted) {
@@ -11,24 +11,20 @@
         return;
       }
       let onAbort;
-      const id = schedule(() => {
+      const id = __celld.__setTimer(() => {
         if (signal && onAbort) signal.removeEventListener("abort", onAbort);
         resolve(value);
       }, Number(ms) || 0);
       if (signal) {
         onAbort = () => {
-          globalThis.clearTimeout(id);
+          __celld.__clearTimer(id);
           reject(signal.reason);
         };
         signal.addEventListener("abort", onAbort, { once: true });
       }
     });
 
-  const setTimeout_ = (ms, value, options) =>
-    withSignal(ms, value, options, globalThis.setTimeout);
-
-  const setImmediate_ = (value, options) =>
-    withSignal(0, value, options, globalThis.setTimeout);
+  const setImmediate_ = (value, options) => setTimeout_(0, value, options);
 
   // Yields once per interval until the caller stops iterating or aborts.
   async function* setInterval_(ms, value, options) {
