@@ -349,14 +349,26 @@ impl World {
         if !self.calm_for(after, Item::Depart) {
             return;
         }
+        if self.t >= self.config.duration_ms {
+            // The fleet settled too late for it: the departure would fall
+            // in the probe, and a crashed node's recovery claims hold its
+            // log for longer than the probe waits (swarm 208).
+            return;
+        }
         let up: Vec<usize> = (0..self.machines.len())
             .filter(|&n| {
                 let m = &self.machines[n];
                 m.up() && !m.retired && m.proc().shutdown.is_none()
             })
             .collect();
-        // Someone must stay.
-        if up.len() < 2 {
+        // Someone must stay, and someone who can keep a lease: the
+        // slow-mono node cannot (swarm 4434). Without a slow-mono node
+        // this keeps every node up.
+        let slow = self.config.slow_mono_node;
+        let up: Vec<usize> = (up.iter().copied())
+            .filter(|&n| up.iter().any(|&o| o != n && Some(o) != slow))
+            .collect();
+        if up.is_empty() {
             return;
         }
         let r = &mut self.extra_rngs.scale_in;
@@ -472,6 +484,12 @@ impl World {
     pub(super) fn calm_crash(&mut self) {
         let after = self.config.calm_crash_ms.expect("calm crash");
         if !self.calm_for(after, Item::CalmCrash) {
+            return;
+        }
+        if self.t >= self.config.duration_ms {
+            // The fleet settled too late for it: a crash now would fall in
+            // the probe, which judges a fleet no fault disturbs (swarm 6677,
+            // a slow-mono node fenced again and again).
             return;
         }
         let up: Vec<usize> = (0..self.machines.len())

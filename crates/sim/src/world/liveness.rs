@@ -22,6 +22,10 @@ use super::{Item, Machine, Time, World};
 /// How long every cell has to take a write once the probe starts.
 pub(super) const PROBE_WINDOW_MS: u64 = 30_000;
 
+/// How long past the workload's end the probe waits at most for the
+/// many-cells tail's reads to settle.
+const TAIL_DRAIN_MAX_MS: u64 = 120_000;
+
 /// One thing the fleet must manage before a deadline.
 pub(super) struct Goal {
     phase: &'static str,
@@ -59,6 +63,19 @@ impl World {
         self.quiet_from.max(self.config.chaos_ms + STORE_TIMEOUT_MS)
     }
 
+    /// Whether a read of a tail cell (`Extra::ManyCells`) has not settled
+    /// yet, for at most `TAIL_DRAIN_MAX_MS` after the workload ends. A
+    /// fleet with one activation slot per node drains a backlog of tail
+    /// reads for longer than the tail stops before the end (swarm 4951).
+    fn tail_in_flight(&self) -> bool {
+        self.config.tail_cells > 0
+            && self.t < self.config.duration_ms + TAIL_DRAIN_MAX_MS
+            && self
+                .ops
+                .values()
+                .any(|op| self.tail_names.contains(&op.cell))
+    }
+
     fn audit_window(&self) -> u64 {
         4 * self.config.ttl_ms + PROBE_WINDOW_MS
     }
@@ -68,6 +85,13 @@ impl World {
             // A late pause, partition or restart is still under way. What
             // the fleet does before it ends is the fault's doing.
             self.after(self.quiet_from - self.t, Item::Probe);
+            return;
+        }
+        if self.tail_in_flight() {
+            // The many-cells tail's last reads still queue, bounce and
+            // retry behind each other: a probe cell would wait behind the
+            // workload, not the fleet.
+            self.after(1_000, Item::Probe);
             return;
         }
         self.judge_bucket_budget();

@@ -843,6 +843,9 @@ run with it.
   simulated shell.
 - **scale-in** (`departed-member-released`): once the fleet settles, a node
   leaves for good, by a crash or a drain, and no supervisor restarts it.
+  Never the last node that can keep a lease (the slow-mono node cannot,
+  swarm 4434), and never once the probe is due: a crashed node's recovery
+  claims hold its log for 30 s, the whole probe window (swarm 208).
   Its member fate is decided `ttl + max(3·ttl, 20 s)` after it left
   (`Machine::gone_from`, production's member-fate grace): until then the
   fold model counts it undecided, and `takeover-slow`'s fleet-posture
@@ -860,7 +863,9 @@ run with it.
 - **calm-crash** (`takeover-within-bound`): a process crashes once the fleet
   has settled, with no other fault under way, and restarts as after any
   crash, so `takeover-slow` judges takeovers no fault excuses
-  (`REACH calm-takeover-judged`).
+  (`REACH calm-takeover-judged`). A fleet that settles only once the probe
+  is due gets no calm crash: it would fall in the probe (swarm 6677 and
+  8110, where the slow-mono node with the short TTL kept halting).
 - **slow-mono** (`clock-envelope-enforced`): one machine's monotonic clock
   runs at a quarter speed (`SimConfig::slow_mono_node`; the older
   `Faults::slow_mono_clock` slows every machine's, and then no node keeps a
@@ -910,7 +915,10 @@ run with it.
   for in the last 10 s. Today's core keeps an entry for every cell it ever
   saw, so it fires in most many-cells seeds, as the catalog expects by
   reading. The tail reads stop 45 s before the run ends, and the run is 45 s
-  longer for it.
+  longer for it; the probe then waits, for up to two minutes, until no tail
+  read is in flight. A fleet with one activation slot per node still
+  queues, bounces and retries tail reads 45 s later, and a probe cell would
+  wait behind them (swarm 4951, 4999 and 6985).
 
 The next properties judge the core alone, at every step of every process:
 `Checker::core_asked` takes the event before the core does, and
@@ -2075,6 +2083,18 @@ The core at the pinned `main` revision fails some seeds.
   as zero yield (swarm 34741, after a pause). Most wedges left, 34 of 38 in
   100,000 seeds, never take the futility stop, and are not traced yet
   (swarm 2515).
+- **A condemned heap's swap that waits on work it admitted after its
+  cancel** (**liveness**, and **condemned-heap-kept** watched; swarm 3546,
+  with the streams extra). A condemned heap forces its cells' swap, which
+  cancels the cell's work once, from a snapshot (`pump_swap`), and then
+  waits for the cell's activity to end (`swap_safe_point`). A message on a
+  hibernatable WebSocket still reaches a handler on the quiescing cell
+  (`websocket_request` checks only that the cell is resident), and once the
+  swap has cancelled, every gate request is refused until it finishes
+  (`gate_request`). A handler that streams, calls `storage.sync()` or
+  fetches waits on a gate the swap holds shut, and the swap waits on the
+  handler, so the cell is never served again. A fix would refuse such a
+  message on a quiescing cell, so that it queues for the new runtime.
 
 Three shell bugs fail no check, and the simulator models each as production
 behaves.
