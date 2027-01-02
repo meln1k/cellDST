@@ -620,6 +620,8 @@ pub mod websocket;
 use crate::host_channels::GateRefusal;
 pub(crate) use websocket::WebSocketService;
 pub use websocket::*;
+pub mod tunnel_upgrade;
+pub use tunnel_upgrade::{claim_tunnel_upgrade, park_tunnel_upgrade};
 use websocket::{
     ws_capture_begin, ws_capture_discard, ws_capture_flush_touched, ws_capture_set_promise,
     ws_capture_take, ws_close_request_sockets,
@@ -6811,11 +6813,14 @@ fn op_svc_call_impl(
         reply: tx,
     };
     let stream_service = http_stream_service();
+    let caller = Arc::downgrade(&event_context(scope));
     let id = asyncrt::enqueue(async move {
         let mut cancel_guard = cancel_guard;
         gated_channel_send(gate, &SVC_CALL_TX, request, "no service binding channel").await?;
         let result = match rx.await {
-            Ok(Ok(response)) => encode_http_response(response, &stream_service),
+            Ok(Ok(response)) => {
+                tunnel_upgrade::encode_for_caller(&caller, response, &stream_service)
+            }
             Ok(Err(error)) => Err(format!("{error}")),
             Err(error) => Err(format!("service dropped: {error}")),
         };
@@ -7472,7 +7477,7 @@ fn op_loader_fetch(
                 websocket::park_worker_websocket_handoff(worker, &caller),
             ));
         }
-        encode_http_response(response, &stream_service)
+        tunnel_upgrade::encode_for_caller(&caller, response, &stream_service)
     });
     let response = promise_for(scope, async_id);
     if let Some(request_id) = cancel_id {
@@ -7631,6 +7636,11 @@ impl LoadedFacet {
     /// facet did not accept keeps its own route.
     fn attach_websocket(&self, response: &HttpResponse) {
         if let Some(HttpResponseWebSocket::Cell(target)) = &response.websocket {
+            if target.tunnel.is_some() {
+                // A Durable Object's socket on another node, which the facet
+                // forwards: its owner routes it.
+                return;
+            }
             ws_attach_facet(
                 target.id,
                 &self.scope,
@@ -8129,6 +8139,7 @@ fn op_facet_fetch(
     let host = FacetHost::of(loader);
     let trace = current_trace_context(scope);
     let stream_service = http_stream_service();
+    let caller = Arc::downgrade(&event_context(scope));
     let async_id = asyncrt::enqueue_on_own_task(async move {
         let facet = prepare_facet(
             host?,
@@ -8170,12 +8181,14 @@ fn op_facet_fetch(
             Ok(Ok(response)) => {
                 body_guard.disarm();
                 let socket = match &response.websocket {
-                    Some(HttpResponseWebSocket::Cell(target)) => Some(target.id),
+                    Some(HttpResponseWebSocket::Cell(target)) if target.tunnel.is_none() => {
+                        Some(target.id)
+                    }
                     _ => None,
                 };
                 facet.gate_response(socket).await?;
                 facet.attach_websocket(&response);
-                encode_http_response(response, &stream_service)
+                tunnel_upgrade::encode_for_caller(&caller, response, &stream_service)
             }
             Ok(Err(error)) => Err(format!("{error}")),
             Err(_) => match driving.await {
@@ -8476,10 +8489,13 @@ fn op_do_call_impl(
         parent: current_trace_context(scope),
     };
     let stream_service = http_stream_service();
+    let caller = Arc::downgrade(&event_context(scope));
     let id = asyncrt::enqueue(async move {
         gated_channel_send(gate, &DO_CALL_TX, request, "no proxy channel").await?;
         let result = match rx.await {
-            Ok(Ok(response)) => encode_http_response(response, &stream_service),
+            Ok(Ok(response)) => {
+                tunnel_upgrade::encode_for_caller(&caller, response, &stream_service)
+            }
             Ok(Err(e)) => Err(format!("{e}")),
             Err(e) => Err(format!("proxy dropped: {e}")),
         };
@@ -8813,11 +8829,14 @@ fn op_fetch(
             reply: tx,
         };
         let stream_service = http_stream_service();
+        let caller = Arc::downgrade(&event_context(scope));
         let id = asyncrt::enqueue(async move {
             let mut cancel_guard = cancel_guard;
             gated_channel_send(gate, &SVC_CALL_TX, request, "no service binding channel").await?;
             let result = match rx.await {
-                Ok(Ok(response)) => encode_http_response(response, &stream_service),
+                Ok(Ok(response)) => {
+                    tunnel_upgrade::encode_for_caller(&caller, response, &stream_service)
+                }
                 Ok(Err(error)) => Err(format!("{error}")),
                 Err(error) => Err(format!("globalOutbound Fetcher dropped: {error}")),
             };
@@ -10478,6 +10497,10 @@ pub struct IoContext {
     /// its event: retirement drops the registry entries, which closes
     /// the connections.
     tcp_sockets: Mutex<Vec<u64>>,
+    /// Tunneled 101s this request received and has neither returned nor
+    /// accepted (`tunnel_upgrade`). Retirement drops their
+    /// parked connections, which closes the owner's socket.
+    tunnels: Mutex<Vec<u64>>,
     /// Input-gate holds and pending acquisitions for this event.
     ///
     /// The event owns the cell and host id together, and retirement wakes a
@@ -10732,6 +10755,7 @@ impl IoContext {
             sockets: Mutex::new(Vec::new()),
             rewriters: Mutex::new(Vec::new()),
             tcp_sockets: Mutex::new(Vec::new()),
+            tunnels: Mutex::new(Vec::new()),
             input_gates: Mutex::new(InputGateClaims::default()),
             cross_entry_gates: CrossEntryGateClaims::default(),
             body_streams: Mutex::new(BTreeMap::new()),
@@ -10964,6 +10988,7 @@ impl IoContext {
         for id in tcp {
             tcp::free(id);
         }
+        tunnel_upgrade::drop_held(self);
     }
 
     #[doc(hidden)]
@@ -12054,7 +12079,10 @@ fn read_response(scope: &mut v8::PinScope, ret: v8::Local<v8::Value>) -> Result<
             websocket::transfer_worker_websocket_handoff(target.id)
                 .ok_or_else(|| anyhow!("Worker WebSocket {} is not this request's", target.id))?,
         )),
-        (Some(target), None) => Some(HttpResponseWebSocket::Cell(target)),
+        (Some(target), None) => {
+            tunnel_upgrade::release_hold(&event_context(scope), &target);
+            Some(HttpResponseWebSocket::Cell(target))
+        }
         (None, Some(worker)) => Some(HttpResponseWebSocket::Worker(worker)),
         (None, None) => None,
         (Some(_), Some(_)) => return Err(anyhow!("Worker response has two WebSocket targets")),
