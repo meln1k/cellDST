@@ -269,8 +269,8 @@ fn every_planted_bug_is_caught() {
     // repair of a dead owner's record, or of the repairer's own, takes the
     // gap, and only after a peer held the record for a lease, so few seeds
     // reach that; these are from a lost-record sweep with the mutation
-    // (`CELLD_SIM_MUTATION=ungapped-repair`); 2 of 609 seeds reached it.
-    for seed in [301, 533] {
+    // (`CELLD_SIM_MUTATION=ungapped-repair`); 2 of 1000 seeds reached it.
+    for seed in [301, 829] {
         let kinds = |options: NodeOptions| {
             let fleet = fleet(seed, options);
             (fleet.violations.iter().chain(&fleet.watched))
