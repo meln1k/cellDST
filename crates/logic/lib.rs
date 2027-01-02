@@ -5343,6 +5343,9 @@ impl State {
                 cell.alarm = None;
                 cell.alarm_wake = false;
                 cell.websockets.clear();
+                if !cell.requests.is_empty() {
+                    self.probe(Probe::ResetStopWithQueuedRequests);
+                }
                 self.finish_requests(
                     &id,
                     &mut cell,
