@@ -221,17 +221,65 @@ pub fn refresh_recovery(record: &LogRecord, claimant: &str, now_ms: u64) -> Opti
 }
 
 /// The claimant gives its claim up without sealing: a pass that refused to
-/// seal leaves the log recovering, with a heartbeat any peer reads as stale,
-/// so a boot waiting behind it takes over at once instead of waiting out
-/// the claim. `None` when the claim is no longer this node's.
+/// seal leaves the log recovering with no claimant, which any peer may take
+/// over at once, so a boot waiting behind it does not wait out the claim.
+/// `None` when the claim is no longer this node's.
 pub fn release_recovery(record: &LogRecord, claimant: &str) -> Option<LogRecord> {
     if !recovery_claimed_by(record, claimant) {
         return None;
     }
     Some(LogRecord {
+        claimant: None,
         claimed_ms: None,
         ..record.clone()
     })
+}
+
+/// What a recovery pass does with the claim on a record it just read
+/// (`claim_step`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClaimStep {
+    /// The log is sealed: there is nothing to recover.
+    Sealed,
+    /// Write `record`, which holds the claim for this node with a fresh
+    /// heartbeat, then recover. `took_over` names the stale claimant it
+    /// replaced, if any.
+    Write {
+        record: LogRecord,
+        took_over: Option<NodeId>,
+    },
+    /// Another node's claim is live.
+    WaitBehind(NodeId),
+}
+
+/// A recovery pass's first step: claim an open log, stamp a claim this
+/// node already holds (an earlier pass's heartbeat can be as old as that
+/// pass, and a claim resumed without one reads stale to a waiting boot),
+/// wait behind another node's live claim, or take over a stale one.
+pub fn claim_step(
+    record: &LogRecord,
+    claimant: &str,
+    now_ms: u64,
+    stale_after_ms: u64,
+) -> ClaimStep {
+    let write = |record: Option<LogRecord>, took_over| ClaimStep::Write {
+        record: record.expect("the claim step it was asked for"),
+        took_over,
+    };
+    match record.state {
+        LogState::Sealed => ClaimStep::Sealed,
+        LogState::Open => write(start_recovery(record, claimant, now_ms), None),
+        LogState::Recovering if recovery_claimed_by(record, claimant) => {
+            write(refresh_recovery(record, claimant, now_ms), None)
+        }
+        LogState::Recovering if recovery_claim_live(record, now_ms, stale_after_ms) => {
+            ClaimStep::WaitBehind(record.claimant.clone().unwrap_or_default())
+        }
+        LogState::Recovering => write(
+            take_over_recovery(record, claimant, now_ms, stale_after_ms),
+            record.claimant.clone(),
+        ),
+    }
 }
 
 /// Take a recovery over from a claimant whose heartbeat went stale. `None`
@@ -588,5 +636,58 @@ mod tests {
         // of degrading: the round may still complete a member.
         let shipper = Shipper::at_epoch(true, true);
         assert_eq!(fold_verdict(true, false, false, shipper), Refuse);
+    }
+
+    #[test]
+    fn a_recovery_claim_is_stamped_released_and_taken_over() {
+        const STALE: u64 = 30_000;
+        let open = LogRecord {
+            epoch: 3,
+            ensemble: ["n1".to_string()].into(),
+            tiered: 7,
+            state: LogState::Open,
+            claimant: None,
+            claimed_ms: None,
+        };
+        let claimed = |step: ClaimStep| match step {
+            ClaimStep::Write { record, .. } => record,
+            other => panic!("expected a write, got {other:?}"),
+        };
+        // n0 claims the open log at 1 s.
+        let by_n0 = claimed(claim_step(&open, "n0", 1_000, STALE));
+        assert_eq!(by_n0.claimant.as_deref(), Some("n0"));
+        // n0 resumes its own claim 20 s later: stamped now, not left as old.
+        let resumed = claimed(claim_step(&by_n0, "n0", 21_000, STALE));
+        assert_eq!(resumed.claimed_ms, Some(21_000));
+        // 20 s after the stamp n1 waits; 31 s after the claim it would not
+        // have, had n0 resumed without a stamp.
+        assert_eq!(
+            claim_step(&resumed, "n1", 41_000, STALE),
+            ClaimStep::WaitBehind("n0".into())
+        );
+        // n0 refuses to seal and releases: n1 takes over at once.
+        let released = release_recovery(&resumed, "n0").expect("n0's claim");
+        assert_eq!(
+            (released.claimant.as_deref(), released.claimed_ms),
+            (None, None)
+        );
+        assert!(release_recovery(&released, "n0").is_none());
+        match claim_step(&released, "n1", 21_001, STALE) {
+            ClaimStep::Write { record, took_over } => {
+                assert_eq!(record.claimant.as_deref(), Some("n1"));
+                assert_eq!(took_over, None);
+            }
+            other => panic!("n1 did not take the released claim: {other:?}"),
+        }
+        // A stale claim is taken over and names who held it.
+        match claim_step(&resumed, "n1", 21_000 + STALE, STALE) {
+            ClaimStep::Write { took_over, .. } => assert_eq!(took_over.as_deref(), Some("n0")),
+            other => panic!("n1 did not take the stale claim: {other:?}"),
+        }
+        let sealed = LogRecord {
+            state: LogState::Sealed,
+            ..open
+        };
+        assert_eq!(claim_step(&sealed, "n0", 0, STALE), ClaimStep::Sealed);
     }
 }

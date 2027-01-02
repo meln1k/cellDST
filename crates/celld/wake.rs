@@ -338,10 +338,6 @@ pub async fn try_hold_waker(bucket: &Bucket, node: &str, now_ms: i64, ttl_ms: i6
 pub struct WakeFlusher {
     pub core: Mutex<WakeCore>,
     settled: Mutex<BTreeMap<String, PublicationId>>,
-    /// A planted bug for the system DST: eager cleanup retires inclusively,
-    /// deleting the entry of the identity its retirement record keeps.
-    #[cfg(all(test, celld_internal_tests))]
-    pub(crate) inclusive_retire: std::sync::atomic::AtomicBool,
 }
 
 /// The alarm source and its replication proof belong to the same host.
@@ -470,8 +466,7 @@ impl WakeFlusher {
                 obsolete.insert(celld_logic::wake::entry_key(at_ms, cell, previous.id));
             }
         }
-        #[cfg(all(test, celld_internal_tests))]
-        if (self.inclusive_retire).load(std::sync::atomic::Ordering::SeqCst) {
+        if crate::plant::on(crate::plant::Plant::InclusiveWakeRetire) {
             if let Some(at_ms) = proof.0.at_ms {
                 obsolete.insert(celld_logic::wake::entry_key(at_ms, cell, proof.0.id));
             }
@@ -579,16 +574,6 @@ pub(crate) struct Collector {
     cursor: Option<String>,
 }
 
-#[cfg(all(test, celld_internal_tests))]
-thread_local! {
-    /// A planted bug for the system DST: the collector deletes only the
-    /// entry of the exact identity its cell's record names, not every
-    /// identity the record retires. A simulation runs its nodes on its own
-    /// thread, so the flag is the run's.
-    pub(crate) static COLLECTOR_EXACT_ONLY: std::cell::Cell<bool> =
-        const { std::cell::Cell::new(false) };
-}
-
 impl Collector {
     pub(crate) async fn pass(&mut self, bucket: &Bucket) -> anyhow::Result<Vec<(String, i64)>> {
         const PAGE_SIZE: usize = 128;
@@ -636,9 +621,8 @@ impl Collector {
                 let mut refresh = None;
                 for (key, entry) in entries {
                     let retired = record.is_some_and(|record| record.retires(entry.id));
-                    #[cfg(all(test, celld_internal_tests))]
                     let retired = retired
-                        && (!COLLECTOR_EXACT_ONLY.get()
+                        && (!crate::plant::on(crate::plant::Plant::CollectorExactOnly)
                             || record.is_some_and(|record| record.id == entry.id));
                     if retired {
                         // No mutation completion changes eligibility. Failure,

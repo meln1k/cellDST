@@ -980,41 +980,29 @@ pub(crate) fn is_io_failure(error: &anyhow::Error) -> bool {
     #[cfg(celld_internal_tests)]
     crate::asyncrt::shell_note(|| crate::asyncrt::ShellNote::StorageJudged {
         failure,
-        lost_frames: error.chain().any(|cause| {
-            matches!(
-                cause.downcast_ref::<celld_ltx::Error>(),
-                Some(celld_ltx::Error::LostFrames)
-            )
-        }),
+        lost_frames: error.chain().any(is_lost_frames),
         error: format!("{error:#}"),
     });
     failure
 }
 
-#[cfg(all(test, celld_internal_tests))]
-thread_local! {
-    /// A planted bug for the system DST: `is_io_failure` has no
-    /// `LostFrames` arm.
-    pub(crate) static IGNORE_LOST_FRAMES: std::cell::Cell<bool> =
-        const { std::cell::Cell::new(false) };
+/// Whether `cause` is an ltx read that found a commit's frames lost.
+fn is_lost_frames(cause: &(dyn std::error::Error + 'static)) -> bool {
+    matches!(
+        cause.downcast_ref::<celld_ltx::Error>(),
+        Some(celld_ltx::Error::LostFrames)
+    )
 }
 
 fn judge_io_failure(error: &anyhow::Error) -> bool {
-    #[cfg(all(test, celld_internal_tests))]
-    let lost_frames_arm = !IGNORE_LOST_FRAMES.get();
-    #[cfg(not(all(test, celld_internal_tests)))]
-    let lost_frames_arm = true;
+    let lost_frames_arm = !crate::plant::on(crate::plant::Plant::IgnoreLostFrames);
     // A context, as `release` adds it, is found by `downcast_ref`, not in
     // the chain.
     let marked = error
         .downcast_ref::<crate::replication::DatabaseUnreadable>()
         .is_some();
     marked || error.chain().any(|cause| {
-        (lost_frames_arm
-            && matches!(
-                cause.downcast_ref::<celld_ltx::Error>(),
-                Some(celld_ltx::Error::LostFrames)
-            ))
+        (lost_frames_arm && is_lost_frames(cause))
             || matches!(
                 cause.downcast_ref::<celld_ltx::Error>(),
                 Some(celld_ltx::Error::Io(error)) if error.raw_os_error() == Some(libc::EIO)

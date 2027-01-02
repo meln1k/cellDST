@@ -26,7 +26,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use celld_logic::drain::DrainToken;
 use celld_logic::epoch_chain::{Step, Walk, Wants};
 use celld_logic::epoch_gc::ListedEpoch;
-use celld_logic::log_tier::{self, LogRecord, LogState};
+use celld_logic::log_tier::{self, ClaimStep, LogRecord, LogState};
 use celld_logic::wake::{scan_opens, waker_may_claim, AlarmSnapshot, PublicationId, Retirement};
 use celld_logic::{
     format::BUCKET_FORMAT, CapacityPeer, CasGuard, CasOutcome, Epoch, LeaseCasOutcome,
@@ -305,9 +305,9 @@ impl Store {
     }
 
     /// `recover_serial`'s first step on `node`'s lease body, if it still
-    /// names session `generation`: claim the recovery, keep a claim this
-    /// node already holds, or take over one whose heartbeat is older than
-    /// `stale_ms` by `now_ms`. The decisions are `log_tier`'s. Every write
+    /// names session `generation` (`log_tier::claim_step`): claim the
+    /// recovery, stamp a claim this node already holds, or take over one
+    /// whose heartbeat is older than `stale_ms` by `now_ms`. Every write
     /// moves the etag, so it fences the session's own renewals too.
     pub fn claim_recovery(
         &mut self,
@@ -320,26 +320,17 @@ impl Store {
         let Some(record) = self.log_record(node, generation) else {
             return Claim::Done;
         };
-        let (claimed, outcome) = match record.state {
-            LogState::Sealed => return Claim::Done,
-            LogState::Open => (
-                log_tier::start_recovery(&record, claimant, now_ms),
-                Claim::Held,
-            ),
-            LogState::Recovering if log_tier::recovery_claimed_by(&record, claimant) => {
-                return Claim::Held
+        match log_tier::claim_step(&record, claimant, now_ms, stale_ms) {
+            ClaimStep::Sealed => Claim::Done,
+            ClaimStep::WaitBehind(claimant) => Claim::Live(claimant),
+            ClaimStep::Write { record, took_over } => {
+                self.write_log_record(node, &record);
+                match took_over {
+                    Some(stale) => Claim::TookOver(stale),
+                    None => Claim::Held,
+                }
             }
-            LogState::Recovering if log_tier::recovery_claim_live(&record, now_ms, stale_ms) => {
-                return Claim::Live(record.claimant.unwrap_or_default())
-            }
-            LogState::Recovering => (
-                log_tier::take_over_recovery(&record, claimant, now_ms, stale_ms),
-                Claim::TookOver(record.claimant.clone().unwrap_or_default()),
-            ),
-        };
-        let claimed = claimed.expect("log_tier allows the claim it was asked for");
-        self.write_log_record(node, &claimed);
-        outcome
+        }
     }
 
     /// The claimant's heartbeat (`beat_claim`). False when the claim is no

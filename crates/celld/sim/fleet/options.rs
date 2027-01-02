@@ -40,7 +40,7 @@ pub(super) enum Mutation {
     /// store).
     LostLeaseAsRejected,
     /// Eager wake cleanup deletes the entry of the identity its retirement
-    /// record keeps (`WakeFlusher::inclusive_retire`).
+    /// record keeps (`plant::Plant::InclusiveWakeRetire`).
     InclusiveWakeRetire,
     /// An alarm handler appends its marker and leaves the alarm
     /// unconsumed, so it runs again.
@@ -53,26 +53,26 @@ pub(super) enum Mutation {
     /// running work at once.
     GraceFromHandOff,
     /// `OwnLog::write` waits for a later publication than its own
-    /// (`node_log::OWN_LOG_LATER_SEQ`), so every own-log write times out.
+    /// (`Plant::OwnLogLaterSeq`), so every own-log write times out.
     OwnLogLaterSeq,
     /// Recovery's member-fate test never reads a lapsed member as long
-    /// dead (`node_log::MEMBER_NEVER_LONG_DEAD`).
+    /// dead (`Plant::MemberNeverLongDead`).
     MemberNeverLongDead,
     /// A fleet acknowledgement credits once any ensemble member confirmed
-    /// (`node_log::CREDIT_ANY_MEMBER`).
+    /// (`Plant::CreditAnyMember`).
     CreditAnyMember,
     /// The boot's fence recheck reads the node's own predecessor session as
-    /// live (`node_log::OWN_PREDECESSOR_LIVE`), so every attempt fails.
+    /// live (`Plant::OwnPredecessorLive`), so every attempt fails.
     OwnPredecessorLive,
     /// Recovery resumes its claim without a beat, declares loss without
     /// confirming the claim, and keeps it after refusing to seal
-    /// (`node_log::STALE_RECOVERY_CLAIM`).
+    /// (`Plant::StaleRecoveryClaim`).
     StaleRecoveryClaim,
     /// `is_io_failure` has no `LostFrames` arm
-    /// (`storage::IGNORE_LOST_FRAMES`).
+    /// (`plant::Plant::IgnoreLostFrames`).
     IgnoreLostFrames,
     /// Peer authentication's clock window is 1 s
-    /// (`peer_auth::NARROW_CLOCK_WINDOW`).
+    /// (`Plant::NarrowClockWindow`).
     NarrowClockWindow,
     /// The recovery listener refuses seal and tail too (a harness plant:
     /// `Serving::no_recovery_seal_tail`).
@@ -81,7 +81,7 @@ pub(super) enum Mutation {
     /// the store).
     CompactionDropsLast,
     /// The wake collector deletes only an entry of the exact identity its
-    /// cell's retirement record names (`wake::COLLECTOR_EXACT_ONLY`), so
+    /// cell's retirement record names (`plant::Plant::CollectorExactOnly`), so
     /// an entry an epoch change orphaned is never collected.
     CollectorExactOnly,
     /// The paged reader drops the newest commit's top page from its page
@@ -95,6 +95,24 @@ pub(super) enum Mutation {
 }
 
 impl Mutation {
+    /// The bug `crate::plant` plants in the shell for this mutation, if it
+    /// is one of those.
+    pub(super) fn shell_plant(self) -> Option<crate::plant::Plant> {
+        use crate::plant::Plant;
+        Some(match self {
+            Mutation::OwnLogLaterSeq => Plant::OwnLogLaterSeq,
+            Mutation::MemberNeverLongDead => Plant::MemberNeverLongDead,
+            Mutation::CreditAnyMember => Plant::CreditAnyMember,
+            Mutation::OwnPredecessorLive => Plant::OwnPredecessorLive,
+            Mutation::StaleRecoveryClaim => Plant::StaleRecoveryClaim,
+            Mutation::IgnoreLostFrames => Plant::IgnoreLostFrames,
+            Mutation::NarrowClockWindow => Plant::NarrowClockWindow,
+            Mutation::CollectorExactOnly => Plant::CollectorExactOnly,
+            Mutation::InclusiveWakeRetire => Plant::InclusiveWakeRetire,
+            _ => return None,
+        })
+    }
+
     /// The bug this plants in L0 GC, if it is one: how it rewrites a pass's
     /// plan (`crate::ltx_repl::PlantedL0Gc`).
     pub(super) fn l0_gc(self) -> Option<crate::ltx_repl::PlantedL0Gc> {

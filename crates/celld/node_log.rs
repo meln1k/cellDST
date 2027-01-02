@@ -30,10 +30,12 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::sync::Mutex;
 
+use crate::plant::{self, Plant};
 use anyhow::anyhow;
 use anyhow::Context;
 use celld_logic::log_tier;
 use celld_logic::log_tier::LogState;
+use recovery_claim::{ClaimBeat, Claimed};
 use tracing::info;
 use tracing::warn;
 
@@ -46,6 +48,7 @@ use crate::peer_auth::PeerAuth;
 
 pub(crate) mod bundles;
 mod gc;
+mod recovery_claim;
 mod recovery_progress;
 
 use bundles::BundleIndex;
@@ -338,21 +341,6 @@ pub(crate) enum RecoverMode {
     Boot,
 }
 
-/// The claimant's heartbeat while it gathers, beaten cooperatively at each
-/// step of the gather and the upload. A cooperative beat cannot race the
-/// seal, and it is deterministic under the simulated clock.
-struct ClaimBeat {
-    last_mono_ms: u64,
-}
-
-impl ClaimBeat {
-    fn new() -> Self {
-        Self {
-            last_mono_ms: mono_ms(),
-        }
-    }
-}
-
 /// Process-monotonic milliseconds for follower-health bookkeeping: latency
 /// windows and quarantine arithmetic must not jump with the wall clock.
 fn mono_ms() -> u64 {
@@ -530,30 +518,6 @@ pub struct OwnLog {
     pub write_lock: tokio::sync::Mutex<()>,
 }
 
-#[cfg(all(test, celld_internal_tests))]
-thread_local! {
-    /// Planted bugs for the system DST. A simulation runs its nodes on its
-    /// own thread, so each flag is the run's.
-    /// `OwnLog::write` waits for `applied seq > mine` instead of `>=`.
-    pub(crate) static OWN_LOG_LATER_SEQ: std::cell::Cell<bool> =
-        const { std::cell::Cell::new(false) };
-    /// Recovery's member-fate test never reads a lapsed member as long
-    /// dead, so it always may return.
-    pub(crate) static MEMBER_NEVER_LONG_DEAD: std::cell::Cell<bool> =
-        const { std::cell::Cell::new(false) };
-    /// A fleet acknowledgement credits once any member confirmed.
-    pub(crate) static CREDIT_ANY_MEMBER: std::cell::Cell<bool> =
-        const { std::cell::Cell::new(false) };
-    /// The fence recheck reads a predecessor session of this node as live.
-    pub(crate) static OWN_PREDECESSOR_LIVE: std::cell::Cell<bool> =
-        const { std::cell::Cell::new(false) };
-    /// Recovery resumes its own claim without a heartbeat, declares loss
-    /// without confirming the claim, and keeps the claim after refusing to
-    /// seal: the behaviour before the claim fix.
-    pub(crate) static STALE_RECOVERY_CLAIM: std::cell::Cell<bool> =
-        const { std::cell::Cell::new(false) };
-}
-
 impl OwnLog {
     async fn write(&self, log: Option<crate::ownership_store::NodeLogWire>) -> anyhow::Result<()> {
         #[cfg(celld_internal_tests)]
@@ -576,10 +540,7 @@ impl OwnLog {
         let seq = self.ownership.set_own_log(log);
         (self.nudge)();
         let deadline = crate::asyncrt::mono_ms().saturating_add(10_000);
-        // A planted bug for the system DST (`OWN_LOG_LATER_SEQ`): wait for
-        // a later publication than this one.
-        #[cfg(all(test, celld_internal_tests))]
-        let seq = seq + u64::from(OWN_LOG_LATER_SEQ.get());
+        let seq = seq + u64::from(plant::on(Plant::OwnLogLaterSeq));
         loop {
             if rx.borrow_and_update().1 >= seq {
                 return Ok(());
@@ -3851,9 +3812,8 @@ impl FleetShipper {
                 .flatten()
                 .collect();
             let allowed = log_tier::ack_fleet_allowed(&view, &ends, last);
-            #[cfg(all(test, celld_internal_tests))]
-            let allowed =
-                allowed || (CREDIT_ANY_MEMBER.get() && ends.values().any(|end| *end >= last));
+            let allowed = allowed
+                || (plant::on(Plant::CreditAnyMember) && ends.values().any(|end| *end >= last));
             if allowed {
                 // The activation fence: before the epoch's first fleet ack
                 // is credited, the record must set `may_have_fleet_acks`, or
@@ -4789,106 +4749,11 @@ impl NodeLogManager {
         self.recover_serial(dead, mode).await
     }
 
-    /// Refresh the claim's heartbeat once `RECOVERY_HEARTBEAT` has passed.
-    /// An error means another node took the claim over because this one
-    /// looked stale; the gather stops and the caller re-resolves.
-    async fn beat_claim(&self, dead: &str, beat: &mut ClaimBeat) -> anyhow::Result<()> {
-        if mono_ms().saturating_sub(beat.last_mono_ms) < RECOVERY_HEARTBEAT.as_millis() as u64 {
-            return Ok(());
-        }
-        // A lost CAS is a concurrent record write, not a lost claim; the
-        // next beat re-reads and refreshes again.
-        self.stamp_claim(dead).await?;
-        beat.last_mono_ms = mono_ms();
-        Ok(())
-    }
-
-    /// One heartbeat: re-read the record and, while the claim is still this
-    /// node's, CAS a fresh heartbeat into it. `Ok(false)` when the CAS lost
-    /// to a concurrent record write; an error when the claim is gone.
-    async fn stamp_claim(&self, dead: &str) -> anyhow::Result<bool> {
-        let Some(folded) = read_record(&self.bucket, dead).await? else {
-            return Ok(true);
-        };
-        let now = crate::ownership_store::now_ms();
-        let Some(refreshed) = log_tier::refresh_recovery(&folded.record, &self.node, now) else {
-            anyhow::bail!("node-log recovery for {dead} was taken over by another node");
-        };
-        Ok(write_dead_record(
-            &self.bucket,
-            dead,
-            &folded.wire,
-            &refreshed,
-            folded.may_have_fleet_acks,
-            &folded.token,
-        )
-        .await?
-        .is_some())
-    }
-
-    /// Prove the claim is still this node's before a write the claim
-    /// guards, by landing a heartbeat now. The periodic beat may be up to a
-    /// heartbeat old, and a pass that resumed an old claim may not have
-    /// beaten at all, so another node can have taken the log over since: a
-    /// loss declared then would contradict the new claimant's recovery.
-    async fn confirm_claim(&self, dead: &str, beat: &mut ClaimBeat) -> anyhow::Result<()> {
-        #[cfg(all(test, celld_internal_tests))]
-        if STALE_RECOVERY_CLAIM.get() {
-            return Ok(());
-        }
-        for _ in 0..3 {
-            if self.stamp_claim(dead).await? {
-                beat.last_mono_ms = mono_ms();
-                return Ok(());
-            }
-        }
-        anyhow::bail!("node-log recovery for {dead}: could not confirm the claim")
-    }
-
-    /// Give up this node's claim after a pass that refused to seal, so a
-    /// boot waiting behind it takes over at once. Best effort: a claim left
-    /// in place still goes stale after `RECOVERY_CLAIM_TTL`.
-    async fn release_claim(&self, dead: &str) {
-        #[cfg(all(test, celld_internal_tests))]
-        if STALE_RECOVERY_CLAIM.get() {
-            return;
-        }
-        let released = async {
-            let Some(folded) = read_record(&self.bucket, dead).await? else {
-                return anyhow::Ok(());
-            };
-            let Some(released) = log_tier::release_recovery(&folded.record, &self.node) else {
-                return Ok(());
-            };
-            write_dead_record(
-                &self.bucket,
-                dead,
-                &folded.wire,
-                &released,
-                folded.may_have_fleet_acks,
-                &folded.token,
-            )
-            .await?;
-            Ok(())
-        }
-        .await;
-        if let Err(error) = released {
-            warn!(dead, %error, "could not release the node-log recovery claim");
-        }
-    }
-
     async fn recover_serial(&self, dead: &str, mode: RecoverMode) -> anyhow::Result<()> {
-        let stale_after_ms = RECOVERY_CLAIM_TTL.as_millis() as u64;
         for _attempt in 0..5 {
             let Some(folded) = read_record(&self.bucket, dead).await? else {
                 return Ok(());
             };
-            let FoldedRead {
-                record,
-                may_have_fleet_acks,
-                token,
-                wire,
-            } = folded;
             // Re-judge deadness on the record actually being fenced: the
             // caller's verdict may be stale — an owner
             // can restart between the read that justified this call and
@@ -4896,139 +4761,25 @@ impl NodeLogManager {
             // AT the step. A live lease is an error, not a skip: the
             // caller's claim must refuse and re-resolve to routing.
             let now = crate::ownership_store::now_ms();
-            #[cfg(all(test, celld_internal_tests))]
             anyhow::ensure!(
-                !(OWN_PREDECESSOR_LIVE.get()
+                !(plant::on(Plant::OwnPredecessorLive)
                     && dead.split('/').next() == self.node.split('/').next()),
                 "refusing to fence {dead}: planted, its lease reads as live"
             );
             anyhow::ensure!(
-                wire.expires_ms <= now,
+                folded.wire.expires_ms <= now,
                 "refusing to fence {dead}: its lease is live again (expires in {}ms)",
-                wire.expires_ms.saturating_sub(now)
+                folded.wire.expires_ms.saturating_sub(now)
             );
             // No justification pin: the record is keyed by session, so a
             // revived process writes a NEW key and can never step this one.
             // The only concurrent writer is a rival recoverer, and every
             // recovery step is a CAS or an idempotent upload — a lost CAS
             // re-reads and converges on the rival's outcome.
-            match record.state {
-                LogState::Sealed => return Ok(()),
-                LogState::Open => {
-                    let Some(recovering) = log_tier::start_recovery(&record, &self.node, now)
-                    else {
-                        continue;
-                    };
-                    if write_dead_record(
-                        &self.bucket,
-                        dead,
-                        &wire,
-                        &recovering,
-                        may_have_fleet_acks,
-                        &token,
-                    )
-                    .await?
-                    .is_none()
-                    {
-                        continue; // lost the CAS; re-read
-                    }
-                }
-                // This node's own claim, left by an earlier pass that did
-                // not seal. Its heartbeat can be as old as that pass, and
-                // the pass below beats only after `RECOVERY_HEARTBEAT`, so
-                // stamp it now: a claim resumed without a beat reads stale
-                // to a waiting boot, which takes it over mid-pass.
-                LogState::Recovering if log_tier::recovery_claimed_by(&record, &self.node) => {
-                    #[cfg(all(test, celld_internal_tests))]
-                    let stamp = !STALE_RECOVERY_CLAIM.get();
-                    #[cfg(not(all(test, celld_internal_tests)))]
-                    let stamp = true;
-                    if stamp {
-                        let Some(refreshed) = log_tier::refresh_recovery(&record, &self.node, now)
-                        else {
-                            continue;
-                        };
-                        if write_dead_record(
-                            &self.bucket,
-                            dead,
-                            &wire,
-                            &refreshed,
-                            may_have_fleet_acks,
-                            &token,
-                        )
-                        .await?
-                        .is_none()
-                        {
-                            continue; // lost the CAS; re-read
-                        }
-                    }
-                }
-                LogState::Recovering
-                    if log_tier::recovery_claim_live(&record, now, stale_after_ms) =>
-                {
-                    // The Open -> Recovering CAS elects one reader, and its
-                    // heartbeat is the proof it is still reading. A sweep
-                    // leaves it alone. A boot cannot go on without the seal,
-                    // so it waits; the wait ends when the log seals or the
-                    // heartbeat goes stale, and the next pass takes over.
-                    let claimant = record.claimant.clone().unwrap_or_default();
-                    if mode == RecoverMode::Sweep {
-                        info!(dead, claimant, "another node is recovering this log");
-                        return Ok(());
-                    }
-                    let waited_from = mono_ms();
-                    let mut reported = waited_from;
-                    loop {
-                        crate::asyncrt::sleep(RECOVERY_CLAIM_POLL).await;
-                        let Some(current) = read_record(&self.bucket, dead).await? else {
-                            return Ok(());
-                        };
-                        let now = crate::ownership_store::now_ms();
-                        if current.record.state == LogState::Sealed {
-                            return Ok(());
-                        }
-                        if !log_tier::recovery_claim_live(&current.record, now, stale_after_ms) {
-                            break;
-                        }
-                        if mono_ms().saturating_sub(reported)
-                            >= RECOVERY_WAIT_REPORT.as_millis() as u64
-                        {
-                            reported = mono_ms();
-                            info!(
-                                dead,
-                                claimant,
-                                waited_ms = mono_ms().saturating_sub(waited_from),
-                                "waiting behind another node's live recovery"
-                            );
-                        }
-                    }
-                    continue;
-                }
-                LogState::Recovering => {
-                    let Some(taken) =
-                        log_tier::take_over_recovery(&record, &self.node, now, stale_after_ms)
-                    else {
-                        continue;
-                    };
-                    warn!(
-                        dead,
-                        stale_claimant = record.claimant.as_deref().unwrap_or("none"),
-                        "taking over a stale recovery claim"
-                    );
-                    if write_dead_record(
-                        &self.bucket,
-                        dead,
-                        &wire,
-                        &taken,
-                        may_have_fleet_acks,
-                        &token,
-                    )
-                    .await?
-                    .is_none()
-                    {
-                        continue; // lost the CAS; re-read
-                    }
-                }
+            match self.claim(dead, mode, &folded, now).await? {
+                Claimed::Done => return Ok(()),
+                Claimed::Retry => continue,
+                Claimed::Held => {}
             }
             let mut beat = ClaimBeat::new();
             let Some(folded) = read_record(&self.bucket, dead).await? else {
@@ -5073,8 +4824,7 @@ impl NodeLogManager {
                     &lease,
                     Ok(Some(lease)) if lease.expires_ms.saturating_add(grace_ms) < now
                 );
-                #[cfg(all(test, celld_internal_tests))]
-                let lease_long_dead = lease_long_dead && !MEMBER_NEVER_LONG_DEAD.get();
+                let lease_long_dead = lease_long_dead && !plant::on(Plant::MemberNeverLongDead);
                 let addr = match lease {
                     Ok(Some(lease)) => Some(lease.addr),
                     _ => None,
@@ -5232,10 +4982,14 @@ impl NodeLogManager {
             ) {
                 log_tier::FoldVerdict::Fold => {}
                 log_tier::FoldVerdict::Refuse => {
-                    // The next pass is a maintenance tick away, as long as
-                    // the claim's lifetime: holding it in between left a
-                    // boot of this log waiting out the whole claim.
-                    self.release_claim(dead).await;
+                    // A sweep's next pass is a maintenance tick away, as
+                    // long as the claim's lifetime: holding it in between
+                    // left a boot of this log waiting out the whole claim. A
+                    // boot keeps its claim through its backoff and resumes
+                    // it, so no sweeping peer takes the log from under it.
+                    if mode == RecoverMode::Sweep {
+                        self.release_claim(dead).await;
+                    }
                     anyhow::bail!(
                         "node-log recovery for {dead}: no complete true witness among {:?} and \
                          {inconclusive} member(s) undecided; refusing to seal while \

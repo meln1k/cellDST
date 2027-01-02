@@ -3219,10 +3219,8 @@ The extras so far:
   `close_for_reload`, `prune_stale_live`), check `app.healthy()`, write the
   marker, and `shutdown_local_within`. The replacement reads the marker
   (`take_clean_reload_generation`) and passes it to the actor as `main`
-  does. `LtxRepl::close_for_reload` checks the closed database's metadata
-  synchronously on its async path, which the simulated disk refuses, so a
-  `cfg(all(test, celld_internal_tests))` arm makes the same check in a
-  storage job. Watched: **clean-reload-abandoned** (a preserve that
+  does. `LtxRepl::close_for_reload` checks the closed database's metadata in a
+  storage job, in production and here alike. Watched: **clean-reload-abandoned** (a preserve that
   drained and sealed wrote no marker; a lost lease, the deadline and a
   bucket fault on a final upload are excused), **clean-reload-unused**
   (the next process found no marker, with no wipe between),

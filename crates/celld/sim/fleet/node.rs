@@ -298,26 +298,15 @@ impl Life {
             host.set_unconsumed_alarm(options.planted(Mutation::UnconsumedAlarm));
             // `main.rs` installs the arm gate beside the bucket client.
             let flusher = crate::wake::WakeFlusher::new();
-            (flusher.inclusive_retire).store(
-                options.planted(Mutation::InclusiveWakeRetire),
-                Ordering::SeqCst,
-            );
-            crate::wake::COLLECTOR_EXACT_ONLY.set(options.planted(Mutation::CollectorExactOnly));
             crate::wake_entry::set_arm_gate(crate::wake_entry::ArmGate {
                 bucket: bucket.clone(),
                 flusher: Arc::new(flusher),
             });
         }
         run.hosted(&node, &host);
-        // The planted bugs that live in the shell's thread-local flags:
-        // each boot sets every one, so no run inherits another's.
-        crate::node_log::OWN_LOG_LATER_SEQ.set(options.planted(Mutation::OwnLogLaterSeq));
-        crate::node_log::MEMBER_NEVER_LONG_DEAD.set(options.planted(Mutation::MemberNeverLongDead));
-        crate::node_log::CREDIT_ANY_MEMBER.set(options.planted(Mutation::CreditAnyMember));
-        crate::node_log::OWN_PREDECESSOR_LIVE.set(options.planted(Mutation::OwnPredecessorLive));
-        crate::node_log::STALE_RECOVERY_CLAIM.set(options.planted(Mutation::StaleRecoveryClaim));
-        crate::storage::IGNORE_LOST_FRAMES.set(options.planted(Mutation::IgnoreLostFrames));
-        crate::peer_auth::NARROW_CLOCK_WINDOW.set(options.planted(Mutation::NarrowClockWindow));
+        // The planted bug that lives in the shell (`crate::plant`): each
+        // boot sets it, so no run inherits another's.
+        crate::plant::set(options.planted.and_then(Mutation::shell_plant));
         let ttl_ms = ttl_of(&options, &node);
         // `main` reads the clean-reload marker its predecessor's preserve
         // left before it builds the actor; only the preserve extra writes
