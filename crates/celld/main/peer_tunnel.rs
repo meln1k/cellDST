@@ -173,11 +173,11 @@ async fn serve_do(upgraded: hyper::upgrade::Upgraded, app: AppHandle) {
                     .and_then(celld::js::parse_request_id),
                 capacity_handoff: inner.headers().get(HANDOFF_HEADER).is_some(),
             };
-            // A tunneled upgrade is the client's own handshake, so the
-            // owner answers it directly: fastwebsockets computes the 101
-            // for the client's key, and the inner connection becomes the
-            // socket the cell speaks — the same machinery a locally
-            // connected client gets.
+            // A tunneled upgrade is a handshake the calling node wrote
+            // (`HANDSHAKE_HEADERS`), so the owner answers it directly:
+            // fastwebsockets computes the 101 for its key, and the inner
+            // connection becomes the socket the cell speaks, the same
+            // machinery a locally connected client gets.
             let client_upgrade = if fastwebsockets::upgrade::is_upgrade_request(&inner) {
                 match fastwebsockets::upgrade::upgrade(&mut inner) {
                     Ok(pair) => Some(pair),
@@ -243,17 +243,24 @@ async fn serve_do(upgraded: hyper::upgrade::Upgraded, app: AppHandle) {
                 return Ok(peer_response(refusal));
             };
             // The cell accepted: hand the inner stream to the same socket
-            // task a local client gets, and answer with the real 101. The
-            // Worker's application headers ride along; the sidecars and
-            // the hop framing die here.
-            tokio::spawn(async move {
-                match upgrade.await {
-                    Ok(socket) => super::websocket::websocket_task(app, target, socket).await,
-                    Err(error) => {
-                        eprintln!("celld tunneled upgrade failed: {error}");
-                    }
+            // task a local client gets, and answer with the real 101. A
+            // tunneled 101 that the object forwards from another node
+            // splices to it there. The Worker's application headers ride
+            // along; the sidecars and the hop framing die here.
+            let websocket = match super::websocket::PendingWebSocket::new(
+                HttpResponseWebSocket::Cell(target),
+            ) {
+                Ok(websocket) => websocket,
+                Err(error) => {
+                    return Ok(peer_response(response(
+                        StatusCode::BAD_GATEWAY,
+                        format!("tunneled upgrade: {error:#}"),
+                    )));
                 }
-            });
+            };
+            tokio::spawn(super::websocket::run_websocket_upgrade(
+                app, upgrade, websocket,
+            ));
             let (accept_parts, _) = accept.into_parts();
             let mut answer = Response::from_parts(
                 accept_parts,
@@ -379,6 +386,17 @@ async fn establish(peer: &Peer<'_>, kind: &'static str) -> anyhow::Result<Tunnel
     Ok(sender)
 }
 
+/// The fields of an RFC 6455 handshake that the tunnel writes itself.
+///
+/// A Worker's `stub.fetch()` asks for a socket with `Upgrade: websocket`
+/// alone, as workerd's `fetch()` does: there KJ's `openWebSocket` writes the
+/// connection fields and a fresh key whatever the caller sent. The owner
+/// answers a tunneled upgrade as an HTTP handshake and refuses one without
+/// these fields, so the tunnel writes them the same way. Nothing reads the
+/// key's proof: a returned 101 regenerates it for the client's own key, and
+/// an accepted socket has no client to prove it to.
+const HANDSHAKE_HEADERS: [&str; 3] = ["connection", "sec-websocket-key", "sec-websocket-version"];
+
 fn inner_request(
     control: &TunnelControl,
     url: &str,
@@ -387,14 +405,23 @@ fn inner_request(
     body: TunnelBody,
 ) -> anyhow::Result<Request<TunnelBody>> {
     let mut inner = Request::builder().method(method).uri(url);
+    let upgrade = requests_websocket_upgrade(headers);
+    let reserved =
+        |names: &[&str], name: &str| names.iter().any(|field| field.eq_ignore_ascii_case(name));
     for (name, value) in headers {
-        if CONTROL_HEADERS
-            .iter()
-            .any(|reserved| reserved.eq_ignore_ascii_case(name))
-        {
+        if reserved(&CONTROL_HEADERS, name) || (upgrade && reserved(&HANDSHAKE_HEADERS, name)) {
             continue;
         }
         inner = inner.header(name.as_str(), value.as_str());
+    }
+    if upgrade {
+        inner = inner
+            .header(hyper::header::CONNECTION, "upgrade")
+            .header(
+                hyper::header::SEC_WEBSOCKET_KEY,
+                fastwebsockets::handshake::generate_key(),
+            )
+            .header(hyper::header::SEC_WEBSOCKET_VERSION, "13");
     }
     inner = inner.header(SCOPE_HEADER, control.scope.as_str());
     if let Some(name) = &control.name {
@@ -622,31 +649,6 @@ pub(crate) async fn rpc(
     .await
 }
 
-/// The owner half of a tunneled WebSocket 101, parked until the caller's own
-/// client socket finishes upgrading.
-static TUNNEL_UPGRADES: std::sync::OnceLock<
-    std::sync::Mutex<BTreeMap<u64, hyper::upgrade::OnUpgrade>>,
-> = std::sync::OnceLock::new();
-static NEXT_TUNNEL_UPGRADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-
-pub(crate) fn park_upgrade(upgrade: hyper::upgrade::OnUpgrade) -> u64 {
-    let id = NEXT_TUNNEL_UPGRADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    TUNNEL_UPGRADES
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap()
-        .insert(id, upgrade);
-    id
-}
-
-fn remove_upgrade(parked: u64) -> Option<hyper::upgrade::OnUpgrade> {
-    TUNNEL_UPGRADES
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap()
-        .remove(&parked)
-}
-
 /// Own one parked upgrade after its numeric id returns from JavaScript.
 ///
 /// The id itself releases nothing. Binding it to this value makes every early
@@ -657,7 +659,7 @@ pub(crate) struct TunnelUpgradeClaim {
 }
 
 pub(crate) fn claim_upgrade(parked: u64) -> anyhow::Result<TunnelUpgradeClaim> {
-    let upgrade = remove_upgrade(parked)
+    let upgrade = celld::js::claim_tunnel_upgrade(parked)
         .ok_or_else(|| anyhow::anyhow!("tunneled upgrade {parked} is gone"))?;
     Ok(TunnelUpgradeClaim { upgrade })
 }

@@ -9,6 +9,9 @@
 //! outbound — and they differ only in what sits on the far end.
 use super::*;
 
+#[path = "websocket_bind.rs"]
+mod bind;
+
 /// Where the events of one socket go.
 ///
 /// Resolved once, when the socket's task starts, and passed to every event of
@@ -272,16 +275,17 @@ async fn finish_websocket(
 /// data: dropping it releases nothing. A rejection that only returns an error
 /// status therefore leaks the registration and the count for the life of the
 /// process, and the Worker never sees a close. A remote target is registered on
-/// the owner node instead, so the entry node has nothing to release — the same
-/// split that the upgrade-failure path makes. 1006 is the code for a connection
+/// the owner node instead, so this node releases only the parked connection,
+/// and the owner sees its client hang up. 1006 is the code for a connection
 /// that closed without a close frame, which is exactly what happened.
 pub(super) async fn reject_accepted_websocket(
     app: &AppHandle,
     target: &celld::js::WsTarget,
     reason: &str,
 ) {
-    if target.tunnel.is_none() {
-        finish_websocket(app, target, 1006, reason.to_string(), false).await;
+    match target.tunnel {
+        Some(parked) => drop(celld::js::claim_tunnel_upgrade(parked)),
+        None => finish_websocket(app, target, 1006, reason.to_string(), false).await,
     }
 }
 
@@ -330,7 +334,7 @@ pub(super) async fn refuse_websocket_without_upgrade(
 /// Keep the response shape in one value through every validation and executor
 /// exit. A tunneled response attaches its parked connection lifetime here,
 /// so dropping an unfinished response cannot leave host state behind.
-enum PendingWebSocket {
+pub(super) enum PendingWebSocket {
     Worker(celld::js::websocket::WorkerWebSocket),
     Cell(celld::js::WsTarget),
     Tunnel {
@@ -340,7 +344,7 @@ enum PendingWebSocket {
 }
 
 impl PendingWebSocket {
-    fn new(websocket: HttpResponseWebSocket) -> anyhow::Result<Self> {
+    pub(super) fn new(websocket: HttpResponseWebSocket) -> anyhow::Result<Self> {
         Ok(match websocket {
             HttpResponseWebSocket::Worker(worker) => Self::Worker(worker),
             HttpResponseWebSocket::Cell(target) => match target.tunnel {
@@ -464,6 +468,27 @@ impl OutboundWebSocketSink {
         }
     }
 
+    /// Carry frames between `socket`, a client's connection, and this sink
+    /// until either side closes, then tell the sink how it closed.
+    ///
+    /// Ping and Close are answered by the reader's auto-pong and auto-close,
+    /// as the previous client library also did unprompted. The pump writes
+    /// those replies on the same socket.
+    async fn pump<S>(
+        &self,
+        websocket: u64,
+        socket: fastwebsockets::WebSocket<S>,
+        outputs: &mut mpsc::UnboundedReceiver<celld::js::WsOut>,
+    ) where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    {
+        let (close, writer) =
+            pump_cell_socket(socket, outputs, true, |data| self.message(websocket, data)).await;
+        let (code, reason, was_clean) = close.state;
+        let _ = self.closed(websocket, code, reason, was_clean).await;
+        drop(writer);
+    }
+
     /// Register the socket before any event of it can be dispatched. A
     /// facet's socket takes its record in the same insertion, so the
     /// registry never holds it under the facet's scope without the route.
@@ -476,170 +501,6 @@ impl OutboundWebSocketSink {
             celld::js::ws_register_outbound(websocket, socket.scope(), facet);
         }
     }
-}
-
-/// Carry frames between a loaded Worker's socket and the client end its
-/// caller accepted, after a Worker Loader fetch answered with a 101.
-///
-/// Both ends are isolate-polled, so each direction moves a socket's output
-/// into the other's pull queue: the exchange `worker_websocket_task` runs
-/// with an external client, here with a caller in this process. The loaded
-/// socket learns how it closed, as it does there; the caller learns of a
-/// close the loaded Worker sent.
-async fn worker_websocket_pipe(
-    id: u64,
-    worker: celld::js::WorkerWebSocket,
-    pull: Option<celld::js::WsPullSender>,
-    reply: tokio::sync::oneshot::Sender<anyhow::Result<celld::js::OutboundWsOpen>>,
-) -> anyhow::Result<()> {
-    use celld::js::{WsOut, WsPull};
-    let Some(pull) = pull else {
-        let _ = reply.send(Err(anyhow::anyhow!(
-            "a bound WebSocket target needs an isolate queue"
-        )));
-        return Ok(());
-    };
-    let inbound = worker.inbound();
-    // Both registrations flush what each end sent before the pipe existed.
-    let (caller_tx, mut from_caller) = mpsc::unbounded_channel();
-    let (loaded_tx, mut from_loaded) = mpsc::unbounded_channel();
-    celld::js::ws_register(id, caller_tx);
-    celld::js::ws_register(worker.id(), loaded_tx);
-    let _ = reply.send(Ok(celld::js::OutboundWsOpen {
-        protocol: None,
-        declined: None,
-    }));
-    // A side that ends without a close frame retired with its request.
-    let mut close = (1006, String::new(), false);
-    loop {
-        celld::asyncrt::select! {
-            frame = from_caller.recv() => match frame {
-                Some(WsOut::Text(text)) => {
-                    if inbound.send(WsPull::Text(text)).await.is_err() { break; }
-                }
-                Some(WsOut::Binary(bytes)) => {
-                    if inbound.send(WsPull::Binary(bytes)).await.is_err() { break; }
-                }
-                Some(WsOut::Close(code, reason)) => {
-                    close = (code, reason, true);
-                    break;
-                }
-                None => break,
-            },
-            frame = from_loaded.recv() => match frame {
-                Some(WsOut::Text(text)) => {
-                    if pull.send(WsPull::Text(text)).await.is_err() { break; }
-                }
-                Some(WsOut::Binary(bytes)) => {
-                    if pull.send(WsPull::Binary(bytes)).await.is_err() { break; }
-                }
-                Some(WsOut::Close(code, reason)) => {
-                    let _ = pull.send_close(code, reason.clone(), true);
-                    close = (code, reason, true);
-                    break;
-                }
-                None => break,
-            },
-        }
-    }
-    let _ = inbound.send_close(close.0, close.1, close.2);
-    celld::js::ws_unregister(id);
-    celld::js::ws_pull_unregister(id);
-    // Dropping the loaded socket unregisters it.
-    drop(worker);
-    Ok(())
-}
-
-/// Carry frames between a Durable Object's socket and a client end another
-/// isolate in this process kept, after a `stub.fetch` upgrade.
-///
-/// A same-isolate pair links its two ends directly and never involves the
-/// host. This pair cannot: the cell end lives in the cell's isolate and the
-/// client end in the caller's, and neither can reach the other's heap. So
-/// each direction takes the route an external client's frames take —
-/// `dispatch_ws_message` into the cell, a pull queue out to the caller —
-/// which is also why a hibernatable server end needs nothing special here.
-///
-/// The task ends when either side closes, and it unregisters both.
-async fn local_websocket_pipe(
-    app: AppHandle,
-    id: u64,
-    target: celld::js::WsTarget,
-    pull: Option<celld::js::WsPullSender>,
-    reply: tokio::sync::oneshot::Sender<anyhow::Result<celld::js::OutboundWsOpen>>,
-) -> anyhow::Result<()> {
-    let Some(pull) = pull else {
-        let _ = reply.send(Err(anyhow::anyhow!(
-            "a bound WebSocket target needs an isolate queue"
-        )));
-        return Ok(());
-    };
-    // Both registrations flush whatever each end queued before it had
-    // anywhere to send: the cell's greeting frame is queued while its own
-    // fetch handler still runs, and the caller can send the moment it
-    // accepts.
-    let socket = SocketRoute::of(&target);
-    let (caller_tx, mut from_caller) = mpsc::unbounded_channel();
-    let (cell_tx, mut from_cell) = mpsc::unbounded_channel();
-    celld::js::ws_register(id, caller_tx);
-    celld::js::ws_register(target.id, cell_tx);
-    let _ = reply.send(Ok(celld::js::OutboundWsOpen {
-        protocol: None,
-        declined: None,
-    }));
-    // Set only by a close the caller sent. A close from the cell needs no
-    // entry here: the isolate that sent it has already told the cell's own
-    // handler, and telling it again would be a second `webSocketClose`.
-    let mut caller_close: Option<(u16, String)> = None;
-    loop {
-        celld::asyncrt::select! {
-            frame = from_caller.recv() => match frame {
-                Some(celld::js::WsOut::Text(text)) => {
-                    if let Err(error) = dispatch_ws_message(
-                        &app, &socket, target.id, celld::js::WsIn::Text(text),
-                    ).await {
-                        tracing::warn!(%error, scope = %target.scope, "kept WebSocket message failed");
-                        break;
-                    }
-                }
-                Some(celld::js::WsOut::Binary(bytes)) => {
-                    if let Err(error) = dispatch_ws_message(
-                        &app, &socket, target.id, celld::js::WsIn::Binary(bytes),
-                    ).await {
-                        tracing::warn!(%error, scope = %target.scope, "kept WebSocket message failed");
-                        break;
-                    }
-                }
-                Some(celld::js::WsOut::Close(code, reason)) => {
-                    caller_close = Some((code, reason));
-                    break;
-                }
-                // The caller's request retired and took its socket with it.
-                None => break,
-            },
-            frame = from_cell.recv() => match frame {
-                Some(celld::js::WsOut::Text(text)) => {
-                    if pull.send(celld::js::WsPull::Text(text)).await.is_err() { break; }
-                }
-                Some(celld::js::WsOut::Binary(bytes)) => {
-                    if pull.send(celld::js::WsPull::Binary(bytes)).await.is_err() { break; }
-                }
-                Some(celld::js::WsOut::Close(code, reason)) => {
-                    let _ = pull.send_close(code, reason, true);
-                    break;
-                }
-                None => break,
-            },
-        }
-    }
-    if let Some((code, reason)) = caller_close {
-        let _ = dispatch_ws_closed(&app, &socket, target.id, code, reason, true).await;
-    }
-    app.websocket_closed(socket.cell().to_string(), target.id);
-    celld::js::ws_unregister(target.id);
-    celld::js::ws_unregister(id);
-    celld::js::ws_pull_unregister(id);
-    Ok(())
 }
 
 pub(crate) async fn outbound_websocket_task(
@@ -656,17 +517,13 @@ pub(crate) async fn outbound_websocket_task(
         pull,
         headers,
         want_response,
-        target,
-        worker,
+        bind,
         facet,
         origin,
         reply,
     } = request;
-    if let Some(worker) = worker {
-        return worker_websocket_pipe(id, worker, pull, reply).await;
-    }
-    if let Some(target) = target {
-        return local_websocket_pipe(app, id, target, pull, reply).await;
+    if let Some(bound) = bind {
+        return bind::bind_websocket(app, id, bound, pull, reply).await;
     }
     let sink = match pull {
         Some(pull) => OutboundWebSocketSink::Isolate(pull),
@@ -785,19 +642,7 @@ pub(crate) async fn outbound_websocket_task(
         return Ok(());
     }
 
-    // Ping and Close are answered by the reader's auto-pong and auto-close, as
-    // the previous client library also did unprompted. The pump writes those
-    // replies on the same socket, so nothing about that changes here.
-    let (close, _writer) = {
-        let sink = &sink;
-        pump_cell_socket(socket, &mut outputs, true, move |data| {
-            sink.message(id, data)
-        })
-        .await
-    };
-    let _ = sink
-        .closed(id, close.state.0, close.state.1, close.state.2)
-        .await;
+    sink.pump(id, socket, &mut outputs).await;
     celld::js::ws_unregister(id);
     Ok(())
 }
@@ -1051,7 +896,7 @@ async fn worker_websocket_task<S>(
         .send_close(close.state.0, close.state.1, close.state.2);
 }
 
-pub(super) async fn websocket_task<S>(
+async fn websocket_task<S>(
     app: AppHandle,
     target: celld::js::WsTarget,
     mut socket: fastwebsockets::WebSocket<S>,
@@ -1326,7 +1171,7 @@ pub(crate) async fn handle_websocket(mut request: Request<Incoming>, app: AppHan
 /// Finish the client upgrade through the same owned response value that
 /// survives validation. Keeping this work in one future makes a failed client
 /// upgrade and a cancelled executor task drop the same owned response.
-async fn run_websocket_upgrade(
+pub(super) async fn run_websocket_upgrade(
     task_app: AppHandle,
     upgrade: fastwebsockets::upgrade::UpgradeFut,
     websocket: PendingWebSocket,
