@@ -76,7 +76,7 @@ impl World {
                 generation,
                 max_age_ms,
                 since,
-            } => self.judge_deploy(node, generation, max_age_ms, since),
+            } => self.deploy_due(node, generation, max_age_ms, since),
         }
     }
 
@@ -195,6 +195,27 @@ impl World {
             since: self.t,
         };
         self.work(node, max_age_ms + DEPLOY_SLACK_MS, Work::Operator(work));
+    }
+
+    /// A deploy's moves are due, counting from `since`: judge them, unless
+    /// the deploy no longer counts, or a fault that touched the node or the
+    /// bucket since ended after `since`, which starts the count again.
+    fn deploy_due(&mut self, node: usize, generation: u64, max_age_ms: u64, since: u64) {
+        let p = self.machines[node].proc();
+        if p.generation != generation || p.shutdown.is_some() || p.state.is_fenced() {
+            return;
+        }
+        if let Some(end) = (self.fault_end(node, since, self.t)).filter(|end| *end > since) {
+            let work = OperatorWork::DeployDue {
+                generation,
+                max_age_ms,
+                since: end,
+            };
+            let delay = end.saturating_sub(self.t) + max_age_ms + DEPLOY_SLACK_MS;
+            self.work(node, delay, Work::Operator(work));
+            return;
+        }
+        self.judge_deploy(node, generation, max_age_ms);
     }
 
     /// The core admitted an eviction, or refused it at once.

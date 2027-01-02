@@ -132,6 +132,12 @@ impl World {
         if p.state.shedding() {
             self.stats.shedding_samples += 1;
         }
+        // Whether the process is full, for the quiet-failure judge's
+        // capacity excuse.
+        if p.state.shedding() || p.state.occupied() >= self.config.max_resident {
+            let t = self.t;
+            self.machines[node].proc_mut().watch.last_full = Some(t);
+        }
         self.judge_memory(node);
         self.judge_condemned(node);
         self.judge_ready(node);

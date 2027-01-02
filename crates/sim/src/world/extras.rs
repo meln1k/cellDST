@@ -13,15 +13,9 @@ use celld_logic::{Channel, Epoch, Event, RequestError, RequestId};
 use super::clients::{ClientWork, CLIENTS_STOP_BEFORE_END_MS};
 use super::gates::Gate;
 use super::shutdown::{Mode, ShutdownWork};
-use super::{
-    mono_ms, Item, Machine, Pending, Time, Work, World, LOAD_SAMPLE_MS, OPERATION_DEADLINE_MS,
-};
-use crate::checks::{Reveal, Watched};
+use super::{mono_ms, Item, Machine, Pending, Time, Work, World};
+use crate::checks::Reveal;
 use crate::{departure_bound_ms, Extra, Mutation, Rng};
-
-/// How long a request that reached a process counts toward the idle
-/// entries it may keep (`judge_idle_entries`).
-const IDLE_WINDOW_MS: u64 = 10_000;
 
 /// The streams the extras draw from while the run goes on, one per extra,
 /// each seeded from the run's seed and its extra's salt.
@@ -84,13 +78,13 @@ impl Stream {
 
 /// A node that left for good, while its departure is judged.
 pub(super) struct Departure {
-    node: usize,
-    at: Time,
+    pub(super) node: usize,
+    pub(super) at: Time,
     /// When the fleet takes its member fate as decided.
     gone: Time,
     /// Cells a request reached a live, authoritative ingress for after
     /// that.
-    requested: BTreeSet<String>,
+    pub(super) requested: BTreeSet<String>,
 }
 
 impl World {
@@ -415,58 +409,6 @@ impl World {
         }
     }
 
-    /// Watched: **a departed member is released** within the member-fate
-    /// bound (`departure_bound_ms`): no record names it for a cell a
-    /// request reached the fleet for after its fate was decided, and no
-    /// live log's ensemble names it while it ships or has a peer to reopen
-    /// with (`log_holds_member`). Excused: a fault elsewhere in the window,
-    /// and a lost record.
-    pub(super) fn judge_departure(&mut self, departure: usize) {
-        let t = self.t;
-        let d = &self.departures[departure];
-        let disturbed = (self.fault_spans.iter())
-            .any(|(n, from, until)| *n != Some(d.node) && *from <= t && *until >= d.at);
-        if disturbed {
-            return;
-        }
-        self.stats.departures_judged += 1;
-        let (node, name) = (d.node, self.machines[d.node].name.clone());
-        let mut hits = Vec::new();
-        for cell in self.cell_names.iter().chain(&self.tail_names) {
-            if !d.requested.contains(cell) || self.store.is_lost(cell) {
-                continue;
-            }
-            if let Some((Some(owner), epoch)) = self.store.recorded_owner(cell) {
-                if owner == name {
-                    hits.push((
-                        format!("{name} {cell}"),
-                        format!(
-                            "{cell}'s record still names {name} at epoch {epoch}, {} ms after \
-                             it left for good",
-                            t - d.at
-                        ),
-                    ));
-                }
-            }
-        }
-        for leader in (0..self.machines.len()).filter(|&n| n != node) {
-            if self.log_holds_member(leader, node) {
-                hits.push((
-                    format!("{name} ensemble n{leader}"),
-                    format!(
-                        "n{leader}'s log still names {name} in its ensemble, with a peer to \
-                         reopen with, {} ms after it left for good",
-                        t - d.at
-                    ),
-                ));
-            }
-        }
-        for (subject, detail) in hits {
-            self.checker
-                .watch(t, Watched::DepartedMemberHeld, subject, detail);
-        }
-    }
-
     /// A node with a name the fleet has not seen joins.
     pub(super) fn join_fleet(&mut self) {
         let node = self.machines.len();
@@ -580,41 +522,6 @@ impl World {
         self.stats.forwarded_cells = self.stats.forwarded_cells.max(cells.len() as u64);
     }
 
-    /// Watched: **idle cell entries are bounded by live work**
-    /// (`idle-entries-unbounded`): once the fleet settles, a core keeps no
-    /// more idle entries (`State::idle_cells`) than the workload's hot cells
-    /// and the cells a request reached it for in the last
-    /// `IDLE_WINDOW_MS`. A fenced core is excused. Each load sample also
-    /// records whether the process is full, for `refused`.
-    pub(super) fn judge_idle_entries(&mut self, node: usize) {
-        let t = self.t;
-        let p = self.machines[node].proc_mut();
-        if p.state.shedding() || p.state.occupied() >= self.config.max_resident {
-            p.watch.last_full = Some(t);
-        }
-        if !self.settled() {
-            return;
-        }
-        let p = self.machines[node].proc();
-        if p.state.ledger().fenced {
-            return;
-        }
-        let idle = p.state.idle_cells().count();
-        let arrived = p.watch.arrived.values();
-        let recent = arrived.filter(|at| **at + IDLE_WINDOW_MS >= t).count();
-        let bound = self.config.cells + recent;
-        if idle > bound {
-            let who = self.who(node);
-            let detail = format!(
-                "{who} keeps {idle} idle cell entries, more than the {} hot cells and the \
-                 {recent} a request reached it for in the last {IDLE_WINDOW_MS} ms",
-                self.config.cells
-            );
-            self.checker
-                .watch(t, Watched::IdleEntriesUnbounded, who, detail);
-        }
-    }
-
     // -----------------------------------------------------------------------
     // Failures in a quiet fleet (`quiet-failure`)
 
@@ -625,93 +532,12 @@ impl World {
             && sent_at + CLIENTS_STOP_BEFORE_END_MS < self.config.run_ms()
     }
 
-    /// The core on `node` refused client request `op` with `error`.
-    ///
-    /// Watched: **a healthy fleet fails no request** (`quiet-failure`). A
-    /// request sent in the quiet window that the core refuses with a
-    /// failure kind is a hit unless: a fault (a crash, pause, partition,
-    /// disk, surge or bucket fault, or a departure) touched its ingress,
-    /// the refusing node, the cell's owner or the bucket since it was sent;
-    /// an operator act reached one of them within an operation deadline
-    /// before, or one is shutting down; the cell's open database there has
-    /// a bad sector; its record is lost (`Faults::lost_records`, held a
-    /// lease before a repair); in the fleet posture, a fault touched any
-    /// machine, which may follow the logs a restore folds; two live
-    /// machines' wall clocks are a third of the shortest lease apart, which
-    /// lets a peer take a live owner's cell; or, for
-    /// `CapacityExhausted`, the refusing node was
-    /// full or shedding at a load sample since the request was sent, as a
-    /// request waiting for capacity is (an approximation: a request that
-    /// waited for an activation permit on a node full at some sample is
-    /// excused too).
+    /// The core on `node` refused client request `op` with `error`: the
+    /// client hears it (`Outcome::answers`), and the quiet-failure judge
+    /// looks at it.
     pub(super) fn refused(&mut self, node: usize, op: u64, error: RequestError) {
-        let kind = error_kind(error);
-        self.op_errors.insert(op, kind);
-        let judged = matches!(
-            error,
-            RequestError::NodeUnavailable
-                | RequestError::ResolveFailed
-                | RequestError::AcquireFailed
-                | RequestError::RestoreFailed
-                | RequestError::RuntimeFailed
-                | RequestError::PublishFailed
-                | RequestError::CapacityExhausted
-                | RequestError::DurabilityUnproven
-        );
-        let Some((ingress, cell, sent_at)) = self.op_quiet(op) else {
-            return;
-        };
-        if !judged || !self.quiet_sent(sent_at) {
-            return;
-        }
-        let t = self.t;
-        let owner = match self.store.recorded_owner(&cell) {
-            Some((Some(owner), _)) => self.machines.iter().position(|m| m.name == owner),
-            _ => None,
-        };
-        // In the fleet posture any machine may follow the logs a restore
-        // folds, so a fault on any of them counts.
-        let involved: Vec<usize> = match self.config.fleet {
-            true => (0..self.machines.len()).collect(),
-            false => [Some(node), Some(ingress), owner]
-                .into_iter()
-                .flatten()
-                .collect(),
-        };
-        let faulted = involved
-            .iter()
-            .any(|&n| self.fault_end(n, sent_at, t).is_some());
-        let operated = involved.iter().any(|&n| {
-            let acted = self.operator_acts.get(&n);
-            acted.is_some_and(|at| at + OPERATION_DEADLINE_MS >= sent_at)
-                || (self.machines[n].proc.as_ref()).is_some_and(|p| p.shutdown.is_some())
-        });
-        let p = self.machines[node].proc();
-        let sector = (p.replicas.iter()).any(|((c, _), r)| *c == cell && r.bad_sector.is_some());
-        // Waiting for capacity: the refusing node was full at a sample
-        // since the request was sent.
-        let full = error == RequestError::CapacityExhausted
-            && p.watch
-                .last_full
-                .is_some_and(|at| at + LOAD_SAMPLE_MS >= sent_at);
-        // Clocks a step or skew left apart by the ownership margin of the
-        // shortest lease, as after the chaos they stay: a peer may take a
-        // live owner's cell.
-        let offsets = (self.machines.iter())
-            .filter(|m| m.up())
-            .map(|m| m.wall_offset_ms);
-        let (low, high) = offsets.fold((i64::MAX, i64::MIN), |(l, h), o| (l.min(o), h.max(o)));
-        let apart = high.saturating_sub(low) >= (self.config.shortest_ttl() / 3) as i64;
-        let lost = self.store.is_lost(&cell);
-        if faulted || operated || sector || full || apart || lost {
-            return;
-        }
-        let detail = format!(
-            "request {op} for {cell}, sent at {sent_at} to n{ingress}, failed with {kind} at \
-             n{node} in a quiet fleet"
-        );
-        self.checker
-            .watch(t, Watched::QuietFailure, op.to_string(), detail);
+        self.op_errors.insert(op, error_kind(error));
+        self.judge_quiet_failure(node, op, error);
     }
 }
 

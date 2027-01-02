@@ -428,7 +428,7 @@ impl World {
             }
             return;
         }
-        self.takeover_requested(node, &cell);
+        self.authoritative_request(node, &cell);
         let t = self.t;
         (self.machines[node].proc_mut().watch.arrived).insert(cell.clone(), t);
         let shutdown = self.machines[node].proc().shutdown.is_some();
