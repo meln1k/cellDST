@@ -40,12 +40,12 @@ pub(crate) static GATE_TX: OnceLock<tokio::sync::mpsc::UnboundedSender<GateReq>>
 /// prove.
 pub enum FacetReq {
     /// Activate the stream of the facet at `names` below `root`, and answer
-    /// its database file and whether replication restored it.
+    /// its database file.
     Open {
         root: String,
         epoch: u64,
         names: Vec<String>,
-        reply: tokio::sync::oneshot::Sender<Result<(std::path::PathBuf, bool)>>,
+        reply: tokio::sync::oneshot::Sender<Result<std::path::PathBuf>>,
     },
     /// Delete the facet's stream and every stream below it.
     Delete {
