@@ -79,6 +79,10 @@ Only the binding types in the [services table](#services) are available.
 
 - `passThroughOnException()` has no effect because celld has no CDN fallback.
 - `ctx.facets` is available only inside a Durable Object.
+- A Durable Object request that runs past celld's handler budget drops the
+  timers and subrequests it started, so a later request awaiting one of
+  their promises hangs. One that throws, or whose client disconnects, keeps
+  them, as on Cloudflare.
 
 ### [Handlers](https://developers.cloudflare.com/workers/runtime-apis/handlers/)
 
@@ -125,7 +129,8 @@ The `tail` and `email` handlers are unavailable.
 - AES-GCM accepts authentication tags from 96 through 128 bits in 8-bit steps.
 - RSA-OAEP accepts SHA-1, SHA-256, SHA-384, and SHA-512. A nonempty label must
   contain valid UTF-8.
-- A secret key cannot use `jwk` with `exportKey()` or `wrapKey()`.
+- An HMAC key over MD5 or SHA-224 exports as a JWK without `alg`, because JOSE
+  names no such algorithm.
 - Ed25519 signs and verifies, and `NODE-ED25519` names the same algorithm. A
   signature from one spelling verifies under the other.
 - X25519 derives bits and keys. A peer key of a low order gives a shared secret
@@ -163,6 +168,12 @@ execution.
 - The global `process` matches workerd for each field that it defines, such
   as `process.execPath`, `process.argv`, and `process.title`. Other fields,
   such as `process.kill` and `process.features`, are undefined.
+- `process.env` holds the Worker's `vars` before the module evaluates, under
+  the same flags as workerd: `nodejs_compat` (or a date from 2026-08-04)
+  with `nodejs_compat_populate_process_env` (or a date from 2025-04-01), and
+  without `disallow_importable_env`. A Worker Loader worker gets the strings
+  of its own `env`, and its plain JSON values stringified, as in workerd.
+  `node:process` is the global `process`.
 - The celld bundler supports a synchronous CommonJS `require()` of a Node.js
   built-in module. A raw ESM Worker has no global `require()`.
 - A Node.js built-in module object is writable, so a dependency such as
@@ -198,6 +209,7 @@ celld honors these compatibility flags:
 - `fetcher_no_get_put_delete`
 - `sqlite_vec`
 - `websocket_standard_binary_type`
+- `nodejs_compat_populate_process_env`, with `nodejs_compat`
 - The static-assets navigation flags
 
 celld accepts every other flag without effect.
@@ -223,6 +235,10 @@ The accepted top-level keys:
 - `define` and `rules`
 
 Any other top-level key, including `routes`, stops the deployment.
+
+A `durable_objects` binding accepts `name`, `class_name`, and `script_name`.
+A script runs only the classes it exports, so a `script_name` that names
+another script stops the deployment, as does Wrangler's `environment`.
 
 `define` and `rules` go to the esbuild run. Each `define` value is a
 JavaScript expression, as in Wrangler. A rule `type` must be `Text`, `Data`,

@@ -159,6 +159,24 @@ fn start_gateway(
     Some((server, env))
 }
 
+/// Build the C `source` in `directory` into a library for `LD_PRELOAD`,
+/// with the C compiler in `CC`, or `cc`.
+#[allow(dead_code)]
+pub fn preload(directory: &Path, source: &str) -> PathBuf {
+    let (file, library) = (directory.join("preload.c"), directory.join("preload.so"));
+    std::fs::write(&file, source).unwrap();
+    let compiler = std::env::var("CC").unwrap_or_else(|_| "cc".to_string());
+    let built = Command::new(compiler)
+        .args(["-shared", "-fPIC", "-o"])
+        .arg(&library)
+        .arg(&file)
+        .arg("-ldl")
+        .status()
+        .expect("a C compiler");
+    assert!(built.success(), "the preload library builds");
+    library
+}
+
 fn free_port() -> u16 {
     TcpListener::bind("127.0.0.1:0")
         .and_then(|listener| listener.local_addr())
@@ -310,6 +328,26 @@ impl Bucket {
             _gateway: gateway,
             root,
         }
+    }
+
+    /// The bucket's client environment variable `name`, such as
+    /// `S3_ENDPOINT`.
+    #[allow(dead_code)]
+    pub fn var(&self, name: &str) -> &str {
+        let (_, value) = (self.env.iter())
+            .find(|(key, _)| *key == name)
+            .unwrap_or_else(|| panic!("the bucket sets {name}"));
+        value
+    }
+
+    /// Set the bucket's client environment variable `name` for every client
+    /// started from now on, nodes and deploys alike.
+    #[allow(dead_code)]
+    pub fn set_var(&mut self, name: &str, value: String) {
+        let (_, old) = (self.env.iter_mut())
+            .find(|(key, _)| *key == name)
+            .unwrap_or_else(|| panic!("the bucket sets {name}"));
+        *old = value;
     }
 
     /// Deploy `worker` as the bucket's next version.

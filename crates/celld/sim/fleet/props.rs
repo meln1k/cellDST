@@ -14,14 +14,18 @@
 //! ([`ENFORCED`]). The others are watched: a hit prints and fails nothing,
 //! until a sweep has shown what the hits are.
 
+mod disk;
 mod l0;
 pub(super) mod lease;
 pub(super) mod ltx_chain;
 pub(super) mod recovery;
 pub(super) mod wake;
 
+pub(super) use disk::Judged as DisksJudged;
+
 use super::core_view::{Adoption, CoreView};
 use super::options::Extras;
+use super::run::Disk;
 use crate::sim::io::store::{Mutation, OUTSIDE};
 use bytes::Bytes;
 use std::collections::{BTreeMap, BTreeSet};
@@ -82,16 +86,20 @@ pub(super) struct Judged {
     /// The index of each answer that left while the record did not name
     /// its node at its epoch.
     pub(super) unowned: BTreeSet<usize>,
+    /// How many cases the checks of each machine's disk judged.
+    pub(super) disks: disk::Judged,
 }
 
 /// Judge one run: every change the bucket applied, every runtime each
-/// process started, and every answer a client had. `bucket_proofs` says
-/// that every acknowledgement took a bucket proof (`CELLD_DURABILITY=bucket`),
-/// and `extras` what the nodes ran beyond the base.
+/// process started, every answer a client had, and each machine's disk at
+/// the end. `bucket_proofs` says that every acknowledgement took a bucket
+/// proof (`CELLD_DURABILITY=bucket`), and `extras` what the nodes ran
+/// beyond the base.
 pub(super) fn check(
     changes: &[(Mutation, Option<Bytes>)],
     cores: &[CoreView],
     answers: &[Answer],
+    disks: &[Disk],
     bucket_proofs: bool,
     extras: Extras,
 ) -> Judged {
@@ -348,6 +356,19 @@ pub(super) fn check(
             // backward steps, with the other lease checks (`lease.rs`).
             ledger.lease(node, &generation, change.at_ms);
             leases.insert(node.to_string(), (generation, expires_ms, wire));
+        } else if change.path.starts_with(celld_logic::wake::ENTRY_PREFIX)
+            && body.is_some()
+            && celld_logic::wake::parse_entry_key(&change.path).is_none()
+        {
+            // The collector and the due scan skip a wake entry they cannot
+            // classify, so no retirement ever deletes it.
+            findings.push((
+                "wake-entry-unclassified",
+                format!(
+                    "{} put {} at {}, which no collector pass can classify",
+                    change.domain, change.path, change.at_ms
+                ),
+            ));
         }
     }
 
@@ -417,7 +438,13 @@ pub(super) fn check(
     }
     let end_ms = changes.iter().map(|(c, _)| c.at_ms).max().unwrap_or(0);
     findings.extend(ledger.leftovers(&records, &leases, extras, end_ms));
-    Judged { findings, unowned }
+    let (local, disks) = disk::check(&ledger, disks, &records, &leases, extras);
+    findings.extend(local);
+    Judged {
+        findings,
+        unowned,
+        disks,
+    }
 }
 
 /// The handoffs one donor process completed, against the bucket.

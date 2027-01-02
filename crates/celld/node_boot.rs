@@ -248,16 +248,17 @@ pub async fn run_core(actor: Actor, inbox: UnboundedReceiver<Message>) -> CoreEx
 /// node's previous incarnation left behind, and any orphan that came due
 /// while nothing was watching. It probes like the elected waker does, so a
 /// rolling restart does not send every node the whole fleet's due set once
-/// each.
+/// each. The next scan is the first periodic one, `tick_ms` later.
 pub async fn boot_wake_scan(
     bucket: &Bucket,
     ownership: &BucketOwnership,
     node: &str,
     actor: &UnboundedSender<Message>,
+    tick_ms: u64,
 ) {
     let boot_ms = crate::ownership_store::now_ms();
     let live = crate::dead_node_gc::live_nodes(bucket, boot_ms).await;
-    let due = crate::wake::due_scan(bucket, boot_ms as i64).await;
+    let due = crate::wake::due_scan(bucket, boot_ms as i64, tick_ms).await;
     for (cell, entry_ms) in crate::wake::elected_due(ownership, node, &live, due).await {
         let _ = actor.send(Message::WakeHint {
             cell,

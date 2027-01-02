@@ -524,7 +524,8 @@ live only on its followers' disks until its bucket upload. A restarted node
 reports healthy only after it recovers its predecessor's log, and that
 needs the followers to answer. A follower whose lease expired more than
 max(3 × `CELLD_TTL_MS`, 20 s) ago, 30 s by default, counts as gone with
-its disk, so a recovery still waiting for it then declares a bounded loss
+its disk, also when another node now listens at its address, so a
+recovery still waiting for it then declares a bounded loss
 (`log/<node>.e<epoch>.loss.json`) of writes that its disk still holds. An
 orchestrator that starts nodes one at a time and waits for each to become
 ready causes exactly this, because each node waits on the next. On
@@ -700,7 +701,11 @@ snapshot. One pass deletes at most 64 epochs of a cell.
 ## Hot-cell overload
 
 celld admits at most 64 concurrent fetch events for one Durable Object
-(`CELLD_MAX_CELL_REQUESTS`). A Queue broker admits 256 concurrent producer
+(`CELLD_MAX_CELL_REQUESTS`). An admitted fetch counts until its response is
+sent and the work it left running ends: `waitUntil` promises, subrequests,
+and timers from `setTimeout` or `setInterval` that are still pending. Clear
+a timer when the work it guards is over. A pending `AbortSignal.timeout()`
+does not count. A Queue broker admits 256 concurrent producer
 calls, commits at most 64 in one transaction, and overlaps up to four
 transactions.
 
@@ -756,7 +761,7 @@ unset variable selects its default. A Boolean variable accepts only `0` or
 | `CELLD_LOG_HEDGE_MS` | The wait before a second copy of a slow log append. The default is adaptive: 4 times the slowest recent append, at least 250 ms. `0` disables the copy |
 | `CELLD_LTX_TRUNCATE_PAGES` | The WAL size, in pages, at which celld truncates the WAL at the next checkpoint (default: 128, 512 KiB). A database larger than 4 MiB waits until the WAL is larger than the database. `0` disables it |
 | `CELLD_LTX_RETENTION_SECS` | Unset or `0` (default): celld deletes no epoch prefix. A positive value enables [epoch GC](guarantees.md#epoch-gc): the owner deletes the prefixes below the restore base, but keeps its own epoch, the one before it, and each epoch younger than this many seconds. A pass runs at most every 5 minutes. With `CELLD_LTX_HYDRATE_MBPS=0`, a paged cell never qualifies. Epoch GC skips facet streams and needs [list-after-write consistency](guarantees.md#what-the-bucket-must-provide) |
-| `CELLD_LTX_COMPACTION` | `1` (default) creates L1 objects, so a takeover reads tens of objects instead of thousands. After `CELLD_LTX_L0_RETENTION_SECS`, the owner deletes the L0 objects of its epoch that L1 objects cover. Set `0` on every node of a mixed fleet until all nodes read v0.5.2 block objects |
+| `CELLD_LTX_COMPACTION` | `1` (default) creates L1 objects, so a takeover reads tens of objects instead of thousands. After `CELLD_LTX_L0_RETENTION_SECS`, the owner deletes the L0 objects of its epoch that L1 objects cover. Each fold also deletes the local L0 files it covered; with `0`, a resident cell keeps one local file per transaction until it leaves the node. Set `0` on every node of a mixed fleet until all nodes read v0.5.2 block objects |
 | `CELLD_LTX_L0_RETENTION_SECS` | How old an L1 object must be before the owner deletes the L0 objects of its epoch that L1 objects cover (default: 300). It keeps the newest L0 object and a paged epoch's marker. `0` keeps every L0 object. L0 GC skips facet streams and needs [list-after-write consistency](guarantees.md#what-the-bucket-must-provide) |
 | `CELLD_LTX_COMPACTION_MIN_TXIDS` | The TXID distance that queues an L1 compaction (default: 256) |
 | `CELLD_LTX_COMPACTION_MIN_MB` | The L0 MiB that queue an L1 compaction (default: 32, at most 64) |

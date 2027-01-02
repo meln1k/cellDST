@@ -43,6 +43,9 @@ pub(super) struct Config {
     pub(super) options: NodeOptions,
     /// How the run's bucket answers.
     pub(super) store: StoreFaults,
+    /// Each process a machine starts after its first runs as a node of its
+    /// own (`Run::name`), as celld without `CELLD_NODE` does.
+    pub(super) fresh_names: bool,
 }
 
 impl Config {
@@ -59,15 +62,20 @@ impl Config {
                 hang_per_mille: if options.extras.hang { 2 } else { 0 },
                 duplicate_late: options.extras.dup,
             },
+            fresh_names: false,
         }
     }
 }
 
 /// What outlives a process on its machine: its address, its wall clock,
-/// and the gate and the host of the process running on it now.
+/// every node it booted as, and the gate and the host of the process
+/// running on it now.
 #[derive(Default)]
 struct Machine {
     addr: String,
+    /// Each boot's node and simulated time, in boot order; the last runs
+    /// now.
+    boots: Vec<(String, u64)>,
     clock: Arc<MachineClock>,
     gate: Option<Arc<ProcessGate>>,
     host: Option<HostView>,
@@ -78,7 +86,8 @@ struct Machine {
 struct RunState {
     store: SimStore,
     history: History,
-    machines: BTreeMap<String, Machine>,
+    /// By the index of the group's process that runs on it.
+    machines: BTreeMap<usize, Machine>,
     /// Every process started, in boot order.
     cores: Vec<CoreView>,
     hosts: Vec<HostView>,
@@ -102,14 +111,50 @@ struct RunState {
     tally: BTreeMap<String, u64>,
     /// The nodes whose next SIGTERM preserves (the preserve extra).
     preserving: std::collections::BTreeSet<String>,
+    /// Each machine's files once the clients were done.
+    disks: Vec<Disk>,
+}
+
+/// The files under one machine's data directory, as the clients listed
+/// them once they were done.
+#[derive(Clone, Debug)]
+pub(super) struct Disk {
+    /// The node the machine's process ran as last.
+    pub(super) node: String,
+    /// When the listing began, on the simulation's wall clock.
+    pub(super) at_ms: i64,
+    /// Every file, by its path under the data directory.
+    pub(super) files: Vec<String>,
+}
+
+impl Machine {
+    /// The node its process runs as now, once one booted.
+    fn node(&self) -> Option<&str> {
+        self.boots.last().map(|(node, _)| node.as_str())
+    }
 }
 
 impl RunState {
-    fn node_at(&self, ip: &str) -> Option<String> {
+    fn machine_at(&self, ip: &str) -> Option<&Machine> {
         let prefix = format!("{ip}:");
-        (self.machines.iter())
-            .find(|(_, machine)| machine.addr.starts_with(&prefix))
+        (self.machines.values()).find(|machine| machine.addr.starts_with(&prefix))
+    }
+
+    fn node_at(&self, ip: &str) -> Option<String> {
+        Some(self.machine_at(ip)?.node()?.to_string())
+    }
+
+    /// The node whose process ran at `ip` at `at_ms`: the newest to boot
+    /// there before then, not one that booted since under another name.
+    fn node_at_ms(&self, ip: &str, at_ms: u64) -> Option<String> {
+        (self.machine_at(ip)?.boots.iter().rev())
+            .find(|(_, booted_ms)| *booted_ms < at_ms)
             .map(|(node, _)| node.clone())
+    }
+
+    /// The machine whose process runs as `node` now.
+    fn machine(&self, node: &str) -> Option<&Machine> {
+        (self.machines.values()).find(|machine| machine.node() == Some(node))
     }
 }
 
@@ -156,8 +201,9 @@ impl Run {
     pub(super) fn catch_up(&self, trace: &dyn TraceQuery) {
         let mut state = self.0.lock().unwrap();
         for (ip, cause, at_ms) in state.kills.since(trace) {
-            let node = state.node_at(&ip).unwrap_or(ip);
-            // Read late, so the note says when the kill came.
+            let node = state.node_at_ms(&ip, at_ms).unwrap_or(ip);
+            // Read late, so the note says when the kill came, and names
+            // the process it found, not the one that booted since.
             (state.faults).push(format!("moonpool kills {node} at {at_ms} ms: {cause}"));
             let wall_ms = crate::sim::moonpool::clock::WALL_EPOCH_MS + at_ms as i64;
             state.timeline.killed(&node, &cause, wall_ms);
@@ -308,27 +354,47 @@ impl Run {
         self.0.lock().unwrap().arms.push((cell, value, at_ms));
     }
 
-    /// A process boots on `node` at `ip` at `at_ms` on the world's wall
-    /// clock: the view of its core, and the offset of its machine's wall
-    /// clock.
+    /// The node machine `k`'s process runs as now, once one booted.
+    pub(super) fn node_of(&self, k: usize) -> Option<String> {
+        let state = self.0.lock().unwrap();
+        Some(state.machines.get(&k)?.node()?.to_string())
+    }
+
+    /// Process `k` of the group boots at `ip`, at simulated time `at_ms`
+    /// and `wall_ms` on the world's wall clock: the view of its core, whose node is `nk`, and the offset of its
+    /// machine's wall clock. With fresh names only the machine's first boot
+    /// runs as `nk`, and the boots after it as `nk.1`, `nk.2` and so on.
     pub(super) fn boot(
         &self,
-        node: &str,
+        k: usize,
+        fresh_names: bool,
         ip: &str,
+        at_ms: u64,
         gate: &Arc<ProcessGate>,
-        at_ms: i64,
+        wall_ms: i64,
     ) -> (CoreView, Arc<MachineClock>) {
         let mut state = self.0.lock().unwrap();
-        let incarnation = (state.cores.iter())
-            .filter(|core| core.node == node)
+        let history = state.history.clone();
+        let machine = state.machines.entry(k).or_default();
+        let node = match machine.boots.len() {
+            boots @ 1.. if fresh_names => format!("n{k}.{boots}"),
+            _ => format!("n{k}"),
+        };
+        let incarnation = (machine.boots.iter())
+            .filter(|(booted, _)| *booted == node)
             .count();
+        machine.boots.push((node.clone(), at_ms));
+        machine.addr = format!("{ip}:{}", crate::sim::moonpool::wire::PORT);
+        machine.gate = Some(gate.clone());
+        machine.host = None;
+        let clock = machine.clock.clone();
         let core = CoreView {
-            node: node.to_string(),
             process: format!("{node}#{incarnation}"),
+            node: node.clone(),
             tally: SharedTally::default(),
             handoffs: Handoffs::default(),
             started: Runtimes::default(),
-            history: state.history.clone(),
+            history,
             leases: Default::default(),
             cancels: Default::default(),
             resets: Default::default(),
@@ -336,19 +402,14 @@ impl Run {
             heard: Default::default(),
         };
         state.cores.push(core.clone());
-        let process = core.process.clone();
         (state.timeline.incarnations).push(super::timeline::Incarnation {
-            node: node.to_string(),
-            process,
-            boot_ms: at_ms,
+            node,
+            process: core.process.clone(),
+            boot_ms: wall_ms,
             end_ms: None,
             end: String::new(),
         });
-        let machine = state.machines.entry(node.to_string()).or_default();
-        machine.addr = format!("{ip}:{}", crate::sim::moonpool::wire::PORT);
-        machine.gate = Some(gate.clone());
-        machine.host = None;
-        (core, machine.clock.clone())
+        (core, clock)
     }
 
     /// The node's cell host is up.
@@ -360,15 +421,34 @@ impl Run {
             .unwrap_or_default();
         state.hosts.push(host.view());
         state.processes.push(process);
-        if let Some(machine) = state.machines.get_mut(node) {
+        let machine = (state.machines.values_mut()).find(|machine| machine.node() == Some(node));
+        if let Some(machine) = machine {
             machine.host = Some(host.view());
         }
+    }
+
+    /// Each machine whose process runs cells' host now, by its node and its
+    /// IP. A machine that is down keeps what its next boot deletes.
+    pub(super) fn machines(&self) -> Vec<(String, std::net::IpAddr)> {
+        let state = self.0.lock().unwrap();
+        (state.machines.values())
+            .filter(|machine| machine.host.as_ref().is_some_and(HostView::alive))
+            .filter_map(|machine| {
+                let ip = machine.addr.rsplit_once(':')?.0.parse().ok()?;
+                Some((machine.node()?.to_string(), ip))
+            })
+            .collect()
+    }
+
+    /// The clients listed a machine's data directory.
+    pub(super) fn listed(&self, disk: Disk) {
+        self.0.lock().unwrap().disks.push(disk);
     }
 
     /// Where `node` listens, once it has booted.
     pub(super) fn addr_of(&self, node: &str) -> Option<String> {
         let state = self.0.lock().unwrap();
-        Some(state.machines.get(node)?.addr.clone())
+        Some(state.machine(node)?.addr.clone())
     }
 
     /// The node at `ip`, once it has booted.
@@ -379,23 +459,20 @@ impl Run {
     /// The gate of the process on `node` now, if one booted.
     pub(super) fn gate(&self, node: &str) -> Option<Arc<ProcessGate>> {
         let state = self.0.lock().unwrap();
-        state.machines.get(node)?.gate.clone()
+        state.machine(node)?.gate.clone()
     }
 
+    /// The wall clock of the machine `node` runs on, once it booted.
     pub(super) fn clock(&self, node: &str) -> Arc<MachineClock> {
-        let mut state = self.0.lock().unwrap();
-        state
-            .machines
-            .entry(node.to_string())
-            .or_default()
-            .clock
-            .clone()
+        let state = self.0.lock().unwrap();
+        let machine = state.machine(node);
+        (machine.expect("a booted node").clock).clone()
     }
 
     /// Whether the process on `node` runs cells now.
     pub(super) fn runs_cells(&self, node: &str) -> bool {
         let state = self.0.lock().unwrap();
-        (state.machines.get(node))
+        (state.machine(node))
             .and_then(|machine| machine.host.as_ref())
             .is_some_and(HostView::runs_cells)
     }
@@ -422,6 +499,7 @@ impl Run {
             hosted: (state.processes.iter().cloned())
                 .zip(state.hosts.iter().cloned())
                 .collect(),
+            disks: state.disks.clone(),
         }
     }
 }

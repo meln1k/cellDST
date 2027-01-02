@@ -271,6 +271,9 @@ pub(crate) struct Serving {
     /// A planted bug: the recovery listener refuses seal and tail too, as
     /// if it answered them only once recovered.
     pub(crate) no_recovery_seal_tail: bool,
+    /// A planted bug: the peer refuses a request signed for another node
+    /// without marking the route stale.
+    pub(crate) unmarked_stale_owner: bool,
 }
 
 fn plain(status: StatusCode, body: impl Into<Vec<u8>>) -> Answer {
@@ -278,13 +281,13 @@ fn plain(status: StatusCode, body: impl Into<Vec<u8>>) -> Answer {
 }
 
 /// Production adds the protocol version to every peer answer.
-fn peer_answer((status, body): PeerAnswer) -> Answer {
-    let mut headers = HeaderMap::new();
+fn peer_answer(answer: PeerAnswer) -> Answer {
+    let mut headers = answer.headers();
     headers.insert(
         HeaderName::from_static(crate::peer_auth::RESPONSE_VERSION_HEADER),
         HeaderValue::from_static(crate::peer_auth::PROTOCOL_VERSION_TEXT),
     );
-    (status, headers, body)
+    (answer.status, headers, answer.body)
 }
 
 /// One peer request a node answered, as its listener heard it: the path,
@@ -384,8 +387,11 @@ async fn route(
             return Ok(peer_answer(eager_handoff_ack(app, &request)));
         }
         let answer = match peer_routes::serve(app, path, &request).await {
-            peer_routes::Served::Answer(answer) => peer_answer(answer),
-            peer_routes::Served::Stream(_) => peer_answer((
+            peer_routes::Served::Answer(mut answer) => {
+                answer.stale_route &= !serving.unmarked_stale_owner;
+                peer_answer(answer)
+            }
+            peer_routes::Served::Stream(_) => peer_answer(PeerAnswer::new(
                 StatusCode::BAD_REQUEST,
                 b"stream requires an upgradable connection".to_vec(),
             )),
@@ -431,7 +437,7 @@ fn eager_handoff_ack(app: &AppHandle, request: &PeerRequest<'_>) -> PeerAnswer {
         published: true,
     };
     let body = serde_json::to_vec(&response).expect("a handoff response encodes");
-    (StatusCode::OK, body)
+    PeerAnswer::new(StatusCode::OK, body)
 }
 
 /// A client's request to a cell. The first hop enters by the public

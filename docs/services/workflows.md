@@ -42,6 +42,16 @@ so a step callback must tolerate a second attempt.
 await. celld fails the instance when such work keeps `run()` pending for 60
 seconds while no step runs or waits.
 
+## Handler budget
+
+celld runs an instance's steps in one alarm handler until the instance waits,
+so `CELLD_HANDLER_BUDGET_S` bounds a run of steps with no sleep, wait or retry
+delay between them. When the budget ends the handler, the step in flight is
+cancelled. The alarm is retried, without counting toward its retry limit, and
+the replay runs that step again and continues. Each retry in a row waits
+longer, from 2 seconds and doubling up to about 2 minutes, until the instance
+next waits. A single step that takes longer than the budget never completes.
+
 ## Sleeps, events, and retries
 
 `step.waitForEvent()` times out after 24 hours by default. An event that

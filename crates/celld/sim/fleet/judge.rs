@@ -69,6 +69,9 @@ pub(super) struct FleetRun {
     pub(super) coverage: Coverage,
     /// Every log epoch loss record written (`log/<session>.e<epoch>.loss.json`).
     pub(super) losses: Vec<serde_json::Value>,
+    /// How many cases the checks of each machine's disk judged
+    /// (`props/disk.rs`).
+    pub(super) disks_judged: props::DisksJudged,
 }
 
 pub(super) fn log_of(answer: &str) -> Vec<String> {
@@ -105,6 +108,8 @@ pub(super) struct Record {
     pub(super) fault_tally: BTreeMap<String, u64>,
     /// Every process's cell host, by process.
     pub(super) hosted: Vec<(String, HostView)>,
+    /// Each machine's files once the clients were done.
+    pub(super) disks: Vec<super::run::Disk>,
 }
 
 /// Judge one run.
@@ -123,6 +128,7 @@ pub(super) fn judge(record: Record, options: NodeOptions) -> FleetRun {
         failed,
         fault_tally,
         hosted,
+        disks,
     } = record;
     let changes = store.mutations_with_bodies();
     // `log/<node>/<generation>.e<epoch>.loss.json`: who declared each when,
@@ -159,7 +165,14 @@ pub(super) fn judge(record: Record, options: NodeOptions) -> FleetRun {
         })
         .unzip();
     let bucket_proofs = options.posture == Posture::Bucket;
-    let judged = props::check(&changes, &cores, &answers, bucket_proofs, options.extras);
+    let judged = props::check(
+        &changes,
+        &cores,
+        &answers,
+        &disks,
+        bucket_proofs,
+        options.extras,
+    );
     let unowned: BTreeSet<usize> = judged
         .unowned
         .iter()
@@ -230,6 +243,7 @@ pub(super) fn judge(record: Record, options: NodeOptions) -> FleetRun {
         }
     }
     violations.extend(one_writer_per_epoch(&cores));
+    let disks_judged = judged.disks;
     for (kind, finding) in judged.findings {
         let line = format!("{kind}: {finding}");
         if props::ENFORCED.contains(&kind) {
@@ -386,6 +400,7 @@ pub(super) fn judge(record: Record, options: NodeOptions) -> FleetRun {
         trace,
         coverage,
         losses,
+        disks_judged,
     }
 }
 

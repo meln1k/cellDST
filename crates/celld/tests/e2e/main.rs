@@ -20,6 +20,10 @@
 //!   (https://github.com/versity/versitygw/releases) in `VERSITYGW`, so
 //!   plain `cargo test` ignores them.
 //!
+//! `features::cron_calendar` is the exception: it has only `bucket` and
+//! `fleet`, on nodes whose clock libfaketime (in `LIBFAKETIME`) shifts to a
+//! date a cron fires on, so it also needs that library.
+//!
 //! A scenario that crashes a node SIGKILLs one. On production nodes it
 //! kills the node that serves the most cells, and the test checks at its
 //! end that the other node took at least one of them over; `celld dev`
@@ -45,6 +49,7 @@ use std::time::{Duration, Instant};
 use fastwebsockets::{Frame, OpCode, Payload};
 use reqwest::{Method, RequestBuilder};
 
+mod resign;
 #[path = "../servers/mod.rs"]
 mod servers;
 
@@ -101,6 +106,7 @@ mod examples {
 
 mod features {
     mod assets;
+    mod cron_calendar;
     mod d1;
     mod durable_objects;
     mod kv;

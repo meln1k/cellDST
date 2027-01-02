@@ -24,21 +24,54 @@ fn prepare_worker_websocket_handoff(id: u64) {
     ws_pull_register(id, receiver);
     ws_register_outbound(id, "", None);
     ws_track_request_socket(id);
-    let registry = ws_registry();
-    let replaced = registry.lock().unwrap().worker_handoffs.insert(id, inbound);
+    hold_worker_websocket(WorkerWebSocket { id, inbound });
+}
+
+/// Keep `worker` in the handoff table until a response transfers it or its
+/// request retires.
+fn hold_worker_websocket(worker: WorkerWebSocket) {
+    let replaced = ws_registry()
+        .lock()
+        .unwrap()
+        .worker_handoffs
+        .insert(worker.id, worker);
+    // Dropping a socket unregisters it, which takes the registry lock.
     drop(replaced);
 }
 
+/// Take a Worker socket that the running request holds, to return or join.
+///
+/// The response or the joining pipe then owns cleanup. The frame channel and
+/// request ownership move together, so request retirement cannot close a
+/// socket that has left. Only the holding request can take one: a socket id
+/// is a guessable integer, and a forged target must not reach another
+/// request's socket.
 pub(super) fn transfer_worker_websocket_handoff(id: u64) -> Option<WorkerWebSocket> {
-    let inbound = ws_registry().lock().unwrap().worker_handoffs.remove(&id)?;
-    // The response now owns cleanup. Transfer the frame channel and request
-    // ownership together so request retirement cannot close a returned socket.
-    current_context()
-        .sockets
-        .lock()
-        .unwrap()
-        .retain(|opened| *opened != id);
-    Some(WorkerWebSocket { id, inbound })
+    let context = current_context();
+    let mut sockets = context.sockets.lock().unwrap();
+    let held = sockets.iter().position(|opened| *opened == id)?;
+    let worker = ws_registry().lock().unwrap().worker_handoffs.remove(&id)?;
+    sockets.remove(held);
+    Some(worker)
+}
+
+/// Hand a loaded Worker's socket to the request that called it, as a target.
+///
+/// The socket stays in the loaded isolate, which polls it. The caller holds
+/// it like a socket of its own: its 101 can return it, `accept()` can join
+/// it, and its retirement closes it if it did neither.
+pub(super) fn park_worker_websocket_handoff(
+    worker: WorkerWebSocket,
+    caller: &IoContext,
+) -> WsTarget {
+    let target = WsTarget {
+        id: worker.id,
+        scope: String::new(),
+        tunnel: None,
+    };
+    caller.sockets.lock().unwrap().push(worker.id);
+    hold_worker_websocket(worker);
+    target
 }
 
 /// Close every isolate-polled socket a finished request opened.
@@ -405,6 +438,7 @@ pub(super) fn op_ws_upgrade(
                 headers,
                 want_response: true,
                 target: None,
+                worker: None,
                 facet,
                 origin,
                 reply: tx,
@@ -522,6 +556,7 @@ pub(super) fn op_ws_connect(
                 headers: Vec::new(),
                 want_response: false,
                 target: None,
+                worker: None,
                 facet,
                 origin,
                 reply: tx,
@@ -579,6 +614,15 @@ pub(super) fn op_ws_bind_target(
         Ok(dialing) => dialing,
         Err(error) => return loader_throw(scope, &error),
     };
+    // A loaded Worker's socket joins through the pipe that takes it from this
+    // request; a cell's routes by its scope.
+    let worker = match target.is_worker() {
+        false => None,
+        true => match transfer_worker_websocket_handoff(target.id) {
+            Some(worker) => Some(worker),
+            None => return loader_throw(scope, "WebSocket target is not this request's"),
+        },
+    };
     let (pull_tx, pull_rx) = ws_pull_channel();
     ws_pull_register(id, pull_rx);
     if cell.is_empty() {
@@ -601,6 +645,7 @@ pub(super) fn op_ws_bind_target(
                 headers: Vec::new(),
                 want_response: false,
                 target: Some(target),
+                worker,
                 // `scope` names the target, which keeps its own route.
                 facet: None,
                 origin: None,

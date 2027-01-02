@@ -28,6 +28,7 @@ ENV RUSTY_V8_ARCHIVE=/rusty-v8/librusty_v8.a \
 ARG CELLD_PROFILE=release
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
+COPY .cargo ./.cargo
 COPY crates ./crates
 RUN --mount=type=cache,id=celld-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=celld-cargo-git,target=/usr/local/cargo/git,sharing=locked \

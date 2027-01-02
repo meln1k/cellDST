@@ -107,7 +107,10 @@ epoch, claims the next epoch and reuses the database as that epoch's
 eviction snapshot. An idle eviction or a cleanup
 keeps the closed database on its node as an eviction snapshot, and the
 node's next activation of the cell opens it instead of reading the bucket,
-unless that activation took the cell over. An eviction or a cleanup stops
+unless that activation took the cell over. A database a crash or a fence
+left live goes once nothing opens it again: when the node opens a later
+epoch of the cell, or when a process starts and the disk holds a later epoch
+of it, live or an eviction snapshot (denoland/celld#311). An eviction or a cleanup stops
 its cell as `report_stopped_when_released` does, attempt after attempt: an
 eviction first captures its handoff snapshot, and a request that reaches the
 cell can take the eviction back only until that capture ends; then the final
@@ -2069,8 +2072,9 @@ The core at the pinned `main` revision fails some seeds.
     while the cell's alarm handler is running, or while its reply waits for
     the wake entry of the alarm it re-armed.
   - `occupied counter N disagrees with the walk N`: the startup scan finds
-    two live epochs of one cell on disk, which production leaves until
-    `prune_stale_live`.
+    two live epochs of one cell on disk. Production left the older until
+    `prune_stale_live`; since denoland/celld#311 a process deletes it
+    before the scan.
   - `activation waiter … is queued twice`: the same scan, for a cell that
     a request is also waiting on.
 - **A memory walk-down that wedges.** A latched node holds the latch while
@@ -2667,9 +2671,11 @@ it left:
   **read-unowned**,
   **lease-foreign-writer** (a peer changes only the folded log of a lease),
   **lease-expiry-regress**, **lease-tombstoned-live** (dead-node GC fenced
-  a lease before it ran out), **gc-kept-epoch**, **log-degraded-at-end** and
+  a lease before it ran out), **gc-kept-epoch**, **log-degraded-at-end**,
   **actor-panic** (the actor panicked; the node exits and the supervisor
-  restarts it, as `main` does when the actor's thread is gone).
+  restarts it, as `main` does when the actor's thread is gone) and
+  **wake-entry-unclassified** (a node put a wake entry that
+  `wake::parse_entry_key` rejects, so no collector pass deletes it).
 - Watched, over the run's records of time (`sim/fleet/timeline.rs`: each
   pause, partition, step and stop with its start and heal, each process's
   boot and end, moonpool's kills) and of faulted bucket requests
@@ -2813,6 +2819,14 @@ it left:
   `stop-cut-by-chaos-end`, and a stop killed after its own deadline as
   `stop-killed-past-deadline`.
 
+Once the clients are done, they list every file under each machine's data
+directory through moonpool's storage provider, unless the run has storage or
+hang faults, and `props/disk.rs` judges what a node keeps on its disk:
+**local-epoch-superseded** (watched) is a live database of a cell below a
+later epoch of that cell on the same disk, which a crash or a fence leaves
+and a claim or a boot deletes (denoland/celld#311). The **compaction** extra
+adds **local-l0-covered**, below.
+
 Until a 100k sweep on moonpool is clean, the sweep prints every finding as
 `WATCH`, the enforced ones too, and so are moonpool's own: a panic no task
 observed, a stall, a failed always-assertion. A `LOSS` line names each log
@@ -2831,9 +2845,30 @@ L0 GC bugs for the watched checks of the **compaction** extra below:
 every output gate ends with a fresh owner read, `UnverifiedAck` makes that
 read stale: a node reads each owner record as it last wrote it.
 
+Every fleet run keeps each machine's node name across restarts, so no peer
+ever answered for another node. celld without `CELLD_NODE` takes a new
+name at every start, on the address its predecessor's lease still names. A
+recovery counts a follower whose lease expired more than its grace ago
+(three lease TTLs, at least 20 s) as gone with its disk when nothing
+answers at its address. When another node listens there, it refuses the
+seal request as signed for another node (409), and the recovery took that
+refusal for the follower's own answer, which left the follower undecided
+however long its lease had been dead. Two nodes that fenced together and
+restarted in place, each the other's only follower, then refused to seal
+each other's log for good, and no cell either had served could be restored
+(a K3s fleet, December 2026). The log routes now mark that refusal a stale
+route (`peer_routes::refusal`), as the abort and tunnel routes already
+did, and a recovery counts a stale-route refusal as an address nothing
+answers on. The scripted reused-address run (`scenarios.rs`) names each
+restarted process anew (`Config::fresh_names`), cuts both nodes off from
+the bucket past their leases, and reads a cell n0 served through `n0.1`:
+the recovery declares the loss once n1's lease is past the grace, and the
+cell is served. `UnmarkedStaleOwner` drops the mark, and the cell is never
+served again (liveness).
+
 A run generates more when `CELLD_SIM_EXTRAS` names an *extra*; `all` turns
 every one on, and `swarm` gives each seed its own subset, drawn from a
-stream seeded by the seed: each of the first nine below with even odds, and
+stream seeded by the seed: each of the first ten below with even odds, and
 dup, stall, preserve, scale and mixed-ttl, added later, each in a quarter of
 the seeds from a second stream, so a seed that draws none of those five
 keeps its earlier trace. An extra draws from the run's stream only while
@@ -2996,8 +3031,13 @@ The extras so far:
   gate with its own `WakeFlusher` and, once healthy, runs the waker: the
   boot due scan, the elected pass and dead-node GC, and `run_periodic`
   every 5 s. A cell's alarm handler appends `<value>!` and consumes the
-  alarm. Watched: **alarm-lost** (the last alarm the final read of a cell
-  shows armed came due 30 s before that read, and nothing after it fired
+  alarm. A scripted run (`scenarios.rs`, the next-minute-alarm run) arms
+  an alarm for a second into the next minute, crashes the node 1.5 s
+  before the minute turns and restarts it, and finds **alarm-late** when
+  the alarm fires more than 500 ms late: the boot scan opened only the
+  minutes already begun, so it waited for the first periodic scan
+  (denoland/celld#308). Watched: **alarm-lost** (the last alarm the final
+  read of a cell shows armed came due 30 s before that read, and nothing after it fired
   it; planted bug `SilentAlarm`, a handler that consumes its alarm without
   running), **alarm-early** (a handler ran before its node's own clock had
   ever shown its alarm's time; a step back between the core's firing and
@@ -3139,6 +3179,14 @@ The extras so far:
   production (faden-prod, December 2026) each about every seven minutes,
   up to 15 GB a day. The planted bug `RereadEvictedBundles` restores that
   download, and the run catches it. No sweep with this extra has run yet.
+- **far-alarms**: turns on **alarms**, and a tenth of its arms are due at
+  the first minute of year 10000 or at the largest JavaScript `Date` (year
+  275760), as `setAlarm` accepts. Their wake entries carry a year of five
+  or more digits. Before the parser read such years (denoland/celld#322),
+  **wake-entry-unclassified** hit in 180 of bucket-posture seeds 0..200
+  (2,101 puts of 1,185 entries); since, in none, and nothing enforced
+  fails.
+
 - **dup**: an unconditional PUT or
   DELETE whose response is lost lands again 0 to 30 s later
   (`StoreFaults::duplicate_late`), as a request that a client's retry
@@ -3229,6 +3277,13 @@ upgradable connection, which the simulated wire does not carry.
     or the one before.
   - **l0-tip-deleted** (`DeleteNewestL0`): a node deleted the newest L0
     object of such an epoch.
+  - **local-l0-covered**: once the clients are done, the owner's disk keeps
+    local L0 files of the epoch it runs at or below a fold of its process,
+    other than the newest (denoland/celld#311). A fold is confirmed as for
+    **l0-covered**, by a later L1 object above it, with no wait: the round
+    that uploaded it deleted the local files before the next round began.
+    Before the fix, every owner kept a file per transaction: seed 0 of the
+    bucket posture left 29 to 119 on each owner.
 
   With this extra, a delete of an L0 object in such an epoch is L0 GC's,
   and only one that these checks flag is also a **gc-kept-epoch** hit: a pass confirms

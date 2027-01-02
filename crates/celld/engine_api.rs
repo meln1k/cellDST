@@ -112,6 +112,14 @@ pub struct WsTarget {
     pub tunnel: Option<u64>,
 }
 
+impl WsTarget {
+    /// A Worker's isolate-polled socket rather than a cell's. It has no
+    /// scope: no cell routes its events, its isolate reads them itself.
+    pub fn is_worker(&self) -> bool {
+        self.scope.is_empty()
+    }
+}
+
 pub enum HttpResponseWebSocket {
     Cell(WsTarget),
     Worker(WorkerWebSocket),
@@ -270,6 +278,10 @@ pub struct Compat {
     /// request's `signal` (Workerd worker-entrypoint.c++). Without it the
     /// signal never aborts.
     pub request_signal: bool,
+    /// `nodejs_compat_populate_process_env` (default on with `nodejs_compat`
+    /// for dates >= 2025-04-01): `process.env` holds the Worker's env before
+    /// the module evaluates (Workerd internal_process.ts getInitialEnv()).
+    pub populate_process_env: bool,
 }
 
 /// A non-main module the worker's main module may import, tagged by how the

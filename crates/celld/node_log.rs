@@ -2477,8 +2477,10 @@ impl LogTransport for SignedPeerTransport {
             let response = request.send().await?;
             if response.status() != reqwest::StatusCode::SWITCHING_PROTOCOLS {
                 let status = response.status();
-                return Err(anyhow::Error::new(PeerHttpError { status })
-                    .context(format!("peer {node} refused the stream: {status}")));
+                return Err(
+                    anyhow::Error::new(PeerHttpError::new(status, response.headers()))
+                        .context(format!("peer {node} refused the stream: {status}")),
+                );
             }
             crate::peer_auth::validate_response(response.headers())?;
             Ok(Box::new(response.upgrade().await?) as LogStreamIo)
@@ -2496,7 +2498,7 @@ pub fn check_peer_answer(
     headers: &axum::http::HeaderMap,
 ) -> anyhow::Result<()> {
     if !status.is_success() {
-        return Err(anyhow::Error::new(PeerHttpError { status })
+        return Err(anyhow::Error::new(PeerHttpError::new(status, headers))
             .context(format!("peer {node} answered {status}")));
     }
     crate::peer_auth::validate_response(headers)
@@ -2507,6 +2509,36 @@ pub fn check_peer_answer(
 #[derive(Debug)]
 struct PeerHttpError {
     status: reqwest::StatusCode,
+    /// Another node session at the peer's address refused the request as
+    /// signed for another node (`peer_routes::refusal`): the peer is not
+    /// there. Only a 409 counts, the status of that refusal.
+    stale_owner: bool,
+}
+
+impl PeerHttpError {
+    fn new(status: reqwest::StatusCode, headers: &axum::http::HeaderMap) -> Self {
+        let stale_owner = status == reqwest::StatusCode::CONFLICT
+            && headers
+                .get(crate::peer_auth::STALE_ROUTE_HEADER)
+                .is_some_and(|value| value == crate::peer_auth::STALE_ROUTE_VALUE);
+        Self {
+            status,
+            stale_owner,
+        }
+    }
+}
+
+/// Whether a failed request to a log follower reached the follower: an HTTP
+/// error or a body that is not the answer, unless another node session
+/// refused it at the follower's address. Startup serves follower requests
+/// before it renews the lease, so an answer proves a live disk, not a
+/// missing fragment: a transient failure on an expired member must not
+/// seal away its intact rows.
+fn follower_answered(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<PeerHttpError>()
+        .is_some_and(|http| !http.stale_owner)
+        || error.downcast_ref::<serde_json::Error>().is_some()
 }
 
 impl std::fmt::Display for PeerHttpError {
@@ -5016,7 +5048,8 @@ impl NodeLogManager {
             let pass_started = mono_ms();
             let mut complete_witnesses = 0_usize;
             // A member is CONCLUSIVE when its fate is known: lease provably
-            // expired and unreachable, reachable with a different fragment
+            // expired past the grace and unreachable or its address held by
+            // another node session, reachable with a different fragment
             // epoch, or reachable with an explicitly incomplete retained
             // range. A failed tail or an old response without that range is
             // inconclusive. Only a fully conclusive, witness-free epoch with
@@ -5062,13 +5095,7 @@ impl NodeLogManager {
                 {
                     Ok(sealed) => sealed,
                     Err(error) => {
-                        // Startup serves follower requests before it renews
-                        // the lease. An HTTP error proves a response, not a
-                        // missing fragment: a transient scan failure on an
-                        // expired member must not seal away its intact rows.
-                        let answered = error.downcast_ref::<PeerHttpError>().is_some()
-                            || error.downcast_ref::<serde_json::Error>().is_some();
-                        if answered || lease_live || !lease_long_dead {
+                        if follower_answered(&error) || lease_live || !lease_long_dead {
                             inconclusive += 1;
                         }
                         continue;

@@ -1650,26 +1650,20 @@ pub struct WorkerConfig {
     /// isolate built from it carries the value as a slot, so its host calls
     /// resolve against the deployment graph it was built with.
     pub generation: crate::generation::GenerationId,
-    /// The external (`node:*`/`cloudflare:*`) imports of `src`.
+    /// The external (`node:*`/`cloudflare:*`) imports of `src` and of every
+    /// `ModuleSource::EsModule` sibling, merged per specifier by
+    /// [`modules::scan_external_imports`].
     ///
     /// The scan walks the whole bundle, which an esbuild artifact makes
-    /// megabytes, and its answer depends only on `src` — a field nothing
-    /// mutates after construction. It used to run inside `load_config`,
-    /// so a deployment paid it again on every cell wake and on every
-    /// stateless pool thread. One `Arc<WorkerConfig>` backs all of those
-    /// isolates, so scanning here pays it once instead.
-    main_imports: modules::ExternalImports,
-    /// The same scan for each `ModuleSource::EsModule` sibling, in the order
-    /// `es_module_sources` yields them. Read through
-    /// [`WorkerConfig::es_modules`], which hands a module and its scan out
-    /// together so no caller can pair a module with another module's scan.
-    module_imports: Vec<modules::ExternalImports>,
+    /// megabytes, and its answer depends only on the sources — fields
+    /// nothing mutates after construction. It used to run inside
+    /// `load_config`, so a deployment paid it again on every cell wake and
+    /// on every stateless pool thread. One `Arc<WorkerConfig>` backs all of
+    /// those isolates, so scanning here pays it once instead.
+    external_imports: modules::ExternalImports,
 }
 
 /// The `ModuleSource::EsModule` siblings of a worker, as (name, source).
-///
-/// The single definition of that order: `WorkerConfig::new` scans in it and
-/// `WorkerConfig::es_modules` zips against it, so the two cannot disagree.
 fn es_module_sources(modules: &[(String, ModuleSource)]) -> impl Iterator<Item = (&str, &str)> {
     modules.iter().filter_map(|(name, source)| match source {
         ModuleSource::EsModule(source) => Some((name.as_str(), source.as_str())),
@@ -1738,10 +1732,9 @@ impl WorkerConfig {
             modules,
             compat,
         } = options;
-        let main_imports = modules::scan_external_imports(&src);
-        let module_imports = es_module_sources(&modules)
-            .map(|(_name, source)| modules::scan_external_imports(source))
-            .collect();
+        let external_imports = modules::scan_external_imports(
+            std::iter::once(src.as_str()).chain(es_module_sources(&modules).map(|(_, s)| s)),
+        );
         let declares_queue_consumer = !queue_consumers.is_empty();
         let queue_consumers = queue_consumers
             .into_iter()
@@ -1778,8 +1771,7 @@ impl WorkerConfig {
             crons: Vec::new(),
             containers: Vec::new(),
             generation: 0,
-            main_imports,
-            module_imports,
+            external_imports,
         }
     }
 
@@ -1819,23 +1811,6 @@ impl WorkerConfig {
         self.tail_reporting = enabled;
         self
     }
-    /// Every `ModuleSource::EsModule` sibling with its name, its source and
-    /// its scanned external imports.
-    fn es_modules(&self) -> impl Iterator<Item = (&str, &str, &modules::ExternalImports)> {
-        // `zip` would truncate silently if the two ever disagreed, and a
-        // truncated scan means a sibling links against a stub missing its
-        // names. Both are filled from `es_module_sources` in `new`, so a
-        // disagreement is a bug in a future mutator, not a reachable state.
-        debug_assert_eq!(
-            es_module_sources(&self.modules).count(),
-            self.module_imports.len(),
-            "an ES sibling lost its scanned imports",
-        );
-        es_module_sources(&self.modules)
-            .zip(&self.module_imports)
-            .map(|((name, source), imports)| (name, source, imports))
-    }
-
     /// Give this Worker the deployment's cron trigger expressions.
     pub fn with_crons(mut self, crons: Vec<String>) -> Self {
         self.crons = crons;
@@ -2742,10 +2717,23 @@ async fn await_arm_gates(gates: Vec<ArmGateRx>) -> Result<(), String> {
     }
 }
 
+/// [`send_after_arm_gates`], whose errors keep nothing of a refused answer.
 fn send_answer_after_arm_gates<T: Send + 'static>(
+    reply: tokio::sync::oneshot::Sender<Result<T>>,
+    value: Result<T>,
+    gates: Vec<ArmGateRx>,
+) -> Option<GatedReplyRx> {
+    send_after_arm_gates(reply, value, gates, |_, error| error)
+}
+
+/// Send `value` once every arm gate has opened. An answer a gate refuses, or
+/// a cancellation ends, becomes an error, which `failed` builds from the
+/// answer so it can keep what the answer carried.
+fn send_after_arm_gates<T: Send + 'static>(
     mut reply: tokio::sync::oneshot::Sender<Result<T>>,
     value: Result<T>,
     gates: Vec<ArmGateRx>,
+    failed: impl FnOnce(T, anyhow::Error) -> anyhow::Error + Send + 'static,
 ) -> Option<GatedReplyRx> {
     if gates.is_empty() {
         drop(reply.send(value));
@@ -2784,7 +2772,7 @@ fn send_answer_after_arm_gates<T: Send + 'static>(
         let value = match gate_wait {
             GateWait::Completed(gate_result) => match (value, gate_result) {
                 (value, Ok(())) => value,
-                (Ok(_), Err(error)) => Err(anyhow!("wake-entry gate: {error}")),
+                (Ok(value), Err(error)) => Err(failed(value, anyhow!("wake-entry gate: {error}"))),
                 (Err(primary), Err(error)) => {
                     tracing::error!(
                         event = "wake_entry_gate_failed_after_handler_error",
@@ -2808,7 +2796,7 @@ fn send_answer_after_arm_gates<T: Send + 'static>(
             // already over. A successful answer becomes a disconnect error,
             // while an existing handler error remains the primary failure.
             GateWait::Cancelled => match value {
-                Ok(_) => Err(anyhow!("The client has disconnected")),
+                Ok(value) => Err(failed(value, anyhow!("The client has disconnected"))),
                 Err(primary) => Err(primary),
             },
             // Dropping the driver drops both halves of its completion handle.
@@ -2898,10 +2886,15 @@ pub struct InFlight {
     /// request stays in flight until it settles, as the single-request loop
     /// keeps driving it.
     background: Option<v8::Global<v8::Promise>>,
-    /// A successfully completed Durable Object event keeps every referenced
-    /// native operation alive. Workerd does not require `waitUntil` for this
-    /// I/O, so dropping these operations loses detached timers and subrequests.
-    completed_cell_event: bool,
+    /// A Durable Object event that answered, threw, or whose client
+    /// disconnected keeps every referenced native operation alive: its
+    /// timers and subrequests belong to the object, not to the request.
+    /// Workerd does not require `waitUntil` for this I/O, and a promise the
+    /// object kept for later requests, such as a lazily started resource,
+    /// settles only through it (#139). A handler that ran past its budget,
+    /// hit a fatal SQL error or was terminated still drops it, as do a
+    /// cancelled alarm, an ended instance and shutdown.
+    object_owns_io: bool,
     /// Ops this request is waiting on, so a completion can be attributed to
     /// the request whose context must be current while its continuation runs.
     ops: std::collections::BTreeSet<u64>,
@@ -2955,14 +2948,12 @@ impl InFlight {
         if let Some(error) = self.scope.as_deref().and_then(storage::sql_critical_error) {
             let _ = end_event_context(tc);
             self.context.seal_wait_until();
-            if self.trace.is_some_and(|trace| trace.sampled) {
-                self.failure = Some(crate::telemetry::cap_error(error.to_string()));
-            }
-            self.gated_reply =
-                reply.fail_with_arm_gates(anyhow!(error), self.context.take_arm_gates());
+            let error = anyhow!(error);
+            self.record_failure(&error);
+            self.gated_reply = reply.fail_with_arm_gates(error, self.context.take_arm_gates());
             return;
         }
-        self.completed_cell_event = self.scope.is_some();
+        self.object_owns_io = self.scope.is_some();
         let (background, gated_reply) = match reply {
             Answer::Fetch(reply) => {
                 // A value the decoder refuses is a failure in the turn like a
@@ -3047,21 +3038,12 @@ impl InFlight {
                 // and meant an eviction waiting for the cell to go quiet
                 // never got its turn.
                 self.settle_alarm(true, false);
-                // Read what stands *after* that cleanup, and take the delta
-                // last so it covers the cleanup's own commit — which is the
-                // write the core must prove durable before it settles the
-                // alarm.
-                let alarm = self
-                    .scope
-                    .as_deref()
-                    .map(|cell| observe_alarm(cell, storage::get_alarm(cell)))
-                    .unwrap_or_else(|| celld_logic::wake::AlarmSnapshot::without_wake(None));
-                send_and_end(
-                    tc,
-                    &self.context,
-                    reply,
-                    self.write_delta().map(|write| (alarm, write)),
-                )
+                // Read what stands *after* that cleanup.
+                let background = end_event_context(tc)
+                    .ok()
+                    .flatten()
+                    .map(|promise| v8::Global::new(tc, promise));
+                (background, self.answer_alarm(reply))
             }
         };
         self.background = background;
@@ -3095,7 +3077,7 @@ impl InFlight {
     /// the drive loop's `owes_alarm` turn records it as not counting
     /// against the retry limit, because a failure here is not the
     /// handler's. A handler that threw is recorded by `settle`, which
-    /// knows that it did, before it reaches this.
+    /// knows that it did, and answers through `fail_thrown`.
     ///
     /// For the same reason the error leaves here without the position the
     /// handler's commits reached: `fail_in_turn` is the half that can sample
@@ -3113,11 +3095,59 @@ impl InFlight {
                 // leave frames for the turn-end flush to publish.
                 ws_capture_discard(&self.context);
             }
-            if self.trace.is_some_and(|trace| trace.sampled) {
-                self.failure = Some(crate::telemetry::cap_error(error.to_string()));
-            }
+            self.record_failure(&error);
             self.gated_reply = reply.fail_with_arm_gates(error, self.context.take_arm_gates());
         }
+    }
+
+    /// Keep why the event failed for its span, when a sampled trace wants it.
+    fn record_failure(&mut self, error: &anyhow::Error) {
+        if self.trace.is_some_and(|trace| trace.sampled) {
+            self.failure = Some(crate::telemetry::cap_error(error.to_string()));
+        }
+    }
+
+    /// Fail the event of a handler that threw, inside its turn.
+    ///
+    /// An alarm's claim is already settled (`settle`), so the alarm it left
+    /// stands: it answers that, as a returned alarm does, and its caller does
+    /// not wait for the I/O the object keeps (denoland/celld#228).
+    fn fail_thrown(&mut self, error: anyhow::Error) {
+        if !matches!(self.reply, Some(Answer::Alarm(_))) {
+            return self.fail_in_turn(error);
+        }
+        let Some(Answer::Alarm(reply)) = self.reply.take() else {
+            unreachable!("checked above");
+        };
+        self.record_failure(&error);
+        self.gated_reply = self.answer_alarm(reply);
+    }
+
+    /// Answer an alarm whose claim is settled with the alarm it left armed,
+    /// and the delta that covers the claim's own commit, which the core
+    /// must prove durable before it settles the alarm.
+    ///
+    /// The answer waits for the event's arm gates. If one fails, or a
+    /// shutdown cancels the wait, the error carries the delta instead, as a
+    /// failed handler's does, so the core still holds a barrier for it.
+    fn answer_alarm(
+        &mut self,
+        reply: tokio::sync::oneshot::Sender<
+            Result<(celld_logic::wake::AlarmSnapshot, Option<u64>)>,
+        >,
+    ) -> Option<GatedReplyRx> {
+        let alarm = self
+            .scope
+            .as_deref()
+            .map(|cell| observe_alarm(cell, storage::get_alarm(cell)))
+            .unwrap_or_else(|| celld_logic::wake::AlarmSnapshot::without_wake(None));
+        let value = self.write_delta().map(|write| (alarm, write));
+        send_after_arm_gates(
+            reply,
+            value,
+            self.context.take_arm_gates(),
+            |(_, write), error| fail_in_turn_error(error, (write, None)),
+        )
     }
 
     /// Fail the event from inside its isolate turn, where the cell's storage
@@ -3128,10 +3158,9 @@ impl InFlight {
     /// while a crash could still lose it. A handler that only read carries the
     /// observed position for the same reason: the message it throws with can
     /// quote what it read, and the error answer reveals that state as a
-    /// response body does. An alarm that rejected settled its claim before
-    /// this, so the delta covers its retry record too; one that failed any
-    /// other way still owes that record, and `turn_finish_alarm` samples again
-    /// after writing it.
+    /// response body does. An alarm that rejected answers through
+    /// `fail_thrown` instead; one that failed any other way still owes its
+    /// retry record, and `turn_finish_alarm` samples again after writing it.
     fn fail_in_turn(&mut self, error: anyhow::Error) {
         let error = match self.gate_positions() {
             Ok(positions) => fail_in_turn_error(error, positions),
@@ -3309,7 +3338,7 @@ impl InFlight {
     pub fn end_with_instance(&mut self) {
         self.fail(anyhow!(instances::CONTEXT_ENDED));
         self.background = None;
-        self.completed_cell_event = false;
+        self.object_owns_io = false;
         self.context.seal_wait_until();
     }
 
@@ -3329,29 +3358,32 @@ impl InFlight {
     /// Whether a native operation can still resume JavaScript for this event.
     ///
     /// A detached reply gate is host work. It cannot keep handler operations
-    /// alive after the handler ends. A successfully completed Durable Object
-    /// event keeps its pending I/O without `waitUntil`, as Workerd does. An
-    /// operation that owns the event's `IoContext` and a block that holds or
-    /// is queued to take a cell's input gate can also continue. The block
+    /// alive after the handler ends. A Durable Object event that answered,
+    /// threw, or whose client disconnected keeps its pending I/O without
+    /// `waitUntil`, as Workerd does (`object_owns_io` names the
+    /// exceptions). An operation that
+    /// owns the event's `IoContext` and a block that holds or is queued to
+    /// take a cell's input gate can also continue. The block
     /// belongs to the object, not to the client: it runs to completion as
     /// workerd's critical section does, and its `finally` opens the gate.
     /// Dropping its ops with the reply dropped the timer or subrequest it
     /// awaited, and the gate stayed shut for every later event (#733).
     pub(crate) fn keeps_native_ops(&self) -> bool {
         self.reply.is_some()
-            || self.completed_cell_event
             || !self.io_context_ops.is_empty()
             || self.keeps_native_ops_after_disconnect()
     }
 
     /// Whether work that survives a normal client disconnect still needs
-    /// this event's native operations.
+    /// this event's native operations: a Durable Object's own I/O
+    /// (`object_owns_io`), `waitUntil` work, or a cell's input gate.
     ///
     /// An origin claim covers operations started before a cross-entry block.
     /// Its callback can already hold their promises even though another
     /// event owns the block's turn and therefore owns the gate engagement.
     fn keeps_native_ops_after_disconnect(&self) -> bool {
-        self.background.is_some()
+        self.object_owns_io
+            || self.background.is_some()
             || self.engages_gate()
             || self.context.has_cross_entry_gate_claim()
     }
@@ -3860,7 +3892,7 @@ impl Worker {
             declared_ms.map(|milliseconds| Duration::from_millis(u64::from(milliseconds))),
             declared_ms,
         );
-        let begun = begin(tc, realm.fetch, job, request);
+        let begun = begin(tc, realm.fetch, job, request, trace.as_ref());
         drop(cpu_watchdog);
         let out = match begun {
             Begun::Running(mut entry) => {
@@ -4202,6 +4234,7 @@ fn begin<'s>(
     fetch: v8::Local<'s, v8::Function>,
     job: crate::WorkerJob,
     context: Arc<IoContext>,
+    trace: Option<&crate::telemetry::TraceContext>,
 ) -> Begun {
     let job = match job {
         crate::WorkerJob::Rpc {
@@ -4223,7 +4256,7 @@ fn begin<'s>(
         url,
         method,
         body,
-        headers,
+        mut headers,
         request_id,
         tail_report,
         reply,
@@ -4242,6 +4275,10 @@ fn begin<'s>(
         Some(entrypoint) => FetchTarget::Entrypoint(entrypoint),
         None => FetchTarget::Default(fetch),
     };
+    // The handler reads its own span from its Request (denoland/celld#313).
+    if let Some(trace) = trace {
+        crate::telemetry::replace_traceparent(&mut headers, trace);
+    }
     let started = start_fetch(tc, target, &url, &method, body, &headers, request_id);
     let tail_headers = tail_request_headers(&headers);
     let mut tail_report = tail_report.map(|reply| TailReportState {
@@ -4285,7 +4322,7 @@ fn begin<'s>(
                 reply: Some(Answer::Fetch(reply)),
                 gated_reply: None,
                 background: None,
-                completed_cell_event: false,
+                object_owns_io: false,
                 ops: std::collections::BTreeSet::new(),
                 io_context_ops: std::collections::BTreeSet::new(),
                 unrefed_ops: std::collections::BTreeSet::new(),
@@ -4377,7 +4414,7 @@ fn begin_entrypoint_rpc(
                 reply: Some(Answer::Rpc(reply)),
                 gated_reply: None,
                 background: None,
-                completed_cell_event: false,
+                object_owns_io: false,
                 ops: std::collections::BTreeSet::new(),
                 io_context_ops: std::collections::BTreeSet::new(),
                 unrefed_ops: std::collections::BTreeSet::new(),
@@ -4618,7 +4655,7 @@ fn begin_queue(
                 reply: Some(Answer::Queue(reply)),
                 gated_reply: None,
                 background: None,
-                completed_cell_event: false,
+                object_owns_io: false,
                 ops: std::collections::BTreeSet::new(),
                 io_context_ops: std::collections::BTreeSet::new(),
                 unrefed_ops: std::collections::BTreeSet::new(),
@@ -4798,7 +4835,7 @@ fn start_cell_event<'s>(
                 reply: Some(answer),
                 gated_reply: None,
                 background: None,
-                completed_cell_event: false,
+                object_owns_io: false,
                 ops: std::collections::BTreeSet::new(),
                 io_context_ops: std::collections::BTreeSet::new(),
                 unrefed_ops: std::collections::BTreeSet::new(),
@@ -4854,7 +4891,7 @@ fn start_cell_event<'s>(
                     reply: None,
                     gated_reply,
                     background,
-                    completed_cell_event: false,
+                    object_owns_io: false,
                     ops: std::collections::BTreeSet::new(),
                     io_context_ops: std::collections::BTreeSet::new(),
                     unrefed_ops: std::collections::BTreeSet::new(),
@@ -4910,7 +4947,12 @@ fn settling(settled: Option<EventSettled>, begun: Begun) -> Begun {
 /// serviced other cells' events inside *that* — each is now an entry a tokio
 /// task drives, so two events of one cell interleave by suspending rather
 /// than by nesting.
-fn begin_cell(tc: &mut v8::PinScope, job: CellJob, event_time: i64) -> Begun {
+fn begin_cell(
+    tc: &mut v8::PinScope,
+    job: CellJob,
+    event_time: i64,
+    trace: Option<&crate::telemetry::TraceContext>,
+) -> Begun {
     match job {
         CellJob::Fetch {
             request_id,
@@ -4919,7 +4961,7 @@ fn begin_cell(tc: &mut v8::PinScope, job: CellJob, event_time: i64) -> Begun {
             url,
             method,
             body,
-            headers,
+            mut headers,
             reply,
             order: _,
             settled,
@@ -4927,6 +4969,11 @@ fn begin_cell(tc: &mut v8::PinScope, job: CellJob, event_time: i64) -> Begun {
             if let Err(error) = register_actor_name(tc, &scope, name.as_deref()) {
                 let _ = reply.send(Err(error));
                 return Begun::Nothing;
+            }
+            // The handler reads its own span from its Request
+            // (denoland/celld#313).
+            if let Some(trace) = trace {
+                crate::telemetry::replace_traceparent(&mut headers, trace);
             }
             let body_stream_id = body.stream_id();
             settling(
@@ -5267,23 +5314,32 @@ fn cancel(tc: &mut v8::PinScope, entry: &mut InFlight, shutdown: bool) {
         finish_retired_input_gate_context(tc, &entry.context);
     }
     drop(guard);
+    let alarm = matches!(entry.reply, Some(Answer::Alarm(_)));
     entry.fail_cancelled(anyhow!("The client has disconnected"));
     if shutdown {
         // A lifecycle cancellation can be consumed either between turns or
         // during an operation turn. Keep the background cleanup here so both
-        // paths retire the same work.
+        // paths retire the same work. Nothing is left running: the instance
+        // ends, and nothing will run a block that holds a cell's input gate
+        // to its end, so its gate is given up instead.
+        entry.object_owns_io = false;
         entry.retire_background_for_shutdown();
-    }
-    // A cancelled handler with no waitUntil work has nothing left to drive.
-    // Drop its host ops now, so their guards cancel routed work. Explicit
-    // waitUntil work keeps its ops and continues after the client disconnects.
-    //
-    // So does a handler that holds or awaits the cell's input gate, or whose
-    // cross-entry block can still use an operation started by this event.
-    // Not at shutdown: nothing will run the block to its end, so its gate is
-    // given up instead.
-    if shutdown || !entry.keeps_native_ops_after_disconnect() {
         entry.abandon();
+    } else {
+        // The client is gone, but the Durable Object is not: what the
+        // handler started is the object's, as when it answers, and a later
+        // request may await it. Not an alarm's, whose failure path waits for
+        // its drive to end (`RuntimeManager::fire_alarm`); only shutdown
+        // cancels one today.
+        entry.object_owns_io = entry.scope.is_some() && !alarm;
+        // Otherwise the handler drops its host ops now, so their guards
+        // cancel routed work, unless something still needs them: explicit
+        // waitUntil work, which continues after the client disconnects; a
+        // block that holds or awaits a cell's input gate; or a cross-entry
+        // block that can still use an operation this event started.
+        if !entry.keeps_native_ops_after_disconnect() {
+            entry.abandon();
+        }
     }
 }
 
@@ -5312,13 +5368,21 @@ fn settle(tc: &mut v8::PinScope, entry: &mut InFlight) {
                 // counts against its retry limit — unlike a budget overrun
                 // or a disconnect, which `fail` records as not counting.
                 entry.settle_alarm(false, true);
-                let _ = end_event_context(tc);
-                entry.context.seal_wait_until();
+                let background = end_event_context(tc).ok().flatten();
+                // What a Durable Object's handler started is the object's,
+                // its `waitUntil` work included, whether the handler returns
+                // or throws, and a later request may await it (#139).
+                if entry.scope.is_some() {
+                    entry.object_owns_io = true;
+                    entry.background = background.map(|promise| v8::Global::new(tc, promise));
+                } else {
+                    entry.context.seal_wait_until();
+                }
                 if let Some(request_id) = entry.active_request_id {
                     finish_incoming_request(tc, request_id, None);
                 }
                 drop(guard);
-                entry.fail_in_turn(anyhow!("rejected: {reason}"));
+                entry.fail_thrown(anyhow!("rejected: {reason}"));
             }
         }
     }
@@ -5501,6 +5565,23 @@ impl Worker {
             // read Cloudflare.compatibilityFlags at module scope.
             inject_compatibility_flags(scope, compat)?;
             inject_storage_compatibility(scope, compat)?;
+            inject_process_env(scope, &config)?;
+            // The importable env (`import { env } from "cloudflare:workers"`)
+            // is `__cell.env`, and workerd fills it before the main module
+            // evaluates, so `build_env` runs before `compile_module`. It
+            // follows `inject_namespace_keys`: a Durable Object binding reads
+            // its namespace key and a service binding `__cell.script` when it
+            // is built. Only the steps after evaluation read the module's
+            // exports; the rest run here, so a binding used at module scope
+            // finds its configuration.
+            inject_namespace_keys(scope, script_name, do_classes)?;
+            inject_crons(scope, &config.crons)?;
+            inject_workflows(scope, script_name, &config.workflow_bindings)?;
+            inject_containers(scope, &config.containers)?;
+            inject_kv_limits(scope)?;
+            inject_queue_config(scope, &config)?;
+            inject_routing(scope, node)?;
+            build_env(scope, &config)?;
 
             let module = match compile_module(scope, &config.main_module_name, src) {
                 Some(m) => m,
@@ -5579,19 +5660,9 @@ impl Worker {
                     .ok_or_else(|| anyhow!("DO class {cn} not exported"))?;
                 register_class(scope, cn, cls)?;
             }
-            inject_namespace_keys(scope, script_name, do_classes)?;
-            inject_crons(scope, &config.crons)?;
-            inject_workflows(scope, script_name, &config.workflow_bindings)?;
-            inject_containers(scope, &config.containers)?;
-            inject_kv_limits(scope)?;
-            inject_queue_config(scope, &config)?;
             populate_cf_exports(scope, ns, do_classes)?;
             register_entrypoints(scope, ns)?;
             validate_workflow_classes(scope, ns, &config.workflow_bindings)?;
-            // build env from bindings and stash it in the harness
-            build_env(scope, &config)?;
-            // tell the harness which cells are local (route the rest cross-node)
-            inject_routing(scope, node)?;
 
             // entry fetch. A loaded Worker often exists for its Durable
             // Object class alone, and workerd loads such a module without a
@@ -5801,7 +5872,7 @@ impl Worker {
         name: &str,
         id_sc: Vec<u8>,
         props_sc: Vec<u8>,
-        file: (std::path::PathBuf, bool),
+        path: std::path::PathBuf,
     ) -> Result<u64> {
         let compat = self.inner.as_ref().expect("live worker isolate").compat;
         let (mut locker, _cells) = self.lock();
@@ -5818,7 +5889,6 @@ impl Worker {
         let cs = &mut v8::ContextScope::new(hs, context);
         let tc = std::pin::pin!(v8::TryCatch::new(cs));
         let tc = &mut tc.init();
-        let (path, restored) = file;
         adopt_embedded_cell(
             tc,
             cell,
@@ -5828,7 +5898,6 @@ impl Worker {
                 id_sc,
                 props_sc,
                 path,
-                restored,
             },
             compat,
         )?;
@@ -5927,7 +5996,7 @@ impl Worker {
                 .resource_limits
                 .and_then(|limits| limits.cpu_ms),
         );
-        let begun = begin_cell(tc, job, event_time);
+        let begun = begin_cell(tc, job, event_time, trace.as_ref());
         drop(cpu_watchdog);
         let out = match begun {
             Begun::Running(mut entry) => {
@@ -6408,6 +6477,7 @@ ops! { OP_NAMES, install_op_functions,
         "__response_stream_closed" => op_response_stream_closed,
         "__response_stream_close" => op_response_stream_close,
         "__op_timer" => op_timer,
+        "__op_timer_unrefed" => op_timer_unrefed,
         "__isolate_condemn" => op_isolate_condemn,
         "__timer_alloc" => op_timer_alloc,
         "__io_context_id" => op_io_context_id,
@@ -6743,7 +6813,7 @@ fn op_svc_call_impl(
         let mut cancel_guard = cancel_guard;
         gated_channel_send(gate, &SVC_CALL_TX, request, "no service binding channel").await?;
         let result = match rx.await {
-            Ok(Ok(response)) => encode_http_response(response, true, &stream_service),
+            Ok(Ok(response)) => encode_http_response(response, &stream_service),
             Ok(Err(error)) => Err(format!("{error}")),
             Err(error) => Err(format!("service dropped: {error}")),
         };
@@ -7330,7 +7400,9 @@ fn op_loader_fetch(
         .unwrap()
         .get(&id)
         .map(|entry| entry.state.clone());
-    let gate = egress_gate_request(&event_context(scope), celld_logic::Channel::Service);
+    let caller = event_context(scope);
+    let gate = egress_gate_request(&caller, celld_logic::Channel::Service);
+    let caller = Arc::downgrade(&caller);
     let stream_service = http_stream_service();
     let async_id = asyncrt::enqueue(async move {
         let mut cancel_guard = cancel_guard;
@@ -7377,12 +7449,28 @@ fn op_loader_fetch(
         if let Some(cancel_guard) = cancel_guard.as_mut() {
             cancel_guard.disarm();
         }
-        let response = response.map_err(|error| format!("{error}"))?;
+        let mut response = response.map_err(|error| format!("{error}"))?;
         // The response proves that the loaded Worker installed its request
         // context. That context owns an unread body tail through its
         // waitUntil work.
         body_guard.disarm();
-        encode_http_response(response, false, &stream_service)
+        // A 101 keeps its socket (denoland/celld#305). The loaded Worker's
+        // own socket crosses as a target the calling request holds, as a
+        // Durable Object's does, so the caller can return or accept it. The
+        // target has no scope (`WsTarget::is_worker`), and nothing outside
+        // this encoding sees it in the `Cell` variant.
+        if let Some(HttpResponseWebSocket::Worker(worker)) = response
+            .websocket
+            .take_if(|websocket| matches!(websocket, HttpResponseWebSocket::Worker(_)))
+        {
+            let caller = caller
+                .upgrade()
+                .ok_or_else(|| "worker loader: the calling request ended".to_string())?;
+            response.websocket = Some(HttpResponseWebSocket::Cell(
+                websocket::park_worker_websocket_handoff(worker, &caller),
+            ));
+        }
+        encode_http_response(response, &stream_service)
     });
     let response = promise_for(scope, async_id);
     if let Some(request_id) = cancel_id {
@@ -7476,11 +7564,11 @@ fn facet_scope(class_name: &str, parent_scope: &str, owner: &str, name: &str) ->
 }
 
 /// Activate a facet's stream through the host loop, which owns the
-/// replicator, and answer its database file and whether it was restored.
+/// replicator, and answer its database file.
 async fn open_facet_file(
     parent: &storage::StorageIdentity,
     name: &str,
-) -> Result<(std::path::PathBuf, bool), String> {
+) -> Result<std::path::PathBuf, String> {
     let mut names = parent.facet_path.clone();
     names.push(name.to_string());
     let Some(sender) = FACET_TX.get() else {
@@ -7493,7 +7581,7 @@ async fn open_facet_file(
             .replace('/', "-");
         let root = std::path::Path::new(&parent.root_path);
         let file = root.file_name().unwrap().to_string_lossy();
-        return Ok((root.with_file_name(format!("{file}.{facet}.sqlite")), false));
+        return Ok(root.with_file_name(format!("{file}.{facet}.sqlite")));
     };
     let (reply, receive) = tokio::sync::oneshot::channel();
     let request = FacetReq::Open {
@@ -8085,7 +8173,7 @@ fn op_facet_fetch(
                 };
                 facet.gate_response(socket).await?;
                 facet.attach_websocket(&response);
-                encode_http_response(response, true, &stream_service)
+                encode_http_response(response, &stream_service)
             }
             Ok(Err(error)) => Err(format!("{error}")),
             Err(_) => match driving.await {
@@ -8237,14 +8325,14 @@ fn op_facet_delete(
         }
         Err(error) => return loader_throw(scope, &error.to_string()),
     };
-    if let Err(error) = storage::delete_legacy_facet(&parent, &name) {
+    if let Err(error) = storage::legacy_facets::delete(&parent, &name) {
         return loader_throw(scope, &format!("delete facet storage: {error}"));
     }
     let mut names = parent.facet_path.clone();
     names.push(name);
     let async_id = asyncrt::enqueue(async move {
         let Some(sender) = FACET_TX.get() else {
-            let (path, _) = open_facet_file(&parent, names.last().unwrap()).await?;
+            let path = open_facet_file(&parent, names.last().unwrap()).await?;
             let filesystem = asyncrt::fs();
             asyncrt::on_disk(move || {
                 for suffix in ["", "-wal", "-shm"] {
@@ -8389,7 +8477,7 @@ fn op_do_call_impl(
     let id = asyncrt::enqueue(async move {
         gated_channel_send(gate, &DO_CALL_TX, request, "no proxy channel").await?;
         let result = match rx.await {
-            Ok(Ok(response)) => encode_http_response(response, true, &stream_service),
+            Ok(Ok(response)) => encode_http_response(response, &stream_service),
             Ok(Err(e)) => Err(format!("{e}")),
             Err(e) => Err(format!("proxy dropped: {e}")),
         };
@@ -8727,7 +8815,7 @@ fn op_fetch(
             let mut cancel_guard = cancel_guard;
             gated_channel_send(gate, &SVC_CALL_TX, request, "no service binding channel").await?;
             let result = match rx.await {
-                Ok(Ok(response)) => encode_http_response(response, true, &stream_service),
+                Ok(Ok(response)) => encode_http_response(response, &stream_service),
                 Ok(Err(error)) => Err(format!("{error}")),
                 Err(error) => Err(format!("globalOutbound Fetcher dropped: {error}")),
             };
@@ -8760,12 +8848,7 @@ fn op_fetch(
     // join the trace celld is part of.
     let child = trace.as_ref().map(crate::telemetry::child_context);
     if let Some(child) = child.as_ref() {
-        if !headers
-            .iter()
-            .any(|(name, _)| name.eq_ignore_ascii_case("traceparent"))
-        {
-            headers.push(("traceparent".into(), crate::telemetry::traceparent(child)));
-        }
+        crate::telemetry::add_traceparent(&mut headers, child);
     }
     let recording = trace.and_then(crate::telemetry::TraceContext::recording_ids);
     let child_recording = child.and_then(crate::telemetry::TraceContext::recording_ids);
@@ -8956,7 +9039,7 @@ fn op_asset_fetch(
             return Err("no asset resolver channel".to_string());
         }
         match rx.await {
-            Ok(Ok(response)) => encode_http_response(response, false, &stream_service),
+            Ok(Ok(response)) => encode_http_response(response, &stream_service),
             Ok(Err(error)) => Err(format!("asset fetch: {error}")),
             Err(error) => Err(format!("asset resolver dropped: {error}")),
         }
@@ -9167,6 +9250,25 @@ fn op_timer(
     });
     let p = promise_for(scope, id);
     rv.set(p);
+}
+
+/// `__op_timer_unrefed(ms)`: a promise resolving after `ms` that cannot keep
+/// its event alive. It fires while a handler, `waitUntil` work or other
+/// referenced I/O is live, and is dropped unfired once none is.
+/// `AbortSignal.timeout` arms one, so a signal nobody waits on no longer
+/// holds a Durable Object event, and with it a request slot, open until it
+/// fires (denoland/celld#306). Nothing cancels it, so it has no timer id.
+fn op_timer_unrefed(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let ms = args.get(0).number_value(scope).unwrap_or(0.0).max(0.0) as u64;
+    let id = asyncrt::enqueue_unrefed(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+        Ok(String::new())
+    });
+    rv.set(promise_for(scope, id));
 }
 
 /// `__io_context_id(operationDriver = false)` — return the live context id.
@@ -11762,9 +11864,10 @@ mod v8_strings;
 use bootstrap::{
     adopt_cell, adopt_embedded_cell, begin_event_context, build_env, end_event_context,
     harness_env, inject_compatibility_flags, inject_containers, inject_crons, inject_kv_limits,
-    inject_namespace_keys, inject_queue_config, inject_routing, inject_storage_compatibility,
-    inject_workflows, install_harness, install_prelude, populate_cf_exports, register_class,
-    register_entrypoints, validate_workflow_classes, EmbeddedStartup,
+    inject_namespace_keys, inject_process_env, inject_queue_config, inject_routing,
+    inject_storage_compatibility, inject_workflows, install_harness, install_prelude,
+    populate_cf_exports, register_class, register_entrypoints, validate_workflow_classes,
+    EmbeddedStartup,
 };
 use modules::{
     compile_module, host_import_module_dynamically, install_lazy_globals, op_builtin_module,
@@ -11925,7 +12028,7 @@ fn read_response(scope: &mut v8::PinScope, ret: v8::Local<v8::Value>) -> Result<
         .get(scope, wk.into())
         .map(|v| v.to_rust_string_lossy(scope))
         .unwrap_or_else(|| "null".into());
-    let ws = serde_json::from_str(&ws_json).ok();
+    let ws: Option<WsTarget> = serde_json::from_str(&ws_json).ok();
     let worker_id = out
         .get(scope, worker_wk.into())
         .and_then(|value| value.integer_value(scope))
@@ -11943,6 +12046,12 @@ fn read_response(scope: &mut v8::PinScope, ret: v8::Local<v8::Value>) -> Result<
         tracing::info!(%ws_json, has_target = ws.is_some(), "JS WebSocket response");
     }
     let websocket = match (ws, worker_ws) {
+        // A loaded Worker's socket that this request returns unaccepted: it
+        // leaves as the Worker socket it is.
+        (Some(target), None) if target.is_worker() => Some(HttpResponseWebSocket::Worker(
+            websocket::transfer_worker_websocket_handoff(target.id)
+                .ok_or_else(|| anyhow!("Worker WebSocket {} is not this request's", target.id))?,
+        )),
         (Some(target), None) => Some(HttpResponseWebSocket::Cell(target)),
         (None, Some(worker)) => Some(HttpResponseWebSocket::Worker(worker)),
         (None, None) => None,

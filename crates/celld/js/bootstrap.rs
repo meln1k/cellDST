@@ -48,6 +48,7 @@ static_source!(CACHE_SOURCE, "cache.js");
 static_source!(SOCKETS_SOURCE, "sockets.js");
 static_source!(HTML_REWRITER_SOURCE, "html_rewriter.js");
 static_source!(CRYPTO_SOURCE, "crypto.js");
+static_source!(DIGEST_STREAM_SOURCE, "digest_stream.js");
 
 static PRELUDE: &[BootstrapSource] = &[
     BootstrapSource {
@@ -108,6 +109,10 @@ static POST_HARNESS: &[BootstrapSource] = &[
     BootstrapSource {
         name: "crypto.js",
         source: &CRYPTO_SOURCE,
+    },
+    BootstrapSource {
+        name: "digest_stream.js",
+        source: &DIGEST_STREAM_SOURCE,
     },
 ];
 
@@ -548,6 +553,43 @@ pub(super) fn inject_compatibility_flags(scope: &mut v8::PinScope, compat: Compa
     Ok(())
 }
 
+/// Copy the Worker's env onto `process.env` through `__installProcessEnv`,
+/// as workerd does with `nodejs_compat_populate_process_env`. Before the
+/// module evaluates, because a dependency reads its configuration from
+/// `process.env` at module scope, where no handler's `env` exists yet. A
+/// loaded Worker has no vars: its env arrives serialized from its parent.
+pub(super) fn inject_process_env(scope: &mut v8::PinScope, config: &WorkerConfig) -> Result<()> {
+    if !config.compat.populate_process_env {
+        return Ok(());
+    }
+    let install = internal_function(scope, "__installProcessEnv")?;
+    let decode = internal_function(scope, "__sc_decode")?;
+    let tc = std::pin::pin!(v8::TryCatch::new(scope));
+    let tc = &mut tc.init();
+    let receiver = v8::undefined(tc).into();
+    let env = match &config.loader_env {
+        Some(loader) => {
+            let bytes = super::bytes_value(tc, loader.bytes.clone());
+            decode
+                .call(tc, receiver, &[bytes])
+                .ok_or_else(|| anyhow!("loader env decode: {}", exc!(tc)))?
+        }
+        None => {
+            let vars = v8::Object::new(tc);
+            for (name, value) in &config.vars {
+                let name = v8::String::new(tc, name).unwrap();
+                let value = v8::String::new(tc, value).unwrap();
+                vars.create_data_property(tc, name.into(), value.into());
+            }
+            vars.into()
+        }
+    };
+    install
+        .call(tc, receiver, &[env])
+        .ok_or_else(|| anyhow!("process.env install: {}", exc!(tc)))?;
+    Ok(())
+}
+
 pub(super) fn build_env(scope: &mut v8::PinScope, config: &WorkerConfig) -> Result<()> {
     let script_name = config.script_name.as_str();
     let bindings = config.bindings.as_slice();
@@ -882,7 +924,6 @@ pub(super) struct EmbeddedStartup {
     pub id_sc: Vec<u8>,
     pub props_sc: Vec<u8>,
     pub path: std::path::PathBuf,
-    pub restored: bool,
 }
 
 pub(super) fn adopt_embedded_cell(
@@ -893,15 +934,8 @@ pub(super) fn adopt_embedded_cell(
     startup: EmbeddedStartup,
     compat: Compat,
 ) -> Result<Option<i64>> {
-    storage::open_embedded(
-        cell,
-        parent,
-        name,
-        &startup.path,
-        startup.restored,
-        compat.sqlite_vec,
-    )
-    .context("facet storage open failed")?;
+    storage::open_embedded(cell, parent, name, &startup.path, compat.sqlite_vec)
+        .context("facet storage open failed")?;
     let alarm = finish_cell_adoption(tc, cell, true)?;
     let depth = parent.facet_path.len() + 1;
     // Decode in the loaded isolate and install the value directly. A JSON

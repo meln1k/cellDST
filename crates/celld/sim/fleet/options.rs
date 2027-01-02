@@ -88,6 +88,10 @@ pub(super) enum Mutation {
     /// map (`p < header.commit` in `celld_ltx::paged::build_page_map`;
     /// planted in the judge's paged reader, which stands in for it).
     PagedDropsTop,
+    /// A node refuses a peer request signed for another node without
+    /// marking the route stale, so a recovery takes the refusal for an
+    /// answer from the member whose address it reused.
+    UnmarkedStaleOwner,
 }
 
 impl Mutation {
@@ -223,10 +227,14 @@ pub(super) struct Extras {
     /// The `mixed-ttl` extra: each node's lease TTL (`CELLD_TTL_MS`), from
     /// a stream of its own; 0 is the default.
     pub(super) ttl_ms: [u64; 3],
+    /// The `far-alarms` extra, which turns on `alarms` too: a tenth of the
+    /// arms are due past year 9999, as a `setAlarm` of a far JavaScript
+    /// `Date` is.
+    pub(super) far_alarms: bool,
 }
 
 impl Extras {
-    const NAMES: [&'static str; 9] = [
+    const NAMES: [&'static str; 10] = [
         "lost-record",
         "drain",
         "alarms",
@@ -236,6 +244,7 @@ impl Extras {
         "hang",
         "bundles",
         "compaction",
+        "far-alarms",
     ];
 
     /// The extras added after `NAMES`. `swarm` draws them from a stream of
@@ -268,6 +277,8 @@ impl Extras {
                     *ttl = [2_000, 5_000, 10_000, 30_000][rng.gen_range(0..4)];
                 }
             }
+            // Far alarms are alarms: without them there is nothing to move.
+            "far-alarms" => (self.alarms, self.far_alarms) = (true, true),
             // From a stream of its own.
             "grace" => {
                 use rand::{Rng as _, SeedableRng as _};
@@ -351,6 +362,7 @@ pub(super) fn from_environment() -> impl Fn(u64) -> NodeOptions {
             "ignore-lost-frames" => Mutation::IgnoreLostFrames,
             "narrow-clock-window" => Mutation::NarrowClockWindow,
             "no-recovery-seal-tail" => Mutation::NoRecoverySealTail,
+            "unmarked-stale-owner" => Mutation::UnmarkedStaleOwner,
             other => panic!("no mutation {other}"),
         });
     let posture = match std::env::var("CELLD_SIM_POSTURE").as_deref() {

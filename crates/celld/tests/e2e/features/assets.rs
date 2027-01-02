@@ -36,6 +36,12 @@ fn scenario(app: &mut App) {
         let reply = app.get(node, "/docs/guide.html");
         assert_eq!(reply.status, 307, "{reply:?}");
         assert_eq!(reply.header("location"), Some("/docs/guide"));
+        // A directory's index serves at its trailing slash, and its bare
+        // path moves there (denoland/celld#318).
+        assert_eq!(app.get(node, "/docs/").text(), "<p>docs</p>\n");
+        let reply = app.get(node, "/docs");
+        assert_eq!(reply.status, 307, "{reply:?}");
+        assert_eq!(reply.header("location"), Some("/docs/"));
 
         // `_redirects`: a 308 moves, a 200 rewrites in place.
         let reply = app.get(node, "/old-guide");

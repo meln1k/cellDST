@@ -478,6 +478,78 @@ impl OutboundWebSocketSink {
     }
 }
 
+/// Carry frames between a loaded Worker's socket and the client end its
+/// caller accepted, after a Worker Loader fetch answered with a 101.
+///
+/// Both ends are isolate-polled, so each direction moves a socket's output
+/// into the other's pull queue: the exchange `worker_websocket_task` runs
+/// with an external client, here with a caller in this process. The loaded
+/// socket learns how it closed, as it does there; the caller learns of a
+/// close the loaded Worker sent.
+async fn worker_websocket_pipe(
+    id: u64,
+    worker: celld::js::WorkerWebSocket,
+    pull: Option<celld::js::WsPullSender>,
+    reply: tokio::sync::oneshot::Sender<anyhow::Result<celld::js::OutboundWsOpen>>,
+) -> anyhow::Result<()> {
+    use celld::js::{WsOut, WsPull};
+    let Some(pull) = pull else {
+        let _ = reply.send(Err(anyhow::anyhow!(
+            "a bound WebSocket target needs an isolate queue"
+        )));
+        return Ok(());
+    };
+    let inbound = worker.inbound();
+    // Both registrations flush what each end sent before the pipe existed.
+    let (caller_tx, mut from_caller) = mpsc::unbounded_channel();
+    let (loaded_tx, mut from_loaded) = mpsc::unbounded_channel();
+    celld::js::ws_register(id, caller_tx);
+    celld::js::ws_register(worker.id(), loaded_tx);
+    let _ = reply.send(Ok(celld::js::OutboundWsOpen {
+        protocol: None,
+        declined: None,
+    }));
+    // A side that ends without a close frame retired with its request.
+    let mut close = (1006, String::new(), false);
+    loop {
+        celld::asyncrt::select! {
+            frame = from_caller.recv() => match frame {
+                Some(WsOut::Text(text)) => {
+                    if inbound.send(WsPull::Text(text)).await.is_err() { break; }
+                }
+                Some(WsOut::Binary(bytes)) => {
+                    if inbound.send(WsPull::Binary(bytes)).await.is_err() { break; }
+                }
+                Some(WsOut::Close(code, reason)) => {
+                    close = (code, reason, true);
+                    break;
+                }
+                None => break,
+            },
+            frame = from_loaded.recv() => match frame {
+                Some(WsOut::Text(text)) => {
+                    if pull.send(WsPull::Text(text)).await.is_err() { break; }
+                }
+                Some(WsOut::Binary(bytes)) => {
+                    if pull.send(WsPull::Binary(bytes)).await.is_err() { break; }
+                }
+                Some(WsOut::Close(code, reason)) => {
+                    let _ = pull.send_close(code, reason.clone(), true);
+                    close = (code, reason, true);
+                    break;
+                }
+                None => break,
+            },
+        }
+    }
+    let _ = inbound.send_close(close.0, close.1, close.2);
+    celld::js::ws_unregister(id);
+    celld::js::ws_pull_unregister(id);
+    // Dropping the loaded socket unregisters it.
+    drop(worker);
+    Ok(())
+}
+
 /// Carry frames between a Durable Object's socket and a client end another
 /// isolate in this process kept, after a `stub.fetch` upgrade.
 ///
@@ -585,10 +657,14 @@ pub(crate) async fn outbound_websocket_task(
         headers,
         want_response,
         target,
+        worker,
         facet,
         origin,
         reply,
     } = request;
+    if let Some(worker) = worker {
+        return worker_websocket_pipe(id, worker, pull, reply).await;
+    }
     if let Some(target) = target {
         return local_websocket_pipe(app, id, target, pull, reply).await;
     }

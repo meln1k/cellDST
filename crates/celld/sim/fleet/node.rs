@@ -42,7 +42,14 @@ pub(super) async fn waker(app: AppHandle, shutdown: Shutdown, node: String) {
     while !app.healthy().await {
         asyncrt::sleep(std::time::Duration::from_millis(10)).await;
     }
-    crate::node_boot::boot_wake_scan(&shutdown.bucket, &shutdown.ownership, &node, &app.tx).await;
+    crate::node_boot::boot_wake_scan(
+        &shutdown.bucket,
+        &shutdown.ownership,
+        &node,
+        &app.tx,
+        WAKER_TICK_MS,
+    )
+    .await;
     crate::wake::run_periodic(
         shutdown.bucket,
         shutdown.ownership,
@@ -113,21 +120,24 @@ impl Process<Bundle> for CelldNode {
         }
         let run = Run::shared(ctx.state(), &self.config);
         let ip = ctx.my_ip().to_string();
-        // Process `k` of the group is the node `nk`. With the scale extra
-        // a spawned process takes the next rank of a group a retirement
-        // shrank, which can be a live node's: there the node is named by
-        // its host, `10.0.1.(k+1)`, which moonpool never reuses.
-        let node = match ctx.my_ip().to_string().rsplit_once('.') {
+        // Process `k` of the group is machine `k`, whose node is `nk`. With
+        // the scale extra a spawned process takes the next rank of a group a
+        // retirement shrank, which can be a live node's: there the machine
+        // is named by its host, `10.0.1.(k+1)`, which moonpool never reuses.
+        let k = match ctx.my_ip().to_string().rsplit_once('.') {
             Some((_, host)) if self.config.options.extras.scale => {
-                format!("n{}", host.parse::<usize>().unwrap_or(1) - 1)
+                host.parse::<usize>().unwrap_or(1) - 1
             }
-            _ => format!("n{}", ctx.client_id()),
+            _ => ctx.client_id(),
         };
         let bundle = ctx.providers().clone();
         let gate = Arc::new(ProcessGate::default());
         let world = moonpool_sim::SimTimeProvider::new(bundle.world.clone());
         let wall_ms = move || crate::sim::moonpool::clock::world_wall_ms(&world);
-        let (core, clock) = run.boot(&node, &ip, &gate, wall_ms());
+        let booted_ms = bundle.providers.time().now().as_millis() as u64;
+        let fresh_names = self.config.fresh_names;
+        let (core, clock) = run.boot(k, fresh_names, &ip, booted_ms, &gate, wall_ms());
+        let node = core.node.clone();
         let process = core.process.clone();
         let disk = crate::node_disk::NodeDisk::new(bundle.providers.storage().clone());
         let services = Arc::new(crate::host_services::HostServices::scripted());
@@ -261,7 +271,7 @@ impl Life {
             let observer = crate::actor::CellObserver::new(messages.clone());
             asyncrt::on_disk(move || {
                 SimCellHost::start(
-                    std::path::Path::new("/data"),
+                    std::path::Path::new(super::DATA_DIR),
                     Arc::new(client),
                     &vfs,
                     options.epoch_gc,
@@ -384,6 +394,7 @@ impl Life {
             recovering: false,
             eager_handoff_ack: options.planted(Mutation::EagerHandoffAck),
             no_recovery_seal_tail: options.planted(Mutation::NoRecoverySealTail),
+            unmarked_stale_owner: options.planted(Mutation::UnmarkedStaleOwner),
         };
         let log = crate::node_boot::NodeLogSpec {
             ltx: host.ltx(),
@@ -400,7 +411,7 @@ impl Life {
         let booted = crate::node_boot::boot_node(
             actor,
             &node,
-            "/data".into(),
+            super::DATA_DIR.into(),
             Some(log),
             |follower| AppHandle {
                 tx: messages,

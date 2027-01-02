@@ -4,17 +4,18 @@
 
 use super::judge::{judge, FleetRun, Op};
 use super::node::ttl_of;
-use super::options::NodeOptions;
-use super::run::{Bundle, Config, Run};
+use super::options::{Extras, NodeOptions};
+use super::run::{Bundle, Config, Disk, Run};
 use super::timeline::Outstanding;
-use super::{heal_ms, CELLS, CLIENTS, NODES, RUN_MS};
+use super::{heal_ms, CELLS, CLIENTS, DATA_DIR, NODES, RUN_MS};
 use crate::sim::moonpool::clock::world_wall_ms;
 use crate::sim::moonpool::wire::{call_cell, Wire};
 use async_trait::async_trait;
 use axum::http::Method;
 use moonpool_sim::Providers as _;
 use moonpool_sim::{
-    RandomProvider as _, SimContext, SimTimeProvider, SimulationResult, TimeProvider as _, Workload,
+    RandomProvider as _, SimContext, SimStorageProvider, SimTimeProvider, SimulationResult,
+    StorageProvider as _, TimeProvider as _, WeakSimWorld, Workload,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -28,12 +29,14 @@ pub(super) struct Clients {
     pub(super) verdict: Verdict,
 }
 
-/// A client's view of the world: the wire, and the world's clock.
+/// A client's view of the world: the wire, the world's clock, and the
+/// world itself, whose machines' disks it lists at the end.
 #[derive(Clone)]
 struct Client {
     run: Run,
     wire: Wire,
     world: SimTimeProvider,
+    sim: WeakSimWorld,
     random: moonpool_sim::SimRandomProvider,
 }
 
@@ -59,8 +62,9 @@ impl Client {
 
     /// Think, pick a cell and a node, append or read, record it. With
     /// alarms, a fifth of the writes also arm the cell's alarm, for up to
-    /// eight seconds later.
-    async fn work(self, index: usize, alarms: bool, stop: Arc<AtomicBool>) {
+    /// eight seconds later. With far alarms, a tenth of those are due past
+    /// year 9999 instead.
+    async fn work(self, index: usize, extras: Extras, stop: Arc<AtomicBool>) {
         let mut writes = 0;
         while !stop.load(Ordering::SeqCst) {
             self.sleep_ms(self.random.random_range(20..200)).await;
@@ -71,8 +75,15 @@ impl Client {
                 format!("k{index}.{writes}")
             });
             let start_ms = self.wall_ms();
-            let arm_at = (alarms && write.is_some() && self.random.random_bool(0.2))
+            let mut arm_at = (extras.alarms && write.is_some() && self.random.random_bool(0.2))
                 .then(|| start_ms + self.random.random_range(500..8_000_i64));
+            // The first minute of year 10000 and the largest JavaScript `Date`.
+            if let Some(at_ms) = arm_at.as_mut().filter(|_| extras.far_alarms) {
+                if self.random.random_bool(0.1) {
+                    *at_ms = [253_402_300_800_000, 8_640_000_000_000_000]
+                        [self.random.random_range(0..2_usize)];
+                }
+            }
             let (method, body) = match (&write, arm_at) {
                 (Some(value), Some(at_ms)) => (Method::PUT, format!("{value}@{at_ms}")),
                 (Some(value), None) => (Method::POST, value.clone()),
@@ -160,6 +171,29 @@ impl Client {
             }
         }
     }
+
+    /// List every file under each machine's data directory, for the checks
+    /// of what a node keeps on its disk (`props/disk.rs`).
+    async fn list_disks(&self) {
+        for (node, ip) in self.run.machines() {
+            let disk = SimStorageProvider::new(self.sim.clone(), ip);
+            let at_ms = self.wall_ms();
+            let mut files = Vec::new();
+            let mut dirs = vec![DATA_DIR.to_string()];
+            while let Some(dir) = dirs.pop() {
+                for name in disk.list_dir(&dir).await.unwrap_or_default() {
+                    let path = format!("{dir}/{name}");
+                    match disk.metadata(&path).await {
+                        Ok(metadata) if metadata.is_dir => dirs.push(path),
+                        Ok(_) => files.push(path[DATA_DIR.len() + 1..].to_string()),
+                        Err(_) => {}
+                    }
+                }
+            }
+            files.sort();
+            self.run.listed(Disk { node, at_ms, files });
+        }
+    }
 }
 
 #[async_trait]
@@ -177,13 +211,14 @@ impl Workload<Bundle> for Clients {
                 time: bundle.providers.time().clone(),
             },
             world: SimTimeProvider::new(bundle.world.clone()),
+            sim: bundle.world.clone(),
             random: bundle.providers.random().clone(),
         };
         let stop = Arc::new(AtomicBool::new(false));
         let clients = (0..CLIENTS).map(|index| {
             client
                 .clone()
-                .work(index, self.config.options.extras.alarms, stop.clone())
+                .work(index, self.config.options.extras, stop.clone())
         });
         let timer = async {
             client.sleep_ms(RUN_MS).await;
@@ -202,6 +237,12 @@ impl Workload<Bundle> for Clients {
             .sleep_ms((RUN_MS + heal_ms()).saturating_sub(now_ms))
             .await;
         client.check_liveness(&self.config.options).await;
+        // A faulty disk fails or hangs a listing, and the checks of local
+        // files do not judge such runs.
+        let extras = self.config.options.extras;
+        if !extras.storage && !extras.hang {
+            client.list_disks().await;
+        }
         client.run.end();
         Ok(())
     }

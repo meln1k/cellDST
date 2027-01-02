@@ -15,6 +15,10 @@ use std::sync::Mutex;
 pub const PROTOCOL_VERSION: u16 = 5;
 pub const PROTOCOL_VERSION_TEXT: &str = "5";
 pub const RESPONSE_VERSION_HEADER: &str = "x-cells-peer-version";
+/// Marks a refusal of a request this node is not the target of: another
+/// node session listens at the address the caller has for it.
+pub const STALE_ROUTE_HEADER: &str = "x-cells-route-error";
+pub const STALE_ROUTE_VALUE: &str = "stale-owner";
 
 const SECRET_KEY: &str = "fleet/peer-auth.json";
 const SECRET_VERSION: u8 = 1;

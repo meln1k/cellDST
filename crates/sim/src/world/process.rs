@@ -20,6 +20,10 @@ impl World {
         if m.up() || m.retired {
             return;
         }
+        // The replicator starts before anything else, and deletes the live
+        // files that earlier processes left superseded
+        // (`prune_superseded_at_boot`).
+        self.machines[node].disk.prune_superseded();
         if self.config.fleet {
             self.boot(node);
         } else {

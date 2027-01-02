@@ -1,4 +1,8 @@
-import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
+import { DurableObject, WorkerEntrypoint, env as importedEnv } from "cloudflare:workers";
+
+// A Durable Object binding read at module scope, where workerd already
+// holds the env.
+const HOST = importedEnv.HOST;
 
 // Modules with a relative import and a named entrypoint that reads props.
 const MODULES = {
@@ -34,6 +38,35 @@ const code = (label, open = false) => ({
   env: { LABEL: label },
   ...(open ? {} : { globalOutbound: null }),
 });
+
+// Bundles whose modules import different names from `cloudflare:workers`
+// (denoland/celld#304): the main module and a sibling; two siblings, where
+// the main module imports none; and a sibling's namespace import. Each
+// answers the types of RpcTarget, waitUntil and env.
+const PROBE_MAIN = `import { WorkerEntrypoint } from "cloudflare:workers";
+import { probe } from "./lib.js";
+export default class extends WorkerEntrypoint { fetch() { return Response.json(probe()); } }`;
+const IMPORTS = {
+  sibling: {
+    "main.js": PROBE_MAIN,
+    "lib.js": `import { RpcTarget, waitUntil, env } from "cloudflare:workers";
+export const probe = () => [typeof RpcTarget, typeof waitUntil, typeof env];`,
+  },
+  siblings: {
+    "main.js": `import { a } from "./a.js";
+import { b } from "./b.js";
+export default { fetch() { return Response.json([...a(), ...b()]); } };`,
+    "a.js": `import { RpcTarget } from "cloudflare:workers";
+export const a = () => [typeof RpcTarget];`,
+    "b.js": `import { waitUntil, env } from "cloudflare:workers";
+export const b = () => [typeof waitUntil, typeof env];`,
+  },
+  namespace: {
+    "main.js": PROBE_MAIN,
+    "lib.js": `import * as W from "cloudflare:workers";
+export const probe = () => [typeof W.RpcTarget, typeof W.waitUntil, typeof W.env];`,
+  },
+};
 
 // A facet class from this Worker, not from the loader. `calls` lives in
 // memory, so it counts the requests since this instance started.
@@ -85,6 +118,32 @@ export default {
           .getEntrypoint("Greeter", { props: { greeting: "hej" } });
         return new Response(await greeter.greet("facet"));
       }
+      case "/imports": {
+        const bundle = url.searchParams.get("bundle");
+        const worker = env.LOADER.get(`imports-${bundle}`, () => ({
+          compatibilityDate: "2026-01-01", mainModule: "main.js", modules: IMPORTS[bundle],
+        }));
+        try {
+          return await worker.getEntrypoint().fetch(request);
+        } catch (error) {
+          return new Response(String(error), { status: 500 });
+        }
+      }
+      case "/module-do":
+        return Response.json(HOST === env.HOST);
+      case "/module-env":
+        // A loaded Worker's importable env holds the env its loader gave it,
+        // at module scope too.
+        return env.LOADER.load({
+          compatibilityDate: "2026-01-01",
+          mainModule: "main.js",
+          modules: {
+            "main.js": `import { env } from "cloudflare:workers";
+const atLoad = env.LABEL;
+export default { fetch(request, handlerEnv) { return Response.json([atLoad, handlerEnv.LABEL]); } };`,
+          },
+          env: { LABEL: "module scope" },
+        }).getEntrypoint().fetch(request);
       case "/dispose": {
         const stub = env.LOADER.get("disposable", () => code("disposable"));
         const before = await (await stub.getEntrypoint().fetch(request)).text();

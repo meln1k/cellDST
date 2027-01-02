@@ -58,8 +58,10 @@ use crate::replication::{EvictionAbandon, EvictionRestoreArtifact};
 use celld_logic::durability::{proof_deadline, ProofProgress, ProofWait};
 
 mod l0_gc;
+mod local_files;
 #[cfg(all(test, celld_internal_tests))]
 pub(crate) use l0_gc::PlantedL0Gc;
+use local_files::retain_local_l0;
 
 /// Max cells uploading concurrently across the node. Caps blocking-pool threads
 /// and in-flight object-store requests under high write fan-out.
@@ -2824,6 +2826,9 @@ impl LtxRepl {
         if let (Some(name), Some(hydration)) = (&paged_vfs_name, hydration) {
             self.spawn_hydration(cell, epoch, name.clone(), dst.clone(), hydration);
         }
+        let this = self.clone();
+        let superseded = cell.to_owned();
+        asyncrt::on_disk(move || this.prune_superseded(&superseded, epoch)).await;
 
         Ok(ActivationResult {
             path: dst,
@@ -4101,37 +4106,10 @@ impl LtxRepl {
             if !cell_dir.is_dir {
                 continue;
             }
-            let Some(cell) = cell_dir.file_name.to_str().map(str::to_owned) else {
+            let Some(cell) = cell_dir.file_name.to_str() else {
                 continue;
             };
-            let Ok(epochs) = filesystem.read_dir(&cell_dir.path.join("ltx")) else {
-                continue;
-            };
-            for epoch_dir in epochs {
-                let Some(epoch) = epoch_dir
-                    .file_name
-                    .to_str()
-                    .and_then(|name| name.strip_prefix('e'))
-                    .and_then(|epoch| epoch.parse::<u64>().ok())
-                else {
-                    continue;
-                };
-                let is_file = |name: &str| {
-                    filesystem
-                        .metadata(&epoch_dir.path.join(name))
-                        .is_ok_and(|metadata| metadata.is_file)
-                };
-                // `.evicted` is what an eviction preserves; `.hibernated`
-                // is the pre-2026-08-05 name of the same copy.
-                let live = is_file("db.sqlite");
-                if live || is_file("db.evicted") || is_file("db.hibernated") {
-                    cells.push(celld_logic::LocalCell {
-                        id: cell.clone(),
-                        epoch,
-                        live,
-                    });
-                }
-            }
+            cells.extend(self.local_epochs(cell));
         }
         cells.sort();
         cells.dedup();
@@ -4161,13 +4139,7 @@ impl LtxRepl {
             .filter(|cell| cell.live && !keep.contains(&(cell.id.clone(), cell.epoch)))
             .collect();
         for cell in &stale {
-            let db = self.db_path(&cell.id, cell.epoch);
-            if let Some(parent) = db.parent() {
-                self.ltx_host.remove_dir_all(parent)?;
-                let mut preserved = self.preserved.lock().expect("preserved cache poisoned");
-                preserved.forget(&db.with_extension("evicted"));
-                preserved.forget(&db.with_extension("hibernated"));
-            }
+            self.remove_epoch_dir(&cell.id, cell.epoch)?;
         }
         let remaining: std::collections::BTreeSet<_> = self
             .local_cells()
@@ -4213,7 +4185,7 @@ async fn sync_cell(handle: CellHandle) -> Option<anyhow::Result<()>> {
         let captured = handle_.req_seq.load(Ordering::SeqCst);
         note_capture(&handle_, captured);
         let mut replica = handle_.replica.lock().unwrap();
-        let from = replica.as_mut()?.pos().txid.0 + 1;
+        let uploaded = replica.as_mut()?.pos().txid;
         let db = replica.as_mut()?.db_mut()?;
         if let Err(error) = capture(&handle_, db) {
             warn!(%error, "ltx wal capture failed");
@@ -4226,9 +4198,11 @@ async fn sync_cell(handle: CellHandle) -> Option<anyhow::Result<()>> {
                 return Some(Err(anyhow::Error::new(error).context("ltx position read")));
             }
         };
+        // Rows a fold deleted here are in an L1 object under the cell's
+        // prefix, so the per-cell chain needs no L0 object for them.
         let mut files = Vec::new();
-        for txid in from..=dpos.txid.0 {
-            match db.read_ltx_file(0, TXID(txid), TXID(txid)) {
+        for (TXID(txid), read) in db.local_l0_after(uploaded, dpos.txid) {
+            match read {
                 Ok(bytes) => files.push((txid, bytes)),
                 Err(error) => {
                     warn!(%error, txid, "read staged l0 failed");
@@ -4470,6 +4444,26 @@ async fn compact_cell(
     };
 
     *compaction.fetcher.rows.lock().await = None;
+    // The L1 level covers through `covered_txid` whether or not this round
+    // folded anything: a round that uploaded and then failed, and a later
+    // one with no work, leave files its retention has not deleted yet.
+    let local_l0_deleted = match &result {
+        Some(Ok(CompactionResult { covered_txid, .. })) => {
+            match retain_local_l0(&handle, covered_txid.0).await {
+                Ok(deleted) => deleted,
+                Err(error) => {
+                    warn!(
+                        cell = %compaction.cell,
+                        epoch = compaction.epoch,
+                        %error,
+                        "local L0 retention failed"
+                    );
+                    0
+                }
+            }
+        }
+        _ => 0,
+    };
     let outcome = match result {
         Some(Ok(CompactionResult {
             output: Some(output),
@@ -4497,6 +4491,7 @@ async fn compact_cell(
                 local_input_objects = output.local_input_files,
                 remote_input_objects = output.input_files - output.local_input_files,
                 output_bytes = info.size,
+                local_l0_deleted,
                 queue_ms,
                 elapsed_ms = asyncrt::mono_ms().saturating_sub(started),
                 result = "ok",
@@ -4522,6 +4517,7 @@ async fn compact_cell(
                 elapsed_ms = asyncrt::mono_ms().saturating_sub(started),
                 result = "no_work",
                 max_txid = covered_txid.0,
+                local_l0_deleted,
                 "the additive LTX level has no visible source tail"
             );
             CompactionOutcome::Current
@@ -4836,10 +4832,10 @@ async fn bundle_loop(
                         continue;
                     }
                     let Ok(pos) = db.pos() else { continue };
-                    let from = handle.durable_txid.load(Ordering::SeqCst) + 1;
+                    let covered = TXID(handle.durable_txid.load(Ordering::SeqCst));
                     let mut complete = true;
-                    for txid in from..=pos.txid.0 {
-                        match db.read_ltx_file(0, TXID(txid), TXID(txid)) {
+                    for (TXID(txid), read) in db.local_l0_after(covered, pos.txid) {
+                        match read {
                             Ok(bytes) => entries.push(celld_ltx::bundle::BundleEntry {
                                 cell: cell.clone(),
                                 cell_epoch: epoch,
@@ -5184,11 +5180,11 @@ async fn ship_loop(
                         continue;
                     }
                     let Ok(pos) = db.pos() else { continue };
-                    let from = handle.submitted_txid.load(Ordering::SeqCst) + 1;
+                    let submitted = TXID(handle.submitted_txid.load(Ordering::SeqCst));
                     let mut complete = true;
                     let read_started = asyncrt::mono_us();
-                    for txid in from..=pos.txid.0 {
-                        match db.read_ltx_file(0, TXID(txid), TXID(txid)) {
+                    for (TXID(txid), read) in db.local_l0_after(submitted, pos.txid) {
+                        match read {
                             Ok(bytes) => entries.push(ShipEntry {
                                 cell: cell.clone(),
                                 epoch,

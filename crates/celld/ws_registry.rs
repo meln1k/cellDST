@@ -32,6 +32,10 @@ pub struct OutboundWsReq {
     /// to run and no connection to open: the host only has to carry frames
     /// between two isolates.
     pub target: Option<WsTarget>,
+    /// The loaded Worker socket that `target` names, taken from the joining
+    /// request. Its isolate polls it, so the pipe carries frames isolate to
+    /// isolate instead of dispatching them into a cell.
+    pub worker: Option<WorkerWebSocket>,
     /// The facet that dialed, when `scope` names a Durable Object facet. The
     /// op derives it from the running event, so the socket routes through
     /// the facet's root and never names the facet as a cell.
@@ -507,7 +511,7 @@ pub struct FacetSocket {
 pub struct WsRegistry {
     pub(crate) outputs: BTreeMap<u64, tokio::sync::mpsc::UnboundedSender<WsOut>>,
     pub metadata: BTreeMap<u64, WsMeta>,
-    pub(crate) worker_handoffs: BTreeMap<u64, WsPullSender>,
+    pub(crate) worker_handoffs: BTreeMap<u64, WorkerWebSocket>,
 }
 impl WsRegistry {
     #[doc(hidden)]

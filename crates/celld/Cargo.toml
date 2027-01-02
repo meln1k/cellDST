@@ -25,6 +25,7 @@ async-trait.workspace = true
 chrono.workspace = true
 aes.workspace = true
 aes-gcm.workspace = true
+aes-kw.workspace = true
 cbc.workspace = true
 ctr.workspace = true
 anyhow.workspace = true

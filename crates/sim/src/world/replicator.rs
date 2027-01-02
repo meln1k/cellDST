@@ -54,6 +54,27 @@ impl Disk {
         self.live.retain(|key, _| keep.contains(key));
         self.evicted.keys().all(|key| keep.contains(key))
     }
+
+    /// Delete every live file of a cell below its newest database here,
+    /// live or an eviction snapshot, as a process does when its replicator
+    /// starts (`prune_superseded_at_boot`): nothing opens it again.
+    pub(super) fn prune_superseded(&mut self) {
+        let newest: BTreeMap<&String, Epoch> = (self.live.keys().chain(self.evicted.keys())).fold(
+            BTreeMap::new(),
+            |mut newest, (cell, epoch)| {
+                let at = newest.entry(cell).or_default();
+                *at = (*at).max(*epoch);
+                newest
+            },
+        );
+        let superseded: Vec<(String, Epoch)> = (self.live.keys())
+            .filter(|(cell, epoch)| newest[cell] > *epoch)
+            .cloned()
+            .collect();
+        for key in superseded {
+            self.live.remove(&key);
+        }
+    }
 }
 
 /// What an epoch that ended without its final upload left
@@ -504,8 +525,13 @@ impl World {
     /// Open `cell` at `epoch` with `content`: read from the bucket, or a
     /// local snapshot.
     fn open_replica(&mut self, node: usize, cell: String, epoch: Epoch, content: Vec<WriteId>) {
-        // Opening an epoch replaces any file a dead process left for it.
-        self.machines[node].disk.live.remove(&(cell.clone(), epoch));
+        // Opening an epoch replaces any file a dead process left for it. It
+        // also deletes the live files of the cell's earlier epochs that no
+        // replica here holds, which production does just after the open
+        // (`prune_superseded`): nothing opens them again.
+        let m = &mut self.machines[node];
+        let open = &m.proc.as_ref().expect("a running process").replicas;
+        (m.disk.live).retain(|key, _| key.0 != cell || key.1 > epoch || open.contains_key(key));
         let name = self.machines[node].name.clone();
         let lineage = self
             .checker
