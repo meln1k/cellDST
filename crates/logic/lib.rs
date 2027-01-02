@@ -3771,6 +3771,9 @@ impl State {
                     && cell.websockets.contains_key(&websocket)
             });
         if held_resident {
+            if self.cells.get(&id).is_some_and(|cell| cell.swap_cancelled) {
+                self.probe(Probe::WebSocketAfterSwapCancel);
+            }
             self.complete_request(&id, request, Ok(Route::Local), effects);
         } else {
             // A hibernatable socket can outlive residency. It follows the

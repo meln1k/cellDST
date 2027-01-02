@@ -219,6 +219,9 @@ probes! {
     /// A drain within its grace admitted the output gate of work it waits
     /// for, instead of queueing it behind the cell's own handoff.
     DrainGraceGateAdmitted,
+    /// A message on a WebSocket reached a resident cell whose forced swap
+    /// already cancelled its activity.
+    WebSocketAfterSwapCancel,
     /// A runtime start failed outside a swap: a cleanup stop closes the
     /// database its restore opened.
     StartFailed,
