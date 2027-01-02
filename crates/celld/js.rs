@@ -2887,7 +2887,7 @@ pub struct InFlight {
     /// `waitUntil` work still running after the response was sent. The
     /// request stays in flight until it settles, as the single-request loop
     /// keeps driving it.
-    background: Option<v8::Global<v8::Promise>>,
+    background: Option<Background>,
     /// A Durable Object event that answered, threw, or whose client
     /// disconnected keeps every referenced native operation alive: its
     /// timers and subrequests belong to the object, not to the request.
@@ -3044,7 +3044,7 @@ impl InFlight {
                 let background = end_event_context(tc)
                     .ok()
                     .flatten()
-                    .map(|promise| v8::Global::new(tc, promise));
+                    .map(|promise| Background::keep(tc, &self.context, promise));
                 (background, self.answer_alarm(reply))
             }
         };
@@ -4718,14 +4718,14 @@ fn send_and_end<T>(
     context: &IoContext,
     reply: tokio::sync::oneshot::Sender<Result<T>>,
     value: Result<T>,
-) -> (Option<v8::Global<v8::Promise>>, Option<GatedReplyRx>)
+) -> (Option<Background>, Option<GatedReplyRx>)
 where
     T: Send + 'static,
 {
     let background = end_event_context(tc).ok().flatten();
     let gated_reply = send_answer_after_arm_gates(reply, value, context.take_arm_gates());
     (
-        background.map(|promise| v8::Global::new(tc, promise)),
+        background.map(|promise| Background::keep(tc, context, promise)),
         gated_reply,
     )
 }
@@ -4870,7 +4870,7 @@ fn start_cell_event<'s>(
             let background = end_event_context(tc)
                 .ok()
                 .flatten()
-                .map(|promise| v8::Global::new(tc, promise));
+                .map(|promise| Background::keep(tc, &context, promise));
             let failure = crate::telemetry::cap_error(format!("{error:#}"));
             if matches!(&answer, Answer::WsMessage(_)) {
                 ws_capture_discard(&context);
@@ -5311,7 +5311,7 @@ fn cancel(tc: &mut v8::PinScope, entry: &mut InFlight, shutdown: bool) {
         finish_incoming_request(tc, id, None);
     }
     let background = end_event_context(tc).ok().flatten();
-    entry.background = background.map(|promise| v8::Global::new(tc, promise));
+    entry.background = background.map(|promise| Background::keep(tc, &entry.context, promise));
     if shutdown {
         finish_retired_input_gate_context(tc, &entry.context);
     }
@@ -5376,7 +5376,8 @@ fn settle(tc: &mut v8::PinScope, entry: &mut InFlight) {
                 // or throws, and a later request may await it (#139).
                 if entry.scope.is_some() {
                     entry.object_owns_io = true;
-                    entry.background = background.map(|promise| v8::Global::new(tc, promise));
+                    entry.background =
+                        background.map(|promise| Background::keep(tc, &entry.context, promise));
                 } else {
                     entry.context.seal_wait_until();
                 }
@@ -5388,16 +5389,82 @@ fn settle(tc: &mut v8::PinScope, entry: &mut InFlight) {
             }
         }
     }
-    if let Some(background) = &entry.background {
-        let promise = v8::Local::new(tc, background);
-        if !matches!(promise.state(), v8::PromiseState::Pending) {
-            let late = entry.context.take_late_wait_until();
-            entry.background =
-                wait_until_aggregate(tc, &late).map(|promise| v8::Global::new(tc, promise));
-            if !late.is_empty() && entry.background.is_none() {
-                entry.context.seal_wait_until();
+    if entry
+        .background
+        .as_ref()
+        .is_some_and(|background| background.settled(tc))
+    {
+        let late = entry.context.take_late_wait_until();
+        entry.background = wait_until_aggregate(tc, &late)
+            .map(|promise| Background::keep(tc, &entry.context, promise));
+        if entry.background.is_some() {
+            // This settle can run after the turn's last microtask checkpoint,
+            // so the new aggregate's reaction may have no checkpoint left to
+            // run in even when the work it gathers has settled. Look in
+            // again rather than wait for another turn.
+            entry.context.wake_for_background();
+        } else if !late.is_empty() {
+            entry.context.seal_wait_until();
+        }
+    }
+}
+
+/// `waitUntil` work an event keeps driving after it answered, threw or lost
+/// its client.
+///
+/// Another event's turn can settle it, such as a promise the object shares
+/// between requests whose timer only the first request started. Nothing of
+/// this event's own then moves, so its driver never entered the isolate
+/// again to see the work settled, and the event stayed in flight for good,
+/// pinning its generation's isolate (#135). Keeping the work registers a
+/// reaction that wakes the driver instead, whichever turn settles it.
+struct Background(v8::Global<v8::Promise>);
+
+impl Background {
+    fn keep<'s>(
+        tc: &mut v8::PinScope<'s, '_>,
+        context: &IoContext,
+        promise: v8::Local<'s, v8::Promise>,
+    ) -> Self {
+        // Every event's context is registered under an id; the reaction
+        // finds the context by it, so it keeps no event alive. Only a test's
+        // unregistered context has none, and nothing would wake its driver.
+        debug_assert!(context.continuation_id().is_some());
+        if let Some(id) = context.continuation_id() {
+            let id = v8::BigInt::new_from_u64(tc, id);
+            if let Some(wake) = v8::Function::builder(wake_background_driver)
+                .data(id.into())
+                .build(tc)
+            {
+                // The callback cannot throw, so the promise `then` returns
+                // cannot reject and needs no handler.
+                let _ = promise.then2(tc, wake, wake);
             }
         }
+        Self(v8::Global::new(tc, promise))
+    }
+
+    /// Whether the work has settled, fulfilled or rejected.
+    fn settled(&self, tc: &mut v8::PinScope) -> bool {
+        !matches!(
+            v8::Local::new(tc, &self.0).state(),
+            v8::PromiseState::Pending
+        )
+    }
+}
+
+/// The reaction [`Background::keep`] registers: wake the driver of the event
+/// whose id is the function's data, if that event is still in flight.
+fn wake_background_driver(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    _rv: v8::ReturnValue<v8::Value>,
+) {
+    let Ok(id) = v8::Local::<v8::BigInt>::try_from(args.data()) else {
+        return;
+    };
+    if let Some(context) = actor_runtime_state(scope).io_context(id.u64_value().0) {
+        context.wake_for_background();
     }
 }
 
@@ -6028,10 +6095,11 @@ impl Worker {
     /// Enter the isolate solely to see whether another event settled this
     /// one's promise.
     ///
-    /// A promise resolved by a different entry has no waker pointing here,
-    /// so the driving task cannot be told and has to look. That is why this
-    /// is a poll and not an event, and it is the same reason the blocking
-    /// loop woke every 10 ms.
+    /// A handler's promise resolved by a different entry has no waker
+    /// pointing here, so the driving task cannot be told and has to look,
+    /// as the blocking loop did every 10 ms. `waitUntil` work the event
+    /// keeps is different: settling it wakes the driver (`Background`),
+    /// which then looks in once to retire the event.
     pub fn turn_poll(&mut self, entry: &mut InFlight) -> Vec<Op> {
         let Some(inner) = self.inner.as_mut() else {
             return Vec::new();
@@ -10534,12 +10602,15 @@ pub struct IoContext {
     /// event's driver to take them (`mailbox`).
     mailbox: mailbox::Mailbox,
     /// Wakes this event's driver when its mailbox grows, a pending
-    /// entrypoint starts or its instance ends. Each can make the driver's
-    /// current wait obsolete.
+    /// entrypoint starts, its instance ends or its `waitUntil` work settles.
+    /// Each can make the driver's current wait obsolete.
     handed_wake: tokio::sync::Notify,
     /// Set when the Durable Object instance this event runs for ends, until
     /// its driver takes it and fails the event (`instances::end`).
     instance_ended: AtomicBool,
+    /// Set when the `waitUntil` work this event keeps settles, until its
+    /// driver takes it and looks in (`Background`).
+    background_settled: AtomicBool,
     /// IDs of nested `WorkerEntrypoint` calls that have not settled. The
     /// driver consumes these IDs only when the request has no native work, so
     /// it can reject the calls instead of timing out the enclosing event.
@@ -10762,6 +10833,7 @@ impl IoContext {
             mailbox: mailbox::Mailbox::new(),
             handed_wake: tokio::sync::Notify::new(),
             instance_ended: AtomicBool::new(false),
+            background_settled: AtomicBool::new(false),
             pending_events: Mutex::new(BTreeSet::new()),
             subrequest_limit: limits.and_then(|limits| limits.sub_requests),
             subrequests: AtomicUsize::new(0),
@@ -10849,6 +10921,18 @@ impl IoContext {
     /// Whether this event's Durable Object instance ended since the last ask.
     pub(crate) fn take_instance_ended(&self) -> bool {
         self.instance_ended.swap(false, Ordering::AcqRel)
+    }
+
+    /// The `waitUntil` work this event keeps settled, perhaps in another
+    /// event's turn: wake its driver, which looks in.
+    fn wake_for_background(&self) {
+        self.background_settled.store(true, Ordering::Release);
+        self.handed_wake.notify_one();
+    }
+
+    /// Whether this event's `waitUntil` work settled since the last ask.
+    pub(crate) fn take_background_settled(&self) -> bool {
+        self.background_settled.swap(false, Ordering::AcqRel)
     }
 
     fn begin_event(&self) {
