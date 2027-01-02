@@ -1192,12 +1192,14 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
                     }
                     let status = response.status().as_u16();
                     if status == 101 {
-                        // A tunneled upgrade: the inner 101 is the cell's
-                        // own handshake for this client's key. Park the
-                        // inner upgrade; once this node's client socket
-                        // upgrades, the two splice and the hop copies
-                        // bytes. The handshake fields are dropped because
-                        // the client-facing 101 regenerates them.
+                        // A tunneled upgrade: the inner 101 answers the
+                        // tunnel's own key (`HANDSHAKE_HEADERS`). Park the
+                        // inner upgrade for the calling request. A returned
+                        // 101 splices it to this node's client socket and
+                        // the hop copies bytes; an accepted one speaks to it
+                        // as the client (`websocket::bind`). The handshake
+                        // fields are dropped because a client-facing 101
+                        // regenerates them for the client's own key.
                         let response_headers = worker_headers(response.headers())
                             .into_iter()
                             .filter(|(header, _)| {
@@ -1209,7 +1211,8 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
                             .collect();
                         abort.disarm();
                         let mut response = response;
-                        let parked = peer_tunnel::park_upgrade(hyper::upgrade::on(&mut response));
+                        let parked =
+                            celld::js::park_tunnel_upgrade(hyper::upgrade::on(&mut response));
                         return Ok(HttpResponse {
                             status,
                             headers: response_headers,
@@ -2037,7 +2040,12 @@ pub(crate) async fn dispatch_forwarded_fetch(
             };
             match result {
                 Ok(mut worker_response) => {
-                    if let Some(HttpResponseWebSocket::Cell(target)) = &worker_response.websocket {
+                    // A tunneled 101 that the object forwards names a socket
+                    // its own owner registered.
+                    if let Some(HttpResponseWebSocket::Cell(
+                        target @ celld::js::WsTarget { tunnel: None, .. },
+                    )) = &worker_response.websocket
+                    {
                         let (cell, hibernatable) = celld::js::ws_core_registration(target);
                         let opening = WebSocketOpening::Inbound { hibernatable };
                         if let Err(error) = app.websocket_opened(cell, target.id, opening).await {
