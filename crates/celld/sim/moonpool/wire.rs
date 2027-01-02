@@ -351,6 +351,8 @@ async fn route(
     let path = path_and_query
         .split_once('?')
         .map_or(path_and_query.as_str(), |(path, _)| path);
+    // The peer a listener's answer is heard from (`Heard::source`).
+    let source = (headers.get("x-cells-peer-source")).and_then(|value| value.to_str().ok());
     let recovery_route = matches!(path, "/peer/log/seal" | "/peer/log/tail");
     if serving.recovering && (serving.no_recovery_seal_tail || !recovery_route) {
         let answer = plain(
@@ -359,9 +361,7 @@ async fn route(
         );
         heard(Heard {
             path,
-            source: headers
-                .get("x-cells-peer-source")
-                .and_then(|value| value.to_str().ok()),
+            source,
             body: &[],
             status: answer.0,
             answer: &answer.2,
@@ -398,9 +398,7 @@ async fn route(
         };
         heard(Heard {
             path,
-            source: headers
-                .get("x-cells-peer-source")
-                .and_then(|value| value.to_str().ok()),
+            source,
             body: &body,
             status: answer.0,
             answer: &answer.2,

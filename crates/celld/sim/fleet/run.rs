@@ -90,9 +90,8 @@ struct RunState {
     machines: BTreeMap<usize, Machine>,
     /// Every process started, in boot order.
     cores: Vec<CoreView>,
-    hosts: Vec<HostView>,
-    /// The process of each host, in `hosts` order.
-    processes: Vec<String>,
+    /// Every process's cell host, by process, in boot order.
+    hosts: Vec<(String, HostView)>,
     faults: Vec<String>,
     watched: Vec<String>,
     violations: Vec<String>,
@@ -412,15 +411,10 @@ impl Run {
         (core, clock)
     }
 
-    /// The node's cell host is up.
-    pub(super) fn hosted(&self, node: &str, host: &SimCellHost) {
+    /// The cell host of `process`, of the node `node`, is up.
+    pub(super) fn hosted(&self, process: &str, node: &str, host: &SimCellHost) {
         let mut state = self.0.lock().unwrap();
-        let process = (state.cores.iter().rev())
-            .find(|core| core.node == node)
-            .map(|core| core.process.clone())
-            .unwrap_or_default();
-        state.hosts.push(host.view());
-        state.processes.push(process);
+        state.hosts.push((process.to_string(), host.view()));
         let machine = (state.machines.values_mut()).find(|machine| machine.node() == Some(node));
         if let Some(machine) = machine {
             machine.host = Some(host.view());
@@ -488,7 +482,9 @@ impl Run {
             ops: state.ops.clone(),
             store: state.store.clone(),
             cores: state.cores.clone(),
-            fired: state.hosts.iter().flat_map(HostView::fired).collect(),
+            fired: (state.hosts.iter())
+                .flat_map(|(_, host)| host.fired())
+                .collect(),
             watched: state.watched.clone(),
             faults: state.faults.clone(),
             history,
@@ -496,9 +492,7 @@ impl Run {
             timeline: state.timeline.clone(),
             failed: state.store.failed(),
             fault_tally: state.tally.clone(),
-            hosted: (state.processes.iter().cloned())
-                .zip(state.hosts.iter().cloned())
-                .collect(),
+            hosted: state.hosts.clone(),
             disks: state.disks.clone(),
         }
     }

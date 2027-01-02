@@ -204,33 +204,33 @@ impl Faults {
         }
     }
 
-    /// The stall extra's faults: hold one node's next bucket listing past
-    /// the 60 s maintenance watchdog, or pause one node past the 30 s
-    /// recovery-claim TTL.
-    fn stall(run: &Run, ctx: &FaultContext, due: &Due, agenda: &mut Agenda) {
+    /// The stall extra's held listing: one node's next bucket listing is
+    /// held past the 60 s maintenance watchdog.
+    fn stall_listing(run: &Run, ctx: &FaultContext) {
+        let Some((node, _)) = pick_target(run, ctx) else {
+            return;
+        };
+        run.store().stall_next(&node, STALL_MS);
+        run.note(format!(
+            "stall {node}'s next bucket listing for {STALL_MS} ms"
+        ));
+        run.tally_fault("bucket-stall");
+    }
+
+    /// The stall extra's long pause: one node pauses for `lasts` ms, past
+    /// the 30 s recovery-claim TTL.
+    fn long_pause(run: &Run, ctx: &FaultContext, lasts: u64, agenda: &mut Agenda) {
         let Some((node, ip)) = pick_target(run, ctx) else {
             return;
         };
+        let Some(gate) = run.gate(&node).filter(|_| !ctx.is_dead(&ip)) else {
+            return;
+        };
+        gate.set(true);
+        run.note(format!("pause {node} for {lasts} ms"));
         let wall_ms = world_wall_ms(ctx.time());
-        match due {
-            Due::Stall => {
-                run.store().stall_next(&node, STALL_MS);
-                run.note(format!(
-                    "stall {node}'s next bucket listing for {STALL_MS} ms"
-                ));
-                run.tally_fault("bucket-stall");
-            }
-            Due::LongPause(lasts) => {
-                let Some(gate) = run.gate(&node).filter(|_| !ctx.is_dead(&ip)) else {
-                    return;
-                };
-                gate.set(true);
-                run.note(format!("pause {node} for {lasts} ms"));
-                run.fault_begins(FaultKind::Pause, &node, wall_ms, "long-pause");
-                agenda.add(now_ms(ctx) + lasts, Due::Resume(node));
-            }
-            _ => {}
-        }
+        run.fault_begins(FaultKind::Pause, &node, wall_ms, "long-pause");
+        agenda.add(now_ms(ctx) + lasts, Due::Resume(node));
     }
 
     /// Send SIGTERM to a node. moonpool's graceful reboot cancels the
@@ -331,7 +331,8 @@ impl FaultInjector for Faults {
                     Due::Stop => self.stop(&run, ctx, false)?,
                     Due::Preserve => self.stop(&run, ctx, true)?,
                     Due::Lose => Self::lose(&run, ctx, &mut agenda),
-                    Due::Stall | Due::LongPause(_) => Self::stall(&run, ctx, &due, &mut agenda),
+                    Due::Stall => Self::stall_listing(&run, ctx),
+                    Due::LongPause(lasts) => Self::long_pause(&run, ctx, lasts, &mut agenda),
                     heal => Self::heal(&run, &heal, world_wall_ms(ctx.time())),
                 }
             }

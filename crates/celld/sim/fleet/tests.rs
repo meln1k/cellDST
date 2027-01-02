@@ -111,7 +111,7 @@ fn a_lost_owner_record_is_refused_until_repaired() {
 /// fails only the sectors a file already has: no scripted fault lands
 /// between the restore, which reads the new database, and the start, which
 /// appends to its empty WAL. The reset of a resident cell is scripted
-/// (`scenarios::a_cell_whose_database_fails_its_reads_is_restored_from_the_bucket`).
+/// (`scenarios::bad_sector::a_cell_whose_database_fails_its_reads_is_restored_from_the_bucket`).
 #[test]
 fn a_database_a_start_failed_on_is_discarded() {
     let options = with(Extras {

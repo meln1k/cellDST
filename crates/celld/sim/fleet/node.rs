@@ -310,7 +310,7 @@ impl Life {
                 flusher: Arc::new(flusher),
             });
         }
-        run.hosted(&node, &host);
+        run.hosted(&core.process, &node, &host);
         // The planted bug that lives in the shell (`crate::plant`): each
         // boot sets it, so no run inherits another's.
         crate::plant::set(options.planted.and_then(Mutation::shell_plant));

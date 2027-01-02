@@ -63,15 +63,22 @@ pub(super) fn run(seed: u64, options: NodeOptions) -> SeedRun {
             .capture_timeline(false)
             .trace_level(tracing::level_filters::LevelFilter::OFF)
     };
-    // The liveness check waits out the stall extra's hold and the boot
-    // ladder's backoff after it (`Client::check_liveness`).
+    simulate(seed, builder, &verdict, run_budget(options))
+}
+
+/// How long a run of `options` may take before moonpool's stall guard
+/// ends it: the run's own length, with room for the workload's last checks,
+/// and with the stall extra its hold and the boot ladder's backoff after it,
+/// which the liveness check waits out (`Client::check_liveness`). A guard
+/// that trips sooner ends a long healed replay.
+pub(super) fn run_budget(options: NodeOptions) -> Duration {
     let backoff_ms = (NODES.iter()).map(|node| 3 * ttl_of(&options, node)).max();
     let stall_ms = if options.extras.stall {
         STALL_MS + backoff_ms.unwrap_or_default()
     } else {
         0
     };
-    simulate(seed, builder, &verdict, stall_ms)
+    Duration::from_millis(RUN_MS + heal_ms() + 60_000 + stall_ms)
 }
 
 /// Moonpool's chaos surfaces a run of `options` enables. The network and
@@ -125,7 +132,7 @@ pub(super) fn simulate(
     seed: u64,
     builder: SimulationBuilder<Bundle>,
     verdict: &Verdict,
-    slack_ms: u64,
+    budget: Duration,
 ) -> SeedRun {
     crate::disk_bridge::reset_stacks();
     // `CELLD_SIM_CHECK_DETERMINISM` runs the seed twice and reports the
@@ -138,12 +145,7 @@ pub(super) fn simulate(
     let report = builder
         .set_debug_seeds(vec![seed])
         .set_iterations(1)
-        // The run's own length, with room for the workload's last checks
-        // and `slack_ms` more: a stall guard that trips sooner ends a long
-        // healed replay.
-        .run_time_budget(Duration::from_millis(
-            RUN_MS + heal_ms() + 60_000 + slack_ms,
-        ))
+        .run_time_budget(budget)
         .run();
     let moonpool = match report {
         Ok(report) => (report.failure_causes.into_values())
