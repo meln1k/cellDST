@@ -100,6 +100,12 @@ the bucket covers the alarm. A hibernated cell fires its alarm on its owner
 node. One node holds the waker role, and it wakes only a cell whose owner
 stopped.
 
+`setAlarm()` takes a `Date` or a number of milliseconds since the Unix epoch,
+and throws a `TypeError`, as workerd does, for any other type, for a value that
+no `Date` can hold (`NaN`, `Infinity`), and for a time at or before the epoch.
+A refused call leaves the alarm that was armed before it. A time in the past
+fires at once.
+
 ## Differences from Cloudflare
 
 - celld makes no placement, migration, or jurisdiction promise. A cell runs on
@@ -109,6 +115,10 @@ stopped.
   changes every id that `idFromName()` derives.
 - A `migrations` entry accepts `tag` and `new_sqlite_classes` only. A class
   rename, a class delete, and a class transfer stop the deployment.
+- `setAlarm()` accepts every date a `Date` can hold, up to year 275760;
+  workerd throws for one after 2262. An alarm set in the past keeps its time,
+  where workerd moves it to the present, so `getAlarm()` and `alarm()` report
+  the time it was set for.
 - A Durable Object event keeps pending I/O active after the handler returns, so
   a timer or a subrequest does not require `ctx.waitUntil()`.
 - The imported `waitUntil()` and `ctx.waitUntil()` can add work while previously
