@@ -142,9 +142,9 @@ pub(in super::super) fn uncollected(
     }
     let laps = most.div_ceil(LIST_PAGE_KEYS) as i64 + 2;
     let cutoff = end_ms - laps * tick_ms;
-    let hung = failed.iter().any(|failed| {
-        failed.fate.starts_with("hang") && failed.at_ms >= cutoff && failed.sent_ms <= end_ms
-    });
+    let hung = failed
+        .iter()
+        .any(|failed| failed.fate.hung() && failed.at_ms >= cutoff && failed.sent_ms <= end_ms);
     for (key, (put_ms, since)) in &alive {
         let Some(since) = since.filter(|since| *since <= cutoff && *put_ms <= cutoff) else {
             continue;

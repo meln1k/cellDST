@@ -175,10 +175,10 @@ impl Run {
         {
             let options = config.options;
             let store = SimStore::new(config.store.clone());
-            store.set_blind_writes(options.planted(Mutation::BlindCas));
-            store.set_hide_ltx(options.planted(Mutation::HideLtx));
-            store.set_stale_owner_reads(options.planted(Mutation::UnverifiedAck));
             store.set_plants(StorePlants {
+                blind_writes: options.planted(Mutation::BlindCas),
+                hide_ltx: options.planted(Mutation::HideLtx),
+                stale_owner_reads: options.planted(Mutation::UnverifiedAck),
                 gc_skips_tombstone: options.planted(Mutation::GcSkipsTombstone),
                 lost_lease_as_rejected: options.planted(Mutation::LostLeaseAsRejected),
                 drop_l1_page: options.planted(Mutation::CompactionDropsLast),

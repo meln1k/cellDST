@@ -257,9 +257,8 @@ pub(super) fn op_bounds(
         from < chaos_end_ms
             || (super::super::NODES.iter())
                 .any(|node| timeline.cut_off(node, from, to) || timeline.down(node, from, to))
-            || (failed.iter()).any(|failed| {
-                failed.fate.starts_with("hang") && failed.sent_ms <= to && failed.at_ms >= from
-            })
+            || (failed.iter())
+                .any(|failed| failed.fate.hung() && failed.sent_ms <= to && failed.at_ms >= from)
     };
     for (index, op) in ops.iter().enumerate() {
         let timed_out = matches!(&op.result, Err(error) if error.contains("timed out"));

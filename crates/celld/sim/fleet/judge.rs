@@ -11,7 +11,7 @@ use super::options::{NodeOptions, Posture};
 use super::timeline::Timeline;
 use super::{heal_ms, props, shutdown, CELLS, NODES, RUN_MS};
 use crate::sim::io::cell_host::HostView;
-use crate::sim::io::store::{Failed, Mutation, SimStore};
+use crate::sim::io::store::{Failed, Fate, Mutation, SimStore};
 use bytes::Bytes;
 use checks::{alarm_checks, check, one_writer_per_epoch, op_bounds, opened_without_ack};
 use std::collections::{BTreeMap, BTreeSet};
@@ -361,15 +361,7 @@ pub(super) fn judge(record: Record, options: NodeOptions) -> FleetRun {
     );
     let mut faults_seen = fault_tally;
     for failed in &failed {
-        let kind = match failed.fate {
-            "partitioned" | "partitioned-response" => "store-partitioned",
-            "hang-timeout" | "hang-late" => "store-hang",
-            "slow" => "store-slow",
-            "lost-response" => "store-lost-response",
-            "duplicate" => "store-duplicate",
-            "stall" => "store-stall",
-            _ => "store-unavailable",
-        };
+        let kind = failed.fate.coverage_name();
         *faults_seen.entry(kind.to_string()).or_default() += 1;
     }
     for (name, times) in faults_seen.into_iter().filter(|(_, times)| *times > 0) {
@@ -450,7 +442,7 @@ fn bucket_trace(changes: Vec<(Mutation, Option<Bytes>)>) -> impl Iterator<Item =
 /// after another write of their key since the request they copy was sent.
 fn dup_landings(changes: &[(Mutation, Option<Bytes>)], failed: &[Failed]) -> (u64, u64) {
     let dups: Vec<&Failed> = (failed.iter())
-        .filter(|failed| failed.fate == "duplicate")
+        .filter(|failed| failed.fate == Fate::Duplicate)
         .collect();
     let over_newer = (dups.iter())
         .filter(|dup| {

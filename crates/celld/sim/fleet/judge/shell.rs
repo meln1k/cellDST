@@ -8,7 +8,7 @@ use super::super::node::ttl_of;
 use super::super::options::NodeOptions;
 use super::super::timeline::Timeline;
 use crate::asyncrt::ShellNote;
-use crate::sim::io::store::{Failed, Mutation};
+use crate::sim::io::store::{Failed, Fate, Mutation};
 use bytes::Bytes;
 use std::collections::BTreeMap;
 
@@ -402,7 +402,7 @@ fn maintenance(input: &Input<'_>, judged: &mut Judged) {
                     // The stall extra's held listing is a call without its
                     // timeout: a phase behind it is the extra's.
                     let stalled = (input.failed.iter()).any(|failed| {
-                        failed.fate == "stall"
+                        failed.fate == Fate::Stall
                             && failed.domain == core.node
                             && failed.sent_ms <= *at_ms
                             && failed.at_ms >= at_ms - 60_000
@@ -587,7 +587,7 @@ fn boot_recovery(input: &Input<'_>, judged: &mut Judged) {
         // timeout: a boot behind one, its own or a peer's, is the
         // extra's, not the ladder's.
         let stalled = (input.failed.iter()).any(|failed| {
-            failed.fate == "stall" && failed.sent_ms <= until && failed.at_ms >= boot_ms
+            failed.fate == Fate::Stall && failed.sent_ms <= until && failed.at_ms >= boot_ms
         });
         if late && !stalled && !timeline.cut_off(&core.node, boot_ms, until) {
             judged.hit(
