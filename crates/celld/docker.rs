@@ -10,8 +10,10 @@
 
 use anyhow::{anyhow, Context};
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full};
-use hyper::body::Incoming;
+use futures_util::TryStreamExt;
+use http_body_util::combinators::UnsyncBoxBody;
+use http_body_util::{BodyExt, Full, StreamBody};
+use hyper::body::{Frame, Incoming};
 use hyper::header::{CONNECTION, CONTENT_TYPE, HOST, UPGRADE};
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
@@ -24,6 +26,16 @@ use tokio::net::UnixStream;
 /// version is refused by a daemon whose minimum moved past it, which Docker
 /// 29 did for 1.41.
 const API: &str = "";
+
+/// Every request body: a JSON document in memory, or an image tar that
+/// streams from the bucket.
+type Body = UnsyncBoxBody<Bytes, std::io::Error>;
+
+fn whole(bytes: Bytes) -> Body {
+    Full::new(bytes)
+        .map_err(|never| match never {})
+        .boxed_unsync()
+}
 
 #[derive(Clone, Debug)]
 pub struct Docker {
@@ -100,27 +112,22 @@ impl Docker {
         })
     }
 
-    fn request(
-        &self,
-        method: &str,
-        path: &str,
-        body: Bytes,
-    ) -> anyhow::Result<Request<Full<Bytes>>> {
+    fn request(&self, method: &str, path: &str, body: Bytes) -> anyhow::Result<Request<Body>> {
         Request::builder()
             .method(method)
             .uri(format!("{API}{path}"))
             .header(HOST, "docker")
             .header(CONTENT_TYPE, "application/json")
-            .body(Full::new(body))
+            .body(whole(body))
             .context("build Docker request")
     }
 
     async fn send(
         &self,
-        request: Request<Full<Bytes>>,
+        request: Request<Body>,
     ) -> anyhow::Result<(
         Response<Incoming>,
-        hyper::client::conn::http1::SendRequest<Full<Bytes>>,
+        hyper::client::conn::http1::SendRequest<Body>,
     )> {
         let stream = self.connect().await?;
         let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
@@ -177,16 +184,19 @@ impl Docker {
     }
 
     /// Upload a request body that is not JSON: `POST /images/load` takes a
-    /// tar. The whole body is in memory, which bounds an image at what a
-    /// node can hold; a streaming upload is the next step when an image
-    /// outgrows that.
-    pub async fn post_octets(&self, path: &str, body: Bytes, what: &str) -> anyhow::Result<Reply> {
+    /// tar. The body streams, so an image is never whole in memory.
+    pub async fn post_octets(
+        &self,
+        path: &str,
+        body: impl futures_util::Stream<Item = std::io::Result<Bytes>> + Send + 'static,
+        what: &str,
+    ) -> anyhow::Result<Reply> {
         let request = Request::builder()
             .method("POST")
             .uri(format!("{API}{path}"))
             .header(HOST, "docker")
             .header(CONTENT_TYPE, "application/x-tar")
-            .body(Full::new(body))
+            .body(StreamBody::new(body.map_ok(Frame::data)).boxed_unsync())
             .context("build Docker request")?;
         let (response, _sender) = self.send(request).await?;
         let status = response.status();
@@ -222,7 +232,7 @@ impl Docker {
             .header(CONTENT_TYPE, "application/json")
             .header(CONNECTION, "Upgrade")
             .header(UPGRADE, "tcp")
-            .body(Full::new(Bytes::from(serde_json::to_vec(&body)?)))
+            .body(whole(Bytes::from(serde_json::to_vec(&body)?)))
             .context("build Docker request")?;
         let (mut response, _sender) = self.send(request).await?;
         if response.status() != StatusCode::SWITCHING_PROTOCOLS {
@@ -252,7 +262,7 @@ impl Docker {
 /// answers, which is why the ambient runtime drives it, as `ws_client`
 /// drives its handshakes.
 #[allow(clippy::disallowed_methods)]
-fn drive(connection: hyper::client::conn::http1::Connection<TokioIo<UnixStream>, Full<Bytes>>) {
+fn drive(connection: hyper::client::conn::http1::Connection<TokioIo<UnixStream>, Body>) {
     tokio::spawn(async move {
         let _ = connection.with_upgrades().await;
     });
