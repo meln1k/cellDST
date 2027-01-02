@@ -1668,6 +1668,36 @@ class SyncKvStorage {
     );
   }
 }
+// An alarm's deadline in whole milliseconds, converted and refused as workerd
+// does (meln1k/cellDST#174): a Date or a finite number, truncated, after the
+// Unix epoch. Storage reads back -1 as "no alarm", and the wake index never
+// publishes a deadline before the epoch, so a stored one would stay armed
+// without ever firing. Workerd refuses dates past 2262, the end of its
+// nanosecond clock; celld keeps every date a `Date` can hold.
+function __alarmTime(value) {
+  let ms;
+  if (typeof value === "number") ms = value;
+  else {
+    // A Date's own time, as workerd's IsDate() reads it: an overridden
+    // getTime() or an object that only inherits Date.prototype is not one.
+    try {
+      ms = Date.prototype.getTime.call(value);
+    } catch {
+      throw new TypeError(
+        "Failed to execute 'setAlarm' on 'DurableObjectStorage': " +
+        "parameter 1 is not of type 'date'.");
+    }
+  }
+  if (!Number.isFinite(ms))
+    throw new TypeError(
+      "The value cannot be converted because it is not a valid Date.");
+  if (ms > 8.64e15)
+    throw new TypeError("This API doesn't support dates after 275760.");
+  ms = Math.trunc(ms);
+  if (ms <= 0)
+    throw new TypeError("setAlarm() cannot be called with an alarm time <= 0");
+  return ms;
+}
 class DurableObjectStorage {
   constructor(
     scope,
@@ -1817,12 +1847,14 @@ class DurableObjectStorage {
     await __storage_sync(this._scope);
   }
   async setAlarm(t) {
+    // Workerd converts the argument before the call does anything.
+    const at = __alarmTime(t);
     this._assertTransactionActive("setAlarm");
     if (!this._transactionControl) await Promise.resolve();
     if (!this._flushPendingPuts()) return;
     if (this._state?._facetDepth > 0)
       throw new Error("Facets currently cannot set alarms.");
-    __alarm_set(this._scope, t instanceof Date ? t.getTime() : Number(t));
+    __alarm_set(this._scope, at);
   }
   async getAlarm() {
     this._assertTransactionActive("getAlarm");
@@ -9065,7 +9097,7 @@ const __WorkflowCell = (() => {
       this.kv = storage.kv;
     }
     setAlarm(t) {
-      __alarm_set(this._scope, t instanceof Date ? t.getTime() : Number(t));
+      __alarm_set(this._scope, __alarmTime(t));
     }
     deleteAlarm() {
       __alarm_delete(this._scope);
