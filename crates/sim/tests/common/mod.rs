@@ -1,7 +1,10 @@
 //! What the suites share: a pinned swarm seed's configuration as it was
-//! when the seed was found.
+//! when the seed was found, and the crashing, pausing fleet. Each suite
+//! uses some of it.
 
-use celld_sim::{ExtraPlan, SimConfig};
+#![allow(dead_code)]
+
+use celld_sim::{ExtraPlan, Faults, SimConfig};
 
 /// What `SimConfig::swarm` drew only after a pinned seed was found, oldest
 /// first.
@@ -68,4 +71,21 @@ pub fn swarm_before(seed: u64, added: Added) -> SimConfig {
         config.faults.ambiguous_forwards = 0.0;
     }
     config
+}
+
+/// The crashing fleet, whose processes also pause past their leases:
+/// fresh ownership reads must refuse outputs from a superseded owner,
+/// and reset must retire any in-flight alarm.
+pub fn crashing_and_pausing() -> SimConfig {
+    let base = SimConfig::crashing(6.0);
+    SimConfig {
+        websocket_probability: 0.0,
+        faults: Faults {
+            pauses: 6.0,
+            max_pause_ms: 2 * base.ttl_ms,
+            suspend_probability: 0.3,
+            ..base.faults.clone()
+        },
+        ..base
+    }
 }
