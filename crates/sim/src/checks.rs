@@ -499,7 +499,7 @@ impl Checker {
 
     /// Watched: **idle cell entries are bounded by live work**
     /// (`core-state-bounded-by-live-work`, clause c): a quiet core keeps
-    /// more idle entries (`LedgerCell::idle`) than the fleet's hot cells
+    /// more idle entries (`State::idle_cells`) than the fleet's hot cells
     /// and the cells that reached it lately.
     pub fn idle_entries_unbounded(&mut self, t: u64, who: &str, detail: String) {
         self.watch(t, "idle-entries-unbounded", who.to_string(), detail);

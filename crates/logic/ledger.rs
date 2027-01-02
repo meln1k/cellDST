@@ -88,16 +88,12 @@ pub struct LedgerCell<'a> {
     pub handoff_requests: usize,
     pub quiescing: bool,
     pub swapping: bool,
-    pub releasing: bool,
     /// The release of the cell's record in flight, and this node's write of
     /// its own lost record back (`Cell::restoring`), by operation.
     pub release_op: Option<OpId>,
     pub repair_op: Option<OpId>,
     /// The cell holds an ownership read the lease may vouch for.
     pub ownership_proof: bool,
-    /// The core itself would evict the cell now: `eviction_refusal` admits
-    /// it.
-    pub evictable: bool,
     /// An activation is parked on the cell for a residency slot.
     pub waiting_for: bool,
     /// The cell's runtime start outlived its deadline and still runs.
@@ -107,11 +103,6 @@ pub struct LedgerCell<'a> {
     /// A `QueuedActivation` deadline is armed for the cell, or the node
     /// arms none (no `operation_deadline_ms`).
     pub queue_deadline: bool,
-    /// The entry holds nothing live: `Inactive`, or `Remote` with a route
-    /// cache it would not reuse now; no alarm, wake, resume epoch, resume
-    /// demand or confirmation; and no requests, operations, refusals or
-    /// sockets. Dropping it would lose nothing.
-    pub idle: bool,
 }
 
 impl State {
@@ -142,7 +133,6 @@ impl State {
             .map(|held| held.request)
             .collect();
         gated.sort_unstable();
-        let busy: BTreeSet<&str> = self.cell_ops.values().map(String::as_str).collect();
         // `cells` is a `BTreeMap`, so these come sorted by id.
         let cells = (self.cells.iter())
             .map(|(id, cell)| LedgerCell {
@@ -154,33 +144,15 @@ impl State {
                     .count(),
                 quiescing: cell.quiescing,
                 swapping: cell.swapping,
-                releasing: cell.releasing.is_some(),
                 release_op: cell.releasing,
                 repair_op: cell.restoring,
                 ownership_proof: cell.ownership_proof.is_some(),
-                evictable: self.eviction_refusal(id, cell).is_none(),
                 waiting_for: cell.waiting_for.is_some(),
                 timed_out_start: matches!(cell.phase, Phase::Starting { op, .. }
                     if self.timed_out_runtime_starts.contains(&op)),
                 keeps_record: cell.keeps_record(),
                 queue_deadline: cell.queued_generation.is_some()
                     || self.config.operation_deadline_ms.is_none(),
-                idle: match &cell.phase {
-                    Phase::Inactive => true,
-                    Phase::Remote { cache, .. } => !cache.reusable(self.now_ms, self.now_mono_ms),
-                    _ => false,
-                } && cell.alarm.is_none()
-                    && !cell.alarm_wake
-                    && cell.resume_epoch.is_none()
-                    && !cell.resume_demand
-                    && !cell.confirming
-                    && cell.requests.is_empty()
-                    && cell.capacity_refusals.is_empty()
-                    && cell.websockets.is_empty()
-                    && cell.waiting_for.is_none()
-                    && cell.releasing.is_none()
-                    && cell.restoring.is_none()
-                    && !busy.contains(id.as_str()),
             })
             .collect();
         Ledger {
@@ -203,5 +175,44 @@ impl State {
             gated,
             cells,
         }
+    }
+
+    /// The cells the core itself would evict now: `eviction_refusal` admits
+    /// them, by id. Not part of `ledger`, which is built after every event:
+    /// only the judges that read it pay for it.
+    pub fn evictable_cells(&self) -> impl Iterator<Item = &str> {
+        (self.cells.iter())
+            .filter(|(id, cell)| self.eviction_refusal(id, cell).is_none())
+            .map(|(id, _)| id.as_str())
+    }
+
+    /// The cells whose entry holds nothing live, by id: `Inactive`, or
+    /// `Remote` with a route cache it would not reuse now; no alarm, wake,
+    /// resume epoch, resume demand or confirmation; and no requests,
+    /// operations, refusals or sockets. Dropping one would lose nothing.
+    pub fn idle_cells(&self) -> impl Iterator<Item = &str> {
+        let busy: BTreeSet<&str> = self.cell_ops.values().map(String::as_str).collect();
+        (self.cells.iter())
+            .filter(move |(id, cell)| {
+                let inert = match &cell.phase {
+                    Phase::Inactive => true,
+                    Phase::Remote { cache, .. } => !cache.reusable(self.now_ms, self.now_mono_ms),
+                    _ => false,
+                };
+                inert
+                    && cell.alarm.is_none()
+                    && !cell.alarm_wake
+                    && cell.resume_epoch.is_none()
+                    && !cell.resume_demand
+                    && !cell.confirming
+                    && cell.requests.is_empty()
+                    && cell.capacity_refusals.is_empty()
+                    && cell.websockets.is_empty()
+                    && cell.waiting_for.is_none()
+                    && cell.releasing.is_none()
+                    && cell.restoring.is_none()
+                    && !busy.contains(id.as_str())
+            })
+            .map(|(id, _)| id.as_str())
     }
 }

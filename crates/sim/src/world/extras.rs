@@ -581,7 +581,7 @@ impl World {
 
     /// Watched: **idle cell entries are bounded by live work**
     /// (`idle-entries-unbounded`): once the fleet settles, a core keeps no
-    /// more idle entries (`LedgerCell::idle`) than the workload's hot cells
+    /// more idle entries (`State::idle_cells`) than the workload's hot cells
     /// and the cells a request reached it for in the last
     /// `IDLE_WINDOW_MS`. A fenced core is excused. Each load sample also
     /// records whether the process is full, for `refused`.
@@ -595,12 +595,10 @@ impl World {
             return;
         }
         let p = self.machines[node].proc();
-        let ledger = p.state.ledger();
-        if ledger.fenced {
+        if p.state.ledger().fenced {
             return;
         }
-        let idle = ledger.cells.iter().filter(|cell| cell.idle).count();
-        drop(ledger);
+        let idle = p.state.idle_cells().count();
         let arrived = p.watch.arrived.values();
         let recent = arrived.filter(|at| **at + IDLE_WINDOW_MS >= t).count();
         let bound = self.config.cells + recent;

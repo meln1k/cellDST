@@ -234,7 +234,11 @@ fn stranded(ledger: &Ledger<'_>, cell: &LedgerCell<'_>) -> Option<&'static str> 
         Phase::Resident { .. } => {
             (!cell.quiescing && !ledger.draining).then_some("stranded-on-resident")
         }
-        Phase::Dormant { .. } if cell.releasing || cell.requests == cell.handoff_requests => None,
+        Phase::Dormant { .. }
+            if cell.release_op.is_some() || cell.requests == cell.handoff_requests =>
+        {
+            None
+        }
         Phase::Dormant { .. } if ledger.draining => {
             cell.keeps_record.then_some("stranded-on-kept-record")
         }
@@ -334,16 +338,13 @@ pub(super) mod tests {
                     handoff_requests: 0,
                     quiescing: self.quiescing,
                     swapping: false,
-                    releasing: false,
                     release_op: None,
                     repair_op: self.repair,
                     ownership_proof: false,
-                    evictable: false,
                     waiting_for: self.waiting_for,
                     timed_out_start: false,
                     keeps_record: self.keeps_record,
                     queue_deadline: !self.unbounded_queue,
-                    idle: false,
                 }],
             }
         }

@@ -661,12 +661,7 @@ impl World {
         }
         p.watch.shed_occupied = occupied;
         let since = *p.watch.shedding_since.get_or_insert(t);
-        let ledger = p.state.ledger();
-        let evictable: Vec<String> = (ledger.cells.iter())
-            .filter(|cell| cell.evictable)
-            .map(|cell| cell.id.to_string())
-            .collect();
-        drop(ledger);
+        let evictable: Vec<String> = p.state.evictable_cells().map(str::to_string).collect();
         for cell in evictable {
             if !p.watch.evictable.contains(&cell) {
                 p.watch.evictable.push(cell);
