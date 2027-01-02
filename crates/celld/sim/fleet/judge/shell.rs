@@ -5,6 +5,7 @@
 
 use super::super::core_view::{CoreView, HeardPeer};
 use super::super::node::ttl_of;
+use super::super::shutdown::Marker;
 use super::super::timeline::Timeline;
 use super::{Input, Judged};
 use crate::asyncrt::ShellNote;
@@ -59,34 +60,12 @@ fn preserves(input: &Input<'_>, judged: &mut Judged) {
             })
         });
         match &preserved.marker {
-            Err(cause) if cause.starts_with("ineligible") => judged.count("preserve-ineligible"),
+            Marker::Ineligible { .. } => judged.count("preserve-ineligible"),
             // The node lost its lease, the shutdown deadline cut it, or a
             // bucket fault failed a final upload: the preserve did not
             // upload every prepared cell.
-            Err(cause)
-                if cause.contains("authority")
-                    || cause.contains("deadline")
-                    || cause.contains("SimStore error") =>
-            {
-                judged.count("preserve-abandoned-excused");
-            }
-            Err(cause) => {
-                judged.count("preserve-abandoned");
-                judged.hit(
-                    "clean-reload-abandoned",
-                    format!(
-                        "{}'s preserve at {} (drained {}, sealed {}) kept {:?} over local {:?} \
-                         and wrote no marker: {cause}",
-                        stop.process,
-                        stop.sigterm_ms,
-                        preserved.drained,
-                        preserved.sealed,
-                        preserved.kept,
-                        preserved.local
-                    ),
-                );
-            }
-            Ok(()) => {
+            marker if marker.excused() => judged.count("preserve-abandoned-excused"),
+            Marker::Written => {
                 judged.count("preserve-marker-written");
                 let Some(next) = next else { continue };
                 let resumed = (timeline.resumed.iter())
@@ -103,6 +82,22 @@ fn preserves(input: &Input<'_>, judged: &mut Judged) {
                         ),
                     );
                 }
+            }
+            marker => {
+                judged.count("preserve-abandoned");
+                judged.hit(
+                    "clean-reload-abandoned",
+                    format!(
+                        "{}'s preserve at {} (drained {}, sealed {}) kept {:?} over local {:?} \
+                         and wrote no marker: {marker}",
+                        stop.process,
+                        stop.sigterm_ms,
+                        preserved.drained,
+                        preserved.sealed,
+                        preserved.kept,
+                        preserved.local
+                    ),
+                );
             }
         }
     }

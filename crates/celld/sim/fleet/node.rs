@@ -3,7 +3,7 @@
 use super::core_view::{CoreView, HeardPeer};
 use super::options::{Mutation, NodeOptions, Posture};
 use super::run::{Bundle, Config, Run};
-use super::shutdown::{drain_and_seal, judge_stop, preserve_and_seal, Shutdown};
+use super::shutdown::{drain_and_seal, judge_stop, preserve_and_seal, Shutdown, StopWindow};
 use crate::accept_backoff::AcceptBackoff;
 use crate::actor::{
     Actor, ActorHostServices, ActorIdentity, ActorServices, AdmissionLimits, AppHandle,
@@ -499,7 +499,10 @@ impl Life {
             let stop = drain_and_seal(&app, &shutdown, &node).await;
             let now_ms = bundle.providers.time().now().as_millis() as u64;
             run.catch_up(&trace);
-            let at = (sigterm_ms, world_ms());
+            let at = StopWindow {
+                sigterm_ms,
+                exit_ms: world_ms(),
+            };
             let (findings, left) = judge_stop(&run.store(), &node, &stop, &core, now_ms, at);
             for finding in findings {
                 run.watch(finding);

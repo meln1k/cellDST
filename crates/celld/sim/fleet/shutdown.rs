@@ -5,11 +5,16 @@ use super::core_view::CoreView;
 use super::operator::record_key;
 use super::timeline::LeftRecord;
 use super::CELLS;
-use crate::actor::AppHandle;
+use crate::actor::{AppHandle, DrainStatus};
 use crate::asyncrt;
 use crate::shutdown_drain::{ShutdownDrain, TokenClaim};
 use crate::sim::io::store::SimStore;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+mod preserve;
+
+pub(super) use preserve::{preserve_and_seal, Marker, Preserved};
 
 /// The parts of a process that `main.rs` holds through its shutdown.
 #[derive(Clone)]
@@ -50,6 +55,12 @@ pub(super) struct Stop {
     took_ms: u64,
 }
 
+/// When a graceful stop began and ended, on the world's wall clock.
+pub(super) struct StopWindow {
+    pub(super) sigterm_ms: i64,
+    pub(super) exit_ms: i64,
+}
+
 impl Stop {
     /// Why the process exited, as its supervisor notes it.
     pub(super) fn reason(&self) -> String {
@@ -66,18 +77,7 @@ impl Stop {
 /// that drives it is here, without `main`'s listeners, connections and
 /// containers.
 pub(super) async fn drain_and_seal(app: &AppHandle, shutdown: &Shutdown, name: &str) -> Stop {
-    use std::time::Duration;
-    let timing = crate::env_vars::shutdown_timing_with_grace_ms(shutdown.drain_grace_ms)
-        .expect("the default shutdown timing");
-    let mut drain = ShutdownDrain::new(
-        &timing,
-        Some(TokenClaim {
-            ownership: shutdown.ownership.clone(),
-            node: name.to_string(),
-        }),
-    );
-    app.draining
-        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut drain = begin(app, shutdown, name);
     drain.claim_token();
     let admitted_drained = loop {
         if let Some(admitted_drained) = drain.pre_drained(app.public_in_flight()) {
@@ -96,54 +96,28 @@ pub(super) async fn drain_and_seal(app: &AppHandle, shutdown: &Shutdown, name: &
     if let Some(grace_ms) = release {
         let _ = app.tx.send(crate::actor::Message::ReleaseAll { grace_ms });
     }
-    let mut left = String::new();
-    let drained = release.is_some()
-        && loop {
-            let status = drain.status(app).await;
-            drain.progressed(status);
-            if !drain.renew_token().await {
-                break false;
-            }
-            if let Some(status) = status {
-                left = format!(
-                    "occupied {} activating {} quiescing {} evicting {} releasing {} adopting {}",
-                    status.occupied,
-                    status.activating,
-                    status.quiescing,
-                    status.evicting,
-                    status.releasing,
-                    status.adopting
-                );
-                if status.handed_off_all() {
-                    break true;
-                }
-            }
-            let (now, stall) = (asyncrt::mono_ms(), drain.stall_deadline_ms());
-            if now >= stall {
-                break false;
-            }
-            asyncrt::sleep(Duration::from_millis(50.min(stall - now))).await;
-        };
+    let (drained, last) = match release {
+        Some(_) => poll_until(&mut drain, app, true, DrainStatus::handed_off_all).await,
+        None => (false, None),
+    };
+    let left = last.map_or_else(String::new, |status| {
+        format!(
+            "occupied {} activating {} quiescing {} evicting {} releasing {} adopting {}",
+            status.occupied,
+            status.activating,
+            status.quiescing,
+            status.evicting,
+            status.releasing,
+            status.adopting
+        )
+    });
     let token = drain.token();
     if !shutdown.keep_token {
         drain.release_token().await;
     }
-    let process_deadline = drain.process_deadline_ms();
-    let remaining = || Duration::from_millis(process_deadline.saturating_sub(asyncrt::mono_ms()));
-    let durability = shutdown.durability.lock().unwrap().take();
-    let mut sealed = false;
-    if let Some(mut owner) = durability {
-        if remaining().is_zero() {
-            owner.stop_local_now();
-        } else {
-            sealed = owner.quiesce_and_seal_within(remaining()).await;
-        }
-        if remaining().is_zero() {
-            owner.stop_local_now();
-        } else {
-            let _ = owner.shutdown_local_within(remaining()).await;
-        }
-    }
+    let mut log = LogStop::take(shutdown, &drain);
+    let sealed = log.seal().await.unwrap_or(false);
+    log.shutdown_local().await;
     Stop {
         drained,
         handoff_started: release.is_some(),
@@ -152,6 +126,106 @@ pub(super) async fn drain_and_seal(app: &AppHandle, shutdown: &Shutdown, name: &
         sealed,
         left,
         took_ms: asyncrt::mono_ms() - drain.started_ms(),
+    }
+}
+
+/// A stop's drain as SIGTERM begins it: the shipped [`ShutdownDrain`] with
+/// the node's claim on the drain token, and public admission closed.
+fn begin(app: &AppHandle, shutdown: &Shutdown, name: &str) -> ShutdownDrain {
+    let timing = crate::env_vars::shutdown_timing_with_grace_ms(shutdown.drain_grace_ms)
+        .expect("the default shutdown timing");
+    let drain = ShutdownDrain::new(
+        &timing,
+        Some(TokenClaim {
+            ownership: shutdown.ownership.clone(),
+            node: name.to_string(),
+        }),
+    );
+    app.draining
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    drain
+}
+
+/// Poll the core's drain status every 50 ms, renewing the drain token
+/// after each read, until `done` holds of it or the stall deadline passes
+/// or the token is lost. `progress` reports each status to the drain
+/// first, as a handoff does. Returns whether `done` held, and the last
+/// status read before a renewal that held.
+async fn poll_until(
+    drain: &mut ShutdownDrain,
+    app: &AppHandle,
+    progress: bool,
+    done: impl Fn(&DrainStatus) -> bool,
+) -> (bool, Option<DrainStatus>) {
+    let mut last = None;
+    loop {
+        let status = drain.status(app).await;
+        if progress {
+            drain.progressed(status);
+        }
+        if !drain.renew_token().await {
+            return (false, last);
+        }
+        if let Some(status) = status {
+            last = Some(status);
+            if done(&status) {
+                return (true, last);
+            }
+        }
+        let (now, stall) = (asyncrt::mono_ms(), drain.stall_deadline_ms());
+        if now >= stall {
+            return (false, last);
+        }
+        asyncrt::sleep(Duration::from_millis(50.min(stall - now))).await;
+    }
+}
+
+/// The node log's part of a stop, within the process deadline: seal it,
+/// then shut its local half down, as `main` does.
+struct LogStop {
+    owner: Option<crate::node_log::DurabilityOwner>,
+    deadline_ms: u64,
+}
+
+impl LogStop {
+    /// The durability stack `shutdown` holds, if the process started one,
+    /// with `drain`'s process deadline.
+    fn take(shutdown: &Shutdown, drain: &ShutdownDrain) -> Self {
+        Self {
+            owner: shutdown.durability.lock().unwrap().take(),
+            deadline_ms: drain.process_deadline_ms(),
+        }
+    }
+
+    /// What is left of the process deadline.
+    fn remaining(&self) -> Duration {
+        Duration::from_millis(self.deadline_ms.saturating_sub(asyncrt::mono_ms()))
+    }
+
+    /// Quiesce and seal the log within the deadline, or stop it at once if
+    /// none is left. Returns whether it sealed, or `None` without a log.
+    async fn seal(&mut self) -> Option<bool> {
+        let remaining = self.remaining();
+        let owner = self.owner.as_mut()?;
+        if remaining.is_zero() {
+            owner.stop_local_now();
+            return Some(false);
+        }
+        Some(owner.quiesce_and_seal_within(remaining).await)
+    }
+
+    /// Shut the log's local half down within the deadline, or at once if
+    /// none is left.
+    async fn shutdown_local(self) {
+        let remaining = self.remaining();
+        let Some(mut owner) = self.owner else {
+            return;
+        };
+        if remaining.is_zero() {
+            owner.stop_local_now();
+        } else {
+            let _ = owner.shutdown_local_within(remaining).await;
+        }
     }
 }
 
@@ -175,19 +249,22 @@ pub(super) async fn drain_and_seal(app: &AppHandle, shutdown: &Shutdown, name: &
 ///   fault (whose residue the token's TTL bounds by design). Judged before
 ///   the others, which a stalled drain hides.
 ///
-/// `at` is (SIGTERM, now) on the world's wall clock. Also returns each
-/// record a drained stop left naming the node, for
-/// **drain-left-unserved** (`judge.rs`).
+/// `at` says when the stop began and ended on the world's wall clock.
+/// Also returns each record a drained stop left naming the node, for
+/// **drain-left-unserved** (`judge/drain.rs`).
 pub(super) fn judge_stop(
     store: &SimStore,
     name: &str,
     stop: &Stop,
     core: &CoreView,
     now_ms: u64,
-    at: (i64, i64),
+    at: StopWindow,
 ) -> (Vec<String>, Vec<LeftRecord>) {
     let reason = stop.reason();
-    let (sigterm_ms, wall_ms) = at;
+    let StopWindow {
+        sigterm_ms,
+        exit_ms: wall_ms,
+    } = at;
     let mut findings = Vec::new();
     let token = (store.object(crate::drain_token::TOKEN_KEY))
         .and_then(|token| serde_json::from_slice::<serde_json::Value>(&token).ok());
@@ -246,159 +323,4 @@ pub(super) fn judge_stop(
         });
     }
     (findings, left)
-}
-
-/// What a preserve stop came to (the preserve extra).
-#[derive(Clone, Debug)]
-pub(super) struct Preserved {
-    /// Whether the core reported nothing activating or evicting before
-    /// the stall deadline.
-    pub(super) drained: bool,
-    /// Whether the node log sealed.
-    pub(super) sealed: bool,
-    /// The resident cells the stop closed for the replacement.
-    pub(super) kept: Vec<(String, u64)>,
-    /// Eviction snapshots and live databases on disk as the stop began
-    /// preparing (`LtxRepl::local_cells`).
-    pub(super) local: Vec<celld_logic::LocalCell>,
-    /// `Ok` once the clean-reload marker is written, else why not, as
-    /// `main.rs` logs `clean_reload_abandoned`.
-    pub(super) marker: Result<(), String>,
-}
-
-/// What `main.rs` does on SIGTERM in `ShutdownMode::Preserve`, in its
-/// order: `BeginPreserve` and `drain.preserve()`, with no token claim; poll
-/// until nothing activates or evicts; release the token; seal the node
-/// log (`quiesce_and_seal_within`, before the prepare); prepare the clean
-/// reload (`Runtime::prepare_clean_reload`'s steps on the simulated host:
-/// `close_activations_for_reload`, then each resident cell swapped out and
-/// closed for reload, then `prune_stale_live`); check `app.healthy()`;
-/// write the clean-reload marker; and `shutdown_local_within`. Without
-/// `main`'s listeners, connections and containers.
-pub(super) async fn preserve_and_seal(
-    app: &AppHandle,
-    shutdown: &Shutdown,
-    host: &crate::sim::io::cell_host::SimCellHost,
-    name: &str,
-    generation: &str,
-) -> Preserved {
-    use std::time::Duration;
-    let timing = crate::env_vars::shutdown_timing_with_grace_ms(shutdown.drain_grace_ms)
-        .expect("the default shutdown timing");
-    let mut drain = ShutdownDrain::new(
-        &timing,
-        Some(TokenClaim {
-            ownership: shutdown.ownership.clone(),
-            node: name.to_string(),
-        }),
-    );
-    app.draining
-        .store(true, std::sync::atomic::Ordering::SeqCst);
-    let _ = app.tx.send(crate::actor::Message::BeginPreserve);
-    drain.preserve();
-    let drained = loop {
-        let status = drain.status(app).await;
-        if !drain.renew_token().await {
-            break false;
-        }
-        if status.is_some_and(|status| status.activating == 0 && status.evicting == 0) {
-            break true;
-        }
-        let (now, stall) = (asyncrt::mono_ms(), drain.stall_deadline_ms());
-        if now >= stall {
-            break false;
-        }
-        asyncrt::sleep(Duration::from_millis(50.min(stall - now))).await;
-    };
-    drain.release_token().await;
-    let process_deadline = drain.process_deadline_ms();
-    let remaining = || Duration::from_millis(process_deadline.saturating_sub(asyncrt::mono_ms()));
-    let mut durability = shutdown.durability.lock().unwrap().take();
-    let sealed = match &mut durability {
-        Some(owner) if remaining().is_zero() => {
-            owner.stop_local_now();
-            false
-        }
-        Some(owner) => owner.quiesce_and_seal_within(remaining()).await,
-        None => true,
-    };
-    // `main`'s storage calls are synchronous; a simulated node makes each
-    // in a storage job.
-    let ltx = host.ltx();
-    let local = asyncrt::on_disk(move || ltx.local_cells()).await;
-    let mut kept = Vec::new();
-    let marker = if !(sealed && drained) {
-        Err(format!("ineligible: sealed {sealed}, drained {drained}"))
-    } else {
-        let within = |future| asyncrt::timeout(remaining(), future);
-        match within(app.presence()).await {
-            Err(_) => Err("the shutdown deadline cut the presence read".to_string()),
-            Ok(None) => Err("clean reload requires a resident snapshot".to_string()),
-            Ok(Some(presence)) => {
-                kept = (presence.cells.iter())
-                    .map(|cell| (cell.id.to_string(), cell.epoch))
-                    .collect();
-                let prepared =
-                    asyncrt::timeout(remaining(), prepare_clean_reload(host, &presence.cells))
-                        .await;
-                match prepared {
-                    Err(_) => Err("preparation exceeded the shutdown deadline".to_string()),
-                    Ok(Err(error)) => Err(format!("preparation failed: {error:#}")),
-                    Ok(Ok(_pruned)) => match asyncrt::timeout(remaining(), app.healthy()).await {
-                        Err(_) => Err("the deadline skipped the authority check".to_string()),
-                        Ok(false) => Err("node authority was lost".to_string()),
-                        Ok(true) => {
-                            let (name, generation) = (name.to_string(), generation.to_string());
-                            asyncrt::on_disk(move || {
-                                crate::runtime::write_clean_reload_marker(
-                                    std::path::Path::new("/data"),
-                                    &name,
-                                    &generation,
-                                )
-                            })
-                            .await
-                            .map_err(|error| format!("marker write failed: {error:#}"))
-                        }
-                    },
-                }
-            }
-        }
-    };
-    if let Some(mut owner) = durability {
-        if remaining().is_zero() {
-            owner.stop_local_now();
-        } else {
-            let _ = owner.shutdown_local_within(remaining()).await;
-        }
-    }
-    Preserved {
-        drained,
-        sealed,
-        kept,
-        local,
-        marker,
-    }
-}
-
-/// `Runtime::prepare_clean_reload` on the simulated host: let every
-/// activation end and refuse later ones, swap each resident cell out and
-/// close it for reload, and prune every other live database.
-async fn prepare_clean_reload(
-    host: &crate::sim::io::cell_host::SimCellHost,
-    cells: &[celld_logic::PresenceCell],
-) -> anyhow::Result<usize> {
-    let replication = host.ltx();
-    let keep: std::collections::BTreeSet<_> = (cells.iter())
-        .map(|cell| (cell.id.to_string(), cell.epoch))
-        .collect();
-    anyhow::ensure!(
-        keep.len() == cells.len(),
-        "clean reload resident inventory contains duplicates"
-    );
-    replication.close_activations_for_reload().await;
-    for cell in cells {
-        host.swap_out_cell(&cell.id, cell.epoch).await?;
-        replication.close_for_reload(&cell.id, cell.epoch).await?;
-    }
-    asyncrt::on_disk(move || replication.prune_stale_live(&keep)).await
 }
