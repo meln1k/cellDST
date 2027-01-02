@@ -24,8 +24,10 @@ use crate::WriteId;
 mod contract;
 mod epochs;
 mod ledger;
+mod watched;
 
 use epochs::Installed;
+pub use watched::Watched;
 
 /// One broken property, with when it broke.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -62,11 +64,11 @@ impl Hits<'_> {
     /// Record a hit, once per kind and `subject`. A judge that runs at
     /// every step hits the same subject again and again, so the detail is
     /// written only for the hit that is recorded.
-    fn hit(&mut self, kind: &'static str, subject: String, detail: impl FnOnce() -> String) {
-        if self.keys.insert((kind, subject)) {
+    fn hit(&mut self, kind: Watched, subject: String, detail: impl FnOnce() -> String) {
+        if self.keys.insert((kind.name(), subject)) {
             self.watched.push(Violation {
                 at_ms: self.at_ms,
-                kind,
+                kind: kind.name(),
                 detail: detail(),
             });
         }
@@ -205,7 +207,7 @@ impl Checker {
         &mut self,
         at_ms: u64,
         excused: bool,
-        (kind, leased_kind): (&'static str, &'static str),
+        (kind, leased_kind): (&'static str, Watched),
         subject: String,
         detail: String,
     ) {
@@ -217,7 +219,7 @@ impl Checker {
     }
 
     /// Record a hit on a watched property, once per `subject`.
-    fn watch(&mut self, at_ms: u64, kind: &'static str, subject: String, detail: String) {
+    pub fn watch(&mut self, at_ms: u64, kind: Watched, subject: String, detail: String) {
         self.hits(at_ms).hit(kind, subject, || detail);
     }
 
@@ -241,7 +243,7 @@ impl Checker {
     pub fn donors_overlap(&mut self, t: u64, who: &str, other: &str) {
         self.watch(
             t,
-            "donors-overlap",
+            Watched::DonorsOverlap,
             format!("{who} {other}"),
             format!("{who} began handing off under the drain token while {other} still was"),
         );
@@ -252,7 +254,7 @@ impl Checker {
     pub fn ready_stuck(&mut self, t: u64, who: &str, settled_ms: u64) {
         self.watch(
             t,
-            "ready-stuck",
+            Watched::ReadyStuck,
             who.to_string(),
             format!("{who} is still unready {settled_ms} ms after the fleet settled"),
         );
@@ -296,7 +298,7 @@ impl Checker {
     pub fn alarm_undiscoverable(&mut self, t: u64, cell: &str, write: WriteId, at_ms: i64) {
         self.watch(
             t,
-            "alarm-undiscoverable",
+            Watched::AlarmUndiscoverable,
             format!("{cell} {write}"),
             format!(
                 "{cell}'s durable alarm at {at_ms}, set by acknowledged write {write}, has no \
@@ -314,7 +316,7 @@ impl Checker {
         if !self.claims.contains(&key) {
             self.watch(
                 t,
-                "unclaimed-handoff",
+                Watched::UnclaimedHandoff,
                 format!("{who} {cell} {epoch}"),
                 format!(
                     "{who} accepted a handoff of {cell} at epoch {epoch} without {node}'s claim"
@@ -329,7 +331,7 @@ impl Checker {
     pub fn resumed(&mut self, t: u64, who: &str, cell: &str, epoch: Epoch, owner: String) {
         self.watch(
             t,
-            "resumed-superseded",
+            Watched::ResumedSuperseded,
             format!("{who} {cell}"),
             format!("{who} resumed {cell} epoch {epoch} while the owner record names {owner}"),
         );
@@ -357,7 +359,7 @@ impl Checker {
     pub fn audit_alarm_unfired(&mut self, t: u64, cell: &str, overdue_ms: i64) {
         self.watch(
             t,
-            "audit-alarm-not-fired",
+            Watched::AuditAlarmNotFired,
             cell.to_string(),
             format!("{cell}'s durable alarm is still armed {overdue_ms} ms after it came due"),
         );
@@ -370,7 +372,7 @@ impl Checker {
     pub fn claimed_during_shutdown(&mut self, t: u64, who: &str, cell: &str, detail: String) {
         self.watch(
             t,
-            "claim-during-shutdown",
+            Watched::ClaimDuringShutdown,
             format!("{who} {cell}"),
             format!("{who} took {cell} with a claim sent while {detail}"),
         );
@@ -382,7 +384,7 @@ impl Checker {
     pub fn condemned_heap_kept(&mut self, t: u64, who: &str, cell: &str, detail: String) {
         self.watch(
             t,
-            "condemned-heap-kept",
+            Watched::CondemnedHeapKept,
             format!("{who} {cell}"),
             format!("{who} still runs {cell} {detail}"),
         );
@@ -395,7 +397,7 @@ impl Checker {
     pub fn work_cut_early(&mut self, t: u64, who: &str, cell: &str, detail: String) {
         self.watch(
             t,
-            "work-cut-early",
+            Watched::WorkCutEarly,
             format!("{who} {cell}"),
             format!("{who} cut work running on {cell} {detail}"),
         );
@@ -409,18 +411,10 @@ impl Checker {
     pub fn kept_unreadable_base(&mut self, t: u64, who: &str, cell: &str, epoch: Epoch) {
         self.watch(
             t,
-            "kept-unreadable-base",
+            Watched::KeptUnreadableBase,
             format!("{who} {cell}"),
             format!("{who} keeps {cell} epoch {epoch}'s unreadable database as a local base"),
         );
-    }
-
-    /// Watched: **authority holds on the node's own wall clock**
-    /// (`World::judge_authority`): `kind` is
-    /// `route-after-published-expiry`, `alarm-after-published-expiry` or
-    /// `leased-release-in-margin`.
-    pub fn past_published_expiry(&mut self, t: u64, kind: &'static str, who: &str, detail: String) {
-        self.watch(t, kind, who.to_string(), format!("{who}: {detail}"));
     }
 
     /// Watched: **a latched walk-down terminates** (`judge_memory`): the
@@ -428,7 +422,7 @@ impl Checker {
     pub fn walkdown_wedged(&mut self, t: u64, who: &str, bytes: u64, ms: u64, cells: String) {
         self.watch(
             t,
-            "walkdown-wedged",
+            Watched::WalkdownWedged,
             who.to_string(),
             format!(
                 "{who} holds {} MiB, latched for {ms} ms, though it would evict {cells}",
@@ -437,72 +431,17 @@ impl Checker {
         );
     }
 
-    /// Watched: **a cell the core holds is named by its record**
-    /// (`judge_holdings`): `kind` is `held-cell-unrecorded` or
-    /// `recorded-cell-unheld`.
-    pub fn holding_disagrees(
-        &mut self,
-        t: u64,
-        kind: &'static str,
-        who: &str,
-        cell: &str,
-        detail: String,
-    ) {
-        self.watch(t, kind, format!("{who} {cell}"), detail);
-    }
-
-    /// Watched: **a quiet fleet's bucket calls stay within budget**
-    /// (`judge_bucket_budget`).
-    pub fn bucket_ops_over_budget(&mut self, t: u64, who: &str, detail: String) {
-        self.watch(t, "bucket-ops-over-budget", who.to_string(), detail);
-    }
-
-    /// Watched: **a live owner writes its lost record back**
-    /// (`judge_lost_repairs`).
-    pub fn lost_record_unrepaired(&mut self, t: u64, who: &str, cell: &str, detail: String) {
-        self.watch(t, "lost-record-unrepaired", format!("{who} {cell}"), detail);
-    }
-
-    /// Watched: **a dead owner's cell is served elsewhere**
-    /// (`judge_takeovers`).
-    pub fn takeover_slow(&mut self, t: u64, cell: &str, detail: String) {
-        self.watch(t, "takeover-slow", cell.to_string(), detail);
-    }
-
-    /// Watched: **each chunk takes its own ticket** (`streamed-chunk-gated`).
+    /// Watched: **each chunk takes its own ticket** (`chunk-before-durable`).
     /// A streaming handler's output after its answer left the shell with
     /// no `Release` of its own. What it revealed is judged as any release
     /// is, by `read-before-durable`.
     pub fn chunk_unticketed(&mut self, t: u64, who: &str, cell: &str, request: u64) {
         self.watch(
             t,
-            "chunk-before-durable",
+            Watched::ChunkBeforeDurable,
             format!("{who} {request}"),
             format!("{who} sent a chunk of request {request} on {cell} without its own release"),
         );
-    }
-
-    /// Watched: **a departed member is released**
-    /// (`departed-member-released`): within the member-fate bound of a
-    /// node's departure for good, no record names it for a cell clients
-    /// asked for since, and no live log's ensemble names it.
-    pub fn departed_member_held(&mut self, t: u64, subject: String, detail: String) {
-        self.watch(t, "departed-member-held", subject, detail);
-    }
-
-    /// Watched: **a healthy fleet fails no request**
-    /// (`no-false-failure-when-quiet`): a client request sent once the
-    /// fleet settled ended in a refusal with no excuse.
-    pub fn quiet_failure(&mut self, t: u64, op: u64, detail: String) {
-        self.watch(t, "quiet-failure", op.to_string(), detail);
-    }
-
-    /// Watched: **idle cell entries are bounded by live work**
-    /// (`core-state-bounded-by-live-work`, clause c): a quiet core keeps
-    /// more idle entries (`State::idle_cells`) than the fleet's hot cells
-    /// and the cells that reached it lately.
-    pub fn idle_entries_unbounded(&mut self, t: u64, who: &str, detail: String) {
-        self.watch(t, "idle-entries-unbounded", who.to_string(), detail);
     }
 
     /// Watched: **a deploy finishes.** After `max_age_ms`, celld forces a
@@ -510,7 +449,7 @@ impl Checker {
     pub fn deploy_stuck(&mut self, t: u64, who: &str, cell: &str, detail: String) {
         self.watch(
             t,
-            "deploy-stuck",
+            Watched::DeployStuck,
             format!("{who} {cell}"),
             format!("{who} still runs {cell} {detail}"),
         );
@@ -523,7 +462,7 @@ impl Checker {
     pub fn released_with_tail(&mut self, t: u64, who: &str, cell: &str, epochs: &[Epoch]) {
         self.watch(
             t,
-            "released-with-tail",
+            Watched::ReleasedWithTail,
             format!("{who} {cell}"),
             format!(
                 "{who} released {cell}'s record holding its unfolded tail of epochs {epochs:?}"
@@ -538,7 +477,7 @@ impl Checker {
     pub fn released_open(&mut self, t: u64, who: &str, cell: &str, open: Epoch) {
         self.watch(
             t,
-            "released-open",
+            Watched::ReleasedOpen,
             format!("{who} {cell}"),
             format!("{who} released {cell}'s record with epoch {open}'s database open"),
         );
@@ -550,7 +489,7 @@ impl Checker {
     pub fn dormant_open(&mut self, t: u64, who: &str, cell: &str, open: Epoch, dormant: Epoch) {
         self.watch(
             t,
-            "dormant-replica-open",
+            Watched::DormantReplicaOpen,
             format!("{who} {cell} {open}"),
             format!(
                 "{who} holds {cell} dormant at epoch {dormant} with epoch {open}'s database open"
@@ -563,7 +502,7 @@ impl Checker {
     pub fn idle_kept(&mut self, t: u64, who: &str, cell: &str, idle_ms: u64) {
         self.watch(
             t,
-            "idle-not-evicted",
+            Watched::IdleNotEvicted,
             format!("{who} {cell}"),
             format!("{who} still holds {cell}, unused for {idle_ms} ms"),
         );
@@ -575,7 +514,7 @@ impl Checker {
     pub fn memory_kept(&mut self, t: u64, who: &str, bytes: u64, shedding_ms: u64) {
         self.watch(
             t,
-            "memory-not-relieved",
+            Watched::MemoryNotRelieved,
             who.to_string(),
             format!("{who} has shed for {shedding_ms} ms and still holds {bytes} bytes"),
         );
@@ -587,7 +526,7 @@ impl Checker {
     pub fn socket_outlived(&mut self, t: u64, who: &str, cell: &str, websocket: u64) {
         self.watch(
             t,
-            "socket-outlives-runtime",
+            Watched::SocketOutlivesRuntime,
             format!("{who} {websocket}"),
             format!(
                 "{who} keeps outbound socket {websocket} of {cell} open after its runtime stopped"
@@ -617,7 +556,7 @@ impl Checker {
         if !backed {
             self.watch(
                 t,
-                "fleet-proof-unbacked",
+                Watched::FleetProofUnbacked,
                 format!("{who} {cell}"),
                 format!(
                     "{who} proved {} writes of {cell} epoch {epoch} through a fleet whose \
@@ -636,7 +575,7 @@ impl Checker {
     pub fn credit_unactivated(&mut self, t: u64, who: &str, log_epoch: u64) {
         self.watch(
             t,
-            "credit-before-activation",
+            Watched::CreditBeforeActivation,
             format!("{who} {log_epoch}"),
             format!(
                 "a recovery or fold read {who}'s log record at log epoch {log_epoch} as having \
@@ -660,7 +599,7 @@ impl Checker {
         if let Some(first) = lost.first() {
             self.watch(
                 t,
-                "bundle-deleted-uncovered",
+                Watched::BundleDeletedUncovered,
                 format!("{session} {cell} {epoch}"),
                 format!(
                     "a bundle of {session} was deleted holding {} acknowledged write(s) of \
@@ -680,7 +619,7 @@ impl Checker {
         if held < len {
             self.watch(
                 t,
-                "bundle-credit-unheld",
+                Watched::BundleCreditUnheld,
                 format!("{who} {cell}"),
                 format!(
                     "{who} credited {len} writes of {cell} epoch {epoch} to a bundle, \
@@ -697,7 +636,7 @@ impl Checker {
     pub fn reopen_stuck(&mut self, t: u64, who: &str, stalled_ms: u64) {
         self.watch(
             t,
-            "reopen-stuck",
+            Watched::ReopenStuck,
             who.to_string(),
             format!("{who}'s log stayed degraded {stalled_ms} ms with a peer to recruit"),
         );
@@ -710,7 +649,7 @@ impl Checker {
     pub fn zombie(&mut self, t: u64, who: &str, unauthoritative_ms: u64) {
         self.watch(
             t,
-            "zombie-process",
+            Watched::ZombieProcess,
             who.to_string(),
             format!("{who} has held no node lease for {unauthoritative_ms} ms and runs on"),
         );
@@ -722,7 +661,7 @@ impl Checker {
     pub fn alarm_not_due(&mut self, t: u64, who: &str, cell: &str, epoch: Epoch, detail: String) {
         self.watch(
             t,
-            "alarm-not-due",
+            Watched::AlarmNotDue,
             format!("{who} {cell} {epoch}"),
             format!("{who} fired {cell}'s alarm at epoch {epoch}, but {detail}"),
         );
@@ -735,7 +674,7 @@ impl Checker {
     pub fn unresolved(&mut self, t: u64, who: &str, what: String, open_ms: u64) {
         self.watch(
             t,
-            "unresolved",
+            Watched::Unresolved,
             format!("{who} {what}"),
             format!("{who}'s {what} is still unanswered after {open_ms} ms"),
         );
@@ -747,7 +686,7 @@ impl Checker {
     pub fn unanswered(&mut self, t: u64, op: u64, cell: &str, waited_ms: u64) {
         self.watch(
             t,
-            "unanswered",
+            Watched::Unanswered,
             format!("op {op}"),
             format!("a client has waited {waited_ms} ms for op {op} to {cell}"),
         );
@@ -776,7 +715,7 @@ impl Checker {
         if first != commit {
             self.watch(
                 t,
-                "alarm-call-repeated",
+                Watched::AlarmCallRepeated,
                 format!("{cell} {set_by}"),
                 format!(
                     "{who} released a call of {cell}'s alarm set by {set_by}, consumed by \
@@ -820,7 +759,7 @@ impl Checker {
         let at = dying.map_or(String::new(), |who| format!(" as {who} dies"));
         self.watch(
             t,
-            "rearm-undiscoverable",
+            Watched::RearmUndiscoverable,
             format!("{cell} {write}"),
             format!(
                 "{cell}'s durable alarm at {at_ms}, re-armed by proven handler write {write}, \
@@ -836,7 +775,7 @@ impl Checker {
         if sealed {
             self.watch(
                 t,
-                "append-after-seal",
+                Watched::AppendAfterSeal,
                 format!("{follower} {session}"),
                 format!("follower {follower} accepted an append to sealed session {session}"),
             );
@@ -906,7 +845,7 @@ impl Checker {
             if kept {
                 self.watch(
                     t,
-                    "unjustified-loss",
+                    Watched::UnjustifiedLoss,
                     format!("{who} {cell}"),
                     format!(
                         "{who}'s declared loss forgave write {write} of {cell} epoch {epoch}, \
@@ -989,7 +928,7 @@ impl Checker {
         if chain.contains(&epoch) {
             self.watch(
                 t,
-                "base-deleted",
+                Watched::BaseDeleted,
                 format!("{cell}/{epoch}"),
                 format!("epoch GC deleted {cell} epoch {epoch}, in the chain a restore reads"),
             );
@@ -1004,14 +943,14 @@ impl Checker {
     pub fn unrestorable(&mut self, t: u64, who: &str, cell: &str, epoch: Epoch) {
         self.watch(
             t,
-            "unrestorable",
+            Watched::Unrestorable,
             format!("{cell}/{epoch}"),
             format!("{who} found no chain to the first position for {cell} at epoch {epoch}"),
         );
     }
 
     /// Watched: **a restore sees the bucket-proven tip**
-    /// (`restore-sees-proven-tip`). A restore at `epoch` listed a chain of
+    /// (`restore-listing-behind`). A restore at `epoch` listed a chain of
     /// `listed` writes below it while the bucket held `held`: its listing
     /// lagged an upload. Watched even where `lost-write` is silent, since
     /// the writes it missed may be unacknowledged, which a restore may lose.
@@ -1026,7 +965,7 @@ impl Checker {
     ) {
         self.watch(
             t,
-            "restore-listing-behind",
+            Watched::RestoreListingBehind,
             format!("{cell}/{epoch}"),
             format!(
                 "{who}'s restore of {cell} at epoch {epoch} listed {listed} writes below it, \
@@ -1036,7 +975,7 @@ impl Checker {
     }
 
     /// Watched: **a client request runs its handler at most once**
-    /// (`forward-runs-once`). Client operation `op` was admitted to a
+    /// (`handler-ran-twice`). Client operation `op` was admitted to a
     /// handler on process `who`: a second admission, on it or any other
     /// process, ran it twice. The ingress may send a forward again only if
     /// the first attempt provably never started. A client's own retry is a
@@ -1045,7 +984,7 @@ impl Checker {
         if let Some(first) = self.admitted.get(&op).cloned() {
             self.watch(
                 t,
-                "handler-ran-twice",
+                Watched::HandlerRanTwice,
                 op.to_string(),
                 format!("request {op} ran its handler on {first}, then again on {who}"),
             );
@@ -1182,7 +1121,7 @@ impl Checker {
                  without write {write}, acknowledged at {at}"
             );
             let excused = *leased && self.clocks_faulty;
-            let kinds = ("stale-read", "leased-stale-read");
+            let kinds = ("stale-read", Watched::LeasedStaleRead);
             let subject = format!("{who} {cell} {epoch}");
             self.broken_unless_leased(t, excused, kinds, subject, detail);
         }
@@ -1259,7 +1198,7 @@ impl Checker {
                 "write {write} of {cell} epoch {epoch} was acknowledged after epoch \
                  {later} had already opened without it"
             );
-            let kinds = ("late-ack", "leased-late-ack");
+            let kinds = ("late-ack", Watched::LeasedLateAck);
             let subject = format!("{who} {cell} {write}");
             self.broken_unless_leased(t, excused, kinds, subject, detail);
         }
@@ -1333,7 +1272,7 @@ impl Checker {
             // lease in such a run.
             let excused =
                 (lost.iter()).all(|write| self.leased_acked.contains(&(cell.to_string(), *write)));
-            let kinds = ("lost-write", "leased-lost-write");
+            let kinds = ("lost-write", Watched::LeasedLostWrite);
             let subject = format!("{node} {cell} {epoch}");
             self.broken_unless_leased(t, excused, kinds, subject, detail);
         }
@@ -1349,7 +1288,7 @@ impl Checker {
         if let Some(first) = lost.first() {
             self.watch(
                 t,
-                "lost-handler-write",
+                Watched::LostHandlerWrite,
                 format!("{cell} {epoch}"),
                 format!(
                     "{node} opened {cell} epoch {epoch} without {} proven alarm handler \

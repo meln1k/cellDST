@@ -1,7 +1,6 @@
-//! `mono-origin-invariant`: no outcome depends on where the monotonic clock
-//! starts. A seed runs twice, once with every process's monotonic clock at
-//! 1e9 ms or more, as the simulator draws it, and once just above the
-//! longest suspend, as on a freshly booted host (`Extra::LowMono`). Wall
+//! No outcome depends on where the monotonic clock starts. A seed runs
+//! twice, once with every process's monotonic clock at 1e9 ms or more, as
+//! the simulator draws it, and once just above the longest suspend, as on a freshly booted host (`Extra::LowMono`). Wall
 //! clocks are the same in both, and the low origin's draw comes from a
 //! stream of its own, so every client must see the same answers and the
 //! same checks must fire. A core that leaves a monotonic stamp at zero

@@ -16,6 +16,7 @@ use celld_logic::{Effect, Epoch, OwnershipBasis, Phase, Route, WebSocketKind};
 
 use super::alarms::ALARM_SLACK_MS;
 use super::{Pending, Time, World, LOAD_SAMPLE_MS, OPERATION_DEADLINE_MS, WALL_EPOCH_MS};
+use crate::checks::Watched;
 
 /// How long a quiet node may stay over its memory ceiling.
 const MEMORY_RELIEF_MS: u64 = 10_000;
@@ -159,15 +160,15 @@ impl World {
             Effect::Complete {
                 result: Ok(Route::Local),
                 ..
-            } => ("route-after-published-expiry", None, 0),
+            } => (Watched::RouteAfterPublishedExpiry, None, 0),
             Effect::CompleteWorker {
                 route: Some(route), ..
-            } => ("route-after-published-expiry", Some(&route.cell), 0),
-            Effect::FireAlarm { cell, .. } => ("alarm-after-published-expiry", Some(cell), 0),
+            } => (Watched::RouteAfterPublishedExpiry, Some(&route.cell), 0),
+            Effect::FireAlarm { cell, .. } => (Watched::AlarmAfterPublishedExpiry, Some(cell), 0),
             Effect::Release {
                 result: Ok(OwnershipBasis::Lease),
                 ..
-            } => ("leased-release-in-margin", None, ttl / 3),
+            } => (Watched::LeasedReleaseInMargin, None, ttl / 3),
             _ => return,
         };
         let m = &self.machines[node];
@@ -183,15 +184,14 @@ impl World {
         if wall >= bound {
             let who = self.who(node);
             let what = match cell {
-                Some(cell) => format!("{kind} on {cell}"),
-                None => kind.to_string(),
+                Some(cell) => format!("{} on {cell}", kind.name()),
+                None => kind.name().to_string(),
             };
             let detail = format!(
-                "{what} at wall {wall}, {} ms past its bound {bound}",
+                "{who}: {what} at wall {wall}, {} ms past its bound {bound}",
                 wall - bound
             );
-            self.checker
-                .past_published_expiry(self.t, kind, &who, detail);
+            self.checker.watch(self.t, kind, who, detail);
         }
     }
 
@@ -707,7 +707,11 @@ impl World {
                 }
                 let recorded = self.store.recorded_owner(cell.id);
                 if recorded != Some((Some(name.as_str()), epoch)) {
-                    held.insert(cell.id.to_string(), (epoch, format!("{recorded:?}")));
+                    let id = cell.id;
+                    let detail = format!(
+                        "{who} holds {id} at epoch {epoch}, but its record is {recorded:?}"
+                    );
+                    held.insert(id.to_string(), (epoch, detail));
                 }
             }
             for cell in self.cell_names.iter().filter(|_| settled) {
@@ -718,8 +722,11 @@ impl World {
                     .cell(cell)
                     .is_some_and(|c| !matches!(c.phase, Phase::Inactive | Phase::Remote { .. }));
                 if owner == name && !known && !busy.contains(cell.as_str()) {
-                    let phase = format!("{:?}", ledger.cell(cell).map(|c| c.phase));
-                    unheld.insert(cell.clone(), (epoch, phase));
+                    let phase = ledger.cell(cell).map(|c| c.phase);
+                    let detail = format!(
+                        "the record names {who} for {cell} at epoch {epoch}, held as {phase:?}"
+                    );
+                    unheld.insert(cell.clone(), (epoch, detail));
                 }
             }
         }
@@ -730,26 +737,20 @@ impl World {
         let watch = &mut self.machines[node].proc_mut().watch;
         let mut hits = Vec::new();
         for (kind, now, seen) in [
-            ("held-cell-unrecorded", held, &mut watch.holdings),
-            ("recorded-cell-unheld", unheld, &mut watch.unheld),
+            (Watched::HeldCellUnrecorded, held, &mut watch.holdings),
+            (Watched::RecordedCellUnheld, unheld, &mut watch.unheld),
         ] {
             seen.retain(|cell, (epoch, _)| now.get(cell).is_some_and(|(e, _)| e == epoch));
-            for (cell, (epoch, what)) in now {
+            for (cell, (epoch, detail)) in now {
                 let samples = &mut seen.entry(cell.clone()).or_insert((epoch, 0)).1;
                 *samples += 1;
                 if *samples >= HOLDING_SAMPLES {
-                    hits.push((kind, cell, epoch, what));
+                    hits.push((kind, format!("{who} {cell}"), detail));
                 }
             }
         }
-        for (kind, cell, epoch, what) in hits {
-            let detail = match kind {
-                "held-cell-unrecorded" => {
-                    format!("{who} holds {cell} at epoch {epoch}, but its record is {what}")
-                }
-                _ => format!("the record names {who} for {cell} at epoch {epoch}, held as {what}"),
-            };
-            self.checker.holding_disagrees(t, kind, &who, &cell, detail);
+        for (kind, subject, detail) in hits {
+            self.checker.watch(t, kind, subject, detail);
         }
     }
 
@@ -825,7 +826,8 @@ impl World {
                      background record reads (budget {read_budget}) in a quiet window of {window} \
                      ms, with {nudges} nudges, reading {residents} cells"
                 );
-                self.checker.bucket_ops_over_budget(t, &who, detail);
+                self.checker
+                    .watch(t, Watched::BucketOpsOverBudget, who, detail);
             }
         }
     }
@@ -950,8 +952,9 @@ impl World {
                 watch.epoch,
                 t - watch.from
             );
+            let subject = format!("{who} {}", watch.cell);
             self.checker
-                .lost_record_unrepaired(t, &who, &watch.cell, detail);
+                .watch(t, Watched::LostRecordUnrepaired, subject, detail);
         }
         self.lost_watch = kept;
     }
@@ -1063,7 +1066,8 @@ impl World {
                 watch.epoch,
                 t - first
             );
-            self.checker.takeover_slow(t, &watch.cell, detail);
+            self.checker
+                .watch(t, Watched::TakeoverSlow, watch.cell.clone(), detail);
         }
     }
 

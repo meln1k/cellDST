@@ -11,29 +11,30 @@ use crate::{Memory, Rng};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Extra {
     /// Handlers that stream, write after their answer left, and call
-    /// `storage.sync()` (`streamed-chunk-gated`).
+    /// `storage.sync()` (`chunk-before-durable`).
     Streams,
-    /// A node leaves for good in the calm window (`departed-member-released`).
+    /// A node leaves for good in the calm window (`departed-member-held`).
     ScaleIn,
     /// A node with a new name joins mid-run.
     ScaleOut,
     /// A process crashes once the fleet has settled, with no other fault
-    /// (`takeover-within-bound`).
+    /// (`takeover-slow`).
     CalmCrash,
-    /// One machine's monotonic time runs at a quarter speed
-    /// (`clock-envelope-enforced`): its leases outlive their published
-    /// expiry, so its leased releases are judged with the clock excuse.
+    /// One machine's monotonic time runs at a quarter speed: its leases
+    /// outlive their published expiry, so its leased releases are judged
+    /// with the clock excuse (`leased-stale-read` and the other leased
+    /// kinds).
     SlowMono,
     /// Monotonic clocks start low (`mono-origin-invariant`).
     LowMono,
     /// A minute of client traffic after the fleet settles
-    /// (`no-false-failure-when-quiet`).
+    /// (`quiet-failure`).
     Quiet,
     /// Freed memory leaves the samples late, and partly only at a trim
-    /// (`memory-walkdown-terminates`). Turns the memory model on.
+    /// (`walkdown-wedged`). Turns the memory model on.
     LaggedMemory,
     /// A long tail of cells clients read once in a while
-    /// (`core-state-bounded-by-live-work`).
+    /// (`idle-entries-unbounded`).
     ManyCells,
 }
 

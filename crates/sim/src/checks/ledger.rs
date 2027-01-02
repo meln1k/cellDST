@@ -14,7 +14,7 @@ use std::collections::BTreeSet;
 
 use celld_logic::{Ledger, LedgerCell, OpId, Phase, RequestId, StopCause};
 
-use super::Hits;
+use super::{Hits, Watched};
 
 /// Judge the bookkeeping `who`'s core keeps beside its phases. `offers`
 /// are the handoff offers its shell has yet to cancel. A fenced core is
@@ -54,14 +54,14 @@ pub(super) fn live_work(
     }
     let gate = (ledger.admitted_gates.iter()).find(|r| !ledger.active_requests.contains_key(r));
     if let Some(request) = gate {
-        hits.hit("live-work-leaked", format!("{who} gate"), || {
+        hits.hit(Watched::LiveWorkLeaked, format!("{who} gate"), || {
             format!("{who} keeps gate request {request} admitted after it stopped being active")
         });
     }
     let retired = ledger.retired_runtime_ops.keys();
     let op = (retired.chain(ledger.timed_out_runtime_starts)).find(|op| !runtime_ops.contains(op));
     if let Some(op) = op {
-        hits.hit("live-work-leaked", format!("{who} runtime op"), || {
+        hits.hit(Watched::LiveWorkLeaked, format!("{who} runtime op"), || {
             format!(
                 "{who} still waits for runtime operation {op}, which its shell already reported"
             )
@@ -94,16 +94,18 @@ fn permits(who: &str, ledger: &Ledger<'_>, hits: &mut Hits<'_>) {
     for cell in ledger.eviction_permits {
         let phase = phase(ledger, cell);
         if !evicting(phase) {
-            hits.hit("permit-leaked", format!("{who} {cell}"), || {
+            hits.hit(Watched::PermitLeaked, format!("{who} {cell}"), || {
                 format!("{who} holds an eviction permit for {cell} in {phase:?}")
             });
         }
     }
     for cell in &ledger.cells {
         if evicting(Some(cell.phase)) && !ledger.eviction_permits.contains(cell.id) {
-            hits.hit("eviction-unpermitted", format!("{who} {}", cell.id), || {
-                format!("{who} evicts {} with no permit", cell.id)
-            });
+            hits.hit(
+                Watched::EvictionUnpermitted,
+                format!("{who} {}", cell.id),
+                || format!("{who} evicts {} with no permit", cell.id),
+            );
         }
     }
 }
@@ -116,7 +118,7 @@ fn gates(who: &str, ledger: &Ledger<'_>, hits: &mut Hits<'_>) {
         let active = ledger.active_requests.contains_key(request);
         let gated = ledger.gated(*request);
         if !active || !gated {
-            hits.hit("gate-pin-orphaned", format!("{who} {request}"), || {
+            hits.hit(Watched::GatePinOrphaned, format!("{who} {request}"), || {
                 format!(
                     "{who} keeps request {request} pinned for a gate (active: {active}, \
                      behind a barrier: {gated})"
@@ -131,7 +133,7 @@ fn gates(who: &str, ledger: &Ledger<'_>, hits: &mut Hits<'_>) {
         let phase = phase(ledger, barrier.cell);
         if !matches!(phase, Some(Phase::Resident { epoch }) if *epoch == barrier.epoch) {
             let subject = format!("{who} {} {}", barrier.cell, barrier.epoch);
-            hits.hit("barrier-off-epoch", subject, || {
+            hits.hit(Watched::BarrierOffEpoch, subject, || {
                 format!(
                     "{who} holds outputs behind gate {} of {} epoch {} in {phase:?}",
                     barrier.op, barrier.cell, barrier.epoch
@@ -148,12 +150,12 @@ fn gates(who: &str, ledger: &Ledger<'_>, hits: &mut Hits<'_>) {
 fn marks(who: &str, ledger: &Ledger<'_>, offers: &BTreeSet<RequestId>, hits: &mut Hits<'_>) {
     for (kind, mark, marked) in [
         (
-            "capacity-mark-leaked",
+            Watched::CapacityMarkLeaked,
             "a capacity",
             ledger.capacity_requests,
         ),
         (
-            "ownership-mark-leaked",
+            Watched::OwnershipMarkLeaked,
             "an ownership-only",
             ledger.handoff_requests,
         ),
@@ -172,7 +174,7 @@ fn waiting(who: &str, ledger: &Ledger<'_>, cell: &LedgerCell<'_>, hits: &mut Hit
     // **A waiting request has something to wait for.** A request the core
     // has not routed sits on a cell in a phase that ends: an operation, a
     // queue, or a handoff.
-    if let Some(kind) = stranded(ledger, cell) {
+    if let Some(stranding) = stranded(ledger, cell) {
         let subject = format!("{who} {}", cell.id);
         let detail = || {
             format!(
@@ -187,27 +189,36 @@ fn waiting(who: &str, ledger: &Ledger<'_>, cell: &LedgerCell<'_>, hits: &mut Hit
         // without the re-arm in `request_authorized` does in about 3% of
         // swarm seeds. Only the core can leave a queue with no deadline,
         // so no shell mutation plants it (docs/testing.md).
-        match kind {
-            "stranded-in-queue" => hits.broke(kind, subject, detail),
-            _ => hits.hit(kind, subject, detail),
+        match stranding {
+            Stranded::InQueue => hits.broke("stranded-in-queue", subject, detail),
+            Stranded::Watched(kind) => hits.hit(kind, subject, detail),
         }
     }
     // **Only a drain or a swap quiesces a cell.**
     if cell.quiescing && !ledger.draining && !cell.swapping {
-        hits.hit("quiescing-unowned", format!("{who} {}", cell.id), || {
-            format!("{who} quiesces {} with no drain and no swap", cell.id)
-        });
+        hits.hit(
+            Watched::QuiescingUnowned,
+            format!("{who} {}", cell.id),
+            || format!("{who} quiesces {} with no drain and no swap", cell.id),
+        );
     }
     // **A parked activation is waiting for capacity.**
     if cell.waiting_for && *cell.phase != Phase::WaitingCapacity {
         let subject = format!("{who} {}", cell.id);
-        hits.hit("activation-parked-stale", subject, || {
+        hits.hit(Watched::ActivationParkedStale, subject, || {
             format!(
                 "{who} keeps an activation parked on {} in {:?}",
                 cell.id, cell.phase
             )
         });
     }
+}
+
+/// How a cell's waiting requests are stranded (`stranded`): a watched
+/// kind, or in a queue with no deadline, which is enforced.
+enum Stranded {
+    Watched(Watched),
+    InQueue,
 }
 
 /// How the requests waiting on `cell` are stranded, if any waits and
@@ -226,28 +237,29 @@ fn waiting(who: &str, ledger: &Ledger<'_>, cell: &LedgerCell<'_>, hits: &mut Hit
 /// - **stranded-in-queue**, enforced: the cell waits behind the admission
 ///   gate with no `QueuedActivation` deadline armed, so nothing refuses its
 ///   requests if the gate never opens (`watch_queued`).
-fn stranded(ledger: &Ledger<'_>, cell: &LedgerCell<'_>) -> Option<&'static str> {
+fn stranded(ledger: &Ledger<'_>, cell: &LedgerCell<'_>) -> Option<Stranded> {
     if cell.requests == 0 {
         return None;
     }
     match cell.phase {
-        Phase::Resident { .. } => {
-            (!cell.quiescing && !ledger.draining).then_some("stranded-on-resident")
-        }
+        Phase::Resident { .. } => (!cell.quiescing && !ledger.draining)
+            .then_some(Stranded::Watched(Watched::StrandedOnResident)),
         Phase::Dormant { .. }
             if cell.release_op.is_some() || cell.requests == cell.handoff_requests =>
         {
             None
         }
         Phase::Dormant { .. } if ledger.draining => {
-            cell.keeps_record.then_some("stranded-on-kept-record")
+            (cell.keeps_record).then_some(Stranded::Watched(Watched::StrandedOnKeptRecord))
         }
         Phase::Dormant { .. } | Phase::Inactive | Phase::Remote { .. } | Phase::Fenced => {
-            Some("stranded-request")
+            Some(Stranded::Watched(Watched::StrandedRequest))
         }
-        Phase::Starting { .. } => cell.timed_out_start.then_some("stranded-request"),
+        Phase::Starting { .. } => {
+            (cell.timed_out_start).then_some(Stranded::Watched(Watched::StrandedRequest))
+        }
         Phase::WaitingActivation | Phase::WaitingCapacity => {
-            (!cell.queue_deadline).then_some("stranded-in-queue")
+            (!cell.queue_deadline).then_some(Stranded::InQueue)
         }
         // An operation or a handoff is under way.
         Phase::ReadingOwner { .. }

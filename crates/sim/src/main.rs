@@ -156,7 +156,7 @@ fn main() {
                 seen.1 += times;
             }
             for (seeds, situation) in reached.iter_mut().zip(celld_sim::reach::SITUATIONS) {
-                if (situation.among)(&outcome) {
+                if situation.among.counts(&outcome) {
                     seeds.0 += u64::from((situation.reached)(&outcome));
                     seeds.1 += 1;
                 }

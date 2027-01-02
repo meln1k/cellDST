@@ -22,7 +22,7 @@ mod rng;
 mod store;
 mod world;
 
-pub use checks::Violation;
+pub use checks::{Violation, Watched};
 pub use extra::{
     CalmCrash, Extra, ExtraPlan, LaggedMemory, ManyCells, ScaleIn, ScaleOut, SlowMono, Streams,
 };
@@ -852,8 +852,9 @@ impl SimConfig {
     /// long one, node 1 a short one, and every other node either, drawn
     /// from `seed`'s own stream, so the draw moves nothing else. A finder
     /// with the short TTL holds a lost record for less than half the long
-    /// one's vouching (`mixed-ttl-fleet-safe`). Judges' windows and
-    /// restarts use the longest TTL, clock excuses the shortest.
+    /// one's vouching (`answer-after-repair`, `two-writers`). Judges'
+    /// windows and restarts use the longest TTL, clock excuses the shortest
+    /// (`SimConfig::longest_ttl`, `shortest_ttl`).
     pub fn mixed_ttl(self, seed: u64) -> Self {
         let mut r = Rng::new(seed ^ 0x4d49_5854_544c_0000);
         let long = *r.pick(&[5_000, 10_000]).unwrap();
@@ -1124,7 +1125,7 @@ pub struct Stats {
     /// Load samples after which a node was shedding on memory pressure.
     pub shedding_samples: u64,
     /// Lost records whose live, vouching owner's repair was judged
-    /// (`owner-repairs-lost-record`), and of those the ones repaired after
+    /// (`lost-record-unrepaired`), and of those the ones repaired after
     /// more than half their bound: near misses.
     pub lost_repairs_judged: u64,
     pub lost_repairs_slow: u64,
@@ -1140,11 +1141,11 @@ pub struct Stats {
     /// Latched walk-downs judged after settle (`walkdown-wedged`).
     pub walkdowns_judged: u64,
     /// The shell's listings of LTX while the list lag is on
-    /// (`SimConfig::list_lag_ms`), and of those (`restore-under-list-lag`):
-    /// restores over a released record, and takeover restores, whose
-    /// chain was shorter than the bucket held; and lost-record reads or
+    /// (`SimConfig::list_lag_ms`), and of those: restores over a released
+    /// record, and takeover restores, whose chain was shorter than the
+    /// bucket held (`restore-listing-behind`); and lost-record reads or
     /// first-claim re-lists that saw no LTX while the bucket held some, or
-    /// an older newest epoch than it held.
+    /// an older newest epoch than it held (`epoch-reused`).
     pub lagged_listings: u64,
     pub short_restores: u64,
     pub short_takeover_restores: u64,

@@ -1,21 +1,21 @@
 //! The situations a sweep must reach for its checks to judge anything
-//! (`sweep-reaches-judged-situations`): a property over a branch no seed
-//! takes passes without testing anything. A range reports, per situation,
+//! (the `REACH` lines): a property over a branch no seed takes passes
+//! without testing anything. A range reports, per situation,
 //! how many seeds reached it against the share its check needs. The report
 //! fails nothing: a thin sweep is a fact about the sweep, not about celld.
 
 use celld_logic::Probe;
 
-use crate::{Extra, Outcome};
+use crate::{Extra, Outcome, Watched};
 
 /// One situation a check needs, and the share of seeds that must reach it.
 pub struct Situation {
     pub name: &'static str,
     /// The check it makes meaningful.
-    pub check: &'static str,
-    /// Whether one run counts: the seeds a sweep is judged among, such as
-    /// those with the fault it needs on.
-    pub among: fn(&Outcome) -> bool,
+    pub check: Check,
+    /// The seeds a sweep is judged among, such as those with the fault it
+    /// needs on.
+    pub among: Among,
     /// Whether one run reached it.
     pub reached: fn(&Outcome) -> bool,
     /// At least `seeds` of every `per` seeds.
@@ -31,8 +31,50 @@ impl Situation {
         let verdict = if seeds >= need { "met" } else { "THIN" };
         format!(
             "REACH {}: {seeds} of {total} seeds, needs {} per {} for {} ({verdict})",
-            self.name, self.seeds, self.per, self.check
+            self.name,
+            self.seeds,
+            self.per,
+            self.check.name()
         )
+    }
+}
+
+/// What a situation makes meaningful.
+pub enum Check {
+    /// A watched property.
+    Watched(Watched),
+    /// An enforced property, by the kind it prints.
+    Enforced(&'static str),
+    /// No property: what the situation makes a run exercise.
+    Exercises(&'static str),
+}
+
+impl Check {
+    fn name(&self) -> &'static str {
+        match self {
+            Check::Watched(kind) => kind.name(),
+            Check::Enforced(name) | Check::Exercises(name) => name,
+        }
+    }
+}
+
+/// The seeds a situation is judged among.
+pub enum Among {
+    All,
+    /// The seeds run with this extra.
+    Extra(Extra),
+    /// The seeds whose shell listed LTX under the list lag.
+    Lagged,
+}
+
+impl Among {
+    /// Whether `outcome`'s run counts.
+    pub fn counts(&self, outcome: &Outcome) -> bool {
+        match self {
+            Among::All => true,
+            Among::Extra(extra) => outcome.extras.contains(extra),
+            Among::Lagged => outcome.stats.lagged_listings > 0,
+        }
     }
 }
 
@@ -44,97 +86,97 @@ fn probed(outcome: &Outcome, probe: Probe) -> bool {
 pub const SITUATIONS: [Situation; 20] = [
     Situation {
         name: "resumed-superseded",
-        check: "resumed-superseded",
-        among: |_| true,
+        check: Check::Watched(Watched::ResumedSuperseded),
+        among: Among::All,
         reached: |o| probed(o, Probe::ResumeSuperseded),
         seeds: 3,
         per: 300,
     },
     Situation {
         name: "claim-while-draining",
-        check: "claim-while-draining",
-        among: |_| true,
+        check: Check::Watched(Watched::ClaimWhileDraining),
+        among: Among::All,
         reached: |o| probed(o, Probe::ClaimRefusedWhileDraining),
         seeds: 10,
         per: 300,
     },
     Situation {
         name: "log-recovery-gave-up",
-        check: "the low recovery limit",
-        among: |_| true,
+        check: Check::Exercises("the low recovery limit"),
+        among: Among::All,
         reached: |o| probed(o, Probe::LogRecoveryGaveUp),
         seeds: 3,
         per: 300,
     },
     Situation {
         name: "owner-repair-near-miss",
-        check: "lost-record-unrepaired",
-        among: |_| true,
+        check: Check::Watched(Watched::LostRecordUnrepaired),
+        among: Among::All,
         reached: |o| o.stats.lost_repairs_slow > 0,
         seeds: 2,
         per: 100,
     },
     Situation {
         name: "owner-repair-judged",
-        check: "lost-record-unrepaired",
-        among: |_| true,
+        check: Check::Watched(Watched::LostRecordUnrepaired),
+        among: Among::All,
         reached: |o| o.stats.lost_repairs_judged > 0,
         seeds: 1,
         per: 10,
     },
     Situation {
         name: "takeover-judged",
-        check: "takeover-slow",
-        among: |_| true,
+        check: Check::Watched(Watched::TakeoverSlow),
+        among: Among::All,
         reached: |o| o.stats.takeovers_judged > 0,
         seeds: 1,
         per: 20,
     },
     Situation {
         name: "deploy-judged",
-        check: "deploy-stuck",
-        among: |_| true,
+        check: Check::Watched(Watched::DeployStuck),
+        among: Among::All,
         reached: |o| o.stats.deploys_judged > 0,
         seeds: 10,
         per: 300,
     },
     Situation {
         name: "quiet-window-judged",
-        check: "bucket-ops-over-budget",
-        among: |_| true,
+        check: Check::Watched(Watched::BucketOpsOverBudget),
+        among: Among::All,
         reached: |o| o.stats.quiet_windows_judged > 0,
         seeds: 1,
         per: 1,
     },
-    // `restore-under-list-lag`: among seeds run with the list lag.
+    // The list lag's situations, among the seeds run with it.
     Situation {
         name: "restore-listed-short",
-        check: "restore-listing-behind",
-        among: lagged,
+        check: Check::Watched(Watched::RestoreListingBehind),
+        among: Among::Lagged,
         reached: |o| o.stats.short_restores > 0,
         seeds: 10,
         per: 2000,
     },
     Situation {
         name: "takeover-restore-listed-short",
-        check: "restore-listing-behind",
-        among: lagged,
+        check: Check::Watched(Watched::RestoreListingBehind),
+        among: Among::Lagged,
         reached: |o| o.stats.short_takeover_restores > 0,
         seeds: 10,
         per: 2000,
     },
     Situation {
         name: "lost-record-ltx-unlisted",
-        check: "epoch-reused",
-        among: lagged,
+        check: Check::Enforced("epoch-reused"),
+        among: Among::Lagged,
         reached: |o| o.stats.ltx_unlisted > 0,
         seeds: 10,
         per: 2000,
     },
     Situation {
         name: "lost-record-ltx-listed-stale",
-        check: "epoch-reused",
-        among: lagged,
+        check: Check::Enforced("epoch-reused"),
+        among: Among::Lagged,
         reached: |o| o.stats.ltx_listed_stale > 0,
         seeds: 10,
         per: 2000,
@@ -142,71 +184,66 @@ pub const SITUATIONS: [Situation; 20] = [
     // The extras' situations, among the seeds run with each.
     Situation {
         name: "stream-wrote-between-outputs",
-        check: "chunk-before-durable",
-        among: |o| o.extras.contains(&Extra::Streams),
+        check: Check::Watched(Watched::ChunkBeforeDurable),
+        among: Among::Extra(Extra::Streams),
         reached: |o| o.stats.streams_written > 0,
         seeds: 9,
         per: 10,
     },
     Situation {
         name: "departure-judged",
-        check: "departed-member-held",
-        among: |o| o.extras.contains(&Extra::ScaleIn),
+        check: Check::Watched(Watched::DepartedMemberHeld),
+        among: Among::Extra(Extra::ScaleIn),
         reached: |o| o.stats.departures_judged > 0,
         seeds: 10,
         per: 100,
     },
     Situation {
         name: "node-joined",
-        check: "a new name mid-run",
-        among: |o| o.extras.contains(&Extra::ScaleOut),
+        check: Check::Exercises("a new name mid-run"),
+        among: Among::Extra(Extra::ScaleOut),
         reached: |o| o.stats.joins > 0,
         seeds: 10,
         per: 100,
     },
     Situation {
         name: "calm-takeover-judged",
-        check: "takeover-slow",
-        among: |o| o.extras.contains(&Extra::CalmCrash),
+        check: Check::Watched(Watched::TakeoverSlow),
+        among: Among::Extra(Extra::CalmCrash),
         reached: |o| o.stats.calm_crashes > 0 && o.stats.takeovers_judged > 0,
         seeds: 1,
         per: 20,
     },
     Situation {
         name: "early-uptime-fence",
-        check: "mono-origin-invariant",
-        among: |o| o.extras.contains(&Extra::LowMono),
+        check: Check::Exercises("mono-origin-invariant"),
+        among: Among::Extra(Extra::LowMono),
         reached: |o| probed(o, Probe::LeaseAnchorUnrepresentable),
         seeds: 1,
         per: 300,
     },
     Situation {
         name: "quiet-answers-500",
-        check: "quiet-failure",
-        among: |o| o.extras.contains(&Extra::Quiet),
+        check: Check::Watched(Watched::QuietFailure),
+        among: Among::Extra(Extra::Quiet),
         reached: |o| o.stats.quiet_answers >= 500,
         seeds: 1,
         per: 1,
     },
     Situation {
         name: "walkdown-cleared-after-cuts",
-        check: "walkdown-wedged",
-        among: |o| o.extras.contains(&Extra::LaggedMemory),
+        check: Check::Watched(Watched::WalkdownWedged),
+        among: Among::Extra(Extra::LaggedMemory),
         reached: |o| o.stats.walkdowns_cleared > 0 || o.stats.walkdowns_slow > 0,
         seeds: 10,
         per: 200,
     },
     Situation {
         name: "ingress-forwarded-100-cells",
-        check: "idle-entries-unbounded",
-        among: |o| o.extras.contains(&Extra::ManyCells),
+        check: Check::Watched(Watched::IdleEntriesUnbounded),
+        among: Among::Extra(Extra::ManyCells),
         reached: |o| o.stats.forwarded_cells >= 100,
         seeds: 10,
         per: 100,
     },
 ];
-
-/// A run whose shell listed LTX under the list lag.
-fn lagged(outcome: &Outcome) -> bool {
-    outcome.stats.lagged_listings > 0
-}

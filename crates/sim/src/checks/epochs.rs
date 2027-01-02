@@ -4,7 +4,7 @@
 
 use celld_logic::Epoch;
 
-use super::Checker;
+use super::{Checker, Watched};
 
 /// What first installed a cell epoch in its owner record, and when.
 #[derive(Debug)]
@@ -62,7 +62,7 @@ impl Checker {
             if let Some(newest) = skipped {
                 self.watch(
                     t,
-                    "epoch-skipped",
+                    Watched::EpochSkipped,
                     format!("{cell} {epoch}"),
                     format!("{node} claimed {cell} at epoch {epoch} over epoch {newest}"),
                 );
@@ -127,14 +127,14 @@ impl Checker {
                  after a repair of its lost record named epoch {later} at {at}"
             );
             let excused = leased && self.clocks_faulty;
-            let kinds = ("answer-after-repair", "leased-answer-after-repair");
+            let kinds = ("answer-after-repair", Watched::LeasedAnswerAfterRepair);
             self.broken_unless_leased(t, excused, kinds, subject, detail);
         } else {
             let detail = format!(
                 "{who} answered a request for {cell} sent at {sent_at} from epoch {epoch}, \
                  which epoch {first}'s claim superseded at {at}"
             );
-            self.watch(t, "superseded-read", subject, detail);
+            self.watch(t, Watched::SupersededRead, subject, detail);
         }
     }
 }

@@ -149,7 +149,7 @@ impl World {
 
     /// The shell listed `cell`'s LTX to read or guard a lost record, and
     /// found `newest`: count a lagged listing that saw no LTX, or an older
-    /// newest epoch, than the bucket holds (`restore-under-list-lag`).
+    /// newest epoch, than the bucket holds (`epoch-reused`).
     fn lost_record_listed(&mut self, listing: Option<&Listing>, cell: &str, newest: Option<Epoch>) {
         if listing.is_none() {
             return;

@@ -17,7 +17,7 @@ use celld_logic::{
     StopCause,
 };
 
-use super::{ledger, Checker, Hits, Installed};
+use super::{ledger, Checker, Hits, Installed, Watched};
 
 impl Checker {
     /// The core of process `who` is about to take `event`. What the event
@@ -224,7 +224,7 @@ impl Core {
                 match (result, cell) {
                     (Ok(Route::Local), Some(cell)) => {
                         let what = || format!("a local route for {cell}");
-                        granted(who, ledger, "local-route-unauthoritative", what, hits);
+                        granted(who, ledger, Watched::LocalRouteUnauthoritative, what, hits);
                         self.outputs.ran(*request, cell);
                     }
                     (Ok(Route::Remote { node, epoch, .. }), Some(cell)) => {
@@ -237,7 +237,7 @@ impl Core {
                 self.requests.routed(who, *request, hits);
                 if let Some(route) = route {
                     let what = || format!("a Worker route on {}", route.cell);
-                    granted(who, ledger, "worker-route-unauthoritative", what, hits);
+                    granted(who, ledger, Watched::WorkerRouteUnauthoritative, what, hits);
                     self.outputs.ran(*request, &route.cell);
                 }
             }
@@ -255,7 +255,7 @@ impl Core {
                     // successor restores what the output reveals.
                     if !asked.proving {
                         let what = || format!("request {request}'s {channel} output");
-                        granted(who, ledger, "output-unauthoritative", what, hits);
+                        granted(who, ledger, Watched::OutputUnauthoritative, what, hits);
                     }
                     self.outputs.acknowledged(who, *request, channel, hits);
                 }
@@ -279,7 +279,7 @@ impl Core {
             }
             Effect::FireAlarm { op, cell, .. } => {
                 let what = || format!("{cell}'s alarm");
-                granted(who, ledger, "alarm-unauthoritative", what, hits);
+                granted(who, ledger, Watched::AlarmUnauthoritative, what, hits);
                 self.runtimes.fired(who, *op, cell, hits);
             }
             Effect::CancelCellActivity { cell, alarm, .. } => {
@@ -345,12 +345,12 @@ impl Core {
     /// proof must find nothing left to acknowledge (`fence`).
     fn halted(&self, who: &str, hits: &mut Hits<'_>) {
         if let Some(request) = self.requests.open.first() {
-            hits.hit("fence-incomplete", who.to_string(), || {
+            hits.hit(Watched::FenceIncomplete, who.to_string(), || {
                 format!("{who} halted with request {request} unanswered")
             });
         }
         if let Some((request, channel)) = self.outputs.held.first() {
-            hits.hit("fence-incomplete", who.to_string(), || {
+            hits.hit(Watched::FenceIncomplete, who.to_string(), || {
                 format!("{who} halted holding request {request}'s {channel} output")
             });
         }
@@ -403,7 +403,7 @@ fn issued_op(effect: &Effect) -> Option<OpId> {
 fn granted(
     who: &str,
     ledger: &Ledger<'_>,
-    kind: &'static str,
+    kind: Watched,
     what: impl FnOnce() -> String,
     hits: &mut Hits<'_>,
 ) {
@@ -419,7 +419,7 @@ fn granted(
 /// (`refuse_new_ownership_during_drain`).
 fn claimed(who: &str, ledger: &Ledger<'_>, cell: &str, hits: &mut Hits<'_>) {
     if ledger.draining {
-        hits.hit("claim-while-draining", format!("{who} {cell}"), || {
+        hits.hit(Watched::ClaimWhileDraining, format!("{who} {cell}"), || {
             format!("{who} claimed {cell} from another owner or none while draining")
         });
     }
@@ -441,9 +441,11 @@ fn reconciled(who: &str, ledger: &Ledger<'_>, cell: &str, hits: &mut Hits<'_>) {
         )
     );
     if !held {
-        hits.hit("wake-reconciled-unowned", format!("{who} {cell}"), || {
-            format!("{who} reconciled {cell}'s wake entry while holding it in {phase:?}")
-        });
+        hits.hit(
+            Watched::WakeReconciledUnowned,
+            format!("{who} {cell}"),
+            || format!("{who} reconciled {cell}'s wake entry while holding it in {phase:?}"),
+        );
     }
 }
 
@@ -455,7 +457,7 @@ fn reconciled(who: &str, ledger: &Ledger<'_>, cell: &str, hits: &mut Hits<'_>) {
 /// with validation on, `State::validate` stops the run at the overwrite.
 fn reply_consumed(who: &str, ledger: &Ledger<'_>, op: OpId, hits: &mut Hits<'_>) {
     if let Some(cell) = ledger.cell_ops.get(&op) {
-        hits.hit("cell-op-reply-dropped", format!("{who} {op}"), || {
+        hits.hit(Watched::CellOpReplyDropped, format!("{who} {op}"), || {
             format!("{who} took the completion of operation {op} on {cell} and left it indexed")
         });
     }
@@ -476,12 +478,16 @@ fn released_during_repair(
 ) {
     let repair = ledger.cell(cell).and_then(|c| c.repair_op);
     if let Some(repair) = repair {
-        hits.hit("release-during-own-repair", format!("{who} {cell}"), || {
-            format!(
+        hits.hit(
+            Watched::ReleaseDuringOwnRepair,
+            format!("{who} {cell}"),
+            || {
+                format!(
                 "{who} releases {cell} epoch {epoch} while its own repair (operation {repair}) \
                  of the lost record is in flight"
             )
-        });
+            },
+        );
     }
 }
 
@@ -516,12 +522,16 @@ impl Fleet<'_> {
         let claimed =
             || (self.claims).contains(&(cell.to_string(), epoch, node.to_string())) || repaired();
         if epoch > 0 && !claimed() {
-            hits.hit("route-unclaimed", format!("{who} {cell} {epoch}"), || {
-                format!(
-                    "{who} routed request {request} for {cell} to {node} at epoch {epoch}, \
+            hits.hit(
+                Watched::RouteUnclaimed,
+                format!("{who} {cell} {epoch}"),
+                || {
+                    format!(
+                        "{who} routed request {request} for {cell} to {node} at epoch {epoch}, \
                      which no claim of {node} installed"
-                )
-            });
+                    )
+                },
+            );
         }
     }
 
@@ -533,9 +543,15 @@ impl Fleet<'_> {
         let key = (cell.to_string(), epoch);
         match self.restorers.get(&key) {
             Some(first) => {
-                hits.hit("epoch-restored-twice", format!("{cell} {epoch}"), || {
-                    format!("{who} restores {cell} epoch {epoch}, which {first} already restored")
-                });
+                hits.hit(
+                    Watched::EpochRestoredTwice,
+                    format!("{cell} {epoch}"),
+                    || {
+                        format!(
+                            "{who} restores {cell} epoch {epoch}, which {first} already restored"
+                        )
+                    },
+                );
             }
             None => {
                 self.restorers.insert(key, who.to_string());
@@ -575,13 +591,13 @@ impl Requests {
     fn routed(&mut self, who: &str, request: RequestId, hits: &mut Hits<'_>) -> Option<&str> {
         self.open.remove(&request);
         let Some(cell) = self.cells.get(&request) else {
-            hits.hit("answer-unasked", format!("{who} {request}"), || {
+            hits.hit(Watched::AnswerUnasked, format!("{who} {request}"), || {
                 format!("{who} routed request {request}, which no shell sent it")
             });
             return None;
         };
         if !self.answered.insert(request) {
-            hits.hit("answered-twice", format!("{who} {request}"), || {
+            hits.hit(Watched::AnsweredTwice, format!("{who} {request}"), || {
                 format!("{who} routed request {request} a second time")
             });
         }
@@ -621,7 +637,7 @@ impl Outputs {
         hits: &mut Hits<'_>,
     ) {
         if !self.held.remove(&(request, channel)) {
-            hits.hit("release-unheld", format!("{who} {request}"), || {
+            hits.hit(Watched::ReleaseUnheld, format!("{who} {request}"), || {
                 format!("{who} released request {request}'s {channel} output, which no shell held")
             });
         }
@@ -641,7 +657,7 @@ impl Outputs {
             }
             None => ", though it never routed the request locally".to_string(),
         };
-        hits.hit("ack-after-stop", format!("{who} {request}"), || {
+        hits.hit(Watched::AckAfterStop, format!("{who} {request}"), || {
             format!("{who} released request {request}'s {channel} output as proven{fault}")
         });
     }
@@ -666,7 +682,7 @@ impl Runtimes {
     fn start(&mut self, who: &str, op: OpId, cell: &str, epoch: Epoch, hits: &mut Hits<'_>) {
         self.starting.insert(op, cell.to_string());
         if let Some(first) = self.running.insert(cell.to_string(), op) {
-            hits.hit("runtime-duplicated", format!("{who} {cell}"), || {
+            hits.hit(Watched::RuntimeDuplicated, format!("{who} {cell}"), || {
                 format!(
                     "{who} started {cell} at epoch {epoch} (operation {op}) over the runtime \
                      operation {first} started"
@@ -694,7 +710,7 @@ impl Runtimes {
     /// or went with its runtime (`AlarmState::Firing`).
     fn fired(&mut self, who: &str, op: OpId, cell: &str, hits: &mut Hits<'_>) {
         if let Some(first) = self.firing.insert(cell.to_string(), op) {
-            hits.hit("alarm-overlap", format!("{who} {cell}"), || {
+            hits.hit(Watched::AlarmOverlap, format!("{who} {cell}"), || {
                 format!(
                     "{who} fired {cell}'s alarm (operation {op}) while the handler operation \
                      {first} fired still ran"
@@ -737,12 +753,16 @@ impl Evictions {
         let proven = (proved.and_then(|op| self.proofs.get(&op)))
             .is_some_and(|(proved, at)| proved == cell && *at == epoch);
         if !proven {
-            hits.hit("evicted-unproven", format!("{who} {cell} {epoch}"), || {
-                format!(
-                    "{who} stopped {cell} epoch {epoch} for an eviction outside the step that \
+            hits.hit(
+                Watched::EvictedUnproven,
+                format!("{who} {cell} {epoch}"),
+                || {
+                    format!(
+                        "{who} stopped {cell} epoch {epoch} for an eviction outside the step that \
                      proved it durable"
-                )
-            });
+                    )
+                },
+            );
         }
     }
 
@@ -750,12 +770,16 @@ impl Evictions {
     /// as pending (`eviction_notifications`).
     fn finished(&mut self, who: &str, request: RequestId, hits: &mut Hits<'_>) {
         if !self.admitted.remove(&request) {
-            hits.hit("eviction-unadmitted", format!("{who} {request}"), || {
-                format!(
-                    "{who} finished eviction request {request}, which it had not admitted as \
+            hits.hit(
+                Watched::EvictionUnadmitted,
+                format!("{who} {request}"),
+                || {
+                    format!(
+                        "{who} finished eviction request {request}, which it had not admitted as \
                      pending"
-                )
-            });
+                    )
+                },
+            );
         }
     }
 }
@@ -778,7 +802,7 @@ struct Ops {
 impl Ops {
     fn issued(&mut self, who: &str, op: OpId, effect: &Effect, hits: &mut Hits<'_>) {
         if !self.ids.insert(op) {
-            hits.hit("stale-op", format!("{who} {op}"), || {
+            hits.hit(Watched::StaleOp, format!("{who} {op}"), || {
                 format!("{who} issued operation {op} a second time: {effect:?}")
             });
         }
@@ -794,14 +818,14 @@ impl Ops {
             self.gates.insert(op);
             return;
         }
-        hits.hit("stale-op", format!("{who} {op}"), || {
+        hits.hit(Watched::StaleOp, format!("{who} {op}"), || {
             format!("{who} verifies ownership under operation {op}, which is no gate")
         });
     }
 
     fn abandoned(&self, who: &str, op: OpId, hits: &mut Hits<'_>) {
         if !self.ids.contains(&op) {
-            hits.hit("stale-op", format!("{who} {op}"), || {
+            hits.hit(Watched::StaleOp, format!("{who} {op}"), || {
                 format!("{who} abandons stop {op}, which it never issued")
             });
         }

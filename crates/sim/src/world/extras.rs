@@ -16,7 +16,7 @@ use super::shutdown::{Mode, ShutdownWork};
 use super::{
     mono_ms, Item, Machine, Pending, Time, Work, World, LOAD_SAMPLE_MS, OPERATION_DEADLINE_MS,
 };
-use crate::checks::Reveal;
+use crate::checks::{Reveal, Watched};
 use crate::{departure_bound_ms, Extra, Mutation, Rng};
 
 /// How long a request that reached a process counts toward the idle
@@ -118,7 +118,7 @@ impl World {
     }
 
     // -----------------------------------------------------------------------
-    // Streaming handlers (`streamed-chunk-gated`)
+    // Streaming handlers (`chunk-before-durable`)
 
     /// A handler of a client's request just started: it streams with
     /// `ExtraPlan::streams`.
@@ -342,7 +342,7 @@ impl World {
     }
 
     // -----------------------------------------------------------------------
-    // Nodes that leave for good, and nodes that join (`departed-member-released`)
+    // Nodes that leave for good, and nodes that join (`departed-member-held`)
 
     /// A node leaves for good once the fleet has settled: its process
     /// crashes, or drains and exits, and no supervisor starts it again.
@@ -462,7 +462,8 @@ impl World {
             }
         }
         for (subject, detail) in hits {
-            self.checker.departed_member_held(t, subject, detail);
+            self.checker
+                .watch(t, Watched::DepartedMemberHeld, subject, detail);
         }
     }
 
@@ -478,7 +479,7 @@ impl World {
     }
 
     // -----------------------------------------------------------------------
-    // A crash in the calm window (`takeover-within-bound`)
+    // A crash in the calm window (`takeover-slow`)
 
     /// A process crashes once the fleet has settled, with no other fault
     /// under way, and restarts as after any crash: `takeover-slow` judges
@@ -543,7 +544,7 @@ impl World {
     }
 
     // -----------------------------------------------------------------------
-    // Many cells (`core-state-bounded-by-live-work`)
+    // Many cells (`idle-entries-unbounded`)
 
     /// A tail cell for the next client request, now and then: ranks drawn
     /// log-uniformly, a Zipf-like weight, so a few are hot and most are
@@ -609,12 +610,13 @@ impl World {
                  {recent} a request reached it for in the last {IDLE_WINDOW_MS} ms",
                 self.config.cells
             );
-            self.checker.idle_entries_unbounded(t, &who, detail);
+            self.checker
+                .watch(t, Watched::IdleEntriesUnbounded, who, detail);
         }
     }
 
     // -----------------------------------------------------------------------
-    // Failures in a quiet fleet (`no-false-failure-when-quiet`)
+    // Failures in a quiet fleet (`quiet-failure`)
 
     /// Whether a request sent at `sent_at` is in the quiet window: once
     /// the fleet settled, and before the clients stop.
@@ -708,7 +710,8 @@ impl World {
             "request {op} for {cell}, sent at {sent_at} to n{ingress}, failed with {kind} at \
              n{node} in a quiet fleet"
         );
-        self.checker.quiet_failure(t, op, detail);
+        self.checker
+            .watch(t, Watched::QuietFailure, op.to_string(), detail);
     }
 }
 
