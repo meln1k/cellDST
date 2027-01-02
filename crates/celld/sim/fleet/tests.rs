@@ -366,12 +366,13 @@ fn every_planted_bug_is_caught() {
         );
     }
     // A recovery pass that refused to seal kept its claim with no heartbeat
-    // until the next maintenance tick, as long as the claim's lifetime. On
-    // seed 189 a boot took the stale claim over and the old claimant then
-    // declared the epoch lost; on seed 33 the boot of n0 waited out the
-    // abandoned claim. A fleet sweep of 10,000 seeds hit these 7 and 22
-    // times before the fix.
-    for (seed, check) in [(189, "recovery-after-takeover"), (33, "boot-recovery-slow")] {
+    // until the next maintenance tick, as long as the claim's lifetime: a
+    // boot took the stale claim over and the old claimant then declared the
+    // epoch lost, or a boot waited out the abandoned claim. A fleet sweep of
+    // 10,000 seeds with the bug planted (`CELLD_SIM_MUTATION=
+    // stale-recovery-claim`) hits these on 7 and 20 seeds; 982 and 620 are
+    // the first, and the same sweep without it hits neither there.
+    for (seed, check) in [(982, "recovery-after-takeover"), (620, "boot-recovery-slow")] {
         let kinds = |options: NodeOptions| {
             let fleet = fleet(seed, options);
             (fleet.violations.iter().chain(&fleet.watched))
