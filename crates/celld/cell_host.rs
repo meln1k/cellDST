@@ -28,6 +28,7 @@ pub(crate) trait HostedCells: Send + Sync + 'static {
         settled: crate::js::EventSettled,
     ) -> anyhow::Result<crate::engine_api::HttpResponse>;
     fn local_reload_cells(&self) -> anyhow::Result<Vec<celld_logic::LocalCell>>;
+    fn discard_local(&self, cell: &str, epoch: u64);
     async fn restore_cell(
         &self,
         cell: &str,
@@ -104,6 +105,13 @@ impl CellHost {
         match self {
             Self::Engine(runtime) => runtime.local_reload_cells(),
             Self::Hosted(host) => host.local_reload_cells(),
+        }
+    }
+
+    pub(crate) fn discard_local(&self, cell: &str, epoch: u64) {
+        match self {
+            Self::Engine(runtime) => runtime.discard_local(cell, epoch),
+            Self::Hosted(host) => host.discard_local(cell, epoch),
         }
     }
 

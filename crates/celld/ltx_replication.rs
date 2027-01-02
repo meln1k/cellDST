@@ -95,6 +95,10 @@ impl Replication {
         self.ltx.local_cells()
     }
 
+    pub fn discard_local(&self, cell: &str, epoch: u64) {
+        self.ltx.discard_local(cell, epoch)
+    }
+
     pub(crate) async fn close_activations_for_reload(&self) {
         self.ltx.close_activations_for_reload().await
     }

@@ -298,6 +298,7 @@ fn every_planted_bug_is_caught() {
             fleet_posture,
             "boot-recovery-slow",
         ),
+        (Mutation::KeepMovedFiles, plain, "local-file-foreign"),
     ] {
         let options = NodeOptions {
             planted: Some(mutation),
@@ -340,8 +341,8 @@ fn every_planted_bug_is_caught() {
     // repair of a dead owner's record, or of the repairer's own, takes the
     // gap, and only after a peer held the record for a lease, so few seeds
     // reach that; these are from a lost-record sweep with the mutation
-    // (`CELLD_SIM_MUTATION=ungapped-repair`); 2 of 609 seeds reached it.
-    for seed in [301, 533] {
+    // (`CELLD_SIM_MUTATION=ungapped-repair`); 2 of 1000 seeds reached it.
+    for seed in [301, 829] {
         let kinds = |options: NodeOptions| {
             let fleet = fleet(seed, options);
             (fleet.violations.iter().chain(&fleet.watched))
@@ -442,12 +443,18 @@ fn l0_gc_deletes_the_l0_objects_an_l1_covers() {
 }
 
 /// Every kind of finding about a node's own disk (`props/disk.rs`).
-const LOCAL_KINDS: [&str; 2] = ["local-l0-covered", "local-epoch-superseded"];
+const LOCAL_KINDS: [&str; 3] = [
+    "local-l0-covered",
+    "local-epoch-superseded",
+    "local-file-foreign",
+];
 
 /// A node kept a local L0 file for every transaction of an epoch it ran,
 /// and the live database of every epoch a crash left behind, until its disk
 /// ran out of inodes (denoland/celld#311). A fold now deletes the local L0
-/// files it covered, and a claim or a boot the older live databases.
+/// files it covered, and a claim or a boot the older live databases. A
+/// restarted node kept the live database of a cell that moved on while it
+/// was down (denoland/celld#290); its startup scan now discards them.
 #[test]
 fn nodes_delete_the_local_files_they_no_longer_need() {
     for options in [
@@ -473,7 +480,8 @@ fn nodes_delete_the_local_files_they_no_longer_need() {
         }
         // Clean is vacuous unless the disk listings held local L0 files of
         // an owned epoch that a confirmed fold covered, and a cell its node
-        // had held at an earlier epoch.
+        // had held at an earlier epoch. `KeepMovedFiles` shows that
+        // local-file-foreign judges something (`every_planted_bug_is_caught`).
         assert!(l0 > 0, "{options:?}: no owned epoch's L0 files were judged");
         assert!(
             superseded > 0,
