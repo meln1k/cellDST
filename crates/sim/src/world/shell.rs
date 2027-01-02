@@ -63,7 +63,7 @@ impl World {
                 let ordinal = n.next_ordinal;
                 n.next_ordinal += 1;
                 n.timers.insert(slot.clone(), (ordinal, timer, at_mono_ms));
-                let delay = self.agenda_ms(at_mono_ms.saturating_sub(mono));
+                let delay = self.agenda_ms(node, at_mono_ms.saturating_sub(mono));
                 self.work(node, delay, Work::Timer { slot, ordinal });
             }
             Effect::ReadSelfNodeLease { op } => {
@@ -222,6 +222,7 @@ impl World {
                 let (name, who) = (self.machines[node].name.clone(), self.who(node));
                 self.checker
                     .runtime_started(self.t, &name, &who, &cell, epoch);
+                self.takeover_served(node, &cell, epoch);
                 let p = self.machines[node].proc_mut();
                 p.watch.generations.insert(cell.clone(), p.generation);
                 let key = (cell.clone(), epoch);
@@ -402,7 +403,7 @@ impl World {
         }
         if mono < at_mono {
             // A suspend held the monotonic clock back: not due yet.
-            let delay = self.agenda_ms(at_mono - mono);
+            let delay = self.agenda_ms(node, at_mono - mono);
             self.work(node, delay, Work::Timer { slot, ordinal });
             return;
         }

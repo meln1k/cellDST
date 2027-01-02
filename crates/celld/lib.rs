@@ -64,6 +64,7 @@ pub mod ownership_store;
 pub mod peer_auth;
 pub mod peer_probe;
 pub mod peer_routes;
+mod plant;
 pub mod pool;
 pub mod protocol;
 pub(crate) mod queue_batching;

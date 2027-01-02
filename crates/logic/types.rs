@@ -589,9 +589,10 @@ pub enum Unverified {
 pub enum RuntimeFailure {
     /// It failed, and nothing says the cell's database is unsound.
     Failed,
-    /// The cell's database failed an I/O call: the core discards it, as a
-    /// reset does, instead of proving and keeping a database the node
-    /// cannot read or trust.
+    /// The cell's database failed an I/O call, or is failed closed after a
+    /// destroyed transaction: the core discards it, as a reset does,
+    /// instead of proving and keeping a database the node cannot read,
+    /// trust or serve from.
     Storage,
 }
 
@@ -1043,7 +1044,9 @@ pub enum Event {
     /// The cell's local database at `epoch` failed an I/O call: a read hit
     /// a bad sector, a write or a sync failed. What it holds can no longer
     /// be trusted or read, and a latent sector error fails every later read
-    /// of its page. The core resets the cell, as a failed proof does: the
+    /// of its page. Or a failure, such as a full disk, destroyed a
+    /// transaction, and the cell refuses every request until its database
+    /// reopens. The core resets the cell, as a failed proof does: the
     /// runtime stops without keeping the database, and the next activation
     /// restores from the bucket.
     StorageFailed {

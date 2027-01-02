@@ -57,7 +57,7 @@
       }
       // Deferred like Workerd's delivery task: a handler attached in the
       // same turn as postMessage still sees the message.
-      queueMicrotask(() => {
+      __celld.__queueMicrotask(() => {
         if (this._portClosed) return;
         const event = new MessageEvent("message", { data });
         event._trust();

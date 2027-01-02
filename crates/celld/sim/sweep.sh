@@ -6,8 +6,10 @@
 # Prints one line per finding (WATCH; every finding is watched until a 100k
 # sweep on moonpool is clean) and per declared log loss (LOSS), then the
 # totals, then per class what no seed reached (NEVER; see
-# sim/fleet/coverage.rs). CELLD_SIM_COVERAGE=1 prints every count
-# first, as COVER<tab>class<tab>name<tab>seeds<tab>times. Replay one seed
+# sim/fleet/coverage.rs), and each enabled fault kind that fired in fewer
+# than half the seeds enabling it (THIN). CELLD_SIM_COVERAGE=1 prints
+# every count first, as COVER<tab>class<tab>name<tab>seeds<tab>times.
+# Replay one seed
 # with its whole trace:
 #
 #   CELLD_SIM_SEEDS=N..N+1 CELLD_SIM_TRACE=1 cargo test --profile sweep \
@@ -42,7 +44,15 @@ cat "$out"/*.txt | awk -F'\t' -v OFS='\t' '
   END { for (key in seeds) print "COVER", key, seeds[key], times[key] }' | sort >"$out/cover"
 [[ -n ${CELLD_SIM_COVERAGE:-} ]] && cat "$out/cover"
 awk -F'\t' '
-  $2 != "bucket" { never[$2] = never[$2] ($4 == 0 ? " " $3 : "") }
+  $2 != "bucket" && $2 != "fault-enabled" { never[$2] = never[$2] ($4 == 0 ? " " $3 : "") }
   END { for (class in never) print "NEVER " class ":" never[class] }' "$out/cover" | sort
+# Each fault kind the configuration enables should fire in at least half
+# the seeds that enable it (sim/fleet/coverage.rs).
+awk -F'\t' '
+  $2 == "fault-enabled" { enabled[$3] = $4 }
+  $2 == "fault" { fired[$3] = $4 }
+  END { for (kind in enabled) if (2 * fired[kind] < enabled[kind])
+          thin = thin " " kind " " fired[kind] "/" enabled[kind]
+        print "THIN fault:" thin }' "$out/cover"
 cat "$out"/*.txt >"${SWEEP_LOG:-/dev/null}"
 rm -rf "$out"

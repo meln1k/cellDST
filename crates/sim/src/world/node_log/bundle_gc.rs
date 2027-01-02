@@ -105,7 +105,7 @@ impl World {
         match rows.get(&(cell.to_string(), epoch)) {
             Some(row) if row.len() > prefix => {
                 self.stats.compactions += 1;
-                self.land_upload(writer, cell, epoch, row);
+                self.land_upload(World::node_of(writer), writer, cell, epoch, row);
                 row.len()
             }
             _ => prefix,

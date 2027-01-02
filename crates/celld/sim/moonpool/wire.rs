@@ -268,6 +268,9 @@ pub(crate) struct Serving {
     pub(crate) recovering: bool,
     /// A planted bug: the peer acknowledges a handoff it never acquired.
     pub(crate) eager_handoff_ack: bool,
+    /// A planted bug: the recovery listener refuses seal and tail too, as
+    /// if it answered them only once recovered.
+    pub(crate) no_recovery_seal_tail: bool,
     /// A planted bug: the peer refuses a request signed for another node
     /// without marking the route stale.
     pub(crate) unmarked_stale_owner: bool,
@@ -287,12 +290,26 @@ fn peer_answer(answer: PeerAnswer) -> Answer {
     (answer.status, headers, answer.body)
 }
 
+/// One peer request a node answered, as its listener heard it: the path,
+/// the request's body and the answer. The checks read follower append
+/// confirmations and refusals from it.
+pub(crate) struct Heard<'a> {
+    pub(crate) path: &'a str,
+    /// The node that signed the request, as its headers name it.
+    pub(crate) source: Option<&'a str>,
+    pub(crate) body: &'a [u8],
+    pub(crate) status: StatusCode,
+    pub(crate) answer: &'a [u8],
+}
+
 /// Read one request from `stream`, answer it, and close the connection.
-/// `seen` hears the path of each request read.
+/// `seen` hears the path of each request read, and `heard` each peer
+/// request with its answer.
 pub(crate) async fn serve_connection(
     app: &AppHandle,
     serving: Serving,
     seen: &(dyn Fn(&str) + Sync),
+    heard: &(dyn Fn(Heard<'_>) + Sync),
     mut stream: impl AsyncRead + AsyncWrite + Unpin + Send,
 ) {
     let Ok(head) = read_head(&mut stream).await else {
@@ -304,7 +321,8 @@ pub(crate) async fn serve_connection(
             .map_or(head.path.as_str(), |(path, _)| path),
     );
     let entered_us = crate::asyncrt::mono_us();
-    let (status, headers, body) = match route(app, serving, head, &mut stream, entered_us).await {
+    let routed = route(app, serving, head, &mut stream, entered_us, heard).await;
+    let (status, headers, body) = match routed {
         Ok(answer) => answer,
         Err(error) => plain(StatusCode::BAD_REQUEST, format!("{error:#}")),
     };
@@ -325,6 +343,7 @@ async fn route(
     head: Head,
     stream: &mut (impl AsyncRead + Unpin + Send),
     entered_us: u64,
+    heard: &(dyn Fn(Heard<'_>) + Sync),
 ) -> anyhow::Result<Answer> {
     let method = Method::from_bytes(head.line.as_bytes())?;
     let headers = from_pairs(head.headers)?;
@@ -332,11 +351,22 @@ async fn route(
     let path = path_and_query
         .split_once('?')
         .map_or(path_and_query.as_str(), |(path, _)| path);
-    if serving.recovering && !matches!(path, "/peer/log/seal" | "/peer/log/tail") {
-        return Ok(plain(
+    // The peer a listener's answer is heard from (`Heard::source`).
+    let source = (headers.get("x-cells-peer-source")).and_then(|value| value.to_str().ok());
+    let recovery_route = matches!(path, "/peer/log/seal" | "/peer/log/tail");
+    if serving.recovering && (serving.no_recovery_seal_tail || !recovery_route) {
+        let answer = plain(
             StatusCode::SERVICE_UNAVAILABLE,
             "predecessor recovery in progress",
-        ));
+        );
+        heard(Heard {
+            path,
+            source,
+            body: &[],
+            status: answer.0,
+            answer: &answer.2,
+        });
+        return Ok(answer);
     }
     if path == "/peer/handoff" || path.starts_with("/peer/log/") {
         let limit = match peer_routes::before_body(app, path) {
@@ -356,7 +386,7 @@ async fn route(
         if path == "/peer/handoff" && serving.eager_handoff_ack {
             return Ok(peer_answer(eager_handoff_ack(app, &request)));
         }
-        return Ok(match peer_routes::serve(app, path, &request).await {
+        let answer = match peer_routes::serve(app, path, &request).await {
             peer_routes::Served::Answer(mut answer) => {
                 answer.stale_route &= !serving.unmarked_stale_owner;
                 peer_answer(answer)
@@ -365,7 +395,15 @@ async fn route(
                 StatusCode::BAD_REQUEST,
                 b"stream requires an upgradable connection".to_vec(),
             )),
+        };
+        heard(Heard {
+            path,
+            source,
+            body: &body,
+            status: answer.0,
+            answer: &answer.2,
         });
+        return Ok(answer);
     }
     let Some(cell) = path.strip_prefix("/cell/") else {
         return Ok(plain(StatusCode::NOT_FOUND, "no such route"));

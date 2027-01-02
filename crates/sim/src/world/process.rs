@@ -37,7 +37,10 @@ impl World {
         self.machines[node].booting = false;
         // Large enough that a suspend can hold the clock back without it
         // ever reaching zero.
-        let mono_base = self.net_rng.range(1_000_000_000, 2_000_000_000);
+        let mut mono_base = self.net_rng.range(1_000_000_000, 2_000_000_000);
+        if self.config.extras.low_mono {
+            mono_base = self.low_mono_base(node);
+        }
         let m = &mut self.machines[node];
         m.inc += 1;
         m.proc = Some(Process::new(&m.name, mono_base, self.core));
@@ -50,7 +53,7 @@ impl World {
             peer_protocol: PEER_PROTOCOL,
             generation: shutdown::generation(node, inc),
             resume_generation,
-            ttl_ms: self.config.ttl_ms,
+            ttl_ms: self.config.ttl_of(node),
         };
         // Production folds a sample before the first lease, so the lease
         // reports the node's memory headroom (`State::memory_headroom`).
@@ -81,16 +84,24 @@ impl World {
     /// sample to its core. Without a memory model it measures nothing, and
     /// only the cell count varies; the sample still drives idle eviction.
     fn fold_load_sample(&mut self, node: usize) {
-        let memory = self.config.memory.map_or(0, |m| {
+        let memory = self.config.memory_model().map_or(0, |m| {
             let p = self.machines[node].proc();
             let (heaps, open) = (p.isolates.heaps() as u64, p.replicas.len() as u64);
+            let open = open + p.retained;
             let surge = match p.surge {
                 Some((bytes, until)) if self.t < until => bytes,
                 _ => 0,
             };
-            m.base + m.heap * heaps + m.cell * open + surge
+            let lagged: u64 = p.lagged.iter().map(|(bytes, _)| bytes).sum();
+            m.base + m.heap * heaps + m.cell * open + surge + lagged
         });
-        self.machines[node].proc_mut().memory = memory;
+        let p = self.machines[node].proc_mut();
+        p.memory = memory;
+        // Each sample counts lagging memory once more.
+        p.lagged.retain_mut(|(_, samples)| {
+            *samples -= 1;
+            *samples > 0
+        });
         let load = pressure::Load {
             resident_cells: self.machines[node].proc().state.occupied(),
             rss_bytes: memory,
@@ -122,6 +133,12 @@ impl World {
         if p.state.shedding() {
             self.stats.shedding_samples += 1;
         }
+        // Whether the process is full, for the quiet-failure judge's
+        // capacity excuse.
+        if p.state.shedding() || p.state.occupied() >= self.config.max_resident {
+            let t = self.t;
+            self.machines[node].proc_mut().watch.last_full = Some(t);
+        }
         self.judge_memory(node);
         self.judge_condemned(node);
         self.judge_ready(node);
@@ -129,6 +146,11 @@ impl World {
         self.judge_zombie(node);
         self.judge_resolved(node);
         self.judge_answered();
+        self.judge_holdings(node);
+        self.mark_quiet(node);
+        self.judge_lost_repairs();
+        self.judge_takeovers();
+        self.judge_idle_entries(node);
     }
 
     /// The process on `node` dies. Its open databases stay on disk as it
@@ -144,6 +166,7 @@ impl World {
             return;
         }
         self.judge_death(node);
+        self.watch_takeovers(node);
         let dead = self.machines[node].proc.take().expect("up");
         self.count_probes(&dead.state);
         self.note(|| format!("crash {who}{}", if wipe { " (disk wiped)" } else { "" }));

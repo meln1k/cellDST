@@ -49,7 +49,10 @@ impl World {
         for &member in &entry.ensemble {
             let m = &self.machines[member];
             if !m.serves_follower_disk() {
-                gathered.undecided |= !m.retired;
+                // A machine that left for good is gone only once its
+                // member fate is decided, as production's grace has it.
+                let gone = m.retired && m.gone_from.is_none_or(|gone| self.t >= gone);
+                gathered.undecided |= !gone;
                 continue;
             }
             gathered.answering.push(member);
@@ -146,10 +149,10 @@ impl World {
         }
         let writer = self.who_at(node, inc);
         for ((cell, epoch), content) in self.store.bundle_rows(&session, Some(cell)) {
-            self.land_upload(&writer, &cell, epoch, &content);
+            self.land_upload(World::node_of(&writer), &writer, &cell, epoch, &content);
         }
         for ((cell, epoch), content) in gathered.copies {
-            self.land_upload(&writer, &cell, epoch, &content);
+            self.land_upload(World::node_of(&writer), &writer, &cell, epoch, &content);
         }
         // Declared once what the fold restores is in, and of this cell
         // only: the process's other cells are still open or fold later.

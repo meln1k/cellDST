@@ -326,7 +326,8 @@ pub(crate) use hint;
 
 #[cfg(celld_internal_tests)]
 pub(crate) use process::{
-    current_domain, enter, observer, record_hint, try_wall_ms, CoreObserver, InDomain, ProcessGate,
+    current_domain, enter, observer, record_hint, shell_note, try_wall_ms, CoreObserver, InDomain,
+    ProcessGate, ShellNote,
 };
 pub(crate) use provider_exec::ProviderExec;
 pub use timer::{

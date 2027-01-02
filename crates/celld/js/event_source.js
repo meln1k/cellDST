@@ -88,7 +88,7 @@
       this._sourceClosed = true;
       this._sourceState = 2; // CLOSED
       if (this._retryTimer !== null) {
-        clearTimeout(this._retryTimer);
+        __celld.__clearTimer(this._retryTimer);
         this._retryTimer = null;
       }
       const reader = this._reader;
@@ -187,7 +187,7 @@
     }
 
     _scheduleReconnect() {
-      this._retryTimer = setTimeout(() => {
+      this._retryTimer = __celld.__setTimer(() => {
         this._retryTimer = null;
         if (this._sourceClosed) return;
         this._connect();

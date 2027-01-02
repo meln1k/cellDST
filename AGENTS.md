@@ -44,8 +44,12 @@ $B --swarm --seeds 0..1000 --coverage      # every phase transition and probe ta
 ```
 
 A seed is the whole run: the same seed and binary give the same trace hash.
-`--swarm` draws each seed's configuration from the seed. A 100k sweep takes
-about five minutes on 32 cores.
+`--swarm` draws each seed's configuration from the seed, every extra,
+mixed TTLs and misreported releases included, each in a share of the
+seeds; a new workload or fault joins that draw on a stream of its own.
+`--extras NAME` forces one on in every seed, to bisect a failure.
+`--list-lag MS` is the one fault left opt-in: it breaks **lost-write**.
+A 100k sweep takes about five minutes on 32 cores.
 
 ## Running the system DST
 
@@ -69,12 +73,11 @@ crates/celld/sim/sweep.sh 0 400                    # a sweep, bucket posture
 CELLD_SIM_POSTURE=fleet CELLD_SIM_EPOCH_GC=1 \
   crates/celld/sim/sweep.sh 0 400                  # fleet posture, epoch GC on
 crates/celld/sim/sweep.sh 0 24 blind-cas           # with a planted bug
+CELLD_SIM_POSTURE=fleet CELLD_SIM_EPOCH_GC=1 CELLD_SIM_EXTRAS=swarm \
+  crates/celld/sim/sweep.sh 0 400                  # every extra, a subset per seed
 CELLD_SIM_EXTRAS=drain \
-  crates/celld/sim/sweep.sh 0 400                  # with an extra: lost-record,
-                                                   # drain, alarms, grace, network,
-                                                   # storage, hang, bundles,
-                                                   # compaction, a list, all
-                                                   # or swarm
+  crates/celld/sim/sweep.sh 0 400                  # force one on, to bisect:
+                                                   # a name, a list, or all
 CELLD_SIM_POSTURE=fleet CELLD_SIM_SEEDS=9..10 CELLD_SIM_TRACE=1 \
   cargo test --locked --profile sweep -p celld --lib \
   sim::fleet::sweep::fleet_sweep -- --ignored --nocapture   # replay
@@ -113,10 +116,12 @@ reimplement in the harness what moonpool provides.
 A run draws from moonpool's one random stream; only the choice of extras
 and the drain grace come before it, from streams seeded by the seed. What
 a run generates beyond its base faults and clients is an *extra* (`Extras`
-in `sim/fleet/options.rs`), off unless `CELLD_SIM_EXTRAS` names it. A new
-extra draws nothing from the run's stream while it is off: the trace hash a sweep prints per seed
-must not change for seeds without it. Compare the hashes of a set of seeds
-in the four configurations before and after. The properties are in
+in `sim/fleet/options.rs`). `CELLD_SIM_EXTRAS=swarm` draws each seed's
+subset; every new extra joins that draw, on a stream of its own, so the
+three sweeps above cover it without a knob to remember. A new extra draws
+nothing from the run's stream while it is off: the trace hash a sweep
+prints per seed must not change for seeds without it. Compare the hashes
+of a set of seeds in the three configurations before and after. The properties are in
 `sim/fleet/judge/checks.rs` (what clients saw) and `sim/fleet/props.rs`
 (the bucket's history). The rules for a new check are the core DST's: it
 starts watched, and is enforced only with a planted bug (`Mutation` in
@@ -145,12 +150,15 @@ what the harness does not run.
 - Every property lives in `checks.rs`, or, when it judges one core alone,
   in `checks/contract.rs` (its events and effects) or `checks/ledger.rs`
   (its bookkeeping, `State::ledger`), or, when it judges a cell's epochs,
-  in `checks/epochs.rs`, or, when it reads the fleet's state at a moment,
-  in `world/judges.rs`.
+  in `checks/epochs.rs`, or, when it judges the node log or alarms, in
+  `checks/fleet.rs` or `checks/alarms.rs`, or, when it reads the fleet's
+  state at a moment, in `world/judges.rs` and `world/judges/`. A watched
+  kind is a `Watched` variant (`checks/watched.rs`).
 - A new property starts as *watched* (`Checker::watch`): it prints but fails
   nothing. Enforce it only once every hit in a 100k sweep traces to the core.
 - An enforced check needs a planted bug (`Mutation` in `crates/sim/src/lib.rs`)
-  that it catches, listed in `every_planted_bug_is_caught_by_its_check`.
+  that it catches, listed in `every_planted_bug_is_caught_by_its_check`
+  (`crates/sim/tests/planted.rs`).
 
 ## Known core bugs
 

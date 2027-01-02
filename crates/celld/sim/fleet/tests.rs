@@ -111,7 +111,7 @@ fn a_lost_owner_record_is_refused_until_repaired() {
 /// fails only the sectors a file already has: no scripted fault lands
 /// between the restore, which reads the new database, and the start, which
 /// appends to its empty WAL. The reset of a resident cell is scripted
-/// (`scenarios::a_cell_whose_database_fails_its_reads_is_restored_from_the_bucket`).
+/// (`scenarios::bad_sector::a_cell_whose_database_fails_its_reads_is_restored_from_the_bucket`).
 #[test]
 fn a_database_a_start_failed_on_is_discarded() {
     let options = with(Extras {
@@ -220,6 +220,22 @@ fn every_planted_bug_is_caught() {
         compaction: true,
         ..Default::default()
     });
+    let grace = with(Extras {
+        drain: true,
+        drain_grace_ms: 10_000,
+        ..Default::default()
+    });
+    let fleet_posture = NodeOptions {
+        epoch_gc: true,
+        ..Posture::Fleet.into()
+    };
+    let scale = NodeOptions {
+        extras: Extras {
+            scale: true,
+            ..Default::default()
+        },
+        ..fleet_posture
+    };
     for (mutation, options, check) in [
         (Mutation::EarlyAck, plain, "lost-write"),
         (Mutation::KeepCoveredL0, compaction, "l0-covered"),
@@ -234,6 +250,54 @@ fn every_planted_bug_is_caught() {
         (Mutation::HideLtx, lost_record, "claim-over-lost-record"),
         (Mutation::EagerHandoffAck, drain, "handoff-unclaimed"),
         (Mutation::SilentAlarm, alarms, "alarm-lost"),
+        (Mutation::GcSkipsTombstone, alarms, "lease-deleted-live"),
+        (
+            Mutation::InclusiveWakeRetire,
+            alarms,
+            "wake-delete-unretired",
+        ),
+        (Mutation::UnconsumedAlarm, alarms, "alarm-repeated"),
+        (Mutation::StuckProof, plain, "op-unbounded"),
+        (Mutation::LostLeaseAsRejected, plain, "cas-misreported"),
+        (Mutation::KeepDrainToken, drain, "drain-token-left"),
+        (Mutation::GraceFromHandOff, grace, "grace-work-cut"),
+        (Mutation::CompactionDropsLast, compaction, "ltx-l1-mismatch"),
+        (
+            Mutation::CompactionDropsLast,
+            compaction,
+            "bucket-unrestorable",
+        ),
+        (
+            Mutation::CollectorExactOnly,
+            alarms,
+            "wake-entry-uncollected",
+        ),
+        (Mutation::PagedDropsTop, plain, "paged-diverged"),
+        (
+            Mutation::CreditAnyMember,
+            fleet_posture,
+            "fleet-ack-unbacked",
+        ),
+        (
+            Mutation::OwnLogLaterSeq,
+            fleet_posture,
+            "own-log-publish-failed",
+        ),
+        (
+            Mutation::NarrowClockWindow,
+            fleet_posture,
+            "peer-auth-refused",
+        ),
+        (
+            Mutation::MemberNeverLongDead,
+            scale,
+            "boot-recovery-gave-up",
+        ),
+        (
+            Mutation::OwnPredecessorLive,
+            fleet_posture,
+            "boot-recovery-slow",
+        ),
         (Mutation::KeepMovedFiles, plain, "local-file-foreign"),
     ] {
         let options = NodeOptions {
@@ -243,11 +307,22 @@ fn every_planted_bug_is_caught() {
         // `HideLtx` is caught only when a peer claims before the owner
         // restores its own record, which its next ownership read does; the
         // first seed of a lost-record sweep with it to reach that is 9.
-        // `DeleteUncoveredL0` deletes data, so some seeds reach no verdict:
-        // their cells never restore and a client's workload is lost. Such a
-        // seed catches nothing; for every other bug it fails the test.
-        let loses_verdicts = mutation == Mutation::DeleteUncoveredL0;
-        let caught = (0..12).find(|seed| {
+        // `DeleteUncoveredL0` and `CompactionDropsLast` lose data and
+        // `StuckProof` hangs writes, so some seeds reach no verdict: their
+        // cells never restore or a client's workload is lost. Such a seed
+        // catches nothing; for every other bug it fails the test.
+        // `OwnPredecessorLive` loses most seeds' workloads the same way: the
+        // first in a fleet sweep with it to reach a verdict and catch it is
+        // 22, so the scan runs 24 seeds and stops at the first catch.
+        let loses_verdicts = matches!(
+            mutation,
+            Mutation::DeleteUncoveredL0
+                | Mutation::CompactionDropsLast
+                | Mutation::StuckProof
+                | Mutation::MemberNeverLongDead
+                | Mutation::OwnPredecessorLive
+        );
+        let caught = (0..24).find(|seed| {
             let fleet = if loses_verdicts {
                 run(*seed, options).fleet
             } else {
@@ -261,7 +336,7 @@ fn every_planted_bug_is_caught() {
         eprintln!("{mutation:?}: {check} caught it at seed {caught:?}");
         assert!(
             caught.is_some(),
-            "{mutation:?} passed {check} for twelve seeds"
+            "{mutation:?} passed {check} for 24 seeds"
         );
     }
     // Without its gap the repair releases the cell at the newest epoch with
@@ -289,6 +364,34 @@ fn every_planted_bug_is_caught() {
         assert!(
             planted.iter().any(|kind| kind == "one-writer"),
             "seed {seed}: UngappedRepair passed one-writer: {planted:?}"
+        );
+    }
+    // A recovery pass that refused to seal kept its claim with no heartbeat
+    // until the next maintenance tick, as long as the claim's lifetime: a
+    // boot took the stale claim over and the old claimant then declared the
+    // epoch lost, or a boot waited out the abandoned claim. A fleet sweep of
+    // 10,000 seeds with the bug planted (`CELLD_SIM_MUTATION=
+    // stale-recovery-claim`) hits these on 7 and 20 seeds; 982 and 620 are
+    // the first, and the same sweep without it hits neither there.
+    for (seed, check) in [(982, "recovery-after-takeover"), (620, "boot-recovery-slow")] {
+        let kinds = |options: NodeOptions| {
+            let fleet = fleet(seed, options);
+            (fleet.violations.iter().chain(&fleet.watched))
+                .map(|finding| kind_of(finding).to_string())
+                .collect::<Vec<_>>()
+        };
+        let clean = kinds(fleet_posture);
+        assert!(
+            !clean.iter().any(|kind| kind == check),
+            "seed {seed}: {clean:?}"
+        );
+        let planted = kinds(NodeOptions {
+            planted: Some(Mutation::StaleRecoveryClaim),
+            ..fleet_posture
+        });
+        assert!(
+            planted.iter().any(|kind| kind == check),
+            "seed {seed}: StaleRecoveryClaim passed {check}: {planted:?}"
         );
     }
 }

@@ -22,6 +22,7 @@ use std::ops::Bound;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+pub(crate) mod legacy_facets;
 pub(crate) mod wake_record;
 
 #[cfg(test)]
@@ -74,9 +75,9 @@ pub struct Cells {
     sql_cursors: RefCell<BTreeMap<u64, SqlCursor>>,
     sql_statement_caches: RefCell<BTreeMap<String, SqlStatementCache>>,
     sql_critical_errors: RefCell<BTreeMap<String, String>>,
-    /// Root cells whose database, or a facet's, failed an I/O call since the
+    /// Root cells whose database, or a facet's, is failed closed since the
     /// last turn report, and the epoch it was open at
-    /// (`take_turn_report`).
+    /// ([`report_failed_closed`], `take_turn_report`).
     storage_failures: RefCell<BTreeMap<String, u64>>,
     /// The schema cookie last read for a cell, and what it was read against.
     schema_cookies: RefCell<BTreeMap<String, SchemaCookie>>,
@@ -105,6 +106,9 @@ struct OpenCell {
 enum StorageBacking {
     File {
         path: String,
+        /// The VFS the cell's database opened through, such as paged
+        /// restore's: see [`StorageIdentity::root_vfs`].
+        vfs: Option<String>,
         root_scope: String,
         facet_path: Vec<String>,
     },
@@ -113,6 +117,7 @@ enum StorageBacking {
     Embedded {
         stream: String,
         root_path: String,
+        root_vfs: Option<String>,
         root_scope: String,
         facet_path: Vec<String>,
         /// Unique to this opening of the facet within the process. A facet
@@ -128,6 +133,9 @@ enum StorageBacking {
 #[derive(Clone)]
 pub(crate) struct StorageIdentity {
     pub root_path: String,
+    /// The VFS the root's database opened through. A paged root's local
+    /// file is sparse, so only its paged VFS reads the root's pages.
+    pub root_vfs: Option<String>,
     pub root_scope: String,
     pub facet_path: Vec<String>,
     pub epoch: u64,
@@ -727,6 +735,15 @@ pub fn open_with_compat(scope: &str, path: &str, sqlite_vec: bool) -> anyhow::Re
     open_at_epoch(scope, path, 1, false, None, sqlite_vec)
 }
 
+/// A connection to the database at `path`, through `vfs` when it opened
+/// through one, such as paged restore's.
+fn open_db(path: &str, vfs: Option<&str>) -> rusqlite::Result<Connection> {
+    match vfs {
+        Some(vfs) => Connection::open_with_flags_and_vfs(path, rusqlite::OpenFlags::default(), vfs),
+        None => Connection::open(path),
+    }
+}
+
 /// Open a production cell database with the epoch that authorized the
 /// activation. A paged restore leaves the file sparse behind a fault-in VFS,
 /// so the activation's `vfs` must reach every connection: a plain open reads
@@ -740,12 +757,7 @@ pub(crate) fn open_at_epoch(
     sqlite_vec: bool,
 ) -> anyhow::Result<()> {
     anyhow::ensure!(epoch > 0, "a cell activation epoch must be positive");
-    let connection = match vfs {
-        Some(vfs) => {
-            Connection::open_with_flags_and_vfs(path, rusqlite::OpenFlags::default(), vfs)?
-        }
-        None => Connection::open(path)?,
-    };
+    let connection = open_db(path, vfs)?;
     finish_open(
         scope,
         connection,
@@ -754,6 +766,7 @@ pub(crate) fn open_at_epoch(
         sqlite_vec,
         StorageBacking::File {
             path: path.to_string(),
+            vfs: vfs.map(str::to_string),
             root_scope: scope.to_string(),
             facet_path: Vec::new(),
         },
@@ -880,7 +893,7 @@ fn with<T>(scope: &str, f: impl FnOnce(&Connection) -> T) -> Option<T> {
     dbs(|d| {
         d.borrow().get(scope).map(|cell| {
             let result = f(&cell.connection);
-            note_io_failure(scope, cell);
+            report_failed_closed(scope, cell);
             result
         })
     })
@@ -890,7 +903,7 @@ fn with_mut<T>(scope: &str, f: impl FnOnce(&mut Connection) -> T) -> Option<T> {
     dbs(|d| {
         d.borrow_mut().get_mut(scope).map(|cell| {
             let result = f(&mut cell.connection);
-            note_io_failure(scope, cell);
+            report_failed_closed(scope, cell);
             result
         })
     })
@@ -959,28 +972,47 @@ unsafe fn keep_io_failure_of(database: *mut rusqlite::ffi::sqlite3, failed: bool
 /// [`failed_io`] judges a connection, from an ltx read of the database
 /// that the device failed (`EIO`, as a capture's read of the WAL meets a
 /// bad sector) or that found a commit's frames lost to a failed writeback,
-/// or from a database the node marked failed (`DatabaseUnreadable`).
-/// A full disk, an `EIO` from any other file, or any other refusal is not
-/// one: it may pass on the next call, or it is not this database's.
+/// or from a database the node marked failed (`DatabaseUnreadable`), as it
+/// marks one a destroyed transaction left failed closed. A full disk, an
+/// `EIO` from any other file, or any other refusal is not one otherwise: it
+/// may pass on the next call, or it is not this database's.
 pub(crate) fn is_io_failure(error: &anyhow::Error) -> bool {
+    let failure = judge_io_failure(error);
+    #[cfg(celld_internal_tests)]
+    crate::asyncrt::shell_note(|| crate::asyncrt::ShellNote::StorageJudged {
+        failure,
+        lost_frames: error.chain().any(is_lost_frames),
+        error: format!("{error:#}"),
+    });
+    failure
+}
+
+/// Whether `cause` is an ltx read that found a commit's frames lost.
+fn is_lost_frames(cause: &(dyn std::error::Error + 'static)) -> bool {
+    matches!(
+        cause.downcast_ref::<celld_ltx::Error>(),
+        Some(celld_ltx::Error::LostFrames)
+    )
+}
+
+fn judge_io_failure(error: &anyhow::Error) -> bool {
+    let lost_frames_arm = !crate::plant::on(crate::plant::Plant::IgnoreLostFrames);
     // A context, as `release` adds it, is found by `downcast_ref`, not in
     // the chain.
     let marked = error
         .downcast_ref::<crate::replication::DatabaseUnreadable>()
         .is_some();
-    marked
-        || error.chain().any(|cause| {
-            matches!(
-                cause.downcast_ref::<celld_ltx::Error>(),
-                Some(celld_ltx::Error::LostFrames)
-            ) || matches!(
+    marked || error.chain().any(|cause| {
+        (lost_frames_arm && is_lost_frames(cause))
+            || matches!(
                 cause.downcast_ref::<celld_ltx::Error>(),
                 Some(celld_ltx::Error::Io(error)) if error.raw_os_error() == Some(libc::EIO)
-            ) || matches!(
+            )
+            || matches!(
                 cause.downcast_ref::<rusqlite::Error>(),
                 Some(rusqlite::Error::SqliteFailure(failure, _)) if io_code(failure.extended_code)
             )
-        })
+    })
 }
 
 /// Whether a SQLite extended result code reports a failed I/O call on the
@@ -992,13 +1024,39 @@ fn io_code(code: std::ffi::c_int) -> bool {
         && code != celld_ltx::paged_vfs::SQLITE_IOERR_FETCH
 }
 
+/// Fail `scope` closed: every later call on its database answers `error`
+/// until the database reopens. The first error stays.
+fn fail_closed(scope: &str, error: impl FnOnce() -> String) {
+    sql_critical_errors(|errors| {
+        errors
+            .borrow_mut()
+            .entry(scope.to_string())
+            .or_insert_with(error);
+    });
+}
+
 /// After a call on `scope`'s database: if it failed an I/O call, fail the
-/// cell closed, as a destroyed transaction does, and record its root cell
-/// for the core, which resets the cell (`Event::StorageFailed`). A
-/// database the node cannot read or write answers nothing more, and a
-/// latent sector error would fail every later read of its page.
-fn note_io_failure(scope: &str, cell: &OpenCell) {
-    if !failed_io(&cell.connection) {
+/// cell closed, as a destroyed transaction does. A database the node cannot
+/// read or write answers nothing more, and a latent sector error would fail
+/// every later read of its page. Then, if the cell is failed closed for
+/// either reason, record its root cell for the core, which resets the cell
+/// (`Event::StorageFailed`). Only a reopen clears the failure: without the
+/// reset, a transaction that one full disk destroyed would fail every later
+/// request, reads included, long after the disk has room again.
+///
+/// The report is made here, not where a call fails the cell closed: those
+/// run under the borrow of the open databases that this call holds, and
+/// without the cell's root or epoch.
+///
+/// A failed-closed cell is reported after every call until it reopens, not
+/// only the first: the turn report collapses repeats, the host's mark is
+/// sticky, and the core resets a cell only while it is resident at the
+/// reported epoch.
+fn report_failed_closed(scope: &str, cell: &OpenCell) {
+    if failed_io(&cell.connection) {
+        fail_closed(scope, || format!("{scope}'s database failed an I/O call"));
+    }
+    if !sql_critical_errors(|errors| errors.borrow().contains_key(scope)) {
         return;
     }
     let root = match &cell.backing {
@@ -1006,12 +1064,6 @@ fn note_io_failure(scope: &str, cell: &OpenCell) {
             root_scope.clone()
         }
     };
-    sql_critical_errors(|errors| {
-        errors
-            .borrow_mut()
-            .entry(scope.to_string())
-            .or_insert_with(|| format!("{scope}'s database failed an I/O call"));
-    });
     cells(|c| c.storage_failures.borrow_mut().insert(root, cell.epoch));
 }
 
@@ -1060,14 +1112,16 @@ pub(crate) fn storage_identity(scope: &str) -> anyhow::Result<Option<StorageIden
     let observed = observed_position(scope, sample);
     Ok(dbs(|databases| {
         databases.borrow().get(scope).map(|cell| {
-            let (root_path, root_scope, facet_path, root_position, root_observed) =
+            let (root_path, root_vfs, root_scope, facet_path, root_position, root_observed) =
                 match &cell.backing {
                     StorageBacking::File {
                         path,
+                        vfs,
                         root_scope,
                         facet_path,
                     } => (
                         path.clone(),
+                        vfs.clone(),
                         root_scope.clone(),
                         facet_path.clone(),
                         sample.unwrap_or(0),
@@ -1075,6 +1129,7 @@ pub(crate) fn storage_identity(scope: &str) -> anyhow::Result<Option<StorageIden
                     ),
                     StorageBacking::Embedded {
                         root_path,
+                        root_vfs,
                         root_scope,
                         facet_path,
                         root_position,
@@ -1082,6 +1137,7 @@ pub(crate) fn storage_identity(scope: &str) -> anyhow::Result<Option<StorageIden
                         ..
                     } => (
                         root_path.clone(),
+                        root_vfs.clone(),
                         root_scope.clone(),
                         facet_path.clone(),
                         *root_position,
@@ -1090,6 +1146,7 @@ pub(crate) fn storage_identity(scope: &str) -> anyhow::Result<Option<StorageIden
                 };
             StorageIdentity {
                 root_path,
+                root_vfs,
                 root_scope,
                 facet_path,
                 epoch: cell.epoch,
@@ -1187,29 +1244,14 @@ pub(crate) fn refresh_embedded_root(scope: &str, parent: &StorageIdentity) {
     });
 }
 
-fn owned_sqlite_data(bytes: &[u8]) -> anyhow::Result<rusqlite::serialize::OwnedData> {
-    let pointer = unsafe { rusqlite::ffi::sqlite3_malloc64(bytes.len() as u64) }.cast::<u8>();
-    let pointer = std::ptr::NonNull::new(pointer)
-        .ok_or_else(|| anyhow::anyhow!("allocate an embedded facet database"))?;
-    unsafe {
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), pointer.as_ptr(), bytes.len());
-        Ok(rusqlite::serialize::OwnedData::from_raw_nonnull(
-            pointer,
-            bytes.len(),
-        ))
-    }
-}
-
 /// Open a facet's own database file, which `crate::facet_streams`
-/// activated at `path`. A facet from before facets had streams of their own
-/// kept its database as an image in a row of its root's `_cf_FACETS`; a
-/// stream replication did not restore takes that image as its first content.
+/// activated at `path`. A facet celld 0.5.1 wrote takes its image first
+/// ([`legacy_facets::import`]).
 pub(crate) fn open_embedded(
     scope: &str,
     parent: &StorageIdentity,
     name: &str,
     path: &std::path::Path,
-    restored: bool,
     sqlite_vec: bool,
 ) -> anyhow::Result<()> {
     anyhow::ensure!(parent.facet_path.len() < 3, "Facet nesting depth limit exceeded. The maximum depth including the root Durable Object is 4.");
@@ -1217,29 +1259,7 @@ pub(crate) fn open_embedded(
     facet_path.push(name.to_string());
     let stream = crate::engine_api::facet_cell(&parent.root_scope, &facet_path);
     let mut connection = Connection::open(path)?;
-    let empty = connection.query_row("PRAGMA page_count", [], |row| row.get::<_, u64>(0))? == 0;
-    if !restored && empty {
-        let legacy = serde_json::to_string(&facet_path)?;
-        let root = Connection::open(&parent.root_path)?;
-        let image = root
-            .query_row(
-                "SELECT image FROM _cf_FACETS WHERE scope=?1 AND path=?2",
-                rusqlite::params![parent.root_scope, legacy],
-                |row| row.get::<_, Vec<u8>>(0),
-            )
-            .optional()?;
-        if let Some(image) = image {
-            let mut source = Connection::open_in_memory()?;
-            source.deserialize(
-                rusqlite::DatabaseName::Main,
-                owned_sqlite_data(&image)?,
-                true,
-            )?;
-            rusqlite::backup::Backup::new(&source, &mut connection)?
-                .run_to_completion(i32::MAX, std::time::Duration::ZERO, None)
-                .context("import the facet's legacy image")?;
-        }
-    }
+    legacy_facets::import(&mut connection, parent, &facet_path, &stream)?;
     schema(&connection)?;
     // Each run of a facet has its own scope, so a continuation from an
     // aborted instance cannot enter its replacement. The database is one
@@ -1260,37 +1280,13 @@ pub(crate) fn open_embedded(
             stream,
             opening: NEXT_FACET_OPENING.fetch_add(1, Ordering::Relaxed),
             root_path: parent.root_path.clone(),
+            root_vfs: parent.root_vfs.clone(),
             root_scope: parent.root_scope.clone(),
             facet_path,
             root_position: parent.root_position,
             root_observed: parent.root_observed,
         },
     )
-}
-
-/// Delete the legacy `_cf_FACETS` images of a facet and every facet below it,
-/// so a deleted facet cannot import its old image when it is recreated.
-pub(crate) fn delete_legacy_facet(parent: &StorageIdentity, name: &str) -> anyhow::Result<()> {
-    let mut facet_path = parent.facet_path.clone();
-    facet_path.push(name.to_string());
-    let mut root = Connection::open(&parent.root_path)?;
-    let paths = {
-        let mut statement = root.prepare("SELECT path FROM _cf_FACETS WHERE scope=?1")?;
-        let rows = statement.query_map([&parent.root_scope], |row| row.get::<_, String>(0))?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()?
-    };
-    let transaction = root.transaction()?;
-    for path in paths {
-        let candidate: Vec<String> = serde_json::from_str(&path)?;
-        if candidate.starts_with(&facet_path) {
-            transaction.execute(
-                "DELETE FROM _cf_FACETS WHERE scope=?1 AND path=?2",
-                rusqlite::params![parent.root_scope, path],
-            )?;
-        }
-    }
-    transaction.commit()?;
-    Ok(())
 }
 
 static NEXT_BATCH_SAVEPOINT: AtomicU64 = AtomicU64::new(1);
@@ -1526,7 +1522,7 @@ pub fn sync_sample(scope: &str) -> anyhow::Result<Option<SyncSample>> {
                         + schema_cookie(scope, &cell.connection),
                     epoch: cell.epoch,
                 };
-                note_io_failure(scope, cell);
+                report_failed_closed(scope, cell);
                 Ok(sample)
             })
             .transpose()
@@ -2266,8 +2262,8 @@ pub fn sql_cursor_next(
         // live until the cursor is removed.
         let started_in_transaction =
             unsafe { rusqlite::ffi::sqlite3_get_autocommit(cursor.database) == 0 };
-        // The step and its failure's handling run in `with`, which notes a
-        // failed I/O call on the cell's database as it does any other call's.
+        // The step and its failure's handling run in `with`, which reports a
+        // cell the step left failed closed as it does any other call's.
         let stepped = with(&cursor.scope, |_| {
             let step = unsafe { rusqlite::ffi::sqlite3_step(cursor.statement) };
             match step {
@@ -2996,15 +2992,6 @@ impl D1TransactionOperation {
     }
 }
 
-fn d1_poison_transaction(scope: &str, error: String) {
-    sql_critical_errors(|errors| {
-        errors
-            .borrow_mut()
-            .entry(scope.to_string())
-            .or_insert(error);
-    });
-}
-
 fn d1_rollback_after_commit_failure(scope: &str, connection: &Connection) -> Result<(), String> {
     without_sql_authorizer(connection, || connection.execute_batch("ROLLBACK")).map_err(|error| {
         if let rusqlite::Error::SqliteFailure(sqlite, _) = &error {
@@ -3051,10 +3038,9 @@ fn d1_transaction_control(
 
         if operation == D1TransactionOperation::Commit && !connection.is_autocommit() {
             if let Err(rollback) = d1_rollback_after_commit_failure(scope, connection) {
-                d1_poison_transaction(
-                    scope,
-                    format!("failed to roll back after COMMIT failure: {rollback}"),
-                );
+                fail_closed(scope, || {
+                    format!("failed to roll back after COMMIT failure: {rollback}")
+                });
             }
         }
 
@@ -3081,12 +3067,7 @@ fn d1_critical_transaction_failure(
         // A D1 call owns its transaction bracket and cannot hand an open or
         // ambiguous one back to application code. Fail closed even when
         // SQLite did not re-enable autocommit after the control failure.
-        sql_critical_errors(|errors| {
-            errors
-                .borrow_mut()
-                .entry(scope.to_string())
-                .or_insert_with(|| error.clone());
-        });
+        fail_closed(scope, || error.clone());
     }
     error
 }
@@ -3641,29 +3622,13 @@ fn record_sqlite_operation_failure(
             && celld_logic::sqlite::SQLITE_INTERRUPT == rusqlite::ffi::SQLITE_INTERRUPT,
     );
     // SAFETY: `database` is the live handle the failed call ran on.
-    let (now_autocommit, fetch) = unsafe {
-        (
-            rusqlite::ffi::sqlite3_get_autocommit(database) != 0,
-            rusqlite::ffi::sqlite3_extended_errcode(database)
-                == celld_ltx::paged_vfs::SQLITE_IOERR_FETCH,
-        )
-    };
-    let poisoned =
-        celld_logic::sqlite::poisons_actor(result_code, started_in_transaction, now_autocommit);
-    // Classify an I/O failure at the call that failed: the finalize, reset
-    // or rollback after it resets the code [`note_io_failure`] reads. A
-    // failed fetch is no bad sector, but one that destroyed a transaction
-    // leaves the cell refusing every request until it reopens, so it
-    // resets the cell as one does.
+    let now_autocommit = unsafe { rusqlite::ffi::sqlite3_get_autocommit(database) != 0 };
+    // Keep an I/O failure's code before the finalize, reset or rollback
+    // that follows resets it.
     // SAFETY: as above.
-    unsafe { keep_io_failure_of(database, poisoned && fetch) };
-    if poisoned {
-        sql_critical_errors(|errors| {
-            errors
-                .borrow_mut()
-                .entry(scope.to_string())
-                .or_insert_with(|| error.to_string());
-        });
+    unsafe { keep_io_failure_of(database, false) };
+    if celld_logic::sqlite::poisons_actor(result_code, started_in_transaction, now_autocommit) {
+        fail_closed(scope, || error.to_string());
     }
 }
 
@@ -4025,8 +3990,8 @@ pub fn delete_alarm(scope: &str) -> anyhow::Result<()> {
 pub struct TurnReport {
     /// The alarm moves the turn committed.
     pub alarm_moves: Vec<(String, celld_logic::wake::AlarmSnapshot)>,
-    /// The root cells whose database, or a facet's, failed an I/O call in
-    /// the turn, with the epoch each was open at.
+    /// The root cells whose database, or a facet's, the turn left failed
+    /// closed ([`report_failed_closed`]), with the epoch each was open at.
     pub storage_failures: Vec<(String, u64)>,
 }
 
@@ -4034,7 +3999,7 @@ pub struct TurnReport {
 /// isolate.
 ///
 /// Called at the end of every cell turn, under the isolate lock like all
-/// storage. Only an alarm mutation or a failed I/O call fills the maps, so
+/// storage. Only an alarm mutation or a failed-closed cell fills the maps, so
 /// the ordinary request path pays two empty-map reads and no SQLite.
 pub fn take_turn_report() -> TurnReport {
     cells(|c| TurnReport {

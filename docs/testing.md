@@ -301,7 +301,7 @@ their answer, or arrive late, and gray log followers, which stay up but
 for a while write appends and answer probes late, in order, sometimes
 past the append deadline.
 
-The checks, in `crates/sim/src/checks.rs`:
+The checks, in `crates/sim/src/checks.rs` and `checks/`:
 
 - **two-writers**: two processes ran one cell epoch, or uploaded into its
   prefix.
@@ -514,11 +514,14 @@ the database, which `storage::is_io_failure` decides: an SQLite I/O
 error, an `EIO` from an ltx read of the database's files or lost frames,
 not a full disk, a timeout, a network error, a paged read whose page the
 bucket did not deliver (`SQLITE_IOERR_FETCH`,
-`a_failed_fetch_fails_the_read_with_its_own_code`; unless the failure
-destroyed a transaction, which leaves the cell refusing every request until
-it reopens, so it resets the cell:
-`a_failed_fetch_that_destroys_a_transaction_reports_the_cell`) or an `EIO`
-from any other file (`is_io_failure_counts_only_device_errors_on_the_database`). The stop
+`a_failed_fetch_fails_the_read_with_its_own_code`) or an `EIO`
+from any other file (`is_io_failure_counts_only_device_errors_on_the_database`).
+A failure that destroys a transaction (`SQLITE_FULL`, `IOERR`, `NOMEM` or
+`INTERRUPT`, `celld_logic::sqlite::poisons_actor`), a full disk or a failed
+fetch included, leaves the cell refusing every request until it reopens, so
+it resets the cell too
+(`a_failed_fetch_that_destroys_a_transaction_reports_the_cell`,
+`a_full_disk_that_destroys_a_transaction_reports_the_cell`). The stop
 loop reports it as `RuntimeStopFailed`
 (`an_unreadable_cleanup_reports_its_stop_failed`), and so does a facet's
 cleanup, which `FacetStreams::stop_root` otherwise retries until it
@@ -754,6 +757,181 @@ core, not to the simulator or to the property itself.
 - **released-open**: the core released a cell's owner record while its
   process still had a database of the cell open. A preserving process is
   exempt, as for **dormant-replica-open**.
+- **handler-ran-twice**: a client request was admitted to a handler a
+  second time, on any process. The ingress may send a forward again only
+  if the first attempt provably never started (`routing::Dispatcher`). The
+  swarm draws `Faults::ambiguous_forwards` in half its seeds: the
+  connection back to the ingress breaks once the peer has admitted the
+  forward, the ingress hears `Attempt::Ambiguous` and fails the client, and
+  the handler runs on. The planted bugs `RetryAmbiguousForward` (the
+  ingress takes the break for a connection never made) and
+  `AbortBouncesStale` (a handoff's abort of a running forward answers
+  `409 stale route`) are caught by it. It judges only the core DST's copy
+  of the retry policy: production's `peer_tunnel::send_inner` re-sends
+  below it, and no simulator runs that code.
+- **restore-listing-behind**: a restore listed a shorter chain below its
+  epoch than the bucket held, because its listing lagged an upload. Only
+  the opt-in list lag (below) reaches it, and it stays watched because a
+  restore may lose an unacknowledged write; **lost-write** and
+  **stale-read** judge the acknowledged ones.
+
+Three more faults. `--swarm` draws two of them, misreported releases and
+mixed TTLs, each in a quarter of its seeds from a stream of its own
+(`SimConfig::swarm`), so `known-failures.txt` lists runs under them; their
+flags force them on in every seed, to bisect a failure. List lag stays
+opt-in (`--list-lag`), because it breaks the enforced **lost-write** today:
+
+- `--misreported-releases RATE` (`Faults::misreported_releases`; the swarm
+  draws a rate of 0.1 or 0.5): that
+  share of the owner record releases the bucket applied answer
+  `Err(Definite)`, as production's `ReleaseOwner` maps every error, so the
+  core keeps the cell dormant over a record that no longer names it
+  (**held-cell-unrecorded**). Without it the core DST answers an applied
+  release only with `Err(Ambiguous)`.
+
+- `--list-lag MS` (`SimConfig::list_lag_ms`): a node's listings of LTX see
+  other nodes' uploads `MS` after they land, and its own at once, as a
+  multi-region bucket's LIST may. It lags the restore's chain and its
+  check for a later epoch, the lost-record read and the first-claim
+  re-list, never epoch GC or the oracle. Swarm 0..200 at 250 ms fails
+  **lost-write** in seeds 11, 152, 163, 173 and 194 and **stale-read** in
+  188 (seed 152: n1's takeover restore of c1 at epoch 5 listed 42 of the 51
+  writes the bucket held and opened without 7 acknowledged ones). The
+  `REACH` lines `restore-listed-short`, `takeover-restore-listed-short`,
+  `lost-record-ltx-unlisted` and `lost-record-ltx-listed-stale` count, among
+  the seeds run with the lag, those whose listings hid a proven upload on
+  each path. The planted bug `HideLtx`, the system DST's twin, hides every
+  LTX from the lost-record read and the re-list without any lag, and
+  **epoch-reused** and **two-writers** catch it.
+- `--mixed-ttl` (`SimConfig::mixed_ttl`): each node runs a lease TTL of its
+  own, node 0 a long one (5 or 10 s) and node 1 a short one (2 or 3 s), so
+  that a short-lease finder can repair a lost record past the gap while a
+  long-lease owner still vouches on an earlier read
+  (`mixed-ttl-fleet-safe`). Judges' windows use the longest TTL, and clock
+  excuses the shortest.
+
+Workload and clock additions are extras (`SimConfig::extras`, an
+`ExtraPlan` of each extra's settings, `SimConfig::with_extras`, the core
+twin of the system DST's
+`CELLD_SIM_EXTRAS`). `--swarm` turns each on in its share of the seeds,
+from a stream keyed by the seed and the extra's salt (`Extra::swarm_share`):
+many-cells in a tenth, scale-in in a fifth, every other one in a quarter.
+Those two are rarer because they mostly raise the rate of the known
+`exceeds release ceiling` panic, fivefold and threefold in swarm 0..300,
+and many cells make a run slower. `--extras NAME[,NAME…]` or `--extras all`
+forces the named ones on as well, in every seed. An extra's settings come
+from a stream of its own, and what it draws while the run goes on from
+another (`world/extras/`), so a seed that draws no extra, mixed TTLs or
+misreported releases keeps the trace it had before they joined the swarm
+(the suite's pinned seeds replay it: `Added::Extras` in `tests/common`),
+and one extra moves no draw of another. A run that needs the fleet calm
+for a while after it settles is made longer (`SimConfig::run_ms`).
+`Outcome::extras` names them, and the `REACH` lines below judge each
+extra's situation among the seeds run with it.
+
+- **streams** (`streamed-chunk-gated`): 10 or 30% of client handlers stream.
+  Their answer is the head; once the gate releases it, the handler writes
+  and sends one to three chunks, each taken only after the previous one's
+  release, as production's body pump awaits each chunk, and each a gate
+  request of its own (`GateRequestAt`, then `OutputAt` on the new request
+  and `Channel::Response`, as `op_stream_write` does). A chunk's ticket
+  carries `position` once any writer moved the cell past the handler's
+  start sample, and `observed` otherwise (`egress_gate_request`). One
+  stream in five is a `storage.sync()` instead: a `position` ticket on
+  `Channel::Sync` from a handler that writes nothing more. The handler's
+  activity lasts until its last output. Every chunk and sync the gate
+  releases is judged by **read-before-durable**. Watched:
+  **chunk-before-durable**, a chunk that left without a release of its
+  own. Planted bugs: `StreamOneTicket` (chunks after the head leave at once,
+  on the head's release; caught by both) and `TwoTicketsOneKey` (the next
+  chunk's ticket on the held chunk's request, two tickets on one
+  `(request, channel)`, the newer output kept under the key as
+  `actor.rs`'s map does). With validation on, `State::validate` stops that
+  run ("two outputs held") before any check judges what it releases, so
+  `every_planted_bug_is_caught_by_its_check` expects the validate panic in
+  debug builds and **read-before-durable** under `cargo test --release`.
+  The catalog's **chunk-reordered** is dropped: in production's order the
+  next ticket does not exist until the previous chunk is released, so the
+  core cannot reorder, and a variant that takes both would judge only the
+  simulated shell.
+- **scale-in** (`departed-member-released`): once the fleet settles, a node
+  leaves for good, by a crash or a drain, and no supervisor restarts it.
+  Never the last node that can keep a lease (the slow-mono node cannot,
+  swarm 4434), and never once the probe is due: a crashed node's recovery
+  claims hold its log for 30 s, the whole probe window (swarm 208).
+  Its member fate is decided `ttl + max(3·ttl, 20 s)` after it left
+  (`Machine::gone_from`, production's member-fate grace): until then the
+  fold model counts it undecided, and `takeover-slow`'s fleet-posture
+  excuse holds only until then, after which the takeover clock starts.
+  Watched: **departed-member-held**, judged `ttl + max(3·ttl, 20 s) + 30 s +
+  10 s` after the departure: no record still names it for a cell a
+  request reached the fleet for after its fate was decided, and no live
+  log's ensemble names it while that log ships or has a peer to reopen
+  with (a degraded log with no peer left rides the bucket and waits on
+  nobody). Excused: a fault elsewhere in the window, and a lost record.
+  The core DST runs no dead-node GC, so the catalog's lease clause is the
+  system DST's; the catalog's planted bug is in production's member-fate
+  rule, which only the system DST runs.
+- **scale-out**: a node with a name the fleet has not seen joins mid-run.
+- **calm-crash** (`takeover-within-bound`): a process crashes once the fleet
+  has settled, with no other fault under way, and restarts as after any
+  crash, so `takeover-slow` judges takeovers no fault excuses
+  (`REACH calm-takeover-judged`). A fleet that settles only once the probe
+  is due gets no calm crash: it would fall in the probe (swarm 6677 and
+  8110, where the slow-mono node with the short TTL kept halting).
+- **slow-mono** (`clock-envelope-enforced`): one machine's monotonic clock
+  runs at a quarter speed (`ExtraPlan::slow_mono`; the older
+  `Faults::slow_mono_clock` slows every machine's, and then no node keeps a
+  lease: each halts `NodeLeaseExpired` a few seconds after it starts, and
+  the probe fails **liveness**). Its leased releases are judged with the
+  clock excuse.
+- **low-mono** (`mono-origin-invariant`): every process's monotonic clock
+  starts just above the longest suspend and within a lease of it, as on a
+  freshly booted host, instead of at 1e9 to 2e9 ms. The base is relative to
+  simulated time zero and wraps (`World::mono`), so a resume's subtraction
+  cannot underflow. `tests/mono_origin.rs` runs swarm seeds 0..24 twice,
+  with the drawn origin and with the low one, and requires the same answer
+  for every client request (`Outcome::answers`) and the same set of check
+  kinds, excusing a run whose low-origin core took the early-uptime fence
+  (`Probe::LeaseAnchorUnrepresentable`, new, at the unrepresentable
+  adopted-lease anchor).
+- **quiet**: a minute of client traffic once the fleet settles, and no drain
+  or preserve after the chaos (each holds the fleet unsettled for a shutdown
+  deadline and three leases, and the operator draws them until the clients
+  stop). Watched, in every run: **quiet-failure**, a client request sent in
+  the quiet window that the core refused with `NodeUnavailable`,
+  `ResolveFailed`, `AcquireFailed`, `RestoreFailed`, `RuntimeFailed`,
+  `PublishFailed`, `CapacityExhausted` or `DurabilityUnproven`, unless a
+  fault touched its ingress, the refusing node, the cell's owner (in the
+  fleet posture, any machine, as any may follow the logs a restore folds) or
+  the bucket since it was sent; the cell's record is lost; an operator act
+  reached one of them within an operation deadline before, or one is
+  shutting down; the cell's database there has a bad sector; two live
+  machines' wall clocks stand a third of a lease apart (a step lasts past
+  the chaos, and lets a peer take a live owner's cell: swarm 87 with
+  **quiet**); or, for `CapacityExhausted`, the refusing node was full or
+  shedding at a load sample since (an approximation of "waiting for
+  capacity").
+- **lagged-memory** (`memory-walkdown-terminates`): turns the memory model
+  on, and a closed database's memory stays in the next one to three
+  samples, a quarter or half of it in one close of two until a trim three
+  to eight samples later. `REACH walkdown-cleared-after-cuts` counts latches
+  that took at least two cuts or more than five seconds and then cleared.
+- **many-cells** (`core-state-bounded-by-live-work`, clause c): 20 or 50%
+  of client requests read one of 1,000 tail cells `t0..`, by a log-uniform
+  rank; a tail cell's handler leaves no background alarm write. Watched, in
+  every run: **idle-entries-unbounded**, a settled
+  core keeping more idle cell entries (`State::idle_cells`: `Inactive`, or
+  `Remote` with a cache it would not reuse, with no alarm, wake, resume
+  epoch, resume demand, confirmation, request, operation, refusal or
+  socket) than the workload's hot cells plus the cells a request reached it
+  for in the last 10 s. Today's core keeps an entry for every cell it ever
+  saw, so it fires in most many-cells seeds, as the catalog expects by
+  reading. The tail reads stop 45 s before the run ends, and the run is 45 s
+  longer for it; the probe then waits, for up to two minutes, until no tail
+  read is in flight. A fleet with one activation slot per node still
+  queues, bounces and retries tail reads 45 s later, and a probe cell would
+  wait behind them (swarm 4951, 4999 and 6985).
 
 The next properties judge the core alone, at every step of every process:
 `Checker::core_asked` takes the event before the core does, and
@@ -2496,6 +2674,148 @@ it left:
   restarts it, as `main` does when the actor's thread is gone) and
   **wake-entry-unclassified** (a node put a wake entry that
   `wake::parse_entry_key` rejects, so no collector pass deletes it).
+- Watched, over the run's records of time (`sim/fleet/timeline.rs`: each
+  pause, partition, step and stop with its start and heal, each process's
+  boot and end, moonpool's kills) and of faulted bucket requests
+  (`SimStore::failed`), all kept out of the trace:
+  **lease-deleted-live** and **lease-log-erased** (a delete of a lease
+  removed anything but the tombstone its deleter wrote last; planted bug
+  `GcSkipsTombstone`), **renewal-late** (an owner renewal landed past the
+  previous version's last third by the node's own clock, with no pause,
+  partition, stop, forward step of its clock or faulted lease request to
+  excuse it),
+  **lease-expiry-regress** (now net of the writer's backward steps since the
+  version two back landed, and only over owner renewals: a claimant's stamp
+  and a tombstone are skipped), **cas-misreported** (the core was told a
+  lease write applied that never landed, or was rejected while it landed;
+  planted bug `LostLeaseAsRejected`), **recovery-after-takeover** and
+  **recovery-upload-after-takeover** (a recoverer sealed, declared a loss or
+  uploaded after the lease named another claimant; planted bug
+  `StaleRecoveryClaim`, pinned on fleet seed 189), **wake-delete-unretired**
+  (planted bug `InclusiveWakeRetire`), **ltx-fork**, **ltx-l1-mismatch**,
+  **ltx-delete-gap** and **ltx-hole** (LTX objects linked by decoded pages and
+  txid ranges, since celld's carry no checksums; planted bug
+  `CompactionDropsLast`), **op-unbounded** (a client op timed out, overran
+  35 s or never ended with no fault to explain it; moonpool's gray failures
+  and CPU model are always on and untimed, so only ops that start once the
+  chaos window closed are judged; planted bug `StuckProof`), **drain-token-left** (planted bug `KeepDrainToken`),
+  **drain-left-unserved** (a record a drained node left kept its cell
+  unserved 20 s past the exit and the heal of the faults on the node and its
+  log's recoverers) and **grace-work-cut** (planted bug
+  `GraceFromHandOff`). The coverage report counts each fault kind (`fault`;
+  `THIN fault` names a kind the configuration enables that fired in fewer
+  than half its seeds) and each situation these checks judge
+  (`situation`).
+- Watched, over what the shell decided outside its core and what each
+  process's listener answered its peers (`sim/fleet/judge/shell.rs`). The
+  shell tells the run through its process's observer
+  (`asyncrt::ShellNote`, `cfg(celld_internal_tests)`), which draws nothing:
+  each maintenance pass and phase and the watchdog's warning, each
+  `OwnLog::write` outcome, each failed attempt and the end of the boot's
+  recovery ladder, each follower store's first read of a leader's fragment
+  from its disk, each fleet credit with its ensemble, and each
+  `storage::is_io_failure` decision. The harness's listener keeps each peer
+  answer (`core_view::HeardPeer`), with the end an append confirmed.
+  **follower-ack-lost** (a follower process's first reload of a leader's
+  fragment holds less than the previous process of its machine confirmed,
+  with no wipe since, unless `log_tier::fragment_closed` holds for the
+  confirmed epoch on the leader's last lease record before the reload:
+  fragment GC and `adopt` remove a closed fragment, and a crash can cut
+  that removal before its state lands), **fleet-ack-unbacked**, **fleet-ack-no-follower**
+  and **fleet-ack-leader-member** (a credit beyond what a member's
+  listener confirmed before it, at the credited epoch; planted bug
+  `CreditAnyMember`), **maintenance-phase-stuck** (the 60 s watchdog
+  warned, with no pause or partition of the node or **stall** extra's held
+  request of its own in the minute before to excuse it) and
+  **maintenance-ticker-stalled** (no pass for 65 s in a process neither
+  paused nor partitioned; the **stall** extra's held request stands for a
+  call without its timeout), **own-log-publish-failed** and
+  **own-log-publish-slow** (once healed, an own-log write failed, or took
+  over a third of the node's TTL and a second, with no pause, partition,
+  stop, faulted request of the node or foreign lease write in its window;
+  planted bug `OwnLogLaterSeq`), **boot-recovery-slow** (a process alive
+  and uncut installed no lease within 20 s of its boot or its
+  predecessor's published expiry, whichever is later, plus the member-fate
+  grace, max(3·TTL, 20 s), when a peer was down or cut off then; a stall
+  extra's held request excuses it; planted bugs `OwnPredecessorLive` and
+  `StaleRecoveryClaim`, the latter pinned on fleet seed 33) and
+  **boot-recovery-gave-up** (the ladder's fourth attempt failed; planted
+  bug `MemberNeverLongDead` with the **scale** extra: recovery of a log
+  whose ensemble names the departed node never ends),
+  **recovery-surface-stale** (a 503 "predecessor recovery in progress"
+  to a `/peer/` request on a connection accepted after the process had
+  recovered: the harness snapshots `recovering` per connection at accept
+  and judges against that snapshot), **peer-auth-refused**
+  (a member refused by authentication while the two clocks were less than
+  a third of a TTL apart and neither end paused for 20 s or more in the
+  minute before, since a request read after a long pause is older than the
+  30 s window; planted bug `NarrowClockWindow`),
+  **storage-lost-frames-kept** (a database that lost committed frames
+  judged no I/O failure; planted bug `IgnoreLostFrames`, which no sweep has
+  reached) and **storage-failure-without-fault** (an I/O failure judged in
+  a run without storage faults). The per-file ledger of injected storage
+  faults the catalog asks for is not built: moonpool's storage fault
+  events carry a file id, not a path.
+- A scripted all-node restart (`scenarios::all_restart`,
+  `a_fleet_restarted_at_once_declares_no_loss`): in the fleet posture,
+  every node crashes at once 12 to 20 s in, keeping its disk, and all
+  restart 1 s later; no log epoch may be declared lost and nothing
+  enforced may fail. A staggered control (1, 6 and 12 s) is printed, not
+  judged. With the harness plant `NoRecoverySealTail` the recovery
+  listeners refuse seal and tail too, and a loss is declared.
+- Watched, once the run is over, over a copy of the final bucket's LTX
+  objects in an `object_store` `InMemory` store, restored by the shipped
+  code on a thread and a Tokio runtime of their own, so they draw nothing
+  from the run (`sim/fleet/judge/restore.rs`): **bucket-lost-ack** (a
+  restore of a cell from the bucket alone, of the chain production
+  restores, `EpochChain::build` over every non-empty epoch, lacks a value a
+  client saw acknowledged; excused as `lost-write` is; not judged with the
+  **bundles** extra, where an acknowledged row can live only in its
+  session's bundles; planted bug `CompactionDropsLast`),
+  **bucket-unrestorable** (the chain of a cell with an acknowledged write
+  does not build or restore) and **paged-diverged** (the paged reader's
+  page map over the same plan, `build_page_map` and `PageMap::read_page`,
+  serves a page, a page count or a page size the full restore does not;
+  planted bug `PagedDropsTop`, which drops the top page from the judge's
+  page map as `p < header.commit` in `build_page_map` would, a stand-in in
+  the judge since `celld_ltx` carries no planted bugs). Paged restore
+  itself stays off in the nodes. **opened-without-ack** (watched): a
+  runtime started at epoch E on a database without a write acknowledged at
+  an epoch below E before the start; excused as `lost-write` is. The host
+  learns what a runtime opened on from the runtime's first read, less what
+  it appended since, because a read in the step that opens the database
+  takes storage calls of its own and moves the trace; a runtime that
+  served no read is not judged. A reused local snapshot is counted at the
+  `hint!` "ltx activation: reused local snapshot"; the fleet runs no
+  eviction or rebalance, so no seed reuses one yet, and the check's planted
+  bugs (a preserved image after a failed close, a release without its final
+  durability barrier) need one. **wake-entry-uncollected** (watched): a wake
+  entry alive at the end that its cell's retirement record had retired, and
+  that was put, at least `ceil(N / LIST_PAGE_KEYS) + 2` waker ticks before
+  the end, with N the most entries alive at once: the collector
+  (`wake::Collector::pass`), one page of `objects_page` per tick, is the
+  backstop for the entries an epoch change orphans. Excused while a hung
+  request lasted into that window. Planted bug `CollectorExactOnly` (the
+  collector deletes only the exact identity a record names).
+- **The simulated bucket pages** (a simulator change): `SimStore` serves
+  `PaginatedListStore` (`Bucket::with_stores` takes it; the sim is that
+  constructor's only caller), at most `LIST_PAGE_KEYS` (3) keys a page with
+  an opaque token, so a node's paginated listings run as production's do.
+  Before, `with_stores` installed a store that refused every paginated
+  listing, so every wake cleanup pass failed and no collector ran. Of the
+  node's paginated callers only the wake collector runs in the fleet, with
+  the **alarms** extra; each page is one bucket request, so the trace
+  hashes of runs with **alarms** changed, and no others (seeds 0..6:
+  unchanged in the bucket and fleet configurations; fleet with epoch GC
+  and swarm, seeds 1, 2, 4 and 5; every seed of `all`). `wake_format`'s
+  boot check, which `main` runs and also pages, is not run at a fleet
+  node's boot yet.
+- moonpool kills every process still in its graceful reboot's grace when
+  the chaos window closes (`cut_pending_graces`), as a crash, so a stop the
+  **drain** extra draws late is cut there before its own deadline and no
+  stop check judges it. The coverage report counts those as the situation
+  `stop-cut-by-chaos-end`, and a stop killed after its own deadline as
+  `stop-killed-past-deadline`.
 
 Once the clients are done, they list every file under each machine's data
 directory through moonpool's storage provider, unless the run has storage or
@@ -2552,7 +2872,11 @@ served again (liveness).
 
 A run generates more when `CELLD_SIM_EXTRAS` names an *extra*; `all` turns
 every one on, and `swarm` gives each seed its own subset, drawn from a
-stream seeded by the seed. An extra draws from the run's stream only while
+stream seeded by the seed: each of the first ten below with even odds, and
+dup, stall, preserve, scale, mixed-ttl and long-wait, added later, each in a
+quarter of the seeds from a second stream, so a seed that draws none of
+those six keeps its earlier trace; a new one is appended to that stream, so
+each earlier one keeps its draw. An extra draws from the run's stream only while
 it is on, so a seed without it is the run it was before the extra existed.
 The extras so far:
 
@@ -2718,14 +3042,17 @@ The extras so far:
   the alarm fires more than 500 ms late: the boot scan opened only the
   minutes already begun, so it waited for the first periodic scan
   (denoland/celld#308). Watched: **alarm-lost** (the last alarm the final
-  read of a cell shows armed came due 30 s before that read, and nothing
-  after it fired it; planted bug `SilentAlarm`, a handler that consumes
-  its alarm without running), **alarm-early** (a handler ran before its
-  node's own clock had ever shown its alarm's time; a step back between
-  the core's firing and the handler's start, which the CPU model leaves
-  time for, does not count), **alarm-unarmed** (a firing without the write that
-  armed it before it) and **alarm-refired** (a firing twice, which the
-  at-least-once contract allows). The host also reports alarms to the
+  read of a cell shows armed came due 30 s before that read, and nothing after it fired
+  it; planted bug `SilentAlarm`, a handler that consumes its alarm without
+  running), **alarm-early** (a handler ran before its node's own clock had
+  ever shown its alarm's time; a step back between the core's firing and
+  the handler's start, which the CPU model leaves time for, does not
+  count), **alarm-unarmed** (a firing without the write that
+  armed it before it) and **alarm-repeated** (a read holds one firing
+  twice though its token was armed once: the handler appends its marker and
+  consumes the alarm in one transaction, so a repeat in one lineage ran on
+  a database that held the first consumption; planted bug
+  `UnconsumedAlarm`). The host also reports alarms to the
   actor as the engine does, on the actor's channel apart from an
   activity's end: the alarm a cell starts with, and each one a turn moves
   to another time (`turn_reporter` in `runtime.rs`), so the core meets
@@ -2752,7 +3079,21 @@ The extras so far:
   so each node passes its grace to `env_vars::shutdown_timing_with_grace_ms`
   rather than through the variable. With **drain**, it
   reaches `Timer::DrainGrace` and the shutdown path's grace, which the
-  default of 900 s, longer than a run, never did.
+  default of 900 s, longer than a run, never did. With it an append leaves
+  1 s of `waitUntil` work running after its answer, shorter than the
+  shortest grace, and draws nothing; with **long-wait** too, one append in
+  four draws a length up to 15 s, longer than the longest, so a grace can
+  end with work running and the core cancels it (`end_drain_grace`; the
+  situation `grace-cut-long-work`). **grace-work-cut** also judges longer work: it
+  may be cut only once the grace is over. A work item is cut by the first
+  stop of the runtime it ran on, or a cancel of its cell before that; a
+  runtime the core reset (a refused ownership read, as a partition that
+  lapses the lease gives, or a failed database) is excused. Over seeds
+  0..40 of fleet with epoch GC and swarm, `all`, and fleet with epoch GC
+  and `drain,grace,dup,compaction`, the core cancelled long work after
+  its grace in 3, 17 and 14 seeds (it never did before the draw), and the
+  four hits the check first gave were runtimes reset after a partition,
+  or work of an earlier epoch's runtime.
 
 - **network**: moonpool's network faults on the peer network
   (`Chaos::Network`, swarm-sampled per seed): clogs, partitions, random
@@ -2848,6 +3189,80 @@ The extras so far:
   **wake-entry-unclassified** hit in 180 of bucket-posture seeds 0..200
   (2,101 puts of 1,185 entries); since, in none, and nothing enforced
   fails.
+
+- **dup**: an unconditional PUT or
+  DELETE whose response is lost lands again 0 to 30 s later
+  (`StoreFaults::duplicate_late`), as a request that a client's retry
+  overtook lands late with `object_store`'s retries (`bucket.rs`). The copy
+  lands when the next request reaches the bucket after it is due, under
+  its domain, and is noted as a `duplicate` request. It draws its delay
+  only when it fires, so a run without it keeps its trace. A late copy of
+  a lease delete or of an LTX put is what **lease-deleted-live** and the
+  LTX lineage checks judge; the coverage report counts `dup-landed` and
+  `dup-over-newer-write` (a copy landed after another domain wrote its
+  key).
+
+- **stall**: once, 3 to 30 s in, one node's next bucket
+  listing (the node-log maintenance phases list) is held for 70 s and then
+  fails (a `stall` request), past the maintenance watchdog's 60 s, as a
+  call without its client's timeout would be; and once, 2 to 8 s in, one node pauses for 31 to 40 s, past
+  the 30 s recovery-claim TTL, which gives **recovery-after-takeover** its
+  situation. Drawn from the run's stream only while it is on. The liveness
+  check gives the stalled node its 20 s from the end of its held listing
+  plus the boot ladder's longest backoff, three of its TTLs, and the run's
+  time budget grows by the 70 s hold and that backoff.
+
+- **preserve**: one to three times, an operator preserves
+  a node: SIGTERM in `main.rs`'s `ShutdownMode::Preserve`, which the
+  harness mirrors in order (`shutdown::preserve_and_seal`):
+  `BeginPreserve` and `drain.preserve()` with no token claim, poll until
+  nothing activates or evicts, release the token, seal the node log,
+  prepare the clean reload with the shipped `LtxRepl` steps
+  (`close_activations_for_reload`, each resident cell swapped out and
+  `close_for_reload`, `prune_stale_live`), check `app.healthy()`, write the
+  marker, and `shutdown_local_within`. The replacement reads the marker
+  (`take_clean_reload_generation`) and passes it to the actor as `main`
+  does. `LtxRepl::close_for_reload` checks the closed database's metadata in a
+  storage job, in production and here alike. Watched: **clean-reload-abandoned** (a preserve that
+  drained and sealed wrote no marker; a lost lease, the deadline and a
+  bucket fault on a final upload are excused), **clean-reload-unused**
+  (the next process found no marker, with no wipe between),
+  **resume-at-old-epoch** and **resume-unclaimed** (a resumed process
+  started a kept cell at or below the kept epoch, or before its own claim
+  of that epoch applied).
+
+- **scale**: 5 to 20 s in, the clients' workload retires
+  one node (moonpool's `Deployment::retire`: killed, never restarted; its
+  process ends there in the timeline), and 10 to 30 s later spawns one.
+  moonpool gives a spawned process the next rank of the shrunk group,
+  which can be a live node's, so with this extra a node is named by its
+  host (`10.0.1.(k+1)` is `nk`) and the new one is `n3`. The liveness
+  check skips the departed node. Watched over the bucket at the end, once the member-fate grace
+  (max(3·TTL, 20 s)), a maintenance tick and 10 s have passed since the
+  departure: **departed-cell-held** (an owner record names it),
+  **departed-in-ensemble** (an open log's ensemble names it; planted bug
+  `MemberNeverLongDead`) and, with **alarms**, **departed-lease-kept**.
+
+- **mixed-ttl**: each machine's lease TTL, drawn for its rank from a
+  stream of its own, 2, 5, 10 or 30 s (`Extras::ttl_ms`;
+  `BucketOwnership::with_lease_ttl_ms` and the actor's
+  `lease_spec.ttl_ms`, since `CELLD_TTL_MS` is the shared process
+  environment). Every process of a machine runs its TTL, under a fresh
+  name too, and the scale extra's joiner draws its own. In a run whose
+  TTLs differ, each loss finding is repeated as **mixed-ttl-unsafe**.
+  **renewal-late** judges each node with its own TTL. The fleet claims
+  safety only while clocks agree within a third of the smallest TTL
+  (`docs/guarantees.md`), so with this extra a clock step is clamped to
+  keep each node's offset within a sixth of the smallest TTL of a machine
+  that booted; it draws nothing more.
+- **long-wait**: with **grace**, one append in four leaves `waitUntil`
+  work of a length drawn up to 15 s (see **grace**). It was part of
+  **grace**, where every append's draw moved the trace of every seed with
+  that extra; on its own, a seed with **grace** and without it keeps the
+  trace it had before the draw.
+
+`CELLD_LOG_WINDOW` is not set by any extra: the stream it enables needs an
+upgradable connection, which the simulated wire does not carry.
 
 - **compaction**: every node runs additive L1 compaction, with a trigger of
   4 txids in place of production's 256, and L0 GC with no grace. Watched,
@@ -3148,7 +3563,12 @@ moves (`Rebalance`), the preserve shutdown and clean reload
 (`BeginPreserve`), the readiness gate that reads the drain token, paged
 restore, memory pressure, deploys, compaction, the bundle loop (only
 with the **bundles** extra), HTTP itself (hyper does not replay, so
-the wire carries requests in its own frame), and the ordered log stream.
+the wire carries requests in its own frame), the ordered log stream, and
+a full disk: no run gives a node's disk a capacity, the node disk's VFS
+answers `ENOSPC` as a failed write, and the scripted handler runs its SQL
+outside `storage`, so no cell is ever failed closed by a destroyed
+transaction (`a_full_disk_that_destroys_a_transaction_reports_the_cell`
+covers that reset).
 Peer handoff and the handoff shutdown run only with the **drain** extra.
 Moonpool's network and storage fault families run only with their extras.
 A node boots as `main` does, through `node_boot::boot_node`: once its
@@ -3220,6 +3640,23 @@ the peer request `/peer/handoff`, and the drain token in the bucket.
 A fleet-posture seed writes a loss record about four times as often as a
 client sees a loss: 170 and 156 of 1,000 seeds wrote one (without and with
 epoch GC), and 46 and 35 had a **declared-loss**.
+
+#### A recovery claim left without a heartbeat (2026-12-31)
+
+A 10,000-seed fleet sweep hit **recovery-after-takeover** in 7 seeds and
+**boot-recovery-slow** in 22, with no pause past the claim's TTL. A recovery
+pass that refused to seal (`FoldVerdict::Refuse`) returned and left its
+claim on the dead node's log with its last heartbeat. The next pass came on
+the 30 s maintenance tick, the claim's own TTL; it resumed the claim
+without a heartbeat, so a boot that read it stale took it over, and the old
+claimant then declared the epoch lost without re-reading its claim (seed
+189: n2 took over at 69968 ms, n0 wrote the loss record at 69974 ms). A
+boot of the dead node meanwhile waited out the abandoned claim (seed 33:
+23 s). Recovery now stamps a claim it resumes, lands a heartbeat before it
+declares a loss (`confirm_claim`), and releases its claim when it refuses
+to seal (`log_tier::release_recovery`). `StaleRecoveryClaim` restores the
+old behaviour, and `every_planted_bug_is_caught` pins it on seeds 189 and
+33, whose traces under it match the build before the fix.
 
 ## Live fleets: what simulation cannot see
 

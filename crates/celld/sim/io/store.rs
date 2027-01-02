@@ -11,7 +11,6 @@
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use futures_util::future::BoxFuture;
 use futures_util::stream::{BoxStream, StreamExt as _};
 use object_store::path::Path;
 use object_store::{
@@ -20,7 +19,15 @@ use object_store::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+
+mod faulted;
+mod paged;
+mod plants;
+
+use faulted::{Again, Duplicate, Kind, Request, Stall};
+pub use faulted::{Fate, StoreClient, WorldLink};
+pub use paged::LIST_PAGE_KEYS;
+pub use plants::StorePlants;
 
 /// How the store's requests behave. Each request draws its latency and its
 /// fate from the calling domain's `sim-store` stream.
@@ -39,6 +46,11 @@ pub struct StoreFaults {
     pub slow_per_mille: u32,
     /// Requests per thousand that meet a stalled endpoint ([`Hang`]).
     pub hang_per_mille: u32,
+    /// The `dup` extra: an unconditional PUT or DELETE whose response is
+    /// lost applies again 0 to 30 s later, as a request a client's retry
+    /// overtook lands late (`object_store`'s retries, `bucket.rs`). It
+    /// draws its delay only when it fires.
+    pub duplicate_late: bool,
 }
 
 impl Default for StoreFaults {
@@ -49,6 +61,7 @@ impl Default for StoreFaults {
             lost_response_per_mille: 0,
             slow_per_mille: 0,
             hang_per_mille: 0,
+            duplicate_late: false,
         }
     }
 }
@@ -66,6 +79,31 @@ pub struct Mutation {
     pub answered: bool,
 }
 
+/// One request that met a fault: it failed, it applied with its response
+/// lost, or it answered late. Kept beside the mutations, out of the trace,
+/// so a check can excuse what a fault explains.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Failed {
+    /// When the caller sent it and when it heard back or gave up, on the
+    /// simulation's wall clock.
+    pub sent_ms: i64,
+    pub at_ms: i64,
+    pub domain: String,
+    pub op: &'static str,
+    /// The key, or the listed prefix.
+    pub path: String,
+    pub fate: Fate,
+    /// Whether the store applied it.
+    pub applied: bool,
+}
+
+impl Failed {
+    /// Whether the request was in flight at some point in `[from_ms, to_ms]`.
+    pub fn overlaps(&self, from_ms: i64, to_ms: i64) -> bool {
+        self.sent_ms <= to_ms && self.at_ms >= from_ms
+    }
+}
+
 /// The shared simulated bucket.
 #[derive(Clone, Debug, Default)]
 pub struct SimStore {
@@ -78,11 +116,9 @@ struct StoreState {
     objects: BTreeMap<Path, Object>,
     faults: StoreFaults,
     partitioned: BTreeSet<String>,
-    blind_writes: bool,
-    hide_ltx: bool,
-    /// With `stale_owner_reads`, the owner record each domain last wrote,
-    /// by path.
-    stale_owner_reads: Option<BTreeMap<(String, Path), Object>>,
+    /// With `StorePlants::stale_owner_reads`, the owner record each domain
+    /// last wrote, by path.
+    owner_writes: BTreeMap<(String, Path), Object>,
     mutations: Vec<Mutation>,
     /// The bytes each mutation left at its path, beside `mutations`; `None`
     /// for a delete. Kept apart from `Mutation` because the bytes of a
@@ -93,6 +129,16 @@ struct StoreState {
     /// `mutations`: a read changes nothing, so it is cost, not history, and
     /// stays out of the trace.
     read_bytes: BTreeMap<(String, String), u64>,
+    /// Every request that met a fault, in the order they ended; out of the
+    /// trace, like `read_bytes`.
+    failed: Vec<Failed>,
+    plants: StorePlants,
+    /// The `dup` extra's late copies, waiting to land
+    /// (`StoreFaults::duplicate_late`).
+    duplicates: Vec<Duplicate>,
+    /// The `stall` extra's listing, held before it fails as a call
+    /// without its client's timeout would be.
+    stall: Option<Stall>,
 }
 
 #[derive(Clone, Debug)]
@@ -155,28 +201,6 @@ impl SimStore {
         self.inner.lock().unwrap().faults = faults;
     }
 
-    /// A planted bug: conditional writes apply whatever the object's tag,
-    /// so two nodes can both win one compare-and-swap.
-    pub fn set_blind_writes(&self, blind: bool) {
-        self.inner.lock().unwrap().blind_writes = blind;
-    }
-
-    /// A planted bug: a plain listing of `cells/<cell>/ltx` finds nothing,
-    /// so a cell whose owner record is lost looks like one never claimed.
-    /// Restores list each epoch's prefix, or this one with a delimiter, and
-    /// see everything.
-    pub fn set_hide_ltx(&self, hide: bool) {
-        self.inner.lock().unwrap().hide_ltx = hide;
-    }
-
-    /// A planted bug: a node reads an owner record (`own.json`) as it last
-    /// wrote it, as a cache of its own writes that nothing invalidates
-    /// would. Its conditional writes still meet the real record, so only
-    /// what it reads goes stale.
-    pub fn set_stale_owner_reads(&self, stale: bool) {
-        self.inner.lock().unwrap().stale_owner_reads = stale.then(BTreeMap::new);
-    }
-
     /// Delete `key` as someone outside every node does: an operator, or a
     /// lifecycle rule. It applies at once, at `at_ms` on the simulation's
     /// wall clock, and is recorded under the domain [`OUTSIDE`]. Returns
@@ -199,6 +223,41 @@ impl SimStore {
         let stamp = outside("put", at_ms);
         state.put(&Path::from(key), data, Attributes::default(), &stamp);
         state.mutations.last_mut().unwrap().answered = true;
+    }
+
+    /// Plant the store bugs `plants` names.
+    pub fn set_plants(&self, plants: StorePlants) {
+        self.inner.lock().unwrap().plants = plants;
+    }
+
+    fn plants(&self) -> StorePlants {
+        self.inner.lock().unwrap().plants
+    }
+
+    /// Every request that met a fault, in the order they ended.
+    pub fn failed(&self) -> Vec<Failed> {
+        self.inner.lock().unwrap().failed.clone()
+    }
+
+    /// Hold `domain`'s next listing for `ms` before it fails (the `stall`
+    /// extra): the node-log maintenance phases list. It draws nothing.
+    pub fn stall_next(&self, domain: &str, ms: u64) {
+        self.inner.lock().unwrap().stall = Some(Stall::Armed {
+            domain: domain.to_string(),
+            ms,
+        });
+    }
+
+    /// When `domain`'s held listing ends, on the simulation's wall clock,
+    /// once it began.
+    pub fn stall_ends(&self, domain: &str) -> Option<i64> {
+        match &self.inner.lock().unwrap().stall {
+            Some(Stall::Held {
+                domain: held,
+                end_ms,
+            }) if held == domain => Some(*end_ms),
+            _ => None,
+        }
     }
 
     /// Cut `domain` off from the store, or reconnect it.
@@ -263,188 +322,6 @@ impl SimStore {
     }
 }
 
-/// One request's round trip and fate.
-#[derive(Clone, Copy, Debug)]
-struct Trip {
-    latency_ms: u64,
-    /// The request fails before the store sees it.
-    unavailable: bool,
-    /// The store applies the request and the response is lost.
-    lost: bool,
-    hang: Option<Hang>,
-}
-
-/// A request that met a stalled endpoint, as production's client
-/// (`bucket.rs`) sees it: it gives up on an attempt after 15 s and retries
-/// within a 30 s budget, except a conditional write, which it never
-/// retries. A retry can answer late; a request that runs out of time fails,
-/// and the attempt that stalled may have stalled before the store applied
-/// it or after.
-#[derive(Clone, Copy, Debug)]
-struct Hang {
-    ms: u64,
-    /// The store applied the request before it stalled.
-    applied: bool,
-    /// A retry answered after the stall.
-    answered: bool,
-}
-
-impl Hang {
-    /// Drawn only when the hang fires, so a run without the hang extra
-    /// keeps its trace.
-    fn draw(retried: bool) -> Self {
-        let coin = || moonpool_sim::sim_random_range_or_default(0..2_u64) == 1;
-        let answered = retried && coin();
-        let applied = !answered && coin();
-        let ms = match (retried, answered) {
-            (false, _) => 15_000,
-            (true, true) => moonpool_sim::sim_random_range_or_default(15_000..30_000),
-            (true, false) => 30_000,
-        };
-        Self {
-            ms,
-            applied,
-            answered,
-        }
-    }
-}
-
-/// How one node reaches the bucket: who it is, how long each request takes,
-/// and whether it fails. The bucket's state is shared by the run; the link
-/// is the node's. Requests take world time, whatever the node's
-/// own clock reads. Latency comes from the run's one random stream; an
-/// unavailable, lost or slow request is a named buggify site, so it fires
-/// only on seeds that activate it and stays quiet in the recovery tail.
-#[derive(Clone)]
-pub struct WorldLink {
-    domain: String,
-    time: moonpool_sim::SimTimeProvider,
-}
-
-impl WorldLink {
-    pub fn new(world: moonpool_sim::WeakSimWorld, domain: &str) -> Self {
-        Self {
-            domain: domain.to_string(),
-            time: moonpool_sim::SimTimeProvider::new(world),
-        }
-    }
-
-    fn domain(&self) -> String {
-        self.domain.clone()
-    }
-
-    fn world_wall_ms(&self) -> i64 {
-        crate::sim::moonpool::clock::world_wall_ms(&self.time)
-    }
-
-    fn trip(&self, faults: &StoreFaults, retried: bool) -> Trip {
-        let per = |per_mille: u32| f64::from(per_mille) / 1_000.0;
-        let mut latency_ms = moonpool_sim::sim_random_range_or_default(faults.latency_ms.clone());
-        if moonpool_sim::buggify_named!("celld.store.slow", per(faults.slow_per_mille)) {
-            latency_ms *= 10;
-        }
-        let unavailable = moonpool_sim::buggify_named!(
-            "celld.store.unavailable",
-            per(faults.unavailable_per_mille)
-        );
-        let lost = !unavailable
-            && moonpool_sim::buggify_named!(
-                "celld.store.lost-response",
-                per(faults.lost_response_per_mille)
-            );
-        // Drawn last, and with no draw at all while the rate is 0, so a run
-        // without the hang extra keeps its trace.
-        let hang = moonpool_sim::buggify_named!("celld.store.hang", per(faults.hang_per_mille))
-            .then(|| Hang::draw(retried));
-        Trip {
-            latency_ms,
-            unavailable,
-            lost,
-            hang,
-        }
-    }
-
-    fn sleep(&self, duration: Duration) -> BoxFuture<'static, ()> {
-        use moonpool_sim::TimeProvider as _;
-        let time = self.time.clone();
-        // A sleep fails only once the simulation is gone.
-        Box::pin(async move {
-            let _ = time.sleep(duration).await;
-        })
-    }
-}
-
-/// A node's client of the shared bucket: the `ObjectStore` it holds.
-#[derive(Clone)]
-pub struct StoreClient {
-    store: SimStore,
-    link: WorldLink,
-}
-
-impl std::fmt::Debug for StoreClient {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("StoreClient")
-    }
-}
-
-impl std::fmt::Display for StoreClient {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("SimStore")
-    }
-}
-
-impl StoreClient {
-    /// One request over the node's link: travel, apply, travel back.
-    /// `retried` says whether production's client retries it: all but a
-    /// conditional write.
-    async fn request<T: Send + 'static>(
-        &self,
-        op: &'static str,
-        retried: bool,
-        apply: Apply<T>,
-    ) -> object_store::Result<T> {
-        let (link, store) = (&self.link, &self.store);
-        let domain = link.domain();
-        let faults = store.inner.lock().unwrap().faults.clone();
-        let trip = link.trip(&faults, retried);
-        let timed_out = || unreachable_error(op, "the request timed out");
-        link.sleep(Duration::from_millis(trip.latency_ms / 2)).await;
-        if let Some(hang) = trip.hang.filter(|hang| !hang.applied) {
-            link.sleep(Duration::from_millis(hang.ms)).await;
-            if !hang.answered {
-                return Err(timed_out());
-            }
-        }
-        let (applied, first_mutation) = {
-            let mut state = store.inner.lock().unwrap();
-            if trip.unavailable || state.partitioned.contains(&domain) {
-                return Err(unreachable_error(op, "the store was unreachable"));
-            }
-            let first_mutation = state.mutations.len();
-            let stamp = Stamp {
-                at_ms: link.world_wall_ms(),
-                domain: domain.clone(),
-                op,
-            };
-            (apply(&mut state, &stamp), first_mutation)
-        };
-        link.sleep(Duration::from_millis(trip.latency_ms - trip.latency_ms / 2))
-            .await;
-        if let Some(hang) = trip.hang.filter(|hang| hang.applied) {
-            link.sleep(Duration::from_millis(hang.ms)).await;
-            return Err(timed_out());
-        }
-        let mut state = store.inner.lock().unwrap();
-        if trip.lost || state.partitioned.contains(&domain) {
-            return Err(unreachable_error(op, "the response was lost"));
-        }
-        for mutation in &mut state.mutations[first_mutation..] {
-            mutation.answered = true;
-        }
-        applied
-    }
-}
-
 impl StoreState {
     fn get(&self, location: &Path) -> object_store::Result<&Object> {
         self.objects
@@ -492,7 +369,7 @@ impl StoreState {
         stamp: &Stamp,
     ) -> object_store::Result<PutResult> {
         match (&opts.mode, self.objects.get(location)) {
-            _ if self.blind_writes => {}
+            _ if self.plants.blind_writes => {}
             (PutMode::Overwrite, _) => {}
             (PutMode::Create, Some(_)) => {
                 return Err(object_store::Error::AlreadyExists {
@@ -565,19 +442,22 @@ impl ObjectStore for StoreClient {
         opts: PutOptions,
     ) -> object_store::Result<PutResult> {
         let location = location.clone();
-        let data = Bytes::from(payload);
-        let conditional = !matches!(opts.mode, PutMode::Overwrite);
+        let data = self
+            .store
+            .plants()
+            .l1_object(&location, Bytes::from(payload));
+        let kind = match opts.mode {
+            PutMode::Overwrite => Kind::Repeatable(again_put(&location, &data, &opts.attributes)),
+            _ => Kind::Conditional,
+        };
         self.request(
-            "put",
-            !conditional,
+            Request::new("put", location.to_string(), kind),
             Box::new(move |state, stamp| {
-                let put = state.put_opts(&location, data, opts, stamp)?;
-                if location.filename() == Some("own.json") {
-                    let written = state.objects.get(&location).cloned();
-                    if let (Some(cache), Some(written)) = (&mut state.stale_owner_reads, written) {
-                        cache.insert((stamp.domain.clone(), location.clone()), written);
-                    }
+                if let Some(skipped) = state.skipped_tombstone(&location, &data) {
+                    return Ok(skipped);
                 }
+                let put = state.put_opts(&location, data, opts, stamp)?;
+                state.remember_own_write(&stamp.domain, &location);
                 Ok(put)
             }),
         )
@@ -604,12 +484,9 @@ impl ObjectStore for StoreClient {
     ) -> object_store::Result<GetResult> {
         let location = location.clone();
         self.request(
-            "get",
-            true,
+            Request::new("get", location.to_string(), Kind::Retried),
             Box::new(move |state, stamp| {
-                let cached = (state.stale_owner_reads.as_ref())
-                    .and_then(|cache| cache.get(&(stamp.domain.clone(), location.clone())));
-                let object = match cached {
+                let object = match state.stale_owner_read(&stamp.domain, &location) {
                     Some(object) => object,
                     None => state.get(&location)?,
                 };
@@ -647,14 +524,18 @@ impl ObjectStore for StoreClient {
     }
 
     async fn delete(&self, location: &Path) -> object_store::Result<()> {
+        let path = location.to_string();
         let location = location.clone();
+        let delete = Arc::new(move |state: &mut StoreState, stamp: &Stamp| {
+            if state.objects.remove(&location).is_some() {
+                state.record(stamp, &location, None);
+            }
+        });
+        let again = delete.clone() as Again;
         self.request(
-            "delete",
-            true,
+            Request::new("delete", path, Kind::Repeatable(again)),
             Box::new(move |state, stamp| {
-                if state.objects.remove(&location).is_some() {
-                    state.record(stamp, &location, None);
-                }
+                delete(state, stamp);
                 Ok(())
             }),
         )
@@ -667,14 +548,9 @@ impl ObjectStore for StoreClient {
         futures_util::stream::once(async move {
             client
                 .request(
-                    "list",
-                    true,
+                    Request::new("list", listed_path(prefix.as_ref()), Kind::Retried),
                     Box::new(move |state, _| {
-                        let hidden = state.hide_ltx
-                            && prefix
-                                .as_ref()
-                                .is_some_and(|prefix| prefix.filename() == Some("ltx"));
-                        Ok(if hidden {
+                        Ok(if state.plants.hides(prefix.as_ref()) {
                             Vec::new()
                         } else {
                             state.list(prefix.as_ref())
@@ -693,8 +569,7 @@ impl ObjectStore for StoreClient {
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
         let prefix = prefix.cloned();
         self.request(
-            "list",
-            true,
+            Request::new("list", listed_path(prefix.as_ref()), Kind::Retried),
             Box::new(move |state, _| Ok(state.list_with_delimiter(prefix.as_ref()))),
         )
         .await
@@ -703,8 +578,7 @@ impl ObjectStore for StoreClient {
     async fn copy(&self, from: &Path, to: &Path) -> object_store::Result<()> {
         let (from, to) = (from.clone(), to.clone());
         self.request(
-            "copy",
-            true,
+            Request::new("copy", to.to_string(), Kind::Retried),
             Box::new(move |state, stamp| {
                 let object = state.get(&from)?.clone();
                 state.put(&to, object.data, object.attributes, stamp);
@@ -717,8 +591,7 @@ impl ObjectStore for StoreClient {
     async fn copy_if_not_exists(&self, from: &Path, to: &Path) -> object_store::Result<()> {
         let (from, to) = (from.clone(), to.clone());
         self.request(
-            "copy",
-            true,
+            Request::new("copy", to.to_string(), Kind::Retried),
             Box::new(move |state, stamp| {
                 let object = state.get(&from)?.clone();
                 if state.objects.contains_key(&to) {
@@ -761,12 +634,13 @@ impl MultipartUpload for SimUpload {
         }
         let location = self.location.clone();
         let attributes = std::mem::take(&mut self.attributes);
+        let data = (self.client.store.plants()).l1_object(&location, data.into());
+        let again = again_put(&location, &data, &attributes);
         self.client
             .request(
-                "put",
-                true,
+                Request::new("put", location.to_string(), Kind::Repeatable(again)),
                 Box::new(move |state, stamp| {
-                    let e_tag = state.put(&location, data.into(), attributes, stamp);
+                    let e_tag = state.put(&location, data, attributes, stamp);
                     Ok(PutResult {
                         e_tag: Some(e_tag.to_string()),
                         version: None,
@@ -781,12 +655,26 @@ impl MultipartUpload for SimUpload {
     }
 }
 
+/// What a late copy of an unconditional put of `data` at `location` does.
+fn again_put(location: &Path, data: &Bytes, attributes: &Attributes) -> Again {
+    let (location, data, attributes) = (location.clone(), data.clone(), attributes.clone());
+    Arc::new(move |state: &mut StoreState, stamp: &Stamp| {
+        state.put(&location, data.clone(), attributes.clone(), stamp);
+    })
+}
+
+/// The path a listing of `prefix` is noted under.
+fn listed_path(prefix: Option<&Path>) -> String {
+    prefix.map(Path::to_string).unwrap_or_default()
+}
+
 /// A bucket over `client` with every key under `prefix`, the way a node
 /// configures one from `CELLD_BUCKET`.
 pub fn bucket(client: &StoreClient, prefix: &str) -> crate::bucket::Bucket {
     let store: Arc<dyn ObjectStore> = Arc::new(client.clone());
     crate::bucket::Bucket::with_stores(
         store.clone(),
+        Arc::new(client.clone()),
         store,
         crate::bucket::StorageBackend::S3,
         "sim".to_string(),

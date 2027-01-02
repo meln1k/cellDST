@@ -37,6 +37,7 @@ mod alarms;
 mod bucket;
 mod clients;
 mod drain;
+mod extras;
 mod faults;
 mod gates;
 mod gc;
@@ -45,6 +46,7 @@ mod isolates;
 mod judges;
 mod liveness;
 mod lost_record;
+mod machine;
 mod node_log;
 mod operator;
 mod process;
@@ -61,31 +63,32 @@ use std::fmt::Write as _;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use celld_logic::{
-    on_event, pressure, Config, Epoch, Event, OpId, OwnershipOnEvict, Probe, RequestId, State,
-    Timer, WebSocketId,
+    on_event, pressure, Config, Epoch, Event, OwnershipOnEvict, Probe, RequestError, RequestId,
+    State, Timer, WebSocketId,
 };
 
-use self::judges::Watch;
+use self::judges::{LostWatch, TakeoverWatch};
 use crate::checks::Checker;
 use crate::coverage::{self, Coverage};
 use crate::store::Store;
-use crate::{Mutation, Outcome, Rng, SimConfig, Stats, WriteId};
+use crate::{Answer, Mutation, Outcome, Rng, SimConfig, Stats, WriteId};
 
-use alarms::{AlarmWork, ProcAlarms};
+use alarms::AlarmWork;
 use bucket::StoreReq;
-use clients::{Bounce, ClientWork, Op, Req, Via};
-use faults::{Fault, Partition};
-use gates::Gate;
+use clients::{Bounce, ClientWork, Op, Via};
+use faults::Fault;
 use gc::GcWork;
-use handoff::{Adoption, HandoffWork, Offer};
+use handoff::{HandoffWork, Offer};
+pub(crate) use liveness::latest_settle_ms;
 use liveness::Goal;
-use node_log::{Log, LogWork, Recovery, RecoveryStep, Session};
+use machine::{Machine, Pending, Process};
+use node_log::{LogWork, Recovery, RecoveryStep, Session};
 use operator::{Act, OperatorWork};
-use replicator::{Disk, Replica, ReplicaWork, Tail};
+use replicator::ReplicaWork;
 use shell::Slot;
-use shutdown::{Shutdown, ShutdownWork};
-use sockets::{Socket, SocketWork};
-use waker::{ProcWaker, WakerWork};
+use shutdown::ShutdownWork;
+use sockets::SocketWork;
+use waker::WakerWork;
 
 type Time = u64;
 /// An item's place on the agenda, to cancel it by.
@@ -103,10 +106,18 @@ const PEER_PROTOCOL: u16 = 1;
 /// Something due at a simulated instant.
 enum Item {
     /// Work for one process. Dropped if that process has died since.
-    Proc { node: usize, inc: u64, work: Work },
+    Proc {
+        node: usize,
+        inc: u64,
+        work: Work,
+    },
     /// Work another node's process sent over the network: `Proc`, but lost
     /// if the receiver's machine is partitioned when it arrives.
-    Peer { node: usize, inc: u64, work: Work },
+    Peer {
+        node: usize,
+        inc: u64,
+        work: Work,
+    },
     /// A bucket request arrives at the bucket and is applied. It applies
     /// even if its sender has died since: it was already on the wire. Its
     /// answer returns after `answer_ms`, or never when the response is lost.
@@ -119,16 +130,28 @@ enum Item {
     /// A client sends its next request.
     ClientNew,
     /// A client stops waiting for its request.
-    GiveUp { op: u64 },
+    GiveUp {
+        op: u64,
+    },
     /// A request reaches a node: from its client, or forwarded by the
     /// ingress. Not tied to a process: it reaches whichever
     /// process runs on the node by then, or none.
-    Arrive { node: usize, op: u64, via: Via },
+    Arrive {
+        node: usize,
+        op: u64,
+        via: Via,
+    },
     /// A forward came back to the ingress without running.
-    Bounced { op: u64, why: Bounce },
+    Bounced {
+        op: u64,
+        why: Bounce,
+    },
     /// A donor's offer of a released cell reaches a peer. Like `Arrive`,
     /// it reaches whichever process runs there by then.
-    Offer { node: usize, offer: Offer },
+    Offer {
+        node: usize,
+        offer: Offer,
+    },
     /// A follower disk turns slow.
     Gray,
     /// A process's memory surges.
@@ -142,7 +165,9 @@ enum Item {
     /// The next act of this kind.
     Operator(Act),
     /// The supervisor starts a new process on the node.
-    Restart { node: usize },
+    Restart {
+        node: usize,
+    },
     /// A booting process's recovery of its predecessor's log reaches the
     /// bucket and the followers. Its answer returns after `answer_ms`, or
     /// never.
@@ -158,17 +183,38 @@ enum Item {
         recovered: bool,
     },
     /// The next step of a log recovery under way.
-    Recovery { id: u64, step: RecoveryStep },
+    Recovery {
+        id: u64,
+        step: RecoveryStep,
+    },
     /// A paused process runs again.
-    Resume { node: usize, inc: u64 },
+    Resume {
+        node: usize,
+        inc: u64,
+    },
     /// A node's network comes back.
-    Heal { node: usize, partition: u64 },
+    Heal {
+        node: usize,
+        partition: u64,
+    },
     /// Liveness: every cell must now take a write.
     Probe,
     /// Liveness: the fleet dies and a fresh node must restore every cell.
     Audit,
     /// One attempt at a liveness goal.
-    GoalSend { goal: usize },
+    GoalSend {
+        goal: usize,
+    },
+    /// A node leaves for good (`Extra::ScaleIn`), and its departure is
+    /// judged.
+    Depart,
+    DepartureJudged {
+        departure: usize,
+    },
+    /// A node with a new name joins (`Extra::ScaleOut`).
+    Join,
+    /// A process crashes in the calm window (`Extra::CalmCrash`).
+    CalmCrash,
     /// The run is over.
     End,
 }
@@ -215,275 +261,6 @@ enum Work {
     Waker(WakerWork),
     Drain(drain::DrainWork),
     Stop(stop::StopWork),
-}
-
-/// One machine of the fleet: what outlives its process. Its disk, its
-/// wall clock's offset and its network belong to the machine, so a restart
-/// keeps them; everything else lives in the process, and a crash drops it.
-struct Machine {
-    name: String,
-    /// Which start of this machine's process is the latest one.
-    inc: u64,
-    /// The supervisor will never start another process here.
-    retired: bool,
-    /// How far this machine's wall clock is off: its fixed skew plus every
-    /// step since.
-    wall_offset_ms: i64,
-    disk: Disk,
-    /// The network partition the machine is in, while it lasts.
-    partition: Option<(u64, Partition)>,
-    /// The clean-reload marker a preserved process left: its generation.
-    reload: Option<String>,
-    /// A boot is waiting for its predecessor's log to be recovered. It
-    /// serves its follower disk meanwhile, as `recover_with_follower_listener`
-    /// does, so a fleet-wide restart cannot wait on itself.
-    booting: bool,
-    /// The boot attempt under way: an answer for an earlier one, which a
-    /// kill or a retry replaced, is dropped.
-    boot: u64,
-    proc: Option<Process>,
-    /// Until when its follower disk is slow, and by up to how much.
-    gray: Option<(Time, u64)>,
-    /// When this machine's follower disk finishes the last write it took:
-    /// one disk, so it finishes them in order.
-    disk_free: Time,
-}
-
-impl Machine {
-    fn new(index: usize, wall_offset_ms: i64) -> Self {
-        Self {
-            name: format!("n{index}"),
-            inc: 0,
-            retired: false,
-            wall_offset_ms,
-            disk: Disk::default(),
-            partition: None,
-            reload: None,
-            booting: false,
-            boot: 0,
-            proc: None,
-            gray: None,
-            disk_free: 0,
-        }
-    }
-
-    fn up(&self) -> bool {
-        self.proc.is_some()
-    }
-
-    /// Whether this machine answers a peer about its follower disk now: it
-    /// is reachable, and its process runs, or a boot waits on its
-    /// predecessor while it serves the disk.
-    fn serves_follower_disk(&self) -> bool {
-        self.partition.is_none()
-            && ((self.booting && !self.retired)
-                || self.proc.as_ref().is_some_and(|p| p.paused_until.is_none()))
-    }
-
-    fn proc(&self) -> &Process {
-        self.proc.as_ref().expect("a process is running")
-    }
-
-    fn proc_mut(&mut self) -> &mut Process {
-        self.proc.as_mut().expect("a process is running")
-    }
-}
-
-/// The process running on a machine: one incarnation, with a fresh core,
-/// fresh clocks and no memory of the last one.
-struct Process {
-    /// The core asked to halt; the process exits after this step.
-    halting: bool,
-    /// While paused, the process runs nothing: its work waits until here.
-    paused_until: Option<Time>,
-    /// When a VM suspend began: the monotonic clock stops with it.
-    suspended_at: Option<Time>,
-    state: State,
-    /// Where this process's monotonic clock starts. Processes start at
-    /// different moments, so their monotonic clocks disagree.
-    mono_base: u64,
-    /// Armed timers: the arm's ordinal, the timer, and its monotonic due time.
-    timers: BTreeMap<Slot, (u64, Timer, u64)>,
-    next_ordinal: u64,
-    replicas: BTreeMap<(String, Epoch), Replica>,
-    /// Cell epochs whose runtime a swap stopped, until it starts again.
-    swapped: BTreeSet<(String, Epoch)>,
-    /// Epochs that ended without their final upload, with acknowledged
-    /// writes outside the per-cell layout (`dirty_tails`). The cell's next
-    /// activation here folds them into its prefix first.
-    tails: BTreeMap<(String, Epoch), Tail>,
-    /// When the last upload on this process landed, on its monotonic clock:
-    /// production's `node_proof_ms`.
-    node_proof_ms: u64,
-    /// Successful reads retained only by `ReuseOwnershipProof`. A process
-    /// restart drops the cache, just as it drops every other shell handle.
-    ownership_proofs: BTreeSet<(String, Epoch)>,
-    /// The runtime registry: cells this process serves, at which epoch.
-    published: BTreeMap<String, Epoch>,
-    /// What each request id this process minted stands for.
-    pending: BTreeMap<RequestId, Pending>,
-    /// A graceful shutdown under way.
-    shutdown: Option<Shutdown>,
-    /// The cells a clean reload keeps, read from the core once as its
-    /// preserve drained (`prepared_epochs`).
-    prepared: Vec<(String, Epoch)>,
-    /// Restores the shell is still running, whether or not the core still
-    /// waits for them: a preserve retires its restores in the core only.
-    restoring: BTreeSet<OpId>,
-    /// Released cells this process is finding a successor for.
-    adoptions: BTreeMap<OpId, Adoption>,
-    /// The WebSockets this process holds open.
-    sockets: BTreeMap<WebSocketId, Socket>,
-    /// The application generation this process runs new isolates on.
-    generation: u64,
-    /// What this process knows of its cells' alarms.
-    alarms: ProcAlarms,
-    waker: ProcWaker,
-    /// The heaps its cells' realms live in.
-    isolates: isolates::Pool,
-    /// What the judges remember of this process.
-    watch: Watch,
-    /// When the core of this process began its drain, on the core's clock,
-    /// and the grace the operator set (`work-cut-early`).
-    drain_grace: Option<(u64, u64)>,
-    /// When the core took the latest deploy, on its clock, and the deploy's
-    /// maximum age (`work-cut-early`).
-    deploy_age: Option<(u64, u64)>,
-    /// The log this process leads, in the fleet posture.
-    log: Option<Log>,
-    /// The memory the last load sample measured.
-    memory: u64,
-    /// Memory no cell holds, in bytes, and when it passes.
-    surge: Option<(u64, Time)>,
-    /// Its readiness and its claim on the drain token.
-    drain: drain::ProcDrain,
-}
-
-impl Process {
-    fn new(name: &str, mono_base: u64, config: Config) -> Self {
-        Self {
-            state: State::new(name.to_string(), config),
-            halting: false,
-            paused_until: None,
-            suspended_at: None,
-            mono_base,
-            timers: BTreeMap::new(),
-            next_ordinal: 0,
-            replicas: BTreeMap::new(),
-            swapped: BTreeSet::new(),
-            tails: BTreeMap::new(),
-            node_proof_ms: 0,
-            ownership_proofs: BTreeSet::new(),
-            published: BTreeMap::new(),
-            pending: BTreeMap::new(),
-            shutdown: None,
-            prepared: Vec::new(),
-            restoring: BTreeSet::new(),
-            adoptions: BTreeMap::new(),
-            sockets: BTreeMap::new(),
-            generation: 0,
-            alarms: ProcAlarms::default(),
-            waker: ProcWaker::default(),
-            isolates: isolates::Pool::default(),
-            watch: Watch::default(),
-            drain_grace: None,
-            deploy_age: None,
-            log: None,
-            memory: 0,
-            surge: None,
-            drain: drain::ProcDrain::default(),
-        }
-    }
-}
-
-/// What a request id stands for. One counter mints every id a process
-/// gives its core, so one map holds them, and a completion finds its kind by
-/// one lookup.
-enum Pending {
-    /// A client's request, or a forward of one.
-    Client(Req),
-    /// A handler's call to a third party, held at the output gate.
-    Gate(Gate),
-    /// A donor's offer the core is deciding on.
-    Offer(Offer),
-    /// An operator eviction the core has not answered yet, and its cell.
-    Eviction(String),
-    /// A Worker request waiting for the core to pick an isolate.
-    Worker,
-}
-
-impl Process {
-    fn client(&self, request: RequestId) -> Option<&Req> {
-        match self.pending.get(&request)? {
-            Pending::Client(req) => Some(req),
-            _ => None,
-        }
-    }
-
-    fn client_mut(&mut self, request: RequestId) -> Option<&mut Req> {
-        match self.pending.get_mut(&request)? {
-            Pending::Client(req) => Some(req),
-            _ => None,
-        }
-    }
-
-    fn take_client(&mut self, request: RequestId) -> Option<Req> {
-        self.client(request)?;
-        match self.pending.remove(&request) {
-            Some(Pending::Client(req)) => Some(req),
-            _ => unreachable!(),
-        }
-    }
-
-    fn gate(&self, request: RequestId) -> Option<&Gate> {
-        match self.pending.get(&request)? {
-            Pending::Gate(gate) => Some(gate),
-            _ => None,
-        }
-    }
-
-    fn take_gate(&mut self, request: RequestId) -> Option<Gate> {
-        self.gate(request)?;
-        match self.pending.remove(&request) {
-            Some(Pending::Gate(gate)) => Some(gate),
-            _ => unreachable!(),
-        }
-    }
-
-    fn offers(&self) -> impl Iterator<Item = (RequestId, &Offer)> {
-        self.pending.iter().filter_map(|(request, p)| match p {
-            Pending::Offer(offer) => Some((*request, offer)),
-            _ => None,
-        })
-    }
-
-    fn take_offer(&mut self, request: RequestId) -> Option<Offer> {
-        match self.pending.get(&request)? {
-            Pending::Offer(_) => match self.pending.remove(&request) {
-                Some(Pending::Offer(offer)) => Some(offer),
-                _ => unreachable!(),
-            },
-            _ => None,
-        }
-    }
-
-    fn take_eviction(&mut self, request: RequestId) -> Option<String> {
-        match self.pending.get(&request)? {
-            Pending::Eviction(_) => match self.pending.remove(&request) {
-                Some(Pending::Eviction(cell)) => Some(cell),
-                _ => unreachable!(),
-            },
-            _ => None,
-        }
-    }
-
-    fn take_worker(&mut self, request: RequestId) -> bool {
-        let worker = matches!(self.pending.get(&request), Some(Pending::Worker));
-        if worker {
-            self.pending.remove(&request);
-        }
-        worker
-    }
 }
 
 pub struct World {
@@ -534,6 +311,12 @@ pub struct World {
     lost_rng: Rng,
     /// When, where and which heap the shell condemns.
     condemn_rng: Rng,
+    /// A forward's connection to its ingress breaks once its handler runs
+    /// (`Faults::ambiguous_forwards`).
+    forward_breaks: faults::Chance,
+    /// An applied release is reported as failed
+    /// (`Faults::misreported_releases`).
+    release_misreports: faults::Chance,
     checker: Checker,
     stats: Stats,
     hash: Fnv,
@@ -553,6 +336,29 @@ pub struct World {
     probes: [u64; Probe::COUNT],
     cell_names: Vec<String>,
     panic: Option<String>,
+    /// Every fault so far, by the node it touched, or `None` for the
+    /// bucket: (node, from, until). Recorded, never drawn: the liveness
+    /// monitors excuse what overlaps them (`judges.rs`).
+    fault_spans: Vec<(Option<usize>, Time, Time)>,
+    /// Lost records whose live owner's repair is being judged.
+    lost_watch: Vec<LostWatch>,
+    /// Dead owners' cells whose takeover is being judged.
+    takeovers: Vec<TakeoverWatch>,
+    /// What the extras draw while the run goes on (`extras.rs`).
+    extra_rngs: extras::Rngs,
+    /// Nodes that left for good, while their departure is judged.
+    departures: Vec<extras::Departure>,
+    /// The tail cells' names (`ExtraPlan::many_cells`).
+    tail_names: Vec<String>,
+    /// Distinct cells each ingress forwarded, with the tail on.
+    forwarded_cells: BTreeMap<usize, BTreeSet<String>>,
+    /// When an operator act last reached each node: the quiet-failure
+    /// excuse.
+    operator_acts: BTreeMap<usize, Time>,
+    /// The error kind each client request failed with, until it settles.
+    op_errors: BTreeMap<u64, RequestError>,
+    /// How every client request ended (`Outcome::answers`).
+    answers: Vec<(u64, Answer)>,
 }
 
 impl World {
@@ -577,6 +383,10 @@ impl World {
         let condemn_rng = master.fork();
         // Forked after every other stream, so it shifts none of them.
         let storage_failure = faults::Chance::new(config.faults.storage_failures, &mut master);
+        // Each forked after the one before it, so it shifts none of them.
+        let forward_breaks = faults::Chance::new(config.faults.ambiguous_forwards, &mut master);
+        let release_misreports =
+            faults::Chance::new(config.faults.misreported_releases, &mut master);
         let skew = config.faults.max_skew_ms;
         let machines = (0..config.nodes)
             .map(|index| Machine::new(index, fault_rng.range(0, 2 * skew) as i64 - skew as i64))
@@ -584,7 +394,11 @@ impl World {
         let core = core_config(&config);
         let store = Store::new(config.mutation);
         let cell_names = (0..config.cells).map(|c| format!("c{c}")).collect();
-        let checker = Checker::new(config.faults.clocks_can_disagree());
+        let checker = Checker::new(config.clocks_can_disagree());
+        // Seeded apart from `master`, so they shift none of its streams.
+        let extra_rngs = extras::Rngs::new(seed);
+        let tail_cells = config.extras.many_cells.map_or(0, |tail| tail.cells);
+        let tail_names = (0..tail_cells).map(|c| format!("t{c}")).collect();
         Self {
             seed,
             config,
@@ -617,6 +431,8 @@ impl World {
             background_rng,
             lost_rng,
             condemn_rng,
+            forward_breaks,
+            release_misreports,
             checker,
             stats: Stats::default(),
             coverage: Coverage::new(),
@@ -631,6 +447,16 @@ impl World {
             recoveries: BTreeMap::new(),
             next_recovery: 0,
             panic: None,
+            fault_spans: Vec::new(),
+            lost_watch: Vec::new(),
+            takeovers: Vec::new(),
+            extra_rngs,
+            departures: Vec::new(),
+            tail_names,
+            forwarded_cells: BTreeMap::new(),
+            operator_acts: BTreeMap::new(),
+            op_errors: BTreeMap::new(),
+            answers: Vec::new(),
         }
     }
 
@@ -688,13 +514,28 @@ impl World {
     }
 
     fn mono(&self, node: usize) -> u64 {
-        self.machines[node].proc().mono_base + mono_ms(self.config.faults.slow_mono_clock, self.t)
+        // Wrapping: a low origin (`ExtraPlan::low_mono`) is below
+        // the simulated time a later process starts at, so its base is
+        // "negative". The clock itself never goes below its origin.
+        (self.machines[node].proc().mono_base).wrapping_add(mono_ms(self.slow_mono(node), self.t))
     }
 
-    /// How long the agenda takes for a process's monotonic clock to move
-    /// by `mono_ms`.
-    fn agenda_ms(&self, mono_ms: u64) -> u64 {
-        if self.config.faults.slow_mono_clock {
+    /// Whether the monotonic clock of `node`'s processes runs slow: every
+    /// node's with `Faults::slow_mono_clock`, one machine's with
+    /// `ExtraPlan::slow_mono`.
+    fn slow_mono(&self, node: usize) -> bool {
+        self.config.faults.slow_mono_clock
+            || self
+                .config
+                .extras
+                .slow_mono
+                .is_some_and(|slow| slow.node == node)
+    }
+
+    /// How long the agenda takes for the monotonic clock of `node`'s
+    /// process to move by `mono_ms`.
+    fn agenda_ms(&self, node: usize, mono_ms: u64) -> u64 {
+        if self.slow_mono(node) {
             4 * mono_ms
         } else {
             mono_ms
@@ -711,6 +552,7 @@ impl World {
         self.start_lost_records();
         self.start_operator();
         self.start_liveness();
+        self.start_extras();
         while let Some(((t, _), item)) = self.agenda.pop_first() {
             self.t = t;
             if matches!(item, Item::End) {
@@ -789,6 +631,10 @@ impl World {
             Item::Probe => self.probe(),
             Item::Audit => self.audit(),
             Item::GoalSend { goal } => self.goal_send(goal),
+            Item::Depart => self.depart(),
+            Item::DepartureJudged { departure } => self.judge_departure(departure),
+            Item::Join => self.join_fleet(),
+            Item::CalmCrash => self.calm_crash(),
             Item::End => {}
         }
     }
@@ -857,7 +703,8 @@ impl World {
                 _ => None,
             };
             let who = self.who(node);
-            let asked = self.checker.core_asked(&who, &event);
+            let state = &self.machines[node].proc().state;
+            let asked = (self.checker).core_asked(&who, &event, |op| state.cell_op_indexed(op));
             let state = &mut self.machines[node].proc_mut().state;
             let effects = on_event(state, event);
             (self.checker).core_answered(self.t, &who, asked, &effects, &state.ledger());
@@ -871,6 +718,8 @@ impl World {
             }
             for effect in effects {
                 self.record(node, "->", &effect);
+                self.judge_authority(node, &effect);
+                self.count_bucket_work(node, &effect);
                 self.execute(node, effect, &mut queue);
             }
             if self.machines[node]
@@ -969,11 +818,13 @@ impl World {
             authoritative,
             trace: self.trace,
             panic: self.panic,
-            violations: self.checker.violations,
-            watched: self.checker.watched,
+            violations: self.checker.reports.violations,
+            watched: self.checker.reports.watched,
             stats: self.stats,
             coverage: self.coverage,
             probes: self.probes,
+            extras: self.config.extras.extras(),
+            answers: self.answers,
         }
     }
 }
@@ -997,7 +848,10 @@ fn core_config(config: &SimConfig) -> Config {
         owner_log_recovery_attempts: config.log_recovery_attempts,
         alarm_resident_ms: config.alarm_resident_ms,
         idle_evict_ms: config.idle_evict_ms,
-        pressure: pressure::PressureConfig::from_limits(config.memory.map(|m| m.total), None),
+        pressure: pressure::PressureConfig::from_limits(
+            config.memory_model().map(|m| m.total),
+            None,
+        ),
     }
 }
 

@@ -156,6 +156,8 @@ async fn recover_predecessor(
     // predecessor lease has expired by the retry.
     let ttl_backoff = std::time::Duration::from_millis(ttl_ms.max(1_000));
     let mut recovered = Ok(());
+    #[cfg(celld_internal_tests)]
+    let mut attempts = 0;
     // A boot waits behind a peer's live recovery claim and takes it over
     // only once its heartbeat is stale, so one attempt can legitimately
     // last as long as the peer's gather. The bound is a backstop against a
@@ -167,6 +169,16 @@ async fn recover_predecessor(
         )
         .await
         .unwrap_or_else(|_| Err(anyhow::anyhow!("predecessor recovery timed out")));
+        #[cfg(celld_internal_tests)]
+        {
+            attempts = attempt;
+            if let Err(error) = &recovered {
+                crate::asyncrt::shell_note(|| crate::asyncrt::ShellNote::BootRecoveryFailed {
+                    attempt,
+                    error: format!("{error:#}"),
+                });
+            }
+        }
         if recovered.is_ok() || attempt == 4 {
             break;
         }
@@ -180,6 +192,11 @@ async fn recover_predecessor(
         }
         crate::asyncrt::sleep(ttl_backoff.saturating_mul(attempt)).await;
     }
+    #[cfg(celld_internal_tests)]
+    crate::asyncrt::shell_note(|| crate::asyncrt::ShellNote::BootRecoveryEnded {
+        attempts,
+        recovered: recovered.is_ok(),
+    });
     match recovered {
         Ok(()) => Ok(RecoveredLog(manager)),
         Err(error) => Err(anyhow::anyhow!(

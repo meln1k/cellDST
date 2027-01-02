@@ -31,6 +31,9 @@ pub(crate) enum IdKind {
     WebSocket = 1,
     SqlCursor = 2,
     ListCursor = 3,
+    /// A parked tunneled 101, which the caller's script holds as
+    /// `WsTarget::tunnel` until it returns or accepts the socket.
+    TunnelUpgrade = 4,
 }
 
 /// One sequence of opaque ids, each in 1..=2^52 and none repeated.

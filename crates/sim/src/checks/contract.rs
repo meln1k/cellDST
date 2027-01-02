@@ -17,17 +17,34 @@ use celld_logic::{
     StopCause,
 };
 
-use super::{ledger, Checker, Hits, Installed};
+mod books;
+
+use super::{ledger, Checker, Hits, Installed, Watched};
+use books::{Evictions, Ops, Outputs, Requests, Runtimes};
 
 impl Checker {
     /// The core of process `who` is about to take `event`. What the event
     /// itself proves, `core_answered` needs for the same step.
-    pub fn core_asked(&mut self, who: &str, event: &Event) -> Asked {
+    /// `indexed` tells whether the core indexes an operation as an
+    /// in-flight cell operation before the step (`State::cell_op_indexed`).
+    pub fn core_asked(
+        &mut self,
+        who: &str,
+        event: &Event,
+        indexed: impl Fn(OpId) -> bool,
+    ) -> Asked {
         // Not `entry`, which would allocate a key at every event.
         if !self.cores.contains_key(who) {
             self.cores.insert(who.to_string(), Core::default());
         }
-        self.cores.get_mut(who).expect("inserted").asked(event)
+        let mut asked = self.cores.get_mut(who).expect("inserted").asked(event);
+        if let Event::OwnerReleased { op, .. }
+        | Event::OwnerCasCompleted { op, .. }
+        | Event::OwnerRepaired { op, .. } = event
+        {
+            asked.completed = indexed(*op).then_some(*op);
+        }
+        asked
     }
 
     /// The core of process `who` took the event `core_asked` was told of,
@@ -47,19 +64,29 @@ impl Checker {
             installed: &self.installed,
             restorers: &mut self.restorers,
         };
-        let mut hits = Hits {
-            at_ms: t,
-            violations: &mut self.violations,
-            watched: &mut self.watched,
-            keys: &mut self.watched_keys,
-        };
+        let mut hits = self.reports.at(t);
         for effect in effects {
             core.answered(who, &mut fleet, ledger, asked, effect, &mut hits);
         }
         if effects.iter().any(|e| matches!(e, Effect::Halt { .. })) {
             core.halted(who, &mut hits);
         }
+        if let Some(op) = asked.completed.filter(|_| !ledger.fenced) {
+            reply_consumed(who, ledger, op, &mut hits);
+        }
         ledger::judge(who, ledger, &core.requests.offers, &mut hits);
+    }
+}
+
+impl Checker {
+    /// Watched, once the fleet is quiet: the bookkeeping of `who`'s core
+    /// holds only live work (`ledger::live_work`).
+    pub fn core_quiet(&mut self, t: u64, who: &str, ledger: &Ledger<'_>) {
+        let Some(core) = self.cores.get(who) else {
+            return;
+        };
+        let mut hits = self.reports.at(t);
+        ledger::live_work(who, ledger, &core.runtime_ops, &mut hits);
     }
 }
 
@@ -70,6 +97,9 @@ pub struct Asked {
     proving: bool,
     /// It reports this eviction proof successful.
     proved: Option<OpId>,
+    /// It completes this release, claim or repair, which the core indexed
+    /// as an in-flight cell operation before the step.
+    completed: Option<OpId>,
 }
 
 /// One process's core as its shell has seen it: what it was asked and what
@@ -84,6 +114,8 @@ pub(super) struct Core {
     /// The newest epoch through which the core discarded each cell's live
     /// databases (`Effect::DiscardLocal`).
     discarded: BTreeMap<String, Epoch>,
+    /// The starts and publishes the shell has yet to report.
+    runtime_ops: BTreeSet<OpId>,
 }
 
 impl Core {
@@ -120,6 +152,10 @@ impl Core {
             }
             Event::RuntimeStarted { op, result, .. } => {
                 self.runtimes.started(*op, result.is_ok());
+                self.runtime_ops.remove(op);
+            }
+            Event::Published { op, .. } => {
+                self.runtime_ops.remove(op);
             }
             Event::AlarmFinished { op, cell, .. } => self.runtimes.handler_ended(cell, *op),
             // Nothing these ask or report is part of the contract. Listed
@@ -148,7 +184,6 @@ impl Core {
             | Event::SuccessorAdopted { .. }
             | Event::RestoreCompleted { .. }
             | Event::GenerationChanged { .. }
-            | Event::Published { .. }
             | Event::RuntimeStopped { .. }
             | Event::RuntimeStopFailed { .. }
             | Event::RuntimeStopCancelled { .. }
@@ -185,7 +220,7 @@ impl Core {
                 match (result, cell) {
                     (Ok(Route::Local), Some(cell)) => {
                         let what = || format!("a local route for {cell}");
-                        granted(who, ledger, "local-route-unauthoritative", what, hits);
+                        granted(who, ledger, Watched::LocalRouteUnauthoritative, what, hits);
                         self.outputs.ran(*request, cell);
                     }
                     (Ok(Route::Remote { node, epoch, .. }), Some(cell)) => {
@@ -198,7 +233,7 @@ impl Core {
                 self.requests.routed(who, *request, hits);
                 if let Some(route) = route {
                     let what = || format!("a Worker route on {}", route.cell);
-                    granted(who, ledger, "worker-route-unauthoritative", what, hits);
+                    granted(who, ledger, Watched::WorkerRouteUnauthoritative, what, hits);
                     self.outputs.ran(*request, &route.cell);
                 }
             }
@@ -216,13 +251,17 @@ impl Core {
                     // successor restores what the output reveals.
                     if !asked.proving {
                         let what = || format!("request {request}'s {channel} output");
-                        granted(who, ledger, "output-unauthoritative", what, hits);
+                        granted(who, ledger, Watched::OutputUnauthoritative, what, hits);
                     }
                     self.outputs.acknowledged(who, *request, channel, hits);
                 }
             }
             Effect::StartRuntime { op, cell, epoch } => {
                 self.runtimes.start(who, *op, cell, *epoch, hits);
+                self.runtime_ops.insert(*op);
+            }
+            Effect::Publish { op, .. } => {
+                self.runtime_ops.insert(*op);
             }
             Effect::StopRuntime {
                 cell, epoch, cause, ..
@@ -236,7 +275,7 @@ impl Core {
             }
             Effect::FireAlarm { op, cell, .. } => {
                 let what = || format!("{cell}'s alarm");
-                granted(who, ledger, "alarm-unauthoritative", what, hits);
+                granted(who, ledger, Watched::AlarmUnauthoritative, what, hits);
                 self.runtimes.fired(who, *op, cell, hits);
             }
             Effect::CancelCellActivity { cell, alarm, .. } => {
@@ -250,7 +289,7 @@ impl Core {
                 let below = spec.epoch.checked_sub(1);
                 if spec.resume_local && below.is_some_and(|e| self.discarded.get(cell) >= Some(&e))
                 {
-                    hits.hit("resume-discarded", format!("{who} {cell}"), || {
+                    hits.hit(Watched::ResumeDiscarded, format!("{who} {cell}"), || {
                         format!(
                             "{who} resumes {cell} at epoch {} over the database it discarded",
                             spec.epoch
@@ -282,6 +321,9 @@ impl Core {
             Effect::VerifyOwnership { op, .. } => self.ops.verified(who, *op, hits),
             Effect::AbandonEvictionStop { op, .. } => self.ops.abandoned(who, *op, hits),
             Effect::ReconcileWakeEntry { cell, .. } => reconciled(who, ledger, cell, hits),
+            Effect::ReleaseOwner { cell, epoch, .. } => {
+                released_during_repair(who, ledger, cell, *epoch, hits);
+            }
             Effect::CasOwner {
                 cell,
                 guard,
@@ -307,9 +349,7 @@ impl Core {
             | Effect::ReadNodeLease { .. }
             | Effect::RecoverNodeLog { .. }
             | Effect::ReadCapacityPeers { .. }
-            | Effect::ReleaseOwner { .. }
             | Effect::AdoptReleased { .. }
-            | Effect::Publish { .. }
             | Effect::CloseWebSocket { .. } => {}
         }
     }
@@ -319,12 +359,12 @@ impl Core {
     /// proof must find nothing left to acknowledge (`fence`).
     fn halted(&self, who: &str, hits: &mut Hits<'_>) {
         if let Some(request) = self.requests.open.first() {
-            hits.hit("fence-incomplete", who.to_string(), || {
+            hits.hit(Watched::FenceIncomplete, who.to_string(), || {
                 format!("{who} halted with request {request} unanswered")
             });
         }
         if let Some((request, channel)) = self.outputs.held.first() {
-            hits.hit("fence-incomplete", who.to_string(), || {
+            hits.hit(Watched::FenceIncomplete, who.to_string(), || {
                 format!("{who} halted holding request {request}'s {channel} output")
             });
         }
@@ -378,7 +418,7 @@ fn issued_op(effect: &Effect) -> Option<OpId> {
 fn granted(
     who: &str,
     ledger: &Ledger<'_>,
-    kind: &'static str,
+    kind: Watched,
     what: impl FnOnce() -> String,
     hits: &mut Hits<'_>,
 ) {
@@ -394,7 +434,7 @@ fn granted(
 /// (`refuse_new_ownership_during_drain`).
 fn claimed(who: &str, ledger: &Ledger<'_>, cell: &str, hits: &mut Hits<'_>) {
     if ledger.draining {
-        hits.hit("claim-while-draining", format!("{who} {cell}"), || {
+        hits.hit(Watched::ClaimWhileDraining, format!("{who} {cell}"), || {
             format!("{who} claimed {cell} from another owner or none while draining")
         });
     }
@@ -416,9 +456,53 @@ fn reconciled(who: &str, ledger: &Ledger<'_>, cell: &str, hits: &mut Hits<'_>) {
         )
     );
     if !held {
-        hits.hit("wake-reconciled-unowned", format!("{who} {cell}"), || {
-            format!("{who} reconciled {cell}'s wake entry while holding it in {phase:?}")
+        hits.hit(
+            Watched::WakeReconciledUnowned,
+            format!("{who} {cell}"),
+            || format!("{who} reconciled {cell}'s wake entry while holding it in {phase:?}"),
+        );
+    }
+}
+
+/// **A cell op's reply is consumed.** The step that delivers the
+/// completion of a release, a claim or a repair the core indexed as in
+/// flight consumes the index entry with it. One still indexed after its own
+/// completion had its slot overwritten while it was in flight
+/// (`take_cell_op`), and stays indexed for good. Meaningful unvalidated:
+/// with validation on, `State::validate` stops the run at the overwrite.
+fn reply_consumed(who: &str, ledger: &Ledger<'_>, op: OpId, hits: &mut Hits<'_>) {
+    if let Some(cell) = ledger.cell_ops.get(&op) {
+        hits.hit(Watched::CellOpReplyDropped, format!("{who} {op}"), || {
+            format!("{who} took the completion of operation {op} on {cell} and left it indexed")
         });
+    }
+}
+
+/// **No release before the owner's own repair lands.** While this node's
+/// write of its own lost record back is in flight (`Cell::restoring`), no
+/// release of the record starts: a release landing first finds no record
+/// and misses, and the repair then names this node after it gave the cell
+/// up (`may_release`). A release after the repair definitely failed clears
+/// the repair in the same step, so the books after it show none.
+fn released_during_repair(
+    who: &str,
+    ledger: &Ledger<'_>,
+    cell: &str,
+    epoch: Epoch,
+    hits: &mut Hits<'_>,
+) {
+    let repair = ledger.cell(cell).and_then(|c| c.repair_op);
+    if let Some(repair) = repair {
+        hits.hit(
+            Watched::ReleaseDuringOwnRepair,
+            format!("{who} {cell}"),
+            || {
+                format!(
+                "{who} releases {cell} epoch {epoch} while its own repair (operation {repair}) \
+                 of the lost record is in flight"
+            )
+            },
+        );
     }
 }
 
@@ -453,12 +537,16 @@ impl Fleet<'_> {
         let claimed =
             || (self.claims).contains(&(cell.to_string(), epoch, node.to_string())) || repaired();
         if epoch > 0 && !claimed() {
-            hits.hit("route-unclaimed", format!("{who} {cell} {epoch}"), || {
-                format!(
-                    "{who} routed request {request} for {cell} to {node} at epoch {epoch}, \
+            hits.hit(
+                Watched::RouteUnclaimed,
+                format!("{who} {cell} {epoch}"),
+                || {
+                    format!(
+                        "{who} routed request {request} for {cell} to {node} at epoch {epoch}, \
                      which no claim of {node} installed"
-                )
-            });
+                    )
+                },
+            );
         }
     }
 
@@ -470,9 +558,15 @@ impl Fleet<'_> {
         let key = (cell.to_string(), epoch);
         match self.restorers.get(&key) {
             Some(first) => {
-                hits.hit("epoch-restored-twice", format!("{cell} {epoch}"), || {
-                    format!("{who} restores {cell} epoch {epoch}, which {first} already restored")
-                });
+                hits.hit(
+                    Watched::EpochRestoredTwice,
+                    format!("{cell} {epoch}"),
+                    || {
+                        format!(
+                            "{who} restores {cell} epoch {epoch}, which {first} already restored"
+                        )
+                    },
+                );
             }
             None => {
                 self.restorers.insert(key, who.to_string());
@@ -481,594 +575,5 @@ impl Fleet<'_> {
     }
 }
 
-/// The requests a shell sent its core.
-#[derive(Default)]
-struct Requests {
-    /// The cell of every request sent: none for a Worker request.
-    cells: BTreeMap<RequestId, Option<String>>,
-    /// The requests neither routed nor cancelled yet, and those routed.
-    open: BTreeSet<RequestId>,
-    answered: BTreeSet<RequestId>,
-    /// The handoff offers the shell has yet to cancel. It cancels every
-    /// offer once the offer is decided, routed or not (`accept_handoff`),
-    /// and the cancellation drops what the core still remembers of it.
-    offers: BTreeSet<RequestId>,
-}
-
-impl Requests {
-    fn sent(&mut self, request: RequestId, cell: Option<&String>) {
-        self.cells.insert(request, cell.cloned());
-        self.open.insert(request);
-    }
-
-    fn cancelled(&mut self, request: RequestId) {
-        self.open.remove(&request);
-        self.offers.remove(&request);
-    }
-
-    /// **A request is routed once**, and only a request the shell sent:
-    /// the shell hands the route to exactly one caller. Returns the
-    /// request's cell.
-    fn routed(&mut self, who: &str, request: RequestId, hits: &mut Hits<'_>) -> Option<&str> {
-        self.open.remove(&request);
-        let Some(cell) = self.cells.get(&request) else {
-            hits.hit("answer-unasked", format!("{who} {request}"), || {
-                format!("{who} routed request {request}, which no shell sent it")
-            });
-            return None;
-        };
-        if !self.answered.insert(request) {
-            hits.hit("answered-twice", format!("{who} {request}"), || {
-                format!("{who} routed request {request} a second time")
-            });
-        }
-        cell.as_deref()
-    }
-}
-
-/// The outputs a shell holds for its core, and the runtime each request
-/// ran on.
-#[derive(Default)]
-struct Outputs {
-    /// The outputs held: (request, channel).
-    held: BTreeSet<(RequestId, &'static str)>,
-    /// Each locally routed request's cell, and how often that cell's
-    /// runtime had stopped here when the request was routed.
-    runs: BTreeMap<RequestId, (String, u64)>,
-    stops: BTreeMap<String, u64>,
-}
-
-impl Outputs {
-    /// The core routed `request` to `cell`'s runtime here.
-    fn ran(&mut self, request: RequestId, cell: &str) {
-        let stops = self.stops.get(cell).copied().unwrap_or(0);
-        self.runs.insert(request, (cell.to_string(), stops));
-    }
-
-    fn stopped(&mut self, cell: &str) {
-        *self.stops.entry(cell.to_string()).or_default() += 1;
-    }
-
-    /// **A release answers a held output**, once (`Effect::Release`).
-    fn released(
-        &mut self,
-        who: &str,
-        request: RequestId,
-        channel: &'static str,
-        hits: &mut Hits<'_>,
-    ) {
-        if !self.held.remove(&(request, channel)) {
-            hits.hit("release-unheld", format!("{who} {request}"), || {
-                format!("{who} released request {request}'s {channel} output, which no shell held")
-            });
-        }
-    }
-
-    /// **Nothing is acknowledged past its runtime.** A stop of any kind
-    /// fails or cancels what the runtime had in flight, so an output is
-    /// released as proven only while the runtime that produced it still
-    /// runs here.
-    fn acknowledged(&self, who: &str, request: RequestId, channel: &str, hits: &mut Hits<'_>) {
-        let stopped = (self.runs.get(&request))
-            .map(|(cell, stops)| (cell, self.stops.get(cell).copied().unwrap_or(0) - stops));
-        let fault = match stopped {
-            Some((_, 0)) => return,
-            Some((cell, stops)) => {
-                format!(" after {cell}'s runtime had stopped {stops} time(s) under it")
-            }
-            None => ", though it never routed the request locally".to_string(),
-        };
-        hits.hit("ack-after-stop", format!("{who} {request}"), || {
-            format!("{who} released request {request}'s {channel} output as proven{fault}")
-        });
-    }
-}
-
-/// The runtime each cell has on a process, and the alarm handler it runs.
-#[derive(Default)]
-struct Runtimes {
-    /// The start of the runtime each cell has here.
-    running: BTreeMap<String, OpId>,
-    /// The starts the shell has yet to report, with their cells.
-    starting: BTreeMap<OpId, String>,
-    /// The alarm handler each cell runs here: fired, and neither finished
-    /// nor cancelled, with its runtime still up.
-    firing: BTreeMap<String, OpId>,
-}
-
-impl Runtimes {
-    /// **One runtime per cell.** The core starts a cell's runtime only
-    /// once the last one it started here has stopped or failed to start
-    /// (`runtime_start_timed_out`).
-    fn start(&mut self, who: &str, op: OpId, cell: &str, epoch: Epoch, hits: &mut Hits<'_>) {
-        self.starting.insert(op, cell.to_string());
-        if let Some(first) = self.running.insert(cell.to_string(), op) {
-            hits.hit("runtime-duplicated", format!("{who} {cell}"), || {
-                format!(
-                    "{who} started {cell} at epoch {epoch} (operation {op}) over the runtime \
-                     operation {first} started"
-                )
-            });
-        }
-    }
-
-    /// The shell reported start `op`. One that failed left no runtime.
-    fn started(&mut self, op: OpId, ok: bool) {
-        if let Some(cell) = self.starting.remove(&op) {
-            if !ok && self.running.get(&cell) == Some(&op) {
-                self.running.remove(&cell);
-            }
-        }
-    }
-
-    fn stopped(&mut self, cell: &str) {
-        self.running.remove(cell);
-        self.firing.remove(cell);
-    }
-
-    /// **One alarm handler per cell.** The core fires a cell's alarm only
-    /// once the handler it last fired there has finished, was cancelled,
-    /// or went with its runtime (`AlarmState::Firing`).
-    fn fired(&mut self, who: &str, op: OpId, cell: &str, hits: &mut Hits<'_>) {
-        if let Some(first) = self.firing.insert(cell.to_string(), op) {
-            hits.hit("alarm-overlap", format!("{who} {cell}"), || {
-                format!(
-                    "{who} fired {cell}'s alarm (operation {op}) while the handler operation \
-                     {first} fired still ran"
-                )
-            });
-        }
-    }
-
-    /// The handler `op` fired on `cell` finished or was cancelled.
-    fn handler_ended(&mut self, cell: &str, op: OpId) {
-        if self.firing.get(cell) == Some(&op) {
-            self.firing.remove(cell);
-        }
-    }
-}
-
-/// The evictions a core runs: the proofs it asked for, and the operators
-/// it owes an answer.
-#[derive(Default)]
-struct Evictions {
-    /// The cell epoch each eviction proof was asked for.
-    proofs: BTreeMap<OpId, (String, Epoch)>,
-    /// The operator evictions the core admitted and has not finished.
-    admitted: BTreeSet<RequestId>,
-}
-
-impl Evictions {
-    /// **An eviction stops only a proven cell.** The stop of a voluntary
-    /// eviction comes from the step that took its successful durability
-    /// proof, of this cell epoch (`Effect::EnsureDurable`): nothing can
-    /// commit between. `proved` is the eviction proof that step reported.
-    fn stopped(
-        &self,
-        who: &str,
-        proved: Option<OpId>,
-        cell: &str,
-        epoch: Epoch,
-        hits: &mut Hits<'_>,
-    ) {
-        let proven = (proved.and_then(|op| self.proofs.get(&op)))
-            .is_some_and(|(proved, at)| proved == cell && *at == epoch);
-        if !proven {
-            hits.hit("evicted-unproven", format!("{who} {cell} {epoch}"), || {
-                format!(
-                    "{who} stopped {cell} epoch {epoch} for an eviction outside the step that \
-                     proved it durable"
-                )
-            });
-        }
-    }
-
-    /// **An eviction's caller hears once**, and only one the core admitted
-    /// as pending (`eviction_notifications`).
-    fn finished(&mut self, who: &str, request: RequestId, hits: &mut Hits<'_>) {
-        if !self.admitted.remove(&request) {
-            hits.hit("eviction-unadmitted", format!("{who} {request}"), || {
-                format!(
-                    "{who} finished eviction request {request}, which it had not admitted as \
-                     pending"
-                )
-            });
-        }
-    }
-}
-
-/// The operation ids a core has issued.
-///
-/// **Every effect is versioned.** An operation id names one effect: a
-/// completion finds its operation by it, and a stale one finds nothing
-/// (`Effect`). So no effect carries an id a second time, and the two
-/// effects that name an operation name one already issued, except an
-/// ownership read that opens its own gate.
-#[derive(Default)]
-struct Ops {
-    ids: BTreeSet<OpId>,
-    /// Those of the output gate's barriers (`Effect::AwaitDurable`, or an
-    /// `Effect::VerifyOwnership` that opens one).
-    gates: BTreeSet<OpId>,
-}
-
-impl Ops {
-    fn issued(&mut self, who: &str, op: OpId, effect: &Effect, hits: &mut Hits<'_>) {
-        if !self.ids.insert(op) {
-            hits.hit("stale-op", format!("{who} {op}"), || {
-                format!("{who} issued operation {op} a second time: {effect:?}")
-            });
-        }
-    }
-
-    /// An ownership read either follows a gate's durability proof, under
-    /// the gate's id, or opens an ownership-only gate under a new one.
-    fn verified(&mut self, who: &str, op: OpId, hits: &mut Hits<'_>) {
-        if self.gates.contains(&op) {
-            return;
-        }
-        if self.ids.insert(op) {
-            self.gates.insert(op);
-            return;
-        }
-        hits.hit("stale-op", format!("{who} {op}"), || {
-            format!("{who} verifies ownership under operation {op}, which is no gate")
-        });
-    }
-
-    fn abandoned(&self, who: &str, op: OpId, hits: &mut Hits<'_>) {
-        if !self.ids.contains(&op) {
-            hits.hit("stale-op", format!("{who} {op}"), || {
-                format!("{who} abandons stop {op}, which it never issued")
-            });
-        }
-    }
-}
-
 #[cfg(test)]
-mod tests {
-    use celld_logic::wake::AlarmSnapshot;
-    use celld_logic::{
-        Channel, EvictSuccess, Failure, HaltReason, OwnershipBasis, RestoreSpec, RuntimeFailure,
-        WorkerRoute,
-    };
-
-    use super::super::ledger::tests::Books;
-    use super::*;
-
-    const WHO: &str = "n0#1";
-
-    /// A core's step that leaves `books`: the event it took and the
-    /// effects it returned.
-    fn step_leaving(checker: &mut Checker, books: &Books, event: Event, effects: &[Effect]) {
-        let asked = checker.core_asked(WHO, &event);
-        checker.core_answered(0, WHO, asked, effects, &books.ledger());
-    }
-
-    /// A step that leaves the books in order.
-    fn step(checker: &mut Checker, event: Event, effects: &[Effect]) {
-        step_leaving(checker, &Books::default(), event, effects);
-    }
-
-    fn request(request: RequestId) -> Event {
-        let cell = "c0".to_string();
-        Event::Request { request, cell }
-    }
-
-    fn local(request: RequestId) -> Effect {
-        let result = Ok(Route::Local);
-        Effect::Complete { request, result }
-    }
-
-    fn output(request: RequestId) -> Event {
-        Event::Output {
-            request,
-            channel: Channel::Response,
-            position: None,
-            observed: None,
-            epoch: None,
-        }
-    }
-
-    fn release(request: RequestId) -> Effect {
-        Effect::Release {
-            request,
-            channel: Channel::Response,
-            result: Ok(OwnershipBasis::Read),
-        }
-    }
-
-    fn start(op: OpId) -> Effect {
-        let (cell, epoch) = ("c0".to_string(), 1);
-        Effect::StartRuntime { op, cell, epoch }
-    }
-
-    fn stop(op: OpId, cause: StopCause) -> Effect {
-        Effect::StopRuntime {
-            op,
-            cell: "c0".to_string(),
-            epoch: 1,
-            cause,
-            bounded: false,
-        }
-    }
-
-    fn restore(op: OpId) -> Effect {
-        Effect::Restore {
-            op,
-            cell: "c0".to_string(),
-            spec: RestoreSpec {
-                epoch: 1,
-                fresh: true,
-                took_over: false,
-                resume_local: false,
-                prior: None,
-            },
-        }
-    }
-
-    fn fire(op: OpId) -> Effect {
-        Effect::FireAlarm {
-            op,
-            cell: "c0".to_string(),
-            epoch: 1,
-            scheduled_ms: 0,
-        }
-    }
-
-    /// The steps of one process: each event, and the effects the core
-    /// returned for it.
-    type Steps = Vec<(Event, Vec<Effect>)>;
-
-    const EVICT: StopCause = StopCause::Evict { rebalance: false };
-
-    #[test]
-    fn a_core_that_keeps_its_contract_is_not_watched() {
-        let mut checker = Checker::default();
-        checker.claim_applied(0, "c0", 1, "n0");
-        step(&mut checker, request(1), &[restore(1), start(2)]);
-        step(&mut checker, Event::BeginPreserve, &[local(1)]);
-        step(&mut checker, output(1), &[release(1)]);
-        let ensure = Effect::EnsureDurable {
-            op: 3,
-            cell: "c0".to_string(),
-            epoch: 1,
-            revocable: true,
-        };
-        step(&mut checker, Event::BeginPreserve, &[ensure]);
-        let proved = Event::DurabilityChecked {
-            op: 3,
-            result: Ok(()),
-        };
-        step(&mut checker, proved, &[stop(4, EVICT)]);
-        step(&mut checker, request(2), &[start(5), fire(6)]);
-        let finished = Event::AlarmFinished {
-            op: 6,
-            cell: "c0".to_string(),
-            epoch: 1,
-            now_ms: 0,
-            now_mono_ms: 0,
-            result: Err(Failure::Definite),
-        };
-        step(&mut checker, finished, &[fire(7)]);
-        assert_eq!(checker.watched_kinds(), [] as [&str; 0]);
-    }
-
-    #[test]
-    fn each_broken_effect_is_watched() {
-        let halt = Effect::Halt {
-            code: 3,
-            reason: HaltReason::NodeLeaseExpired,
-        };
-        let remote = |epoch| Effect::Complete {
-            request: 1,
-            result: Ok(Route::Remote {
-                node: "n1".to_string(),
-                addr: "n1".to_string(),
-                epoch,
-                peer_protocol: 1,
-            }),
-        };
-        let discard = Effect::DiscardLocal {
-            cell: "c0".to_string(),
-            epoch: 1,
-        };
-        let resume = Effect::Restore {
-            op: 2,
-            cell: "c0".to_string(),
-            spec: RestoreSpec {
-                epoch: 2,
-                fresh: false,
-                took_over: false,
-                resume_local: true,
-                prior: Some("n0".to_string()),
-            },
-        };
-        let finished = Effect::EvictionFinished {
-            request: 9,
-            result: Ok(EvictSuccess::Evicted),
-        };
-        let admitted = Effect::EvictionAdmission {
-            request: 9,
-            result: Ok(EvictionAdmission::Pending),
-        };
-        let verify = Effect::VerifyOwnership {
-            op: 1,
-            cell: "c0".to_string(),
-            epoch: 1,
-        };
-        let unproven = Event::DurabilityChecked {
-            op: 3,
-            result: Err(RuntimeFailure::Failed),
-        };
-        // Each case: the kind, and the steps of a core that breaks it.
-        let cases: Vec<(&str, Steps)> = vec![
-            (
-                "answer-unasked",
-                vec![(Event::BeginPreserve, vec![local(1)])],
-            ),
-            (
-                "answered-twice",
-                vec![(request(1), vec![local(1), local(1)])],
-            ),
-            ("route-unclaimed", vec![(request(1), vec![remote(2)])]),
-            (
-                "release-unheld",
-                vec![(request(1), vec![local(1), release(1)])],
-            ),
-            (
-                "ack-after-stop",
-                vec![
-                    (request(1), vec![local(1)]),
-                    (output(1), vec![stop(2, StopCause::Reset), release(1)]),
-                ],
-            ),
-            ("ack-after-stop", vec![(output(1), vec![release(1)])]),
-            ("evicted-unproven", vec![(unproven, vec![stop(4, EVICT)])]),
-            (
-                "runtime-duplicated",
-                vec![(request(1), vec![start(1), start(2)])],
-            ),
-            (
-                "epoch-restored-twice",
-                vec![(request(1), vec![restore(1), restore(2)])],
-            ),
-            (
-                "stale-op",
-                vec![(request(1), vec![start(1), stop(1, StopCause::Reset)])],
-            ),
-            ("stale-op", vec![(request(1), vec![start(1), verify])]),
-            (
-                "eviction-unadmitted",
-                vec![(Event::BeginPreserve, vec![finished.clone()])],
-            ),
-            (
-                "eviction-unadmitted",
-                vec![(
-                    Event::BeginPreserve,
-                    vec![admitted, finished.clone(), finished],
-                )],
-            ),
-            ("alarm-overlap", vec![(request(1), vec![fire(1), fire(2)])]),
-            (
-                "resume-discarded",
-                vec![(request(1), vec![discard]), (request(2), vec![resume])],
-            ),
-            ("fence-incomplete", vec![(request(1), vec![halt.clone()])]),
-            (
-                "fence-incomplete",
-                vec![(request(1), vec![local(1)]), (output(1), vec![halt])],
-            ),
-        ];
-        for (kind, steps) in cases {
-            let mut checker = Checker::default();
-            for (event, effects) in steps {
-                step(&mut checker, event, &effects);
-            }
-            assert_eq!(checker.watched_kinds(), [kind], "{kind}");
-        }
-        // A capacity placement names no owner, so it needs no claim.
-        let mut checker = Checker::default();
-        step(&mut checker, request(1), &[remote(0)]);
-        assert_eq!(checker.watched_kinds(), [] as [&str; 0]);
-    }
-
-    #[test]
-    fn each_grant_without_a_live_lease_is_watched() {
-        let lapsed = Books {
-            unauthoritative: true,
-            ..Books::default()
-        };
-        let worker = Effect::CompleteWorker {
-            request: 1,
-            route: Some(WorkerRoute {
-                cell: "c0".to_string(),
-                epoch: 1,
-            }),
-        };
-        let asked = Event::WorkerRequest { request: 1 };
-        let cases = [
-            ("local-route-unauthoritative", request(1), local(1)),
-            ("worker-route-unauthoritative", asked, worker),
-            ("alarm-unauthoritative", Event::BeginPreserve, fire(1)),
-        ];
-        for (kind, event, effect) in cases {
-            let mut checker = Checker::default();
-            step_leaving(&mut checker, &lapsed, event, &[effect]);
-            assert_eq!(checker.watched_kinds(), [kind]);
-        }
-        // An output is a grant unless the step that releases it took the
-        // proof of its gate.
-        let verified = Event::OwnershipVerified {
-            op: 1,
-            result: Ok(()),
-            now_mono_ms: 0,
-        };
-        let cases: [(Event, &[&str]); 2] = [
-            (Event::BeginPreserve, &["output-unauthoritative"]),
-            (verified, &[]),
-        ];
-        for (releasing, expected) in cases {
-            let mut checker = Checker::default();
-            step(&mut checker, request(1), &[local(1)]);
-            step(&mut checker, output(1), &[]);
-            step_leaving(&mut checker, &lapsed, releasing, &[release(1)]);
-            assert_eq!(checker.watched_kinds(), expected);
-        }
-    }
-
-    #[test]
-    fn a_claim_or_a_reconcile_the_ledger_forbids_is_watched() {
-        let claim = Effect::CasOwner {
-            op: 1,
-            cell: "c0".to_string(),
-            guard: CasGuard::Absent,
-            epoch: 1,
-            takeover: false,
-        };
-        let reconcile = Effect::ReconcileWakeEntry {
-            cell: "c0".to_string(),
-            alarm: AlarmSnapshot::without_wake(None),
-        };
-        let draining = Books {
-            draining: true,
-            ..Books::default()
-        };
-        let left = Books {
-            phase: Some(Phase::Dormant { epoch: 1 }),
-            ..Books::default()
-        };
-        let cases: [(&Books, &Effect, &[&str]); 4] = [
-            (&draining, &claim, &["claim-while-draining"]),
-            (&left, &reconcile, &["wake-reconciled-unowned"]),
-            (&Books::default(), &claim, &[]),
-            (&Books::default(), &reconcile, &[]),
-        ];
-        for (books, effect, expected) in cases {
-            let mut checker = Checker::default();
-            let effects = std::slice::from_ref(effect);
-            step_leaving(&mut checker, books, Event::BeginPreserve, effects);
-            assert_eq!(checker.watched_kinds(), expected);
-        }
-    }
-}
+mod tests;
