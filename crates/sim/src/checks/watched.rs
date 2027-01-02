@@ -64,6 +64,9 @@ pub enum Watched {
     LeasedReleaseInMargin,
     LeasedStaleRead,
     LiveWorkLeaked,
+    /// A serving process keeps no closed live database of a cell its core
+    /// does not hold (`Checker::dead_file`).
+    LocalFileDead,
     LocalRouteUnauthoritative,
     LostHandlerWrite,
     /// A live owner writes its lost record back (`judge_lost_repairs`).
@@ -87,6 +90,8 @@ pub enum Watched {
     ReleasedWithTail,
     ReopenStuck,
     RestoreListingBehind,
+    /// A resume restores no database the core discarded.
+    ResumeDiscarded,
     ResumedSuperseded,
     /// Authority holds on the node's own wall clock (`judge_authority`): a
     /// route past the expiry of the lease the node published.
@@ -165,6 +170,7 @@ impl Watched {
             Watched::LeasedReleaseInMargin => "leased-release-in-margin",
             Watched::LeasedStaleRead => "leased-stale-read",
             Watched::LiveWorkLeaked => "live-work-leaked",
+            Watched::LocalFileDead => "local-file-dead",
             Watched::LocalRouteUnauthoritative => "local-route-unauthoritative",
             Watched::LostHandlerWrite => "lost-handler-write",
             Watched::LostRecordUnrepaired => "lost-record-unrepaired",
@@ -183,6 +189,7 @@ impl Watched {
             Watched::ReleasedWithTail => "released-with-tail",
             Watched::ReopenStuck => "reopen-stuck",
             Watched::RestoreListingBehind => "restore-listing-behind",
+            Watched::ResumeDiscarded => "resume-discarded",
             Watched::ResumedSuperseded => "resumed-superseded",
             Watched::RouteAfterPublishedExpiry => "route-after-published-expiry",
             Watched::RouteUnclaimed => "route-unclaimed",

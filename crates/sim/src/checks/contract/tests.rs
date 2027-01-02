@@ -194,6 +194,21 @@ fn each_broken_effect_is_watched() {
             peer_protocol: 1,
         }),
     };
+    let discard = Effect::DiscardLocal {
+        cell: "c0".to_string(),
+        epoch: 1,
+    };
+    let resume = Effect::Restore {
+        op: 2,
+        cell: "c0".to_string(),
+        spec: RestoreSpec {
+            epoch: 2,
+            fresh: false,
+            took_over: false,
+            resume_local: true,
+            prior: Some("n0".to_string()),
+        },
+    };
     let finished = Effect::EvictionFinished {
         request: 9,
         result: Ok(EvictSuccess::Evicted),
@@ -265,6 +280,10 @@ fn each_broken_effect_is_watched() {
             )],
         ),
         ("alarm-overlap", vec![(request(1), vec![fire(1), fire(2)])]),
+        (
+            "resume-discarded",
+            vec![(request(1), vec![discard]), (request(2), vec![resume])],
+        ),
         ("fence-incomplete", vec![(request(1), vec![halt.clone()])]),
         (
             "fence-incomplete",

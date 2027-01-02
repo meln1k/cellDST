@@ -111,6 +111,9 @@ pub(super) struct Core {
     runtimes: Runtimes,
     evictions: Evictions,
     ops: Ops,
+    /// The newest epoch through which the core discarded each cell's live
+    /// databases (`Effect::DiscardLocal`).
+    discarded: BTreeMap<String, Epoch>,
     /// The starts and publishes the shell has yet to report.
     runtime_ops: BTreeSet<OpId>,
 }
@@ -290,7 +293,25 @@ impl Core {
                     self.runtimes.handler_ended(cell, *op);
                 }
             }
-            Effect::Restore { cell, spec, .. } => fleet.restored(who, cell, spec.epoch, hits),
+            Effect::Restore { cell, spec, .. } => {
+                // A resume reuses the database at the epoch below its claim:
+                // one the core discarded is gone, or goes while it opens.
+                let below = spec.epoch.checked_sub(1);
+                if spec.resume_local && below.is_some_and(|e| self.discarded.get(cell) >= Some(&e))
+                {
+                    hits.hit(Watched::ResumeDiscarded, format!("{who} {cell}"), || {
+                        format!(
+                            "{who} resumes {cell} at epoch {} over the database it discarded",
+                            spec.epoch
+                        )
+                    });
+                }
+                fleet.restored(who, cell, spec.epoch, hits)
+            }
+            Effect::DiscardLocal { cell, epoch } => {
+                let through = self.discarded.entry(cell.clone()).or_default();
+                *through = (*through).max(*epoch);
+            }
             Effect::EnsureDurable {
                 op, cell, epoch, ..
             } => {
@@ -388,6 +409,7 @@ fn issued_op(effect: &Effect) -> Option<OpId> {
         | Effect::EvictionFinished { .. }
         | Effect::ScheduleTimer { .. }
         | Effect::ReadLocalCells
+        | Effect::DiscardLocal { .. }
         | Effect::ReconcileWakeEntry { .. }
         | Effect::CancelCellActivity { .. }
         | Effect::Complete { .. }

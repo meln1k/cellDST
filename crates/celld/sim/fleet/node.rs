@@ -289,6 +289,9 @@ impl Life {
         if let Some(bug) = options.planted.and_then(Mutation::l0_gc) {
             host.ltx().plant_l0_gc(bug);
         }
+        if options.planted(Mutation::KeepMovedFiles) {
+            host.ltx().plant_keep_discarded();
+        }
         if options.extras.alarms {
             // `main.rs` installs the arm gate beside the bucket client.
             let flusher = crate::wake::WakeFlusher::new();

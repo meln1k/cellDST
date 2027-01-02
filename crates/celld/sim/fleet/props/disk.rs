@@ -5,6 +5,11 @@
 //!
 //! - **local-epoch-superseded**: a disk keeps a live database of a cell
 //!   below a later epoch of that cell.
+//! - **local-file-foreign** (denoland/celld#290): a disk keeps a live
+//!   database of a cell whose owner record names another node, or none.
+//!   Only a clean reload's resume opens a live database no process holds,
+//!   and a resume needs a record naming this node, so the file stays on the
+//!   disk for good: the local cache's byte limit counts eviction copies.
 //! - **local-l0-covered** (compaction extra): the owner's disk keeps local
 //!   L0 files of the epoch it runs that a fold of its process covered,
 //!   other than the newest, which the capture reads.
@@ -40,6 +45,7 @@ pub(super) fn check(
     for disk in disks {
         let local = LocalFiles::of(disk);
         judged.superseded += local.superseded(disk, records, &mut findings);
+        local.foreign(disk, records, &mut findings);
         if extras.compaction {
             judged.l0 += local.covered(disk, ledger, records, leases, &mut findings);
         }
@@ -116,6 +122,35 @@ impl<'a> LocalFiles<'a> {
             }
         }
         judged
+    }
+
+    /// **local-file-foreign** on `disk`. `KeepMovedFiles` shows it judges
+    /// something (`every_planted_bug_is_caught`).
+    fn foreign(
+        &self,
+        disk: &Disk,
+        records: &BTreeMap<String, Vec<Record>>,
+        findings: &mut Vec<Finding>,
+    ) {
+        for (cell, epochs) in &self.databases {
+            let history = records.get(*cell).map_or(&[][..], Vec::as_slice);
+            let known = history.iter().filter(|record| record.at_ms <= disk.at_ms);
+            let Some(owner) = known.clone().max_by_key(|record| record.at_ms) else {
+                continue;
+            };
+            if owner.node == disk.node || !known.clone().any(|record| record.node == disk.node) {
+                continue;
+            }
+            for (epoch, _) in epochs.iter().filter(|(_, live)| **live) {
+                findings.push((
+                    "local-file-foreign",
+                    format!(
+                        "{} keeps {cell} e{epoch} live while its record names {:?} at e{}, at {}",
+                        disk.node, owner.node, owner.epoch, disk.at_ms
+                    ),
+                ));
+            }
+        }
     }
 
     /// **local-l0-covered** on `disk`, and how many owned epochs it judged.

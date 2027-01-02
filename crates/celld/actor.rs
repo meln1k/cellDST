@@ -3316,6 +3316,13 @@ impl Actor {
                     CompletedEffect::plain(Event::LocalCellsRead { result })
                 });
             }
+            Effect::DiscardLocal { cell, epoch } => {
+                // No event answers it: the disk walk runs on the blocking
+                // pool, and the core does not wait for it.
+                if let Some(runtime) = self.host.clone() {
+                    crate::asyncrt::blocking(move || runtime.discard_local(&cell, epoch)).detach();
+                }
+            }
             Effect::ReadOwner { op, cell } => {
                 self.route_effect_started(&cell);
                 let ownership = self.ownership.clone();

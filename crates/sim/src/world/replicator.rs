@@ -55,6 +55,18 @@ impl Disk {
         self.evicted.keys().all(|key| keep.contains(key))
     }
 
+    /// The live files on the disk, which no process holds open.
+    pub(super) fn live_files(&self) -> impl Iterator<Item = &(String, Epoch)> {
+        self.live.keys()
+    }
+
+    /// Delete the live files of `cell` at `epoch` and below
+    /// (`Effect::DiscardLocal`). The disk holds only files no process has
+    /// open, as production's discard skips a database a handle holds.
+    pub(super) fn discard_live(&mut self, cell: &str, epoch: Epoch) {
+        self.live.retain(|key, _| key.0 != cell || key.1 > epoch);
+    }
+
     /// Delete every live file of a cell below its newest database here,
     /// live or an eviction snapshot, as a process does when its replicator
     /// starts (`prune_superseded_at_boot`): nothing opens it again.
