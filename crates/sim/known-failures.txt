@@ -25,6 +25,7 @@
 # SimConfig::swarm, seeds 0..10000, validated.
 28 swarm validated panic: handoffs 3 exceeds release ceiling 2
 110 swarm validated panic: handoffs 3 exceeds release ceiling 2
+126 swarm validated panic: handoffs 3 exceeds release ceiling 2
 133 swarm validated panic: indexed cell op 182 has no owning slot in "c1"
 143 swarm validated panic: handoffs 4 exceeds release ceiling 2
 223 swarm validated panic: handoffs 3 exceeds release ceiling 2
@@ -83,7 +84,6 @@
 1718 swarm validated panic: handoffs 3 exceeds release ceiling 2
 1755 swarm validated panic: handoff cell "c3" is outside the pipeline in Fenced
 1781 swarm validated panic: indexed cell op 38 has no owning slot in "c5"
-1796 swarm validated panic: handoffs 3 exceeds release ceiling 2
 1938 swarm validated panic: handoffs 3 exceeds release ceiling 2
 2040 swarm validated panic: handoffs 3 exceeds release ceiling 2
 2070 swarm validated panic: handoffs 4 exceeds release ceiling 2
@@ -316,7 +316,6 @@
 8323 swarm validated panic: handoffs 3 exceeds release ceiling 2
 8410 swarm validated panic: indexed cell op 118 has no owning slot in "c0"
 8460 swarm validated panic: handoffs 3 exceeds release ceiling 2
-8524 swarm validated panic: handoffs 3 exceeds release ceiling 2
 8525 swarm validated panic: handoffs 4 exceeds release ceiling 2
 8541 swarm validated panic: handoffs 3 exceeds release ceiling 2
 8598 swarm validated panic: handoffs 3 exceeds release ceiling 2
@@ -342,6 +341,7 @@
 9157 swarm validated panic: confirming cell "c4" left the owner read in Fenced
 9193 swarm validated panic: handoffs 3 exceeds release ceiling 2
 9217 swarm validated panic: handoffs 3 exceeds release ceiling 2
+9236 swarm validated panic: confirming cell "c5" left the owner read in Inactive
 9268 swarm validated panic: handoffs 3 exceeds release ceiling 2
 9301 swarm validated panic: handoffs 3 exceeds release ceiling 2
 9366 swarm validated panic: handoffs 4 exceeds release ceiling 2
