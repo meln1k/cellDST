@@ -29,7 +29,6 @@
 
 use super::super::core_view::CoreView;
 use super::super::judge::{Input, Judged};
-use super::super::node::ttl_of;
 use super::super::timeline::Timeline;
 use crate::core_audit::LeaseCasOutcome;
 use crate::sim::io::store::{Failed, Mutation};
@@ -118,7 +117,7 @@ pub(in super::super) fn check(input: &Input<'_>, judged: &mut Judged) {
             if owner.len() >= 2 {
                 let renewal = Renewal::last_of(node, &owner);
                 renewal.expiry_regress(timeline, judged);
-                renewal.late(timeline, failed, ttl_of(&input.options, node), judged);
+                renewal.late(timeline, failed, input.ttl_of(node), judged);
             }
         }
     }

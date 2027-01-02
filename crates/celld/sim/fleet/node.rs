@@ -88,18 +88,6 @@ impl asyncrt::CoreObserver for Watch {
     }
 }
 
-/// The lease TTL of `node` in a run of `options`: the mixed-ttl extra's
-/// draw, or [`LEASE_TTL_MS`].
-pub(super) fn ttl_of(options: &NodeOptions, node: &str) -> u64 {
-    let index = node
-        .strip_prefix('n')
-        .and_then(|index| index.parse::<usize>().ok());
-    index
-        .and_then(|index| options.extras.ttl_ms.get(index).copied())
-        .filter(|ttl| *ttl > 0)
-        .unwrap_or(LEASE_TTL_MS)
-}
-
 pub(super) struct CelldNode {
     pub(super) config: Config,
 }
@@ -134,8 +122,7 @@ impl Process<Bundle> for CelldNode {
         let world = moonpool_sim::SimTimeProvider::new(bundle.world.clone());
         let wall_ms = move || crate::sim::moonpool::clock::world_wall_ms(&world);
         let booted_ms = bundle.providers.time().now().as_millis() as u64;
-        let fresh_names = self.config.fresh_names;
-        let (core, clock) = run.boot(k, fresh_names, &ip, booted_ms, &gate, wall_ms());
+        let (core, clock) = run.boot(k, &self.config, &ip, booted_ms, &gate, wall_ms());
         let node = core.node.clone();
         let process = core.process.clone();
         let disk = crate::node_disk::NodeDisk::new(bundle.providers.storage().clone());
@@ -313,7 +300,7 @@ impl Life {
         // The planted bug that lives in the shell (`crate::plant`): each
         // boot sets it, so no run inherits another's.
         crate::plant::set(options.planted.and_then(Mutation::shell_plant));
-        let ttl_ms = ttl_of(&options, &node);
+        let ttl_ms = core.ttl_ms;
         // `main` reads the clean-reload marker its predecessor's preserve
         // left before it builds the actor; only the preserve extra writes
         // one, and a run without it reads nothing.

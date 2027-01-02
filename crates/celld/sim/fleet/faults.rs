@@ -148,11 +148,12 @@ impl Faults {
                 let clock = run.clock(&node);
                 // The steps are sized for the 10 s lease. Under the
                 // mixed-ttl extra, every node's clock stays within a sixth
-                // of the smallest TTL, so two clocks stay within its third,
-                // the margin the fleet claims safety inside
-                // (docs/guarantees.md). It draws nothing more.
-                let ttls = self.config.options.extras.ttl_ms;
-                if let Some(bound) = ttls.into_iter().filter(|ttl| *ttl > 0).min() {
+                // of the smallest TTL of a machine that booted, so two
+                // clocks stay within its third, the margin the fleet claims
+                // safety inside (docs/guarantees.md). It draws nothing more.
+                let mixed = self.config.options.extras.mixed_ttl.is_some();
+                let smallest = run.booted_ttls().into_iter().min().filter(|_| mixed);
+                if let Some(bound) = smallest {
                     let bound = bound as i64 / 6;
                     let offset = clock.offset_ms.load(Ordering::SeqCst);
                     step = (offset + step).clamp(-bound, bound) - offset;

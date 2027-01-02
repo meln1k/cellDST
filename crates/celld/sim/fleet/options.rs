@@ -242,9 +242,9 @@ pub(super) struct Extras {
     /// The `scale` extra: one node leaves for good mid-run (moonpool
     /// retires it), and later a node of a new name joins.
     pub(super) scale: bool,
-    /// The `mixed-ttl` extra: each node's lease TTL (`CELLD_TTL_MS`), from
-    /// a stream of its own; 0 is the default.
-    pub(super) ttl_ms: [u64; 3],
+    /// The `mixed-ttl` extra: the seed of the stream each machine's lease
+    /// TTL (`CELLD_TTL_MS`) is drawn from ([`Extras::ttl_ms`]).
+    pub(super) mixed_ttl: Option<u64>,
     /// The `far-alarms` extra, which turns on `alarms` too: a tenth of the
     /// arms are due past year 9999, as a `setAlarm` of a far JavaScript
     /// `Date` is.
@@ -286,15 +286,7 @@ impl Extras {
             "stall" => self.stall = true,
             "preserve" => self.preserve = true,
             "scale" => self.scale = true,
-            // From a stream of its own: TTLs from 2 to 30 s, so some
-            // finders hold for less than a third of an owner's TTL.
-            "mixed-ttl" => {
-                use rand::{Rng as _, SeedableRng as _};
-                let mut rng = rand::rngs::StdRng::seed_from_u64(seed ^ 0x7711_5eed);
-                for ttl in &mut self.ttl_ms {
-                    *ttl = [2_000, 5_000, 10_000, 30_000][rng.gen_range(0..4)];
-                }
-            }
+            "mixed-ttl" => self.mixed_ttl = Some(seed),
             // Far alarms are alarms: without them there is nothing to move.
             "far-alarms" => (self.alarms, self.far_alarms) = (true, true),
             // From a stream of its own.
@@ -309,6 +301,29 @@ impl Extras {
                 Self::LATER_NAMES
             ),
         }
+    }
+
+    /// The lease TTL of machine `rank`'s node: with the mixed-ttl extra,
+    /// the `rank`th draw of a stream of its own, of TTLs from 2 to 30 s, so
+    /// some finders hold for less than a third of an owner's TTL; else
+    /// `LEASE_TTL_MS`.
+    pub(super) fn ttl_ms(&self, rank: usize) -> u64 {
+        use rand::{Rng as _, SeedableRng as _};
+        let Some(seed) = self.mixed_ttl else {
+            return super::node::LEASE_TTL_MS;
+        };
+        let mut rng = rand::rngs::StdRng::seed_from_u64(seed ^ 0x7711_5eed);
+        let mut draw = || [2_000, 5_000, 10_000, 30_000][rng.gen_range(0..4)];
+        (0..rank).for_each(|_| {
+            draw();
+        });
+        draw()
+    }
+
+    /// The ranks of the machines a run of these extras may boot: the
+    /// fleet's, and with the scale extra the one that joins.
+    pub(super) fn ranks(&self) -> std::ops::Range<usize> {
+        0..super::NODES.len() + usize::from(self.scale)
     }
 
     /// The extras `spec` asks for in the run of `seed`: a comma-separated

@@ -4,7 +4,7 @@ use super::clients::{Clients, Verdict};
 use super::coverage;
 use super::faults::{Faults, STALL_MS};
 use super::judge::FleetRun;
-use super::node::{ttl_of, CelldNode};
+use super::node::CelldNode;
 use super::options::{from_environment, NodeOptions};
 use super::run::{Bundle, Config};
 use super::{heal_ms, NODES, RUN_MS};
@@ -72,7 +72,9 @@ pub(super) fn run(seed: u64, options: NodeOptions) -> SeedRun {
 /// which the liveness check waits out (`Client::check_liveness`). A guard
 /// that trips sooner ends a long healed replay.
 pub(super) fn run_budget(options: NodeOptions) -> Duration {
-    let backoff_ms = (NODES.iter()).map(|node| 3 * ttl_of(&options, node)).max();
+    let backoff_ms = (options.extras.ranks())
+        .map(|rank| 3 * options.extras.ttl_ms(rank))
+        .max();
     let stall_ms = if options.extras.stall {
         STALL_MS + backoff_ms.unwrap_or_default()
     } else {

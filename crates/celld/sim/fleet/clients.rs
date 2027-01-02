@@ -3,8 +3,7 @@
 //! check that every node serves every cell.
 
 use super::judge::{judge, FleetRun, Op};
-use super::node::ttl_of;
-use super::options::{Extras, NodeOptions};
+use super::options::Extras;
 use super::run::{Bundle, Config, Disk, Run};
 use super::timeline::Outstanding;
 use super::{heal_ms, CELLS, CLIENTS, DATA_DIR, NODES, RUN_MS};
@@ -144,13 +143,13 @@ impl Client {
     /// call without its timeout that no heal ends: its node gets its 20 s
     /// from the end of the hold and the boot ladder's longest backoff after
     /// it, three of its TTLs (`node_boot::recover_predecessor`).
-    async fn check_liveness(&self, options: &NodeOptions) {
+    async fn check_liveness(&self) {
         for node in NODES {
             if self.run.departed(node) {
                 continue;
             }
             let stall_ends = (self.run.store().stall_ends(node))
-                .map_or(i64::MIN, |end_ms| end_ms + 3 * ttl_of(options, node) as i64);
+                .map_or(i64::MIN, |end_ms| end_ms + 3 * self.run.ttl_of(node) as i64);
             for cell in CELLS {
                 let start_ms = self.wall_ms();
                 let deadline = start_ms.max(stall_ends) + 20_000;
@@ -236,7 +235,7 @@ impl Workload<Bundle> for Clients {
         client
             .sleep_ms((RUN_MS + heal_ms()).saturating_sub(now_ms))
             .await;
-        client.check_liveness(&self.config.options).await;
+        client.check_liveness().await;
         // A faulty disk fails or hangs a listing, and the checks of local
         // files do not judge such runs.
         let extras = self.config.options.extras;

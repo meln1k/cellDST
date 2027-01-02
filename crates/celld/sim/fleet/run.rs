@@ -79,6 +79,8 @@ struct Machine {
     clock: Arc<MachineClock>,
     gate: Option<Arc<ProcessGate>>,
     host: Option<HostView>,
+    /// Its node's lease TTL (`Extras::ttl_ms` of its rank).
+    ttl_ms: u64,
 }
 
 /// What a run shares: the bucket and everything the checks judge.
@@ -359,14 +361,33 @@ impl Run {
         Some(state.machines.get(&k)?.node()?.to_string())
     }
 
-    /// Process `k` of the group boots at `ip`, at simulated time `at_ms`
-    /// and `wall_ms` on the world's wall clock: the view of its core, whose node is `nk`, and the offset of its
-    /// machine's wall clock. With fresh names only the machine's first boot
-    /// runs as `nk`, and the boots after it as `nk.1`, `nk.2` and so on.
+    /// The lease TTL of `node`'s latest process, or the default for a node
+    /// that never booted.
+    pub(super) fn ttl_of(&self, node: &str) -> u64 {
+        let state = self.0.lock().unwrap();
+        (state.cores.iter().rev())
+            .find(|core| core.node == node)
+            .map_or(super::node::LEASE_TTL_MS, |core| core.ttl_ms)
+    }
+
+    /// The lease TTL of every machine that booted.
+    pub(super) fn booted_ttls(&self) -> Vec<u64> {
+        let state = self.0.lock().unwrap();
+        (state.machines.values())
+            .map(|machine| machine.ttl_ms)
+            .collect()
+    }
+
+    /// Machine `k`'s process of a run of `config` boots at `ip`, at
+    /// simulated time `at_ms` and `wall_ms` on the world's wall clock: the
+    /// view of its core, whose node is `nk` and whose lease TTL is drawn for
+    /// rank `k` (`Extras::ttl_ms`), and the offset of its machine's wall
+    /// clock. With fresh names only the machine's first boot runs as `nk`,
+    /// and the boots after it as `nk.1`, `nk.2` and so on.
     pub(super) fn boot(
         &self,
         k: usize,
-        fresh_names: bool,
+        config: &Config,
         ip: &str,
         at_ms: u64,
         gate: &Arc<ProcessGate>,
@@ -376,7 +397,7 @@ impl Run {
         let history = state.history.clone();
         let machine = state.machines.entry(k).or_default();
         let node = match machine.boots.len() {
-            boots @ 1.. if fresh_names => format!("n{k}.{boots}"),
+            boots @ 1.. if config.fresh_names => format!("n{k}.{boots}"),
             _ => format!("n{k}"),
         };
         let incarnation = (machine.boots.iter())
@@ -386,10 +407,13 @@ impl Run {
         machine.addr = format!("{ip}:{}", crate::sim::moonpool::wire::PORT);
         machine.gate = Some(gate.clone());
         machine.host = None;
+        let ttl_ms = config.options.extras.ttl_ms(k);
+        machine.ttl_ms = ttl_ms;
         let clock = machine.clock.clone();
         let core = CoreView {
             process: format!("{node}#{incarnation}"),
             node: node.clone(),
+            ttl_ms,
             tally: SharedTally::default(),
             handoffs: Handoffs::default(),
             started: Runtimes::default(),

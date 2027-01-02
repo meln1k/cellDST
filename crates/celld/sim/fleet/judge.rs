@@ -163,6 +163,16 @@ pub(super) struct Input<'a> {
     pub(super) end_ms: i64,
 }
 
+impl Input<'_> {
+    /// The lease TTL of `node`'s latest process, or the default for a node
+    /// that never booted.
+    pub(super) fn ttl_of(&self, node: &str) -> u64 {
+        (self.cores.iter().rev())
+            .find(|core| core.node == node)
+            .map_or(super::node::LEASE_TTL_MS, |core| core.ttl_ms)
+    }
+}
+
 /// The kinds a run with mixed TTLs may lose to the arithmetic of mixed
 /// TTLs (`mixed-ttl-unsafe`).
 const MIXED_TTL_UNSAFE: [&str; 6] = [
@@ -309,10 +319,7 @@ pub(super) fn judge(record: Record, options: NodeOptions) -> FleetRun {
     watched.extend((judged.findings.iter()).map(|(kind, finding)| format!("{kind}: {finding}")));
     // The mixed-ttl extra: a loss in a run whose nodes' TTLs differ is the
     // arithmetic of mixed TTLs (`mixed-ttl-fleet-safe`).
-    let ttls: BTreeSet<u64> = NODES
-        .iter()
-        .map(|node| super::node::ttl_of(&options, node))
-        .collect();
+    let ttls: BTreeSet<u64> = cores.iter().map(|core| core.ttl_ms).collect();
     if ttls.len() > 1 {
         judged.count("mixed-ttl-run");
         let mixed: Vec<String> = (violations.iter().chain(&watched))

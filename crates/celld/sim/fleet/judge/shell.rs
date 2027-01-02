@@ -4,7 +4,6 @@
 //! watched.
 
 use super::super::core_view::{CoreView, HeardPeer};
-use super::super::node::ttl_of;
 use super::super::shutdown::Marker;
 use super::super::timeline::Timeline;
 use super::{Input, Judged};
@@ -423,7 +422,7 @@ fn lease_write_excused(input: &Input<'_>, node: &str, from_ms: i64, to_ms: i64) 
 /// lands within its 10 s, and within a third of a lease and a second.
 fn own_log(input: &Input<'_>, judged: &mut Judged) {
     for core in input.cores {
-        let ttl_ms = ttl_of(&input.options, &core.node) as i64;
+        let ttl_ms = core.ttl_ms as i64;
         for (at_ms, note) in notes(core) {
             let ShellNote::OwnLogWrite { took_ms, error } = note else {
                 continue;
@@ -514,7 +513,7 @@ fn boot_recovery(input: &Input<'_>, judged: &mut Judged) {
                     || timeline.cut_off(node, from_ms, from_ms + BOOT_BOUND_MS)
             });
         let grace_ms = if peers_out {
-            (3 * ttl_of(&input.options, &core.node) as i64).max(20_000)
+            (3 * core.ttl_ms as i64).max(20_000)
         } else {
             0
         };
@@ -587,7 +586,7 @@ fn peer_answers(input: &Input<'_>, judged: &mut Judged) {
             let skew = (timeline.offset_at(source, heard.at_ms)
                 - timeline.offset_at(&core.node, heard.at_ms))
             .abs();
-            let ttl_ms = ttl_of(&input.options, &core.node).min(ttl_of(&input.options, source));
+            let ttl_ms = core.ttl_ms.min(input.ttl_of(source));
             if skew >= ttl_ms as i64 / 3 {
                 continue;
             }
@@ -671,7 +670,7 @@ fn departures(input: &Input<'_>, judged: &mut Judged) {
         last.insert(change.path.as_str(), value);
     }
     for (departed, at_ms) in &input.timeline.departures {
-        let ttl_ms = ttl_of(&input.options, departed) as i64;
+        let ttl_ms = input.ttl_of(departed) as i64;
         let bound_ms = (3 * ttl_ms).max(20_000) + 30_000 + 10_000;
         if at_ms + bound_ms > input.end_ms {
             judged.count("departure-unjudged");

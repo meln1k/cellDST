@@ -121,6 +121,8 @@ pub(super) struct CoreView {
     /// The node, and its process by incarnation (`n0#2`).
     pub(super) node: String,
     pub(super) process: String,
+    /// The node's lease TTL (`Extras::ttl_ms` of its machine's rank).
+    pub(super) ttl_ms: u64,
     pub(super) tally: SharedTally,
     pub(super) handoffs: Handoffs,
     pub(super) started: Runtimes,
