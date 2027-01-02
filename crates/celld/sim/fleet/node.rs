@@ -11,7 +11,7 @@ use crate::actor::{
 };
 use crate::asyncrt::{self, Exec, ProcessGate, ProviderExec};
 use crate::cell_host::CellHost;
-use crate::sim::io::cell_host::SimCellHost;
+use crate::sim::io::cell_host::{HostOptions, HostPlants, SimCellHost};
 use crate::sim::io::store::WorldLink;
 use crate::sim::moonpool::clock::WorldWallClock;
 use crate::sim::moonpool::wire::{self, Serving, Wire, WireHandoffTransport, WireLogTransport};
@@ -266,6 +266,18 @@ impl Life {
         let clock = run.clock(&node);
         let node_seen_ms: crate::sim::io::cell_host::WorldClock = Arc::new(move || clock.seen_ms());
         let (messages, inbox) = mpsc::unbounded_channel();
+        let host_options = HostOptions {
+            alarms: options.extras.alarms,
+            wait_until: options.extras.drain_grace_ms > 0,
+            plants: HostPlants {
+                ack_before_proof: options.planted(Mutation::EarlyAck),
+                silent_alarm: options.planted(Mutation::SilentAlarm),
+                unconsumed_alarm: options.planted(Mutation::UnconsumedAlarm),
+                stuck_proof: options
+                    .planted(Mutation::StuckProof)
+                    .then_some(super::CELLS[0]),
+            },
+        };
         let host = {
             let (client, node, world_ms) = (client.clone(), node.clone(), world_ms.clone());
             let observer = crate::actor::CellObserver::new(messages.clone());
@@ -277,6 +289,7 @@ impl Life {
                     options.epoch_gc,
                     options.extras.bundles,
                     options.extras.compaction,
+                    host_options,
                     &node,
                     world_ms.clone(),
                     node_seen_ms,
@@ -286,16 +299,10 @@ impl Life {
             .await
             .expect("the cell host starts")
         };
-        host.set_wait_until(options.extras.drain_grace_ms > 0);
-        host.set_ack_before_proof(options.planted(Mutation::EarlyAck));
-        host.set_stuck_proof(options.planted(Mutation::StuckProof));
         if let Some(bug) = options.planted.and_then(Mutation::l0_gc) {
             host.ltx().plant_l0_gc(bug);
         }
         if options.extras.alarms {
-            host.set_alarms(true);
-            host.set_silent_alarm(options.planted(Mutation::SilentAlarm));
-            host.set_unconsumed_alarm(options.planted(Mutation::UnconsumedAlarm));
             // `main.rs` installs the arm gate beside the bucket client.
             let flusher = crate::wake::WakeFlusher::new();
             crate::wake_entry::set_arm_gate(crate::wake_entry::ArmGate {

@@ -344,25 +344,27 @@ pub(super) fn grace_work(
         {
             let lifecycle = host.lifecycle();
             let before: Vec<_> = (lifecycle.work.iter())
-                .filter(|(_, _, began, settles)| *began <= term.at_ms && *settles > term.at_ms)
+                .filter(|work| work.began_ms <= term.at_ms && work.settles_ms > term.at_ms)
                 .collect();
-            if before.iter().any(|(_, _, _, settles)| *settles > grace_end) {
+            if before.iter().any(|work| work.settles_ms > grace_end) {
                 ran_over += 1;
             }
             let core = cores.iter().find(|core| core.process == term.process);
             let cancels = core.map_or_else(Vec::new, |core| core.cancels.lock().unwrap().clone());
             let resets = core.map_or_else(Vec::new, |core| core.resets.lock().unwrap().clone());
-            for (cell, epoch, began, settles) in before {
+            for work in before {
+                let (cell, epoch) = (&work.cell, work.epoch);
+                let (began, settles) = (work.began_ms, work.settles_ms);
                 // The first stop of the runtime the work ran on, and the
                 // core's cancels of its cell before that stop.
                 let stop = (lifecycle.stops.iter())
-                    .filter(|(of, at, stopped)| {
-                        of == cell && Some(*at) == *epoch && stopped >= began
+                    .filter(|stop| {
+                        stop.cell == *cell && Some(stop.epoch) == epoch && stop.at_ms >= began
                     })
-                    .map(|(_, _, stopped)| *stopped)
+                    .map(|stop| stop.at_ms)
                     .min();
                 let cancel = (cancels.iter())
-                    .filter(|(of, at_ms)| of == cell && at_ms >= began)
+                    .filter(|(of, at_ms)| of == cell && *at_ms >= began)
                     .map(|(_, at_ms)| *at_ms)
                     .filter(|at_ms| stop.is_none_or(|stop| *at_ms <= stop))
                     .min();
@@ -374,8 +376,8 @@ pub(super) fn grace_work(
                 // A runtime the core reset (a refused ownership read, a
                 // failed database) is not the drain's to hold.
                 let reset = what == "stopped"
-                    && (resets.iter()).any(|(of, at)| of == cell && Some(*at) == *epoch);
-                if cut >= *settles || halted || reset {
+                    && (resets.iter()).any(|(of, at)| of == cell && Some(*at) == epoch);
+                if cut >= settles || halted || reset {
                     continue;
                 }
                 if cut >= grace_end && what == "cancelled" {

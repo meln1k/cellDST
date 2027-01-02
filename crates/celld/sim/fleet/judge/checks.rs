@@ -302,10 +302,11 @@ pub(super) fn opened_without_ack(
     let mut findings = Vec::new();
     let mut judged = 0;
     for (process, host) in hosted {
-        for (cell, epoch, started_ms, log) in host.lifecycle().starts {
-            let held: BTreeSet<&str> = log.iter().map(String::as_str).collect();
+        for start in host.lifecycle().starts {
+            let (cell, epoch, started_ms) = (&start.cell, start.epoch, start.started_ms);
+            let held: BTreeSet<&str> = start.log.iter().map(String::as_str).collect();
             let acked = (ops.iter().enumerate())
-                .filter(|(index, op)| op.cell == cell && !unowned.contains(index))
+                .filter(|(index, op)| op.cell == cell.as_str() && !unowned.contains(index))
                 .filter(|(_, op)| op.result.is_ok() && op.end_ms <= started_ms)
                 .filter(|(_, op)| op.served.as_ref().is_some_and(|(_, at)| *at < epoch))
                 .filter(|(_, op)| {

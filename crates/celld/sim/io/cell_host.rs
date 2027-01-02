@@ -32,6 +32,13 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+mod lifecycle;
+mod script;
+
+use lifecycle::Opened;
+pub use lifecycle::{Lifecycle, Start, Stop, Work};
+use script::{answer, append_log, moved, read_alarm, write_position};
+
 /// The response header that names the epoch whose runtime answered.
 pub const EPOCH_HEADER: &str = "x-sim-epoch";
 
@@ -57,20 +64,9 @@ struct HostInner {
     vfs: String,
     ltx: Arc<LtxRepl>,
     cells: Mutex<BTreeMap<String, Resident>>,
-    /// A planted bug: the output gate starts the durability proof and
-    /// releases the answer without waiting for it.
-    ack_before_proof: std::sync::atomic::AtomicBool,
-    /// Whether cells keep alarms (`set_alarms`).
-    alarms: std::sync::atomic::AtomicBool,
-    /// A planted bug: an alarm handler consumes its alarm and writes nothing.
-    silent_alarm: std::sync::atomic::AtomicBool,
+    options: HostOptions,
     /// Each alarm handler this host ran.
     fired: Arc<Mutex<Vec<Fired>>>,
-    /// A planted bug: an alarm handler appends its marker and leaves the
-    /// alarm unconsumed.
-    unconsumed_alarm: std::sync::atomic::AtomicBool,
-    /// A planted bug: no durability proof of `do:c0` ever settles.
-    stuck_proof: std::sync::atomic::AtomicBool,
     /// When each cell's runtime stopped and each `waitUntil` ran
     /// (`Lifecycle`), for the grace check.
     lifecycle: Arc<Mutex<Lifecycle>>,
@@ -80,9 +76,6 @@ struct HostInner {
     /// The node's services, whose wake-entry gate decides coverage; held
     /// so the actor can ask outside the node's tasks, as a drop does.
     services: Arc<crate::host_services::HostServices>,
-    /// Whether an append leaves work running after its answer
-    /// (`set_wait_until`).
-    wait_until: std::sync::atomic::AtomicBool,
     /// Where the host reports what a turn learns of a cell, as `main`
     /// gives the runtime its observer: an alarm a cell starts with or a
     /// turn moves (only with alarms on), and a database that failed an I/O
@@ -105,30 +98,35 @@ pub struct Fired {
     pub node_ms: i64,
 }
 
-/// When a host's cells stopped and its `waitUntil` work ran, on the
-/// simulation's wall clock.
-#[derive(Clone, Debug, Default)]
-pub struct Lifecycle {
-    /// Each `waitUntil`: its cell, the epoch of the runtime it ran on,
-    /// when it began, and when it settles.
-    pub work: Vec<(String, Option<u64>, i64, i64)>,
-    /// Each runtime stop: its cell, its epoch and when it began.
-    pub stops: Vec<(String, u64, i64)>,
-    /// Each runtime start that served a read: its cell, its epoch, when it
-    /// started and the log its database held as it opened ([`Opened`]).
-    pub starts: Vec<(String, u64, i64, Vec<String>)>,
+/// What a host runs, set once as it starts.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HostOptions {
+    /// Give cells alarms. A `PUT` of `<value>@<at_ms>` appends `value` and
+    /// arms the cell's alarm for `at_ms` in one transaction, as
+    /// `storage.setAlarm` writes it, and answers once the arm-time
+    /// wake-entry gate (`wake_entry.rs`) has published its entry. The alarm
+    /// handler appends `<value>!` and consumes the alarm. Off, a host
+    /// behaves as it did before alarms existed, down to the bytes it writes.
+    pub alarms: bool,
+    /// Whether an append leaves work running after its answer, as a
+    /// `waitUntil` does. The `grace` extra turns it on, so a drain or a
+    /// move has work to wait for.
+    pub wait_until: bool,
+    pub plants: HostPlants,
 }
 
-/// What a runtime appended since it started, until its first read gives
-/// the log it opened on: that read's log less those appends. A read in the
-/// step that opens the database would take storage calls of its own and
-/// move the run's trace; the first read takes them anyway.
-#[derive(Debug, Default)]
-struct Opened {
-    started_ms: i64,
-    appended: Vec<String>,
-    /// The first read came, or the appends went astray of it.
-    done: bool,
+/// Planted host bugs (`Mutation` in `sim/fleet/options.rs`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HostPlants {
+    /// The output gate starts the durability proof and releases the answer
+    /// without waiting for it.
+    pub ack_before_proof: bool,
+    /// An alarm handler consumes its alarm and writes nothing.
+    pub silent_alarm: bool,
+    /// An alarm handler appends its marker and leaves the alarm unconsumed.
+    pub unconsumed_alarm: bool,
+    /// No durability proof of this cell ever settles.
+    pub stuck_proof: Option<&'static str>,
 }
 
 /// A [`SimCellHost`] as a run's checks see it ([`SimCellHost::view`]).
@@ -230,8 +228,8 @@ pub type WorldClock = Arc<dyn Fn() -> i64 + Send + Sync>;
 impl SimCellHost {
     /// Start a node's host over its bucket client `store` and its disk's
     /// SQLite VFS `vfs`, keeping cells under `data_dir`, tiering writes into
-    /// bundles with `bundles`, compacting L1 objects with `compaction`, and
-    /// reporting to `observer`. Runs in the node's domain, which the replicator's loops
+    /// bundles with `bundles`, compacting L1 objects with `compaction`,
+    /// running what `options` says, and reporting to `observer`. Runs in the node's domain, which the replicator's loops
     /// belong to.
     #[allow(clippy::too_many_arguments)]
     pub fn start(
@@ -241,6 +239,7 @@ impl SimCellHost {
         epoch_gc: bool,
         bundles: bool,
         compaction: bool,
+        options: HostOptions,
         node: &str,
         world_ms: WorldClock,
         node_seen_ms: WorldClock,
@@ -283,66 +282,19 @@ impl SimCellHost {
                 vfs: vfs.to_string(),
                 ltx: Arc::new(ltx),
                 cells: Mutex::new(BTreeMap::new()),
-                ack_before_proof: Default::default(),
-                alarms: Default::default(),
-                silent_alarm: Default::default(),
+                options,
                 fired: Default::default(),
-                unconsumed_alarm: Default::default(),
-                stuck_proof: Default::default(),
                 lifecycle: Default::default(),
                 world_ms,
                 node_seen_ms,
                 services: crate::asyncrt::services(),
-                wait_until: Default::default(),
                 observer,
             }),
         })
     }
 
-    /// Plant the stuck-proof bug; see `HostInner`.
-    pub fn set_stuck_proof(&self, stuck: bool) {
-        self.inner
-            .stuck_proof
-            .store(stuck, std::sync::atomic::Ordering::SeqCst);
-    }
-
-    /// Plant the unconsumed-alarm bug; see `HostInner`.
-    pub fn set_unconsumed_alarm(&self, unconsumed: bool) {
-        self.inner
-            .unconsumed_alarm
-            .store(unconsumed, std::sync::atomic::Ordering::SeqCst);
-    }
-
-    /// Plant the early-acknowledgement bug; see `HostInner`.
-    pub fn set_ack_before_proof(&self, early: bool) {
-        self.inner
-            .ack_before_proof
-            .store(early, std::sync::atomic::Ordering::SeqCst);
-    }
-
-    /// Give cells alarms. A `PUT` of `<value>@<at_ms>` appends `value` and
-    /// arms the cell's alarm for `at_ms` in one transaction, as
-    /// `storage.setAlarm` writes it, and answers once the arm-time
-    /// wake-entry gate (`wake_entry.rs`) has published its entry. The alarm
-    /// handler appends `<value>!` and consumes the alarm. Off, a host
-    /// behaves as it did before alarms existed, down to the bytes it writes.
-    pub fn set_alarms(&self, on: bool) {
-        self.inner
-            .alarms
-            .store(on, std::sync::atomic::Ordering::SeqCst);
-    }
-
-    /// Whether an append leaves work running after its answer, as a
-    /// `waitUntil` does. The `grace` extra turns it on, so a drain or a
-    /// move has work to wait for.
-    pub fn set_wait_until(&self, on: bool) {
-        self.inner
-            .wait_until
-            .store(on, std::sync::atomic::Ordering::SeqCst);
-    }
-
     fn alarms(&self) -> bool {
-        self.inner.alarms.load(std::sync::atomic::Ordering::SeqCst)
+        self.inner.options.alarms
     }
 
     /// Where alarms go, as the engine reports them apart from the
@@ -366,13 +318,6 @@ impl SimCellHost {
                 observer.storage_failed(cell, epoch);
             }
         }
-    }
-
-    /// Plant the silent-alarm bug; see `HostInner`.
-    pub fn set_silent_alarm(&self, silent: bool) {
-        self.inner
-            .silent_alarm
-            .store(silent, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Each alarm handler this host ran, in order.
@@ -419,29 +364,11 @@ impl SimCellHost {
             .ok_or_else(|| anyhow!("cell runtime is not published: {cell}"))
     }
 
-    /// The first read of `cell`'s runtime at `epoch` answered `log`: note
-    /// the log the runtime opened on, unless its appends since are not the
-    /// read's tail, which a write that failed after its commit leaves.
+    /// The first read of `cell`'s runtime at `epoch`, which `opened`
+    /// tracks, answered `log` (`Lifecycle::opened_on`).
     fn opened_on(&self, cell: &str, epoch: u64, opened: &Mutex<Opened>, log: &str) {
         let mut opened = opened.lock().unwrap();
-        if std::mem::replace(&mut opened.done, true) {
-            return;
-        }
-        let log: Vec<String> = (log.split(',').filter(|value| !value.is_empty()))
-            .map(str::to_string)
-            .collect();
-        let Some(before) = log.len().checked_sub(opened.appended.len()) else {
-            return;
-        };
-        if log[before..] != opened.appended[..] {
-            return;
-        }
-        (self.inner.lifecycle.lock().unwrap().starts).push((
-            cell.to_string(),
-            epoch,
-            opened.started_ms,
-            log[..before].to_vec(),
-        ));
+        (self.inner.lifecycle.lock().unwrap()).opened_on(cell, epoch, &mut opened, log);
     }
 
     /// Remove the runtime of `cell` at `epoch` and close its database, once
@@ -479,24 +406,19 @@ impl SimCellHost {
         // wait for: mostly shorter than the shortest grace, sometimes longer
         // than the longest. Without the extra no task is spawned and no
         // length drawn, and the run's trace does not change.
-        if request.method == "POST"
-            && self
-                .inner
-                .wait_until
-                .load(std::sync::atomic::Ordering::SeqCst)
-        {
+        if request.method == "POST" && self.inner.options.wait_until {
             let began_ms = (self.inner.world_ms)();
             let wait_ms = match moonpool_sim::sim_random_range_or_default(0..4_u64) {
                 0 => moonpool_sim::sim_random_range_or_default(WAIT_UNTIL_MS..LONG_WAIT_UNTIL_MS),
                 _ => WAIT_UNTIL_MS,
             };
             let epoch = self.published(&cell).ok().map(|resident| resident.epoch);
-            (self.inner.lifecycle.lock().unwrap().work).push((
-                cell.clone(),
+            (self.inner.lifecycle.lock().unwrap().work).push(Work {
+                cell: cell.clone(),
                 epoch,
                 began_ms,
-                began_ms + wait_ms as i64,
-            ));
+                settles_ms: began_ms + wait_ms as i64,
+            });
             crate::asyncrt::spawn(async move {
                 crate::asyncrt::sleep(std::time::Duration::from_millis(wait_ms)).await;
                 drop(settled);
@@ -534,7 +456,7 @@ impl SimCellHost {
         })
         .await?;
         match appended {
-            Some(value) => opened.lock().unwrap().appended.push(value),
+            Some(value) => opened.lock().unwrap().appended(value),
             None => self.opened_on(&of, epoch, &opened, &String::from_utf8_lossy(&body)),
         }
         Ok(HttpResponse {
@@ -595,7 +517,7 @@ impl SimCellHost {
             armed
         })
         .await?;
-        opened.lock().unwrap().appended.push(appended);
+        opened.lock().unwrap().appended(appended);
         // `setAlarm` resolves on the committed write; the response edge
         // waits for the wake entry (`spawn_arm_gate` in `js.rs`). A failed
         // gate fails the answer, but the write stays committed, so the error
@@ -746,10 +668,7 @@ impl SimCellHost {
             crate::asyncrt::on_disk(move || connection.close()).await;
             anyhow::bail!("cell runtime already exists: {cell}");
         }
-        let opened = Opened {
-            started_ms: (self.inner.world_ms)(),
-            ..Default::default()
-        };
+        let opened = Opened::new((self.inner.world_ms)());
         if let Some(observer) = self.alarm_observer() {
             observer.alarm_moved(cell.clone(), alarm);
         }
@@ -799,11 +718,8 @@ impl SimCellHost {
         epoch: u64,
         position: u64,
     ) -> anyhow::Result<(u64, celld_logic::ProofSource)> {
-        if self
-            .inner
-            .ack_before_proof
-            .load(std::sync::atomic::Ordering::SeqCst)
-        {
+        let plants = self.inner.options.plants;
+        if plants.ack_before_proof {
             let (ltx, cell) = (self.inner.ltx.clone(), cell.to_string());
             crate::asyncrt::spawn(async move {
                 let _ = ltx.await_durable(&cell, epoch, position).await;
@@ -811,7 +727,7 @@ impl SimCellHost {
             .detach();
             return Ok((position, celld_logic::ProofSource::Bucket));
         }
-        if cell == "do:c0" && (self.inner.stuck_proof).load(std::sync::atomic::Ordering::SeqCst) {
+        if plants.stuck_proof == Some(cell) {
             std::future::pending::<()>().await;
         }
         self.inner.ltx.await_durable(cell, epoch, position).await
@@ -824,7 +740,11 @@ impl SimCellHost {
         mode: StopMode,
     ) -> anyhow::Result<()> {
         let at_ms = (self.inner.world_ms)();
-        (self.inner.lifecycle.lock().unwrap().stops).push((cell.to_string(), epoch, at_ms));
+        (self.inner.lifecycle.lock().unwrap().stops).push(Stop {
+            cell: cell.to_string(),
+            epoch,
+            at_ms,
+        });
         self.take_runtime(cell, epoch).await;
         let ltx = &self.inner.ltx;
         match mode {
@@ -893,8 +813,11 @@ impl SimCellHost {
         let note_io = self.io_note(&cell, epoch);
         let due_by = scheduled_ms.max(crate::asyncrt::wall_ms());
         let (node_ms, world_ms) = ((self.inner.node_seen_ms)(), (self.inner.world_ms)());
-        let silent = (self.inner.silent_alarm).load(std::sync::atomic::Ordering::SeqCst);
-        let unconsumed = (self.inner.unconsumed_alarm).load(std::sync::atomic::Ordering::SeqCst);
+        let HostPlants {
+            silent_alarm: silent,
+            unconsumed_alarm: unconsumed,
+            ..
+        } = self.inner.options.plants;
         let observe = self.alarm_observer();
         let connection = lock_open(connection, &cell).await?;
         let (scope, cached) = (cell.clone(), alarm.clone());
@@ -942,96 +865,13 @@ impl SimCellHost {
         .await?;
         if let Some(fired) = fired {
             if !silent {
-                (opened.lock().unwrap().appended).push(format!("{}!", fired.token));
+                (opened.lock().unwrap()).appended(format!("{}!", fired.token));
             }
             self.inner.fired.lock().unwrap().push(fired);
         }
         let alarm = self.snapshot(&cell);
         Ok((alarm, self.covered(&cell, alarm), wrote))
     }
-}
-
-/// Cache a cell's alarm after a turn, and report it if it moved to another
-/// time, under the cache's lock as the engine's turn reporter does, so a
-/// report never lands after a fresher one.
-fn moved(
-    cache: &Mutex<celld_logic::wake::AlarmSnapshot>,
-    alarm: celld_logic::wake::AlarmSnapshot,
-    observe: Option<&crate::actor::CellObserver>,
-    cell: &str,
-) {
-    let mut cached = cache.lock().unwrap();
-    let changed = cached.at_ms() != alarm.at_ms();
-    *cached = alarm;
-    if let Some(observer) = observe.filter(|_| changed) {
-        observer.alarm_moved(cell.to_string(), alarm);
-    }
-}
-
-/// A cell's alarm as its database holds it now; none when it cannot be read.
-fn read_alarm(connection: &rusqlite::Connection, cell: &str) -> celld_logic::wake::AlarmSnapshot {
-    write_position(connection)
-        .and_then(|position| crate::storage::wake_record::snapshot(connection, cell, position))
-        .unwrap_or(celld_logic::wake::AlarmSnapshot::without_wake(None))
-}
-
-/// The `POST` and `GET` handlers, on the cell's database: the answer's
-/// body, the position of its write and the position it observed. With
-/// alarms, `alarm` is the cached snapshot a write refreshes.
-fn answer(
-    connection: &rusqlite::Connection,
-    cell: &str,
-    method: &str,
-    body: &[u8],
-    alarm: Option<&Mutex<celld_logic::wake::AlarmSnapshot>>,
-) -> anyhow::Result<(Vec<u8>, Option<u64>, Option<u64>)> {
-    match method {
-        "POST" => {
-            let value = String::from_utf8_lossy(body).into_owned();
-            append_log(connection, &value)?;
-            let position = write_position(connection)?;
-            if let Some(alarm) = alarm {
-                *alarm.lock().unwrap() = read_alarm(connection, cell);
-            }
-            Ok((b"appended".to_vec(), Some(position), None))
-        }
-        "GET" => {
-            let values: Vec<String> = connection
-                .prepare_cached("SELECT v FROM sim_log ORDER BY rowid")?
-                .query_map([], |row| row.get(0))?
-                .collect::<Result<_, _>>()?;
-            // A write commits before its answer names it to the output gate:
-            // its ticket reaches the core only after the commit's storage
-            // calls return, and an arming `PUT` waits for its wake entry
-            // too. A read in that window sees the write, so it carries what
-            // it observed, as the engine's read-only ticket does
-            // (`storage::observed_position`), and trails that write's proof.
-            let observed = write_position(connection)?;
-            Ok((values.join(",").into_bytes(), None, Some(observed)))
-        }
-        other => anyhow::bail!("the scripted cell has no {other} handler"),
-    }
-}
-
-/// The committed-write position of `connection`, as the engine samples it:
-/// every change this connection made, plus every commit another connection
-/// made, plus the schema version.
-fn write_position(connection: &rusqlite::Connection) -> anyhow::Result<u64> {
-    let sample = |sql: &str| {
-        connection
-            .prepare_cached(sql)
-            .and_then(|mut statement| statement.query_row([], |row| row.get::<_, i64>(0)))
-    };
-    let position = sample("SELECT total_changes()")?
-        + sample("PRAGMA data_version")?
-        + sample("PRAGMA schema_version")?;
-    Ok(position as u64)
-}
-
-fn append_log(connection: &rusqlite::Connection, value: &str) -> rusqlite::Result<usize> {
-    connection
-        .prepare_cached("INSERT INTO sim_log(v) VALUES (?1)")?
-        .execute([value])
 }
 
 /// The scripted host behind the Actor's cell boundary. Inherent methods
