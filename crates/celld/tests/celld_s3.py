@@ -1,9 +1,10 @@
 """Shared harness for the real-server S3 scripts beside it.
 
-Each script deploys one Worker to a bucket on a disposable Moto S3 server and
-runs it on ordinary celld nodes: no dev mode and no test-only celld hooks. A
-script supplies `run(fleet, fixed)`, and `main` calls it once for the binary
-under test and, with --without-fix, once before that for an unfixed binary.
+Each script deploys one Worker to a bucket on a disposable S3 server, Moto
+unless the script brings its own, and runs it on ordinary celld nodes: no
+dev mode and no test-only celld hooks. A script supplies `run(fleet, fixed)`,
+and `main` calls it once for the binary under test and, with --without-fix,
+once before that for an unfixed binary.
 """
 
 import argparse
@@ -68,6 +69,17 @@ def ready(child, url, log):
     raise AssertionError(f'{url}: not ready\n{log.read_text()}')
 
 
+def moto(stack, root, env, _args):
+    """Start Moto; return the endpoint celld uses and the one the test's own
+    S3 client uses, here the same."""
+    address = f'http://127.0.0.1:{port()}'
+    log = root / 's3.log'
+    server = start(stack, [sys.executable, '-m', 'moto.server', '-H', '127.0.0.1',
+                          '-p', address.rsplit(':', 1)[1]], log, env)
+    ready(server, address, log)
+    return address, address
+
+
 def durable(url):
     """GET a Durable Object route, waiting out a crashed owner's lease.
 
@@ -87,6 +99,8 @@ class Fleet:
     """One binary's bucket, project directory and celld nodes."""
 
     def __init__(self, binary, fixed, root, endpoint, s3, env, args):
+        """`endpoint` is the S3 endpoint celld uses; `s3` may reach the
+        server another way."""
         self.binary, self.s3, self.env, self.args = binary, s3, env, args
         self.bucket = 'fixed' if fixed else 'without-fix'
         s3.create_bucket(Bucket=self.bucket)
@@ -153,8 +167,9 @@ class Fleet:
         print(f'{self.bucket}: durable LTX objects confirmed in S3', flush=True)
 
 
-def main(description, run, arguments=None):
-    """`arguments(parser)` adds a script's own options; `fleet.args` has them."""
+def main(description, run, arguments=None, server=moto):
+    """`arguments(parser)` adds a script's own options; `fleet.args` has them.
+    `server(stack, root, env, args)` starts the S3 server, as `moto` does."""
     parser = argparse.ArgumentParser(description=description)
     if arguments:
         arguments(parser)
@@ -173,12 +188,8 @@ def main(description, run, arguments=None):
     with tempfile.TemporaryDirectory(prefix='celld-s3-') as temporary:
         root = Path(temporary)
         with contextlib.ExitStack() as stack:
-            address = f'http://127.0.0.1:{port()}'
-            log = root / 's3.log'
-            server = start(stack, [sys.executable, '-m', 'moto.server', '-H', '127.0.0.1',
-                                  '-p', address.rsplit(':', 1)[1]], log, env)
-            ready(server, address, log)
-            s3 = boto3.client('s3', endpoint_url=address, region_name='us-east-1',
+            address, direct = server(stack, root, env, args)
+            s3 = boto3.client('s3', endpoint_url=direct, region_name='us-east-1',
                               aws_access_key_id='local-test', aws_secret_access_key=SECRET)
             if args.without_fix:
                 run(Fleet(args.without_fix.resolve(), False, root, address, s3, env, args), False)
