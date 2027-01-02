@@ -238,8 +238,9 @@ const OP_BOUND_MS: i64 = 35_000;
 /// **op-unbounded** (watched): a client op that timed out on the harness
 /// client's 10 s hop timeout, or took longer than [`OP_BOUND_MS`], or was
 /// still outstanding when the run ended, though no fault explains it: no
-/// node was paused, partitioned from the bucket, killed or restarting, and
-/// no bucket request hung, during it. moonpool's gray failures and CPU
+/// node was paused, partitioned from the bucket, stopping, killed or
+/// restarting, or stepped its clock forward (`Timeline::excuses`), and no
+/// bucket request hung, during it. moonpool's gray failures and CPU
 /// model, always on, and its network and storage faults, with their
 /// extras, are not timed here, so an op that starts in the chaos window is
 /// excused. Returns the findings and how many ops of the healed phase it
@@ -255,10 +256,8 @@ pub(super) fn op_bounds(
     let mut healed = 0;
     let explained = |from: i64, to: i64| {
         from < chaos_end_ms
-            || (super::super::NODES.iter())
-                .any(|node| timeline.cut_off(node, from, to) || timeline.down(node, from, to))
-            || (failed.iter())
-                .any(|failed| failed.fate.hung() && failed.sent_ms <= to && failed.at_ms >= from)
+            || (super::super::NODES.iter()).any(|node| timeline.excuses(node, from, to))
+            || (failed.iter()).any(|failed| failed.fate.hung() && failed.overlaps(from, to))
     };
     for (index, op) in ops.iter().enumerate() {
         let timed_out = matches!(&op.result, Err(error) if error.contains("timed out"));

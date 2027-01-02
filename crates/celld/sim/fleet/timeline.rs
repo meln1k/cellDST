@@ -211,6 +211,22 @@ impl Timeline {
         ended || !alive(from_ms) || !alive(to_ms)
     }
 
+    /// Whether a fault of `node`'s own explains a late or slow act of it
+    /// in `[from_ms, to_ms]`: a pause or a partition, a SIGTERM, a crash or
+    /// a restart, or a forward step of its wall clock after `from_ms`,
+    /// which moves its reading past a margin without the act running late.
+    pub(super) fn excuses(&self, node: &str, from_ms: i64, to_ms: i64) -> bool {
+        let stepped_forward = (self.faults.iter()).any(|span| {
+            span.node == node
+                && (span.start_ms > from_ms && span.start_ms <= to_ms)
+                && matches!(span.kind, FaultKind::Step(ms) if ms > 0)
+        });
+        stepped_forward
+            || self.cut_off(node, from_ms, to_ms)
+            || self.stopping(node, from_ms, to_ms)
+            || self.down(node, from_ms, to_ms)
+    }
+
     /// Whether `node` took SIGTERM at or before `to_ms`, in the process
     /// alive at `from_ms`.
     pub(super) fn stopping(&self, node: &str, from_ms: i64, to_ms: i64) -> bool {

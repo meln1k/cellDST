@@ -28,7 +28,7 @@
 //! stamp keeps the expiry, and dead-node GC writes 0.
 
 use super::super::core_view::CoreView;
-use super::super::timeline::{FaultKind, Timeline};
+use super::super::timeline::Timeline;
 use super::Finding;
 use crate::core_audit::LeaseCasOutcome;
 use crate::sim::io::store::{Failed, Mutation};
@@ -131,7 +131,9 @@ pub(in super::super) fn check(
             }
             owner.push(version);
             if owner.len() >= 2 {
-                renewal(node, &owner, timeline, failed, ttl_ms(node), &mut judged);
+                let renewal = Renewal::last_of(node, &owner);
+                renewal.expiry_regress(timeline, &mut judged);
+                renewal.late(timeline, failed, ttl_ms(node), &mut judged);
             }
         }
     }
@@ -141,93 +143,76 @@ pub(in super::super) fn check(
     judged
 }
 
-/// Judge the last of `owner`, one generation's owner renewals so far.
-fn renewal(
-    node: &str,
-    owner: &[&Version],
-    timeline: &Timeline,
-    failed: &[Failed],
-    ttl_ms: u64,
-    judged: &mut Leases,
-) {
-    let n = owner.len();
-    let before = (n >= 3).then(|| owner[n - 3]);
-    renewal_with(
-        node,
-        before,
-        owner[n - 2],
-        owner[n - 1],
-        timeline,
-        failed,
-        ttl_ms,
-        judged,
-    );
+/// One owner renewal of `node`'s lease: the version that landed, the one
+/// it replaced, and the one before that, if any.
+struct Renewal<'a> {
+    node: &'a str,
+    before: Option<&'a Version>,
+    previous: &'a Version,
+    version: &'a Version,
 }
 
-fn renewal_with(
-    node: &str,
-    before: Option<&Version>,
-    previous: &Version,
-    version: &Version,
-    timeline: &Timeline,
-    failed: &[Failed],
-    ttl_ms: u64,
-    judged: &mut Leases,
-) {
-    let (from, to) = (previous.at_ms, version.at_ms);
-    // **lease-expiry-regress**, net of the writer's backward steps since
-    // the version two back landed (or ever, for the second version).
-    let since = before.map_or(i64::MIN, |before| before.at_ms);
-    let back = timeline.steps_back(node, since, to);
-    if back > 0 {
-        judged.after_back_step += 1;
+impl<'a> Renewal<'a> {
+    /// The last of `owner`, one generation's owner renewals so far (at
+    /// least two).
+    fn last_of(node: &'a str, owner: &[&'a Version]) -> Self {
+        let n = owner.len();
+        Self {
+            node,
+            before: (n >= 3).then(|| owner[n - 3]),
+            previous: owner[n - 2],
+            version: owner[n - 1],
+        }
     }
-    let regress = previous.expires_ms - version.expires_ms;
-    if regress > 0 && back <= regress {
-        judged.findings.push((
-            "lease-expiry-regress",
-            format!(
-                "{node}: generation {:.8} renewed from {} back to {} at {to}, {regress} ms, \
-                 while its clock stepped back {back} ms since {since}",
-                version.generation, previous.expires_ms, version.expires_ms
-            ),
-        ));
+
+    /// **lease-expiry-regress**, net of the writer's backward steps since
+    /// the version two back landed (or ever, for the second version).
+    fn expiry_regress(&self, timeline: &Timeline, judged: &mut Leases) {
+        let (node, previous, version) = (self.node, self.previous, self.version);
+        let to = version.at_ms;
+        let since = self.before.map_or(i64::MIN, |before| before.at_ms);
+        let back = timeline.steps_back(node, since, to);
+        if back > 0 {
+            judged.after_back_step += 1;
+        }
+        let regress = previous.expires_ms - version.expires_ms;
+        if regress > 0 && back <= regress {
+            judged.findings.push((
+                "lease-expiry-regress",
+                format!(
+                    "{node}: generation {:.8} renewed from {} back to {} at {to}, {regress} ms, \
+                     while its clock stepped back {back} ms since {since}",
+                    version.generation, previous.expires_ms, version.expires_ms
+                ),
+            ));
+        }
     }
-    // **renewal-late**: the node's own clock when it landed, against the
-    // previous version's margin.
-    let margin_ms = previous.expires_ms - (ttl_ms / 3) as i64;
-    let seen_ms = to + timeline.offset_at(node, to);
-    let faulted = (failed.iter()).any(|failed| {
-        failed.domain == node
-            && failed.path == format!("nodes/{node}.json")
-            && failed.at_ms >= from
-            && failed.sent_ms <= to
-    });
-    // A forward step of the node's clock between the versions moves its
-    // reading past the margin without the renewal running late.
-    let stepped_forward = (timeline.faults.iter()).any(|span| {
-        span.node == node
-            && (span.start_ms > from && span.start_ms <= to)
-            && matches!(span.kind, FaultKind::Step(ms) if ms > 0)
-    });
-    let excused = faulted
-        || stepped_forward
-        || timeline.cut_off(node, from, to)
-        || timeline.stopping(node, from, to)
-        || timeline.down(node, from, to);
-    if excused {
-        return;
-    }
-    judged.renewals_judged += 1;
-    if seen_ms >= margin_ms {
-        judged.findings.push((
-            "renewal-late",
-            format!(
-                "{node}: generation {:.8} renewed at {to} (its clock read {seen_ms}), past the \
-                 margin {margin_ms} of the version from {from}",
-                version.generation
-            ),
-        ));
+
+    /// **renewal-late**: the node's own clock when it landed, against the
+    /// previous version's margin for a lease of `ttl_ms`.
+    fn late(&self, timeline: &Timeline, failed: &[Failed], ttl_ms: u64, judged: &mut Leases) {
+        let node = self.node;
+        let (from, to) = (self.previous.at_ms, self.version.at_ms);
+        let margin_ms = self.previous.expires_ms - (ttl_ms / 3) as i64;
+        let seen_ms = to + timeline.offset_at(node, to);
+        let lease_key = format!("nodes/{node}.json");
+        let faulted = (failed.iter()).any(|failed| {
+            failed.domain == node && failed.path == lease_key && failed.overlaps(from, to)
+        });
+        if faulted || timeline.excuses(node, from, to) {
+            return;
+        }
+        judged.renewals_judged += 1;
+        if seen_ms >= margin_ms {
+            judged.findings.push((
+                "renewal-late",
+                format!(
+                    "{node}: generation {:.8} renewed at {to} (its clock read {seen_ms}), past the \
+                     margin {margin_ms} of the version from {from}",
+                    self.version.generation
+                ),
+            ));
+        }
     }
 }
 

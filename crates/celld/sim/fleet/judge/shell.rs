@@ -404,8 +404,7 @@ fn maintenance(input: &Input<'_>, judged: &mut Judged) {
                     let stalled = (input.failed.iter()).any(|failed| {
                         failed.fate == Fate::Stall
                             && failed.domain == core.node
-                            && failed.sent_ms <= *at_ms
-                            && failed.at_ms >= at_ms - 60_000
+                            && failed.overlaps(at_ms - 60_000, *at_ms)
                     });
                     if !stalled && !timeline.cut_off(&core.node, at_ms - 60_000, *at_ms) {
                         judged.hit(
@@ -452,16 +451,13 @@ fn maintenance(input: &Input<'_>, judged: &mut Judged) {
 }
 
 /// Whether `node`'s window `[from, to]` holds an excuse for a slow lease
-/// write: a pause or partition, a faulted bucket request of its own, a
-/// stop, or a lease write by another domain over its record.
+/// write: a fault of its own (`Timeline::excuses`), a faulted bucket
+/// request of its own, or a lease write by another domain over its record.
 fn lease_write_excused(input: &Input<'_>, node: &str, from_ms: i64, to_ms: i64) -> bool {
-    let timeline = input.timeline;
     let lease_key = format!("nodes/{node}.json");
-    timeline.cut_off(node, from_ms, to_ms)
-        || timeline.stopping(node, from_ms, to_ms)
-        || (input.failed.iter()).any(|failed| {
-            failed.domain == node && failed.sent_ms <= to_ms && failed.at_ms >= from_ms
-        })
+    input.timeline.excuses(node, from_ms, to_ms)
+        || (input.failed.iter())
+            .any(|failed| failed.domain == node && failed.overlaps(from_ms, to_ms))
         || (input.changes.iter()).any(|(change, _)| {
             change.path == lease_key
                 && change.domain != node
@@ -586,9 +582,8 @@ fn boot_recovery(input: &Input<'_>, judged: &mut Judged) {
         // The stall extra's held request stands for a call without its
         // timeout: a boot behind one, its own or a peer's, is the
         // extra's, not the ladder's.
-        let stalled = (input.failed.iter()).any(|failed| {
-            failed.fate == Fate::Stall && failed.sent_ms <= until && failed.at_ms >= boot_ms
-        });
+        let stalled = (input.failed.iter())
+            .any(|failed| failed.fate == Fate::Stall && failed.overlaps(boot_ms, until));
         if late && !stalled && !timeline.cut_off(&core.node, boot_ms, until) {
             judged.hit(
                 "boot-recovery-slow",

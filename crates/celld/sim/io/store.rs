@@ -97,6 +97,13 @@ pub struct Failed {
     pub applied: bool,
 }
 
+impl Failed {
+    /// Whether the request was in flight at some point in `[from_ms, to_ms]`.
+    pub fn overlaps(&self, from_ms: i64, to_ms: i64) -> bool {
+        self.sent_ms <= to_ms && self.at_ms >= from_ms
+    }
+}
+
 /// The shared simulated bucket.
 #[derive(Clone, Debug, Default)]
 pub struct SimStore {

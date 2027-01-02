@@ -144,7 +144,7 @@ pub(in super::super) fn uncollected(
     let cutoff = end_ms - laps * tick_ms;
     let hung = failed
         .iter()
-        .any(|failed| failed.fate.hung() && failed.at_ms >= cutoff && failed.sent_ms <= end_ms);
+        .any(|failed| failed.fate.hung() && failed.overlaps(cutoff, end_ms));
     for (key, (put_ms, since)) in &alive {
         let Some(since) = since.filter(|since| *since <= cutoff && *put_ms <= cutoff) else {
             continue;
