@@ -466,6 +466,21 @@ impl Checker {
         );
     }
 
+    /// Watched: **a serving process keeps no dead live database.** Only a
+    /// clean reload's resume opens a live database no process holds, and
+    /// the local cache's byte limit counts only eviction copies, so one of
+    /// a cell the process does not hold, left once it has resumed and
+    /// confirmed what its disk held, stays on the disk for good
+    /// (denoland/celld#290).
+    pub fn dead_file(&mut self, t: u64, who: &str, cell: &str, epoch: Epoch) {
+        self.watch(
+            t,
+            "local-file-dead",
+            format!("{who} {cell} {epoch}"),
+            format!("{who} serves with {cell} epoch {epoch}'s live database left on its disk"),
+        );
+    }
+
     /// Watched: **an idle cell is given back.** celld removes a cell from
     /// memory after `CELLD_IDLE_EVICT_S` without use (README).
     pub fn idle_kept(&mut self, t: u64, who: &str, cell: &str, idle_ms: u64) {

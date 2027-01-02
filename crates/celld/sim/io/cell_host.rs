@@ -535,6 +535,10 @@ impl SimCellHost {
         Ok(self.inner.ltx.local_cells())
     }
 
+    pub(crate) fn discard_local(&self, cell: &str, epoch: u64) {
+        self.inner.ltx.discard_local(cell, epoch)
+    }
+
     pub(crate) async fn restore_cell(
         &self,
         cell: &str,
@@ -919,6 +923,10 @@ impl crate::cell_host::HostedCells for SimCellHost {
 
     fn local_reload_cells(&self) -> anyhow::Result<Vec<celld_logic::LocalCell>> {
         SimCellHost::local_reload_cells(self)
+    }
+
+    fn discard_local(&self, cell: &str, epoch: u64) {
+        SimCellHost::discard_local(self, cell, epoch)
     }
 
     async fn restore_cell(

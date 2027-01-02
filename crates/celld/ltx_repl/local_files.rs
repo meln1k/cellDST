@@ -101,7 +101,7 @@ impl LtxRepl {
     /// live or an eviction copy. Earlier processes left them, and nothing
     /// opens them again.
     pub(crate) fn prune_superseded_at_boot(&self) {
-        for stream in self.local_streams() {
+        for stream in self.local_streams(None) {
             let epochs = self.local_epochs(&stream);
             if let Some(newest) = epochs.iter().map(|local| local.epoch).max() {
                 self.prune_below(&stream, &epochs, newest, |_| false);
@@ -109,9 +109,18 @@ impl LtxRepl {
         }
     }
 
-    /// Every cell with a directory here, and each of its facets at any
-    /// depth (`engine_api::facet_cell`).
-    fn local_streams(&self) -> Vec<String> {
+    /// `Effect::DiscardLocal`: delete the live databases of `cell` and its
+    /// facets at `epoch` and below that no handle here holds, as
+    /// [`Self::prune_superseded`] judges a handle held.
+    pub(crate) fn discard_local(&self, cell: &str, epoch: u64) {
+        for stream in self.local_streams(Some(cell)) {
+            self.prune_superseded(&stream, epoch.saturating_add(1));
+        }
+    }
+
+    /// Every cell with a directory here, or only `cell` when given, and each
+    /// of its facets at any depth (`engine_api::facet_cell`).
+    fn local_streams(&self, cell: Option<&str>) -> Vec<String> {
         let filesystem = self.ltx_host.filesystem();
         let dirs = |path: &Path| {
             let entries = filesystem.read_dir(path).unwrap_or_default();
@@ -121,7 +130,10 @@ impl LtxRepl {
                 .collect::<Vec<_>>()
         };
         let mut streams = Vec::new();
-        let mut pending = dirs(&self.watch);
+        let mut pending = match cell {
+            Some(cell) => vec![cell.to_string()],
+            None => dirs(&self.watch),
+        };
         while let Some(stream) = pending.pop() {
             let facets = dirs(&self.watch.join(&stream).join("facets"));
             pending.extend(

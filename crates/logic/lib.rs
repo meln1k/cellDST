@@ -471,6 +471,14 @@ struct Cell {
     /// owns. Like startup demand it keeps the read queued, but it wakes
     /// nothing: the read settles the cell to dormant or inactive.
     confirming: bool,
+    /// The startup scan found a live database of this cell, which only a
+    /// clean reload's resume opens again. While the record names this node
+    /// it stays, so the next restart finds the cell; the first owner read
+    /// or release that shows the record names another node, or none,
+    /// discards it (denoland/celld#290). An activation clears this: its
+    /// claim takes a later epoch, and the activation deletes the older
+    /// live databases it supersedes.
+    kept_live: bool,
     /// When this cell's eviction was last refused, if it has been.
     ///
     /// A cell that cannot prove its replica durable goes back to residency,
@@ -662,6 +670,7 @@ impl Default for Cell {
             restore_failed: false,
             unrestored_claim: false,
             confirming: false,
+            kept_live: false,
             isolate: None,
             generation: 0,
             swapping: false,
@@ -2203,6 +2212,10 @@ impl State {
         };
         cells.sort();
         cells.dedup();
+        let live: BTreeSet<CellId> = (cells.iter())
+            .filter(|local| local.live)
+            .map(|local| local.id.clone())
+            .collect();
         // One cell per id, the first listed, as the cell it admits.
         cells.dedup_by(|later, first| later.id == first.id);
         cells.retain(|local| {
@@ -2214,6 +2227,7 @@ impl State {
         for local in cells {
             let mut cell = Cell {
                 confirming: true,
+                kept_live: live.contains(&local.id),
                 ..Cell::default()
             };
             self.admit_or_queue_activation(&local.id, &mut cell, effects);
@@ -2221,6 +2235,23 @@ impl State {
         }
         if self.confirming_cells.is_empty() {
             self.confirming = false;
+        }
+    }
+
+    /// The record of `id` names another node, or none, at `epoch`: discard
+    /// the live database the startup scan kept (`Cell::kept_live`).
+    fn discard_kept_live(
+        &self,
+        id: &str,
+        cell: &mut Cell,
+        epoch: Epoch,
+        effects: &mut Vec<Effect>,
+    ) {
+        if std::mem::take(&mut cell.kept_live) {
+            effects.push(Effect::DiscardLocal {
+                cell: id.to_string(),
+                epoch,
+            });
         }
     }
 
@@ -2306,6 +2337,7 @@ impl State {
                 .all(|request| self.handoff_requests.contains(request));
         debug_assert!(self.has_capacity() || dormant);
         cell.waiting_for = None;
+        cell.kept_live = false;
         let op = self.cell_op(id);
         match activation {
             Activation::Claim(claim) => {
@@ -4254,6 +4286,14 @@ impl State {
         if result.is_ok() {
             self.forget_lost_record(id);
         }
+        // Every claim here from now on takes an epoch above the record's,
+        // so the discard cannot reach the database a later activation
+        // restores.
+        if let Ok(Some(record)) = &result {
+            if record.node.as_deref() != Some(self.node.as_str()) {
+                self.discard_kept_live(id, cell, record.epoch, effects);
+            }
+        }
         if std::mem::take(&mut cell.confirming) {
             self.settle_confirmation(id);
             if cell.requests.is_empty() && !cell.alarm_wake {
@@ -4287,6 +4327,16 @@ impl State {
             if !current {
                 self.probe(Probe::ResumeSuperseded);
                 cell.resume_epoch = None;
+                // Only this resume would have opened the clean reload's
+                // database. A record read means any claim here takes an
+                // epoch above it; a failed read or a missing record leaves
+                // the file to the next restart's confirmation.
+                if matches!(&result, Ok(Some(_))) {
+                    effects.push(Effect::DiscardLocal {
+                        cell: id.to_string(),
+                        epoch,
+                    });
+                }
             }
         }
         // A reconcile re-reads and then acquires again: one attempt
@@ -5200,6 +5250,9 @@ impl State {
             self.adopting_cells.insert(id.clone());
         }
         cell.releasing = None;
+        if let (true, Some(released_epoch)) = (settled, released_epoch) {
+            self.discard_kept_live(&id, &mut cell, released_epoch, effects);
+        }
         if let (Some(released_epoch), Some(adopt)) = (released_epoch, adoption) {
             set_phase(
                 &mut self.occupied,

@@ -181,6 +181,13 @@ impl CellRuntime {
         Ok(replication.local_cells())
     }
 
+    /// `Effect::DiscardLocal`, on the blocking pool: it walks the disk.
+    pub fn discard_local(&self, cell: &str, epoch: u64) {
+        if let Some(replication) = &self.replication {
+            replication.discard_local(cell, epoch);
+        }
+    }
+
     pub fn replication_status(&self) -> std::io::Result<Option<std::process::ExitStatus>> {
         match &self.replication {
             Some(replication) => replication.process_status(),

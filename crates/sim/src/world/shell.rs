@@ -119,6 +119,9 @@ impl World {
                 let delay = self.net_rng.range(1, 5);
                 self.deliver(node, delay, Event::LocalCellsRead { result: Ok(cells) });
             }
+            Effect::DiscardLocal { cell, epoch } => {
+                self.machines[node].disk.discard_live(&cell, epoch);
+            }
             Effect::RecoverNodeLog { op, owner, .. } => {
                 // Recovery reads and writes the bucket, so it fails as a
                 // bucket call does. It is idempotent, so one that fails can

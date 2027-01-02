@@ -541,6 +541,14 @@ stopped database first. If an upload fails, the next process uses normal
 recovery. The internal operator API is alpha and can change in any
 release, so keep operator tooling and celld releases together.
 
+A node that stops any other way, such as a crash, a SIGKILL or a shutdown
+that runs out of time, leaves each resident cell's SQLite database on its
+disk. `CELLD_LOCAL_CACHE_MAX_BYTES` does not count these files. When the
+node restarts, it deletes the database of each cell whose owner record names
+another node. It keeps a cell it still owns, which lets a later restart find
+the cell, until that cell moves or runs on the node again. A clean reload
+deletes the database of a cell that moved while the node was down.
+
 ## Upgrade notes
 
 - **v0.1.0 to v0.2.0: stop all.** Stop every v0.1.0 node, then start

@@ -1260,6 +1260,17 @@ pub enum Effect {
     /// Read the local cell inventory. This is emitted only after the initial
     /// node lease CAS replaced the exact certified predecessor generation.
     ReadLocalCells,
+    /// Delete the live databases of `cell` and its facets at `epoch` and
+    /// below that no replica here holds open. Only a clean reload's resume
+    /// opens a live database again, and the core sends this once an owner
+    /// read shows that no resume and no activation here will read them.
+    /// Every later claim here takes an epoch above `epoch`. The local
+    /// cache's byte limit counts only eviction copies, so nothing else
+    /// would delete them (denoland/celld#290). No completion event.
+    DiscardLocal {
+        cell: CellId,
+        epoch: Epoch,
+    },
     ReadOwner {
         op: OpId,
         cell: CellId,

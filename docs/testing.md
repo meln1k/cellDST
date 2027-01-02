@@ -659,6 +659,12 @@ core, not to the simulator or to the property itself.
   while its node still had a database of the cell open.
   A preserving process is exempt: the restores its preserve retired still
   run to the end, and the clean reload's prune deletes what they opened.
+- **local-file-dead**: at a load sample, a node that serves, having resumed
+  and confirmed what its disk held, kept a closed live database of a cell
+  its core does not hold (denoland/celld#290). Only a clean reload's resume
+  opens one again, and the local cache's byte limit counts only eviction
+  copies, so it stays on the disk for good. A cell whose record is lost is
+  exempt: nothing shows it moved on, and the node's repair claims it back.
 - **socket-outlives-runtime**: an outbound WebSocket stayed open after its
   cell's runtime stopped.
 - **memory-not-relieved**: a node with no socket open stayed latched on
@@ -2496,8 +2502,12 @@ directory through moonpool's storage provider, unless the run has storage or
 hang faults, and `props/disk.rs` judges what a node keeps on its disk:
 **local-epoch-superseded** (watched) is a live database of a cell below a
 later epoch of that cell on the same disk, which a crash or a fence leaves
-and a claim or a boot deletes (denoland/celld#311). The **compaction** extra
-adds **local-l0-covered**, below.
+and a claim or a boot deletes (denoland/celld#311).
+**local-file-foreign** (watched) is a live database of a cell that the
+disk's node held and whose owner record names another node, or none, when
+the disk is listed. A crash leaves it, and the restarted node's startup scan
+deletes it once an owner read shows the cell moved on (denoland/celld#290).
+The **compaction** extra adds **local-l0-covered**, below.
 
 Until a 100k sweep on moonpool is clean, the sweep prints every finding as
 `WATCH`, the enforced ones too, and so are moonpool's own: a panic no task

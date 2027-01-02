@@ -281,6 +281,7 @@ impl Core {
             | Effect::ReadSelfNodeLease { .. }
             | Effect::CasNodeLease { .. }
             | Effect::ReadLocalCells
+            | Effect::DiscardLocal { .. }
             | Effect::ReadOwner { .. }
             | Effect::RepairOwner { .. }
             | Effect::ReadNodeLease { .. }
@@ -338,6 +339,7 @@ fn issued_op(effect: &Effect) -> Option<OpId> {
         | Effect::EvictionFinished { .. }
         | Effect::ScheduleTimer { .. }
         | Effect::ReadLocalCells
+        | Effect::DiscardLocal { .. }
         | Effect::ReconcileWakeEntry { .. }
         | Effect::CancelCellActivity { .. }
         | Effect::Complete { .. }

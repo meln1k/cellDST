@@ -121,6 +121,35 @@ impl World {
         }
     }
 
+    /// Watched: a process that serves, having resumed and confirmed what
+    /// its disk held, keeps no closed live database of a cell it does not
+    /// hold. One of a cell it holds dormant lets a restart find the cell,
+    /// and the cell's next activation here deletes it, as one of a cell
+    /// whose record is lost does: no record shows it moved on, and the
+    /// node's repair claims it back. A fenced or stopping process is exempt:
+    /// it closes its databases in place.
+    pub(super) fn judge_dead_files(&mut self, node: usize) {
+        let m = &self.machines[node];
+        let p = m.proc();
+        if p.shutdown.is_some() || !p.state.ready_to_serve() || !p.state.ownership_confirmed() {
+            return;
+        }
+        let dead: Vec<(String, Epoch)> = (m.disk.live_files())
+            .filter(|(cell, _)| {
+                !self.store.is_lost(cell)
+                    && matches!(
+                        p.state.phase(cell),
+                        None | Some(Phase::Inactive | Phase::Remote { .. })
+                    )
+            })
+            .cloned()
+            .collect();
+        let who = self.who(node);
+        for (cell, epoch) in dead {
+            self.checker.dead_file(self.t, &who, &cell, epoch);
+        }
+    }
+
     /// The process on `node` is about to die: every alarm a client was told
     /// was set must be covered by a wake entry.
     pub(super) fn judge_death(&mut self, node: usize) {

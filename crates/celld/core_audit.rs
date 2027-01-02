@@ -29,7 +29,7 @@ macro_rules! variant_names {
 
 variant_names!(EFFECTS, effect_name, Effect:
     EvictionAdmission EvictionFinished ScheduleTimer ReadSelfNodeLease CasNodeLease
-    ReadLocalCells ReadOwner RepairOwner ReadNodeLease RecoverNodeLog ReadCapacityPeers
+    ReadLocalCells DiscardLocal ReadOwner RepairOwner ReadNodeLease RecoverNodeLog ReadCapacityPeers
     CasOwner ReconcileWakeEntry ReleaseOwner AdoptReleased CancelCellActivity Restore StartRuntime
     Publish EnsureDurable AwaitDurable VerifyOwnership StopRuntime AbandonEvictionStop
     FireAlarm Complete Release CompleteWorker CloseWebSocket Halt

@@ -339,12 +339,18 @@ fn l0_gc_deletes_the_l0_objects_an_l1_covers() {
 }
 
 /// Every kind of finding about a node's own disk (`props/disk.rs`).
-const LOCAL_KINDS: [&str; 2] = ["local-l0-covered", "local-epoch-superseded"];
+const LOCAL_KINDS: [&str; 3] = [
+    "local-l0-covered",
+    "local-epoch-superseded",
+    "local-file-foreign",
+];
 
 /// A node kept a local L0 file for every transaction of an epoch it ran,
 /// and the live database of every epoch a crash left behind, until its disk
 /// ran out of inodes (denoland/celld#311). A fold now deletes the local L0
-/// files it covered, and a claim or a boot the older live databases.
+/// files it covered, and a claim or a boot the older live databases. A
+/// restarted node kept the live database of a cell that moved on while it
+/// was down (denoland/celld#290); its startup scan now discards them.
 #[test]
 fn nodes_delete_the_local_files_they_no_longer_need() {
     for options in [
@@ -361,20 +367,26 @@ fn nodes_delete_the_local_files_they_no_longer_need() {
             ..Posture::Fleet.into()
         },
     ] {
-        let (mut l0, mut superseded) = (0, 0);
+        let (mut l0, mut superseded, mut foreign) = (0, 0, 0);
         for seed in 0..4 {
             let fleet = fleet(seed, options);
             assert_clean(seed, &fleet, &LOCAL_KINDS);
             l0 += fleet.disks_judged.l0;
             superseded += fleet.disks_judged.superseded;
+            foreign += fleet.disks_judged.foreign;
         }
         // Clean is vacuous unless the disk listings held local L0 files of
-        // an owned epoch that a confirmed fold covered, and a cell its node
-        // had held at an earlier epoch.
+        // an owned epoch that a confirmed fold covered, a cell its node had
+        // held at an earlier epoch, and a cell its node had held that another
+        // node owns now.
         assert!(l0 > 0, "{options:?}: no owned epoch's L0 files were judged");
         assert!(
             superseded > 0,
             "{options:?}: no node held a cell at two epochs"
+        );
+        assert!(
+            foreign > 0,
+            "{options:?}: no node held a cell another node owns now"
         );
     }
 }
