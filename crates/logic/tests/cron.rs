@@ -58,42 +58,80 @@ fn last_offset_weekday_fires_once_on_the_nearest_weekday() {
         assert!(parse(expression).is_err(), "{expression}");
     }
 
-    // One whole 400-year Gregorian cycle meets every month length and
-    // starting weekday. `LW`, which resolves its day the same way, is
-    // offset 0.
-    const DAY_MS: i64 = 86_400_000;
+    // `LW`, which resolves its day the same way, is offset 0.
     for offset in 0..=30 {
         let expression = match offset {
             0 => "0 0 LW * *".to_string(),
             _ => format!("0 0 L-{offset}W * *"),
         };
-        let cron = parse(&expression).unwrap();
-        let (mut first_of_month, mut expected) = (0i64, Vec::new());
-        for year in 1970..2370 {
-            for month in 1..=12 {
-                let last = days_in_month(year, month);
-                let target = last - offset;
-                // 1970-01-01, day 0, was a Thursday; Sunday is 0.
-                let weekday = |day: i64| (first_of_month + day - 1 + 4).rem_euclid(7);
-                if target >= 1 {
-                    let nearest = (1..=last)
-                        .filter(|&day| (1..=5).contains(&weekday(day)))
-                        .min_by_key(|&day| (day - target).abs())
-                        .unwrap();
-                    expected.push((first_of_month + nearest - 1) * DAY_MS);
-                }
-                first_of_month += last;
-            }
-        }
-        let end = first_of_month * DAY_MS;
-        let mut fired = Vec::new();
-        let mut after = -1;
-        while let Some(at) = next_after(&cron, after).filter(|&at| at < end) {
-            fired.push(at);
-            after = at;
-        }
-        assert_eq!(fired, expected, "{expression}");
+        assert_fires_on_nearest_weekday(&expression, |last| last - offset);
     }
+}
+
+/// `<d>W` fires once a month, on the weekday (Monday to Friday) of the month
+/// nearest day `d`, and not at all in a month without day `d`. The pinned
+/// dates are what saffron's `next_after` returns.
+#[test]
+fn closest_weekday_fires_once_and_never_past_the_month_end() {
+    for (expression, after, next) in [
+        // April 30, 2027 is a Friday and April has no 31st: not that Friday
+        // but Monday, May 31.
+        ("0 0 31W * *", 1_806_537_600_000, 1_811_721_600_000),
+        // February 2031 has 28 days and the 28th is a Friday: no day, and
+        // not that Friday but Friday, March 28, before Saturday the 29th.
+        ("0 0 29W * *", 1_927_670_400_000, 1_932_422_400_000),
+        // February 2036 has 29 days and the 29th is a Friday: no day, and
+        // not that Friday but Monday, March 31, after Sunday the 30th.
+        ("0 0 30W * *", 2_085_436_800_000, 2_090_534_400_000),
+        // May 1, 2027 is a Saturday: Monday the 3rd, inside the month.
+        ("0 0 1W * *", 1_809_043_200_000, 1_809_302_400_000),
+    ] {
+        let cron = parse(expression).unwrap();
+        assert_eq!(
+            next_after(&cron, after),
+            Some(next),
+            "{expression} after {after}"
+        );
+    }
+
+    for target in 1..=31 {
+        assert_fires_on_nearest_weekday(&format!("0 0 {target}W * *"), |_| target);
+    }
+}
+
+/// Walks `expression`, which fires at midnight, over one whole 400-year
+/// Gregorian cycle, which meets every month length and starting weekday. It
+/// must fire once in each month on the weekday (Monday to Friday) nearest
+/// the day `target(last)` names, where `last` is the month's last day, and
+/// not at all in a month without that day.
+fn assert_fires_on_nearest_weekday(expression: &str, target: impl Fn(i64) -> i64) {
+    const DAY_MS: i64 = 86_400_000;
+    let cron = parse(expression).unwrap();
+    let (mut first_of_month, mut expected) = (0i64, Vec::new());
+    for year in 1970..2370 {
+        for month in 1..=12 {
+            let last = days_in_month(year, month);
+            let target = target(last);
+            // 1970-01-01, day 0, was a Thursday; Sunday is 0.
+            let weekday = |day: i64| (first_of_month + day - 1 + 4).rem_euclid(7);
+            if (1..=last).contains(&target) {
+                let nearest = (1..=last)
+                    .filter(|&day| (1..=5).contains(&weekday(day)))
+                    .min_by_key(|&day| (day - target).abs())
+                    .unwrap();
+                expected.push((first_of_month + nearest - 1) * DAY_MS);
+            }
+            first_of_month += last;
+        }
+    }
+    let end = first_of_month * DAY_MS;
+    let mut fired = Vec::new();
+    let mut after = -1;
+    while let Some(at) = next_after(&cron, after).filter(|&at| at < end) {
+        fired.push(at);
+        after = at;
+    }
+    assert_eq!(fired, expected, "{expression}");
 }
 
 fn days_in_month(year: i64, month: i64) -> i64 {

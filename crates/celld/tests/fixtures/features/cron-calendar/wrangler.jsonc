@@ -5,5 +5,9 @@
   // `L-2W` is the weekday nearest two days before the month's last day. The
   // second cron fires at 00:00 on August 31, the minute `L-2W` would fire
   // that Monday, so the nodes are known to have judged `L-2W` then too.
-  "triggers": { "crons": ["0 0 L-2W * *", "0 0 31 8 *"] }
+  // `29W` must not fire in February 2025, which has no 29th though its 28th
+  // is a Friday; the last cron fires at 00:00 on February 28 in its place.
+  "triggers": {
+    "crons": ["0 0 L-2W * *", "0 0 31 8 *", "0 0 29W * *", "0 0 28 2 *"]
+  }
 }
