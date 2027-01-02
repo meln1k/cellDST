@@ -9,6 +9,12 @@
 //! isolate boundary, so the caller saw `webSocket: null` and the client's
 //! handshake failed.
 //!
+//! A Worker that asks a Durable Object for a socket with `stub.fetch()` keeps
+//! it on every node too (meln1k/cellDST#173). On a node that does not run the
+//! object, the owner refused the request, which names `Upgrade: websocket`
+//! but no handshake fields, and the caller saw `webSocket: null`; a socket it
+//! did get could not be accepted there.
+//!
 //! `celld dev` bundles with esbuild, found on `PATH` or in `CELLD_ESBUILD`:
 //!
 //! ```sh
@@ -36,16 +42,37 @@ mod servers;
 const WORKER: &str = r#"
 import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 
-function echo() {
+function echo(onClose) {
   const [client, server] = Object.values(new WebSocketPair());
   server.accept();
-  server.addEventListener("message", (e) => e.data === "close"
-    ? server.close(4000, "closed by server")
-    : server.send("echo:" + e.data));
+  let open = true;
+  const closed = () => open && !(open = false) && onClose?.();
+  server.addEventListener("close", closed);
+  server.addEventListener("message", (e) => {
+    if (e.data !== "close") return server.send("echo:" + e.data);
+    server.close(4000, "closed by server");
+    closed();
+  });
   return new Response(null, { status: 101, webSocket: client });
 }
 
-export class Room extends DurableObject { fetch() { return echo(); } }
+// Counts its open sockets, so a test can see one that nobody closed.
+export class Room extends DurableObject {
+  open = 0;
+  fetch(request) {
+    if (new URL(request.url).pathname === "/open") return new Response(String(this.open));
+    this.open++;
+    return echo(() => this.open--);
+  }
+}
+
+// Forwards the Room's socket, from whichever node each object runs on.
+export class Relay extends DurableObject {
+  fetch(request) {
+    if (new URL(request.url).pathname === "/relay-place") return new Response("placed");
+    return this.env.ROOM.getByName("r").fetch(request);
+  }
+}
 
 // Handed to the loaded Worker as a binding: forwards to the Room.
 export class RoomGate extends WorkerEntrypoint {
@@ -53,7 +80,7 @@ export class RoomGate extends WorkerEntrypoint {
 }
 
 const CHILDREN = {
-  "/loaded": `${echo} export default { fetch: echo };`,
+  "/loaded": `${echo} export default { fetch: () => echo() };`,
   "/loaded-do": `export default {
     fetch(request, env) { return env.ROOM_GATE.fetch(request); } };`,
 };
@@ -82,6 +109,24 @@ export default {
     const path = new URL(request.url).pathname;
     if (path === "/direct") return echo();
     if (path === "/do") return env.ROOM.getByName("r").fetch(request);
+    if (path.startsWith("/relay")) return env.RELAY.getByName("r").fetch(request);
+    // The Worker asks the Room for a socket itself, with `Upgrade: websocket`
+    // alone and no handshake fields, then returns or accepts what it gets.
+    if (path === "/do-dial" || path === "/accept/do") {
+      const response = await env.ROOM.getByName("r").fetch(
+        new Request(request.url, { headers: { Upgrade: "websocket" } }));
+      if (!response.webSocket)
+        return new Response(`status=${response.status} webSocket=null ${await response.text()}`,
+          { status: 502 });
+      return path === "/accept/do" ? converse(response.webSocket) : response;
+    }
+    // The Worker gets the Room's socket and neither returns nor accepts it.
+    if (path === "/drop") {
+      await env.ROOM.getByName("r").fetch(
+        new Request(request.url, { headers: { Upgrade: "websocket" } }));
+      return new Response("dropped");
+    }
+    if (path === "/open") return env.ROOM.getByName("r").fetch(request);
     const child = path.replace("/accept", "");
     const worker = env.LOADER.get(child, () => ({
       compatibilityDate: "2026-01-01",
@@ -107,11 +152,21 @@ const WRANGLER: &str = r#"{
   "main": "index.js",
   "compatibility_date": "2026-01-01",
   "worker_loaders": [{ "binding": "LOADER" }],
-  "durable_objects": { "bindings": [{ "name": "ROOM", "class_name": "Room" }] },
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Room"] }]
+  "durable_objects": { "bindings": [
+    { "name": "ROOM", "class_name": "Room" },
+    { "name": "RELAY", "class_name": "Relay" }
+  ] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Room", "Relay"] }]
 }"#;
 
-const PATHS: [&str; 4] = ["/direct", "/do", "/loaded", "/loaded-do"];
+const PATHS: [&str; 6] = [
+    "/direct",
+    "/do",
+    "/do-dial",
+    "/relay",
+    "/loaded",
+    "/loaded-do",
+];
 
 async fn send(connection: &mut celld::ws_client::Connection, text: &str) {
     connection
@@ -160,6 +215,23 @@ fn accepts(port: u16, path: &str) {
     assert_eq!(answer, (200, "echo:a,echo:b close=4000".into()), "{path}");
 }
 
+/// A Worker on `port` drops the Room's socket, and the Room sees it close.
+fn drops(port: u16) {
+    assert_eq!(servers::get(port, "/drop"), Some((200, "dropped".into())));
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let open = servers::get(port, "/open").expect("celld still listens");
+        if open == (200, "0".into()) {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the dropped socket stays open: {open:?}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 fn check(ports: &[u16]) {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -170,7 +242,9 @@ fn check(ports: &[u16]) {
             runtime.block_on(converse(port, path));
         }
         // The caller accepts the socket instead of returning it.
-        accepts(port, "/accept/loaded");
+        for path in ["/accept/loaded", "/accept/do", "/accept/loaded-do"] {
+            accepts(port, path);
+        }
     }
 }
 
@@ -181,10 +255,6 @@ fn loaded_worker_websockets() {
     std::fs::write(project.path().join("wrangler.jsonc"), WRANGLER).unwrap();
     let (_server, port) = servers::dev(project.path(), &[]);
     check(&[port]);
-    // Across nodes a Durable Object's socket cannot be accepted from a
-    // subrequest at all, through a loaded Worker or not, so only one node
-    // checks it.
-    accepts(port, "/accept/loaded-do");
 }
 
 #[test]
@@ -196,8 +266,39 @@ fn loaded_worker_websockets_on_s3() {
     let durability =
         std::env::var("CELLD_LOADER_WS_TEST_DURABILITY").unwrap_or_else(|_| "bucket".to_string());
     let bucket = servers::Bucket::deploy("loader-websocket", binary, WRANGLER, WORKER);
-    let (_a, a) = bucket.node("loader-ws-a", &durability);
-    let (_b, b) = bucket.node("loader-ws-b", &durability);
+    let (_a, a, a_internal) = bucket.node_ports("loader-ws-a", &durability, &[]);
+    let (_b, b, b_internal) = bucket.node_ports("loader-ws-b", &durability, &[]);
     eprintln!("two production nodes, durability={durability}");
+    // Place the Room through `a` and the Relay through the other node, so
+    // `/relay` from the Room's node crosses to the Relay and back.
+    assert_eq!(servers::get(a, "/open"), Some((200, "0".into())));
+    let (room, peer) = if runs(a_internal, "Room") {
+        ((a, a_internal), (b, b_internal))
+    } else {
+        ((b, b_internal), (a, a_internal))
+    };
+    assert_eq!(
+        servers::get(peer.0, "/relay-place"),
+        Some((200, "placed".into()))
+    );
+    assert!(
+        runs(peer.1, "Relay") && !runs(room.1, "Relay"),
+        "the Relay runs on the Room's peer"
+    );
     check(&[a, b]);
+    // A socket that crossed the peer tunnel; a dropped local socket is not
+    // covered.
+    drops(peer.0);
+}
+
+/// Whether the node at internal `port` runs an object of `class`.
+fn runs(port: u16, class: &str) -> bool {
+    let (status, body) = servers::get(port, "/state").expect("the node's /state");
+    assert_eq!(status, 200, "/state: {body}");
+    let state: serde_json::Value = serde_json::from_str(&body).expect("/state is JSON");
+    let cells = state["deployment"]["cells"].as_object();
+    let cells = cells.unwrap_or_else(|| panic!("/state names its cells: {state}"));
+    cells
+        .keys()
+        .any(|cell| cell.starts_with(&format!("{class}:")))
 }
