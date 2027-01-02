@@ -149,14 +149,11 @@ pub(super) const ALARM_SLACK_MS: i64 = 30_000;
 ///   installation's consumption is not repeated"), not at-least-once.
 /// - **alarm-unarmed**: a read holds a firing without the write that armed
 ///   it before it.
-pub(super) fn alarm_checks(
-    ops: &[Op],
-    arms: &[(&'static str, String, i64)],
-    fired: &[crate::sim::io::cell_host::Fired],
-) -> Vec<String> {
-    let mut findings = Vec::new();
+pub(super) fn alarm_checks(input: &Input<'_>, judged: &mut Judged) {
+    let (ops, arms, fired) = (input.ops, input.arms, input.fired);
+    let mut findings: Vec<props::Finding> = Vec::new();
     if arms.is_empty() {
-        return findings;
+        return;
     }
     let due: BTreeMap<&str, i64> = arms
         .iter()
@@ -166,13 +163,16 @@ pub(super) fn alarm_checks(
     // simulation's clock alone is that skew.
     for fire in fired {
         if fire.node_ms < fire.at_ms {
-            findings.push(format!(
-                "alarm-early: {} ran the alarm of {} at {}, {} ms before its time by its \
-                 node's own clock",
-                fire.cell,
-                fire.token,
-                fire.world_ms,
-                fire.at_ms - fire.node_ms
+            findings.push((
+                "alarm-early",
+                format!(
+                    "{} ran the alarm of {} at {}, {} ms before its time by its node's own \
+                     clock",
+                    fire.cell,
+                    fire.token,
+                    fire.world_ms,
+                    fire.at_ms - fire.node_ms
+                ),
             ));
         }
     }
@@ -193,13 +193,15 @@ pub(super) fn alarm_checks(
                 };
                 let armed_once = arms.iter().filter(|(_, arm, _)| arm == armed).count() < 2;
                 if !seen.insert(value) && armed_once {
-                    findings.push(format!(
-                        "alarm-repeated: a read of {cell} holds {value} twice, armed once"
+                    findings.push((
+                        "alarm-repeated",
+                        format!("a read of {cell} holds {value} twice, armed once"),
                     ));
                 }
                 if !log[..index].iter().any(|earlier| earlier == armed) {
-                    findings.push(format!(
-                        "alarm-unarmed: a read of {cell} holds {value} without {armed} before it"
+                    findings.push((
+                        "alarm-unarmed",
+                        format!("a read of {cell} holds {value} without {armed} before it"),
                     ));
                 }
             }
@@ -218,16 +220,19 @@ pub(super) fn alarm_checks(
                 .iter()
                 .any(|later| *later == format!("{value}!"));
             if at_ms + ALARM_SLACK_MS <= *read_ms && !fired_after {
-                findings.push(format!(
-                    "alarm-lost: {cell}'s alarm armed by {value} was due at {at_ms}, and the \
-                     read from {read_ms} holds no firing of it"
+                findings.push((
+                    "alarm-lost",
+                    format!(
+                        "{cell}'s alarm armed by {value} was due at {at_ms}, and the read from \
+                         {read_ms} holds no firing of it"
+                    ),
                 ));
             }
         }
     }
     findings.sort();
     findings.dedup();
-    findings
+    judged.findings.extend(findings);
 }
 
 /// How long a client op may take: the operation deadline (30 s,
@@ -243,17 +248,11 @@ const OP_BOUND_MS: i64 = 35_000;
 /// bucket request hung, during it. moonpool's gray failures and CPU
 /// model, always on, and its network and storage faults, with their
 /// extras, are not timed here, so an op that starts in the chaos window is
-/// excused. Returns the findings and how many ops of the healed phase it
-/// judged.
-pub(super) fn op_bounds(
-    ops: &[Op],
-    timeline: &super::super::timeline::Timeline,
-    failed: &[crate::sim::io::store::Failed],
-    chaos_end_ms: i64,
-    run_end_ms: i64,
-) -> (Vec<String>, u64) {
-    let mut findings = Vec::new();
-    let mut healed = 0;
+/// excused. Counts the ops of the healed phase it judged
+/// (`op-judged-healed`).
+pub(super) fn op_bounds(input: &Input<'_>, judged: &mut Judged) {
+    let (ops, timeline, failed) = (input.ops, input.timeline, input.failed);
+    let (chaos_end_ms, run_end_ms) = (input.healed_ms, input.end_ms);
     let explained = |from: i64, to: i64| {
         from < chaos_end_ms
             || (super::super::NODES.iter()).any(|node| timeline.excuses(node, from, to))
@@ -263,26 +262,31 @@ pub(super) fn op_bounds(
         let timed_out = matches!(&op.result, Err(error) if error.contains("timed out"));
         let took = op.end_ms - op.start_ms;
         if op.start_ms >= chaos_end_ms {
-            healed += 1;
+            judged.count("op-judged-healed");
         }
         if !(timed_out || took > OP_BOUND_MS) || explained(op.start_ms, op.end_ms) {
             continue;
         }
         let asked = timeline.asked.get(index).map_or("?", String::as_str);
-        findings.push(format!(
-            "op-unbounded: {} via {asked} from {} took {took} ms: {:?}",
-            op.cell, op.start_ms, op.result
-        ));
+        judged.hit(
+            "op-unbounded",
+            format!(
+                "{} via {asked} from {} took {took} ms: {:?}",
+                op.cell, op.start_ms, op.result
+            ),
+        );
     }
     for (index, outstanding) in &timeline.outstanding {
         if !explained(outstanding.since_ms, run_end_ms) {
-            findings.push(format!(
-                "op-unbounded: client {index}'s request to {} via {} from {} never ended",
-                outstanding.cell, outstanding.node, outstanding.since_ms
-            ));
+            judged.hit(
+                "op-unbounded",
+                format!(
+                    "client {index}'s request to {} via {} from {} never ended",
+                    outstanding.cell, outstanding.node, outstanding.since_ms
+                ),
+            );
         }
     }
-    (findings, healed)
 }
 
 /// **opened-without-ack** (watched): a runtime started for a cell at epoch
@@ -290,17 +294,11 @@ pub(super) fn op_bounds(
 /// epoch below E, before the start. Judged at every start, a reused local
 /// snapshot's too, where `lost-write` judges only a later read. Excused as
 /// `lost-write` is: a loss record the acknowledging node declared after the
-/// ack, or an answer from a node the owner record did not name. Returns the
-/// findings and how many starts it judged against at least one ack.
-pub(super) fn opened_without_ack(
-    ops: &[Op],
-    hosted: &[(String, HostView)],
-    declared: &[(String, i64)],
-    unowned: &BTreeSet<usize>,
-) -> (Vec<String>, u64) {
-    let mut findings = Vec::new();
-    let mut judged = 0;
-    for (process, host) in hosted {
+/// ack, or an answer from a node the owner record did not name. Counts the
+/// starts it judged against at least one ack (`start-judged-against-acks`).
+pub(super) fn opened_without_ack(input: &Input<'_>, judged: &mut Judged) {
+    let (ops, declared, unowned) = (input.ops, input.declared, input.unowned);
+    for (process, host) in input.hosted {
         for start in host.lifecycle().starts {
             let (cell, epoch, started_ms) = (&start.cell, start.epoch, start.started_ms);
             let held: BTreeSet<&str> = start.log.iter().map(String::as_str).collect();
@@ -318,14 +316,16 @@ pub(super) fn opened_without_ack(
             for (value, acked_ms) in acked {
                 any = true;
                 if !held.contains(value) {
-                    findings.push(format!(
-                        "opened-without-ack: {process} started {cell} at epoch {epoch} at \
-                         {started_ms} on a database without {value}, acknowledged at {acked_ms}"
-                    ));
+                    judged.hit(
+                        "opened-without-ack",
+                        format!(
+                            "{process} started {cell} at epoch {epoch} at {started_ms} on a \
+                             database without {value}, acknowledged at {acked_ms}"
+                        ),
+                    );
                 }
             }
-            judged += u64::from(any);
+            judged.add("start-judged-against-acks", u64::from(any));
         }
     }
-    (findings, judged)
 }

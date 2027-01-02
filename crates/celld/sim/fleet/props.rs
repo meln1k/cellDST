@@ -81,7 +81,7 @@ fn ltx_epoch(rest: &str) -> Option<u64> {
 }
 
 /// What [`check`] found.
-pub(super) struct Judged {
+pub(super) struct Judgment {
     pub(super) findings: Vec<Finding>,
     /// The index of each answer that left while the record did not name
     /// its node at its epoch.
@@ -102,7 +102,7 @@ pub(super) fn check(
     disks: &[Disk],
     bucket_proofs: bool,
     extras: Extras,
-) -> Judged {
+) -> Judgment {
     let mut unowned = BTreeSet::new();
     let mut findings: Vec<Finding> = Vec::new();
     let mut records: BTreeMap<String, Vec<Record>> = BTreeMap::new();
@@ -440,7 +440,7 @@ pub(super) fn check(
     findings.extend(ledger.leftovers(&records, &leases, extras, end_ms));
     let (local, disks) = disk::check(&ledger, disks, &records, &leases, extras);
     findings.extend(local);
-    Judged {
+    Judgment {
         findings,
         unowned,
         disks,
@@ -458,14 +458,14 @@ pub(super) fn handoffs(
     changes: &[(Mutation, Option<Bytes>)],
     process: &str,
     adoptions: &[Adoption],
-) -> Vec<Finding> {
-    let mut findings = Vec::new();
+    judged: &mut super::judge::Judged,
+) {
     for adoption in adoptions {
         if adoption.epoch <= adoption.released_epoch {
-            findings.push((
+            judged.hit(
                 "handoff-epoch",
                 format!("{process} took {adoption:?}, not above the released epoch"),
-            ));
+            );
         }
         let key = format!("cells/{}/own.json", adoption.cell);
         let claimed = changes.iter().any(|(change, body)| {
@@ -480,21 +480,22 @@ pub(super) fn handoffs(
                     })
         });
         if !claimed {
-            findings.push((
+            judged.hit(
                 "handoff-unclaimed",
                 format!("{process} took {adoption:?}, which no owner record ever named"),
-            ));
+            );
         }
     }
-    findings
 }
 
 /// **drain-token-overlap**: a node claimed the fleet's drain token
 /// (`drain/token.json`) while another node's claim was live, so two donors
 /// drained at once. The token is advisory, and a donor whose clock runs
 /// ahead reads a live claim as expired.
-pub(super) fn drain_token(changes: &[(Mutation, Option<Bytes>)]) -> Vec<Finding> {
-    let mut findings = Vec::new();
+pub(super) fn drain_token(
+    changes: &[(Mutation, Option<Bytes>)],
+    judged: &mut super::judge::Judged,
+) {
     let mut held: Option<(String, i64)> = None;
     for (change, body) in changes {
         if change.path != crate::drain_token::TOKEN_KEY {
@@ -508,16 +509,15 @@ pub(super) fn drain_token(changes: &[(Mutation, Option<Bytes>)]) -> Vec<Finding>
         let expires_ms = token["expires_ms"].as_i64().unwrap_or_default();
         if let Some((holder, until)) = &held {
             if *holder != node && change.at_ms < *until && expires_ms > change.at_ms {
-                findings.push((
+                judged.hit(
                     "drain-token-overlap",
                     format!(
                         "{node} claimed the drain token at {} while {holder} held it until {until}",
                         change.at_ms
                     ),
-                ));
+                );
             }
         }
         held = Some((node, expires_ms));
     }
-    findings
 }

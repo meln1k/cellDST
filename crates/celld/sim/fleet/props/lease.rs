@@ -28,8 +28,9 @@
 //! stamp keeps the expiry, and dead-node GC writes 0.
 
 use super::super::core_view::CoreView;
+use super::super::judge::{Input, Judged};
+use super::super::node::ttl_of;
 use super::super::timeline::Timeline;
-use super::Finding;
 use crate::core_audit::LeaseCasOutcome;
 use crate::sim::io::store::{Failed, Mutation};
 use bytes::Bytes;
@@ -44,29 +45,13 @@ struct Version {
     log: bool,
 }
 
-/// What the lease checks found, and how often they judged.
-#[derive(Default)]
-pub(in super::super) struct Leases {
-    pub(in super::super) findings: Vec<Finding>,
-    /// Deletes of a lease.
-    pub(in super::super) deletes: u64,
-    /// Owner renewals judged with no excuse.
-    pub(in super::super) renewals_judged: u64,
-    /// Owner renewals after a backward step of their writer.
-    pub(in super::super) after_back_step: u64,
-    /// Lease writes reported ambiguous that applied.
-    pub(in super::super) ambiguous_applied: u64,
-}
-
-/// Judge every lease in `changes`.
-pub(in super::super) fn check(
-    changes: &[(Mutation, Option<Bytes>)],
-    cores: &[CoreView],
-    timeline: &Timeline,
-    failed: &[Failed],
-    ttl_ms: &dyn Fn(&str) -> u64,
-) -> Leases {
-    let mut judged = Leases::default();
+/// Judge every lease in the bucket's history. Counts the deletes of a
+/// lease (`lease-delete`), the owner renewals judged with no excuse
+/// (`renewal-judged`), those after a backward step of their writer
+/// (`renewal-after-back-step`), and the lease writes reported ambiguous
+/// that applied (`lease-cas-ambiguous-applied`).
+pub(in super::super) fn check(input: &Input<'_>, judged: &mut Judged) {
+    let (changes, timeline, failed) = (input.changes, input.timeline, input.failed);
     let mut versions: BTreeMap<String, Vec<Version>> = BTreeMap::new();
     for (change, body) in changes {
         let Some(node) = (change.path.strip_prefix("nodes/")).and_then(|n| n.strip_suffix(".json"))
@@ -77,7 +62,7 @@ pub(in super::super) fn check(
         // A delete of a missing key records nothing, so the last version
         // is the one a delete removed.
         let Some(body) = body else {
-            judged.deletes += 1;
+            judged.count("lease-delete");
             if let Some(last) = history.last() {
                 if last.expires_ms != 0 || last.writer != change.domain {
                     let kind = if last.log {
@@ -85,7 +70,7 @@ pub(in super::super) fn check(
                     } else {
                         "lease-deleted-live"
                     };
-                    judged.findings.push((
+                    judged.hit(
                         kind,
                         format!(
                             "{} deleted {} at {}, whose last version {} wrote at {} with \
@@ -97,7 +82,7 @@ pub(in super::super) fn check(
                             last.at_ms,
                             last.expires_ms
                         ),
-                    ));
+                    );
                 }
             }
             continue;
@@ -132,15 +117,14 @@ pub(in super::super) fn check(
             owner.push(version);
             if owner.len() >= 2 {
                 let renewal = Renewal::last_of(node, &owner);
-                renewal.expiry_regress(timeline, &mut judged);
-                renewal.late(timeline, failed, ttl_ms(node), &mut judged);
+                renewal.expiry_regress(timeline, judged);
+                renewal.late(timeline, failed, ttl_of(&input.options, node), judged);
             }
         }
     }
-    for core in cores {
-        lease_outcomes(core, changes, &mut judged);
+    for core in input.cores {
+        lease_outcomes(core, changes, judged);
     }
-    judged
 }
 
 /// One owner renewal of `node`'s lease: the version that landed, the one
@@ -167,30 +151,30 @@ impl<'a> Renewal<'a> {
 
     /// **lease-expiry-regress**, net of the writer's backward steps since
     /// the version two back landed (or ever, for the second version).
-    fn expiry_regress(&self, timeline: &Timeline, judged: &mut Leases) {
+    fn expiry_regress(&self, timeline: &Timeline, judged: &mut Judged) {
         let (node, previous, version) = (self.node, self.previous, self.version);
         let to = version.at_ms;
         let since = self.before.map_or(i64::MIN, |before| before.at_ms);
         let back = timeline.steps_back(node, since, to);
         if back > 0 {
-            judged.after_back_step += 1;
+            judged.count("renewal-after-back-step");
         }
         let regress = previous.expires_ms - version.expires_ms;
         if regress > 0 && back <= regress {
-            judged.findings.push((
+            judged.hit(
                 "lease-expiry-regress",
                 format!(
                     "{node}: generation {:.8} renewed from {} back to {} at {to}, {regress} ms, \
                      while its clock stepped back {back} ms since {since}",
                     version.generation, previous.expires_ms, version.expires_ms
                 ),
-            ));
+            );
         }
     }
 
     /// **renewal-late**: the node's own clock when it landed, against the
     /// previous version's margin for a lease of `ttl_ms`.
-    fn late(&self, timeline: &Timeline, failed: &[Failed], ttl_ms: u64, judged: &mut Leases) {
+    fn late(&self, timeline: &Timeline, failed: &[Failed], ttl_ms: u64, judged: &mut Judged) {
         let node = self.node;
         let (from, to) = (self.previous.at_ms, self.version.at_ms);
         let margin_ms = self.previous.expires_ms - (ttl_ms / 3) as i64;
@@ -202,22 +186,22 @@ impl<'a> Renewal<'a> {
         if faulted || timeline.excuses(node, from, to) {
             return;
         }
-        judged.renewals_judged += 1;
+        judged.count("renewal-judged");
         if seen_ms >= margin_ms {
-            judged.findings.push((
+            judged.hit(
                 "renewal-late",
                 format!(
                     "{node}: generation {:.8} renewed at {to} (its clock read {seen_ms}), past the \
                      margin {margin_ms} of the version from {from}",
                     self.version.generation
                 ),
-            ));
+            );
         }
     }
 }
 
 /// **cas-misreported** for one process's lease writes.
-fn lease_outcomes(core: &CoreView, changes: &[(Mutation, Option<Bytes>)], judged: &mut Leases) {
+fn lease_outcomes(core: &CoreView, changes: &[(Mutation, Option<Bytes>)], judged: &mut Judged) {
     let key = format!("nodes/{}.json", core.node);
     let own = |change: &Mutation, body: &Option<Bytes>| {
         change.path == key
@@ -241,7 +225,7 @@ fn lease_outcomes(core: &CoreView, changes: &[(Mutation, Option<Bytes>)], judged
                 (!landed).then(|| format!("no write of etag {etag} landed"))
             }
             LeaseCasOutcome::Ambiguous => {
-                judged.ambiguous_applied += u64::from(applied_between);
+                judged.add("lease-cas-ambiguous-applied", u64::from(applied_between));
                 None
             }
             LeaseCasOutcome::Rejected | LeaseCasOutcome::NotCommitted => {
@@ -249,14 +233,14 @@ fn lease_outcomes(core: &CoreView, changes: &[(Mutation, Option<Bytes>)], judged
             }
         };
         if let Some(finding) = finding {
-            judged.findings.push((
+            judged.hit(
                 "cas-misreported",
                 format!(
                     "{}: lease op {} issued at {} and completed at {done_ms} as {outcome}, but \
                      {finding}",
                     core.process, cas.op, cas.issued_ms
                 ),
-            ));
+            );
         }
     }
 }

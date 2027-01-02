@@ -17,24 +17,14 @@
 //! Only writers other than S are judged: a node folds its own
 //! predecessor's log under its own name.
 
-use super::Finding;
-use crate::sim::io::store::Mutation;
-use bytes::Bytes;
+use super::super::judge::{Input, Judged};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// What the recovery check found, and how often a claim moved between
-/// recoverers.
-#[derive(Default)]
-pub(in super::super) struct Recoveries {
-    pub(in super::super) findings: Vec<Finding>,
-    /// Claims of a log taken over from another claimant.
-    pub(in super::super) taken_over: u64,
-    /// LTX puts into an epoch another node owned.
-    pub(in super::super) foreign_puts: u64,
-}
-
-pub(in super::super) fn check(changes: &[(Mutation, Option<Bytes>)]) -> Recoveries {
-    let mut judged = Recoveries::default();
+/// Judge every recovery in the bucket's history. Counts the claims of a
+/// log taken over from another claimant (`recovery-claim-taken-over`), and
+/// the LTX puts into an epoch another node owned (`foreign-epoch-ltx-put`).
+pub(in super::super) fn check(input: &Input<'_>, judged: &mut Judged) {
+    let changes = input.changes;
     // Each leader's current claimant, if its log is being recovered.
     let mut claimant: BTreeMap<String, Option<String>> = BTreeMap::new();
     // Each (leader, recoverer) whose tenure ended.
@@ -57,17 +47,17 @@ pub(in super::super) fn check(changes: &[(Mutation, Option<Bytes>)]) -> Recoveri
             // a recoverer's.
             let sealing = state == "sealed" && before.is_some();
             if sealing && change.domain != leader && before.as_deref() != Some(&change.domain) {
-                judged.findings.push((
+                judged.hit(
                     "recovery-after-takeover",
                     format!(
                         "{} sealed {path} at {} while the claimant was {before:?}",
                         change.domain, change.at_ms
                     ),
-                ));
+                );
             }
             if let Some(before) = before.filter(|before| now.as_ref() != Some(before)) {
                 if now.is_some() {
-                    judged.taken_over += 1;
+                    judged.count("recovery-claim-taken-over");
                 }
                 ended.insert((leader.to_string(), before));
             }
@@ -85,13 +75,13 @@ pub(in super::super) fn check(changes: &[(Mutation, Option<Bytes>)]) -> Recoveri
                 && change.domain != leader
                 && current.as_deref() != Some(&change.domain)
             {
-                judged.findings.push((
+                judged.hit(
                     "recovery-after-takeover",
                     format!(
                         "{} declared {path} at {} while the claimant was {current:?}",
                         change.domain, change.at_ms
                     ),
-                ));
+                );
             }
         } else if let Some((cell, rest)) =
             path.strip_prefix("cells/").and_then(|p| p.split_once('/'))
@@ -119,17 +109,16 @@ pub(in super::super) fn check(changes: &[(Mutation, Option<Bytes>)]) -> Recoveri
             if body.is_none() || *owner == change.domain {
                 continue;
             }
-            judged.foreign_puts += 1;
+            judged.count("foreign-epoch-ltx-put");
             if ended.contains(&(owner.clone(), change.domain.clone())) {
-                judged.findings.push((
+                judged.hit(
                     "recovery-upload-after-takeover",
                     format!(
                         "{} put {path} at {} after its recovery of {owner}'s log ended",
                         change.domain, change.at_ms
                     ),
-                ));
+                );
             }
         }
     }
-    judged
 }

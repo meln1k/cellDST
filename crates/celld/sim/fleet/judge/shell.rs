@@ -5,29 +5,11 @@
 
 use super::super::core_view::{CoreView, HeardPeer};
 use super::super::node::ttl_of;
-use super::super::options::NodeOptions;
 use super::super::timeline::Timeline;
+use super::{Input, Judged};
 use crate::asyncrt::ShellNote;
-use crate::sim::io::store::{Failed, Fate, Mutation};
-use bytes::Bytes;
+use crate::sim::io::store::Fate;
 use std::collections::BTreeMap;
-
-/// What the shell checks found, and how often each judged situation came.
-#[derive(Default)]
-pub(super) struct Judged {
-    pub(super) findings: Vec<(&'static str, String)>,
-    pub(super) situations: BTreeMap<&'static str, u64>,
-}
-
-impl Judged {
-    fn hit(&mut self, kind: &'static str, finding: String) {
-        self.findings.push((kind, finding));
-    }
-
-    fn count(&mut self, situation: &'static str) {
-        *self.situations.entry(situation).or_default() += 1;
-    }
-}
 
 /// How long a restarted process may take to install its lease past its
 /// predecessor's expiry or its own boot: one recovery round and slack.
@@ -36,32 +18,17 @@ const BOOT_BOUND_MS: i64 = 20_000;
 /// The maintenance ticker's cadence bound: two 30 s ticks, and slack.
 const TICKER_BOUND_MS: i64 = 65_000;
 
-/// Everything the shell checks read.
-pub(super) struct Input<'a> {
-    pub(super) cores: &'a [CoreView],
-    pub(super) timeline: &'a Timeline,
-    pub(super) changes: &'a [(Mutation, Option<Bytes>)],
-    pub(super) failed: &'a [Failed],
-    pub(super) options: NodeOptions,
-    /// When the faults healed, and when the run ended, on the world's wall
-    /// clock.
-    pub(super) healed_ms: i64,
-    pub(super) end_ms: i64,
-}
-
 /// Judge every shell check.
-pub(super) fn check(input: &Input<'_>) -> Judged {
-    let mut judged = Judged::default();
-    follower_acks(input, &mut judged);
-    fleet_credits(input, &mut judged);
-    maintenance(input, &mut judged);
-    own_log(input, &mut judged);
-    boot_recovery(input, &mut judged);
-    peer_answers(input, &mut judged);
-    storage(input, &mut judged);
-    departures(input, &mut judged);
-    preserves(input, &mut judged);
-    judged
+pub(super) fn check(input: &Input<'_>, judged: &mut Judged) {
+    follower_acks(input, judged);
+    fleet_credits(input, judged);
+    maintenance(input, judged);
+    own_log(input, judged);
+    boot_recovery(input, judged);
+    peer_answers(input, judged);
+    storage(input, judged);
+    departures(input, judged);
+    preserves(input, judged);
 }
 
 /// preserve-keeps-clean-reload and preserve-resume-after-claim, over the
@@ -419,15 +386,7 @@ fn maintenance(input: &Input<'_>, judged: &mut Judged) {
                 _ => {}
             }
         }
-        judged.situations.insert(
-            "maintenance-pass",
-            judged
-                .situations
-                .get("maintenance-pass")
-                .copied()
-                .unwrap_or(0)
-                + passes.len() as u64,
-        );
+        judged.add("maintenance-pass", passes.len() as u64);
         let Some(first) = passes.first().copied() else {
             continue;
         };

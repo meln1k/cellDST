@@ -6,18 +6,14 @@
 //! current when it applied. An alarm whose entry goes early never wakes
 //! its dormant cell.
 
-use super::Finding;
-use crate::sim::io::store::Mutation;
-use bytes::Bytes;
+use super::super::judge::{Input, Judged};
 use celld_logic::wake::{parse_entry_key, PublicationId, Retirement};
 use std::collections::BTreeMap;
 
-/// What the check found, and how many deletes it judged.
-pub(in super::super) fn check(changes: &[(Mutation, Option<Bytes>)]) -> (Vec<Finding>, u64) {
-    let mut findings = Vec::new();
-    let mut judged = 0;
+/// Judge every delete of a wake entry; counts them (`wake-entry-delete`).
+pub(in super::super) fn check(input: &Input<'_>, judged: &mut Judged) {
     let mut retired: BTreeMap<String, Retirement> = BTreeMap::new();
-    for (change, body) in changes {
+    for (change, body) in input.changes {
         let path = change.path.as_str();
         if let Some(cell) =
             (path.strip_prefix("wake/retired/")).and_then(|c| c.strip_suffix(".json"))
@@ -45,30 +41,18 @@ pub(in super::super) fn check(changes: &[(Mutation, Option<Bytes>)]) -> (Vec<Fin
         if entry.id.epoch == 0 {
             continue;
         }
-        judged += 1;
+        judged.count("wake-entry-delete");
         let record = retired.get(&entry.cell);
         if !record.is_some_and(|record| record.retires(entry.id)) {
-            findings.push((
+            judged.hit(
                 "wake-delete-unretired",
                 format!(
                     "{} deleted {path} at {} while the retirement record was {record:?}",
                     change.domain, change.at_ms
                 ),
-            ));
+            );
         }
     }
-    (findings, judged)
-}
-
-/// What [`uncollected`] found, and what it reached.
-#[derive(Default)]
-pub(in super::super) struct Collected {
-    pub(in super::super) findings: Vec<Finding>,
-    /// Deletes of an entry its cell's record had retired for at least two
-    /// waker ticks: the collector's, not the eager path's.
-    pub(in super::super) late_deletes: u64,
-    /// Entries alive at the end that the check judged.
-    pub(in super::super) judged: u64,
 }
 
 /// **wake-entry-uncollected** (watched): a wake entry alive at the end of
@@ -79,15 +63,14 @@ pub(in super::super) struct Collected {
 /// tick of slack. The collector (`wake::Collector::pass`) is the backstop
 /// for every entry the eager path misses, an epoch's orphans above all.
 /// Excused while a hung request lasted into that window: a stalled node's
-/// cleanup is behind by the stall.
-pub(in super::super) fn uncollected(
-    changes: &[(Mutation, Option<Bytes>)],
-    tick_ms: i64,
-    end_ms: i64,
-    failed: &[crate::sim::io::store::Failed],
-) -> Collected {
+/// cleanup is behind by the stall. Counts the deletes of an entry its
+/// cell's record had retired for at least two waker ticks, the collector's
+/// and not the eager path's (`wake-obsolete-collected`), and the entries
+/// alive at the end it judged (`wake-entry-judged-at-end`).
+pub(in super::super) fn uncollected(input: &Input<'_>, judged: &mut Judged) {
     use crate::sim::io::store::LIST_PAGE_KEYS;
-    let mut collected = Collected::default();
+    let (changes, failed, end_ms) = (input.changes, input.failed, input.end_ms);
+    let tick_ms = super::super::node::WAKER_TICK_MS as i64;
     let mut retired: BTreeMap<String, Retirement> = BTreeMap::new();
     // Each live entry: when it was put, and since when its cell's record
     // has retired it.
@@ -136,7 +119,7 @@ pub(in super::super) fn uncollected(
             most = most.max(alive.len());
         } else if let Some((_, since)) = alive.remove(path) {
             if since.is_some_and(|since| since + 2 * tick_ms <= change.at_ms) {
-                collected.late_deletes += 1;
+                judged.count("wake-obsolete-collected");
             }
         }
     }
@@ -149,21 +132,20 @@ pub(in super::super) fn uncollected(
         let Some(since) = since.filter(|since| *since <= cutoff && *put_ms <= cutoff) else {
             continue;
         };
-        collected.judged += 1;
+        judged.count("wake-entry-judged-at-end");
         if hung {
             continue;
         }
         let cell = parse_entry_key(key)
             .map(|entry| entry.cell)
             .unwrap_or_default();
-        collected.findings.push((
+        judged.hit(
             "wake-entry-uncollected",
             format!(
                 "{key}, put at {put_ms}, was retired by {cell}'s record from {since} and still \
                  there at {end_ms}, {laps} waker ticks after {cutoff}; at most {most} entries \
                  were alive at once",
             ),
-        ));
+        );
     }
-    collected
 }

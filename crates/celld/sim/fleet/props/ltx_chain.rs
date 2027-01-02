@@ -18,9 +18,7 @@
 //!   mark before it deletes, and a pass a store fault cuts short leaves the
 //!   rest for a later one.
 
-use super::Finding;
-use crate::sim::io::store::Mutation;
-use bytes::Bytes;
+use super::super::judge::{Input, Judged};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -93,10 +91,10 @@ fn covers(live: &BTreeSet<(u64, u64)>, from: u64, to: u64) -> bool {
     reached >= to
 }
 
-/// What the check found, and how many L1 objects it judged.
-pub(in super::super) fn check(changes: &[(Mutation, Option<Bytes>)]) -> (Vec<Finding>, u64) {
-    let mut findings = Vec::new();
-    let mut l1_judged = 0;
+/// Judge every LTX chain in the bucket's history; counts the L1 objects
+/// it judged (`l1-judged`).
+pub(in super::super) fn check(input: &Input<'_>, judged: &mut Judged) {
+    let changes = input.changes;
     // Each (cell, epoch)'s every L0 object ever put, by range.
     let mut l0: BTreeMap<(String, u64), BTreeMap<(u64, u64), Content>> = BTreeMap::new();
     // Each object's content as last put, by key.
@@ -153,14 +151,14 @@ pub(in super::super) fn check(changes: &[(Mutation, Option<Bytes>)]) -> (Vec<Fin
                 let ranges: BTreeSet<(u64, u64)> = live[&at].values().copied().collect();
                 let tip = ranges.iter().map(|(_, max)| *max).max().unwrap_or(0);
                 if !covers(&ranges, 1, tip) {
-                    findings.push((
+                    judged.hit(
                         "ltx-delete-gap",
                         format!(
                             "{} deleted {path} at {}, and {cell} e{epoch} no longer covers \
                              [1, {tip}]: {ranges:?}",
                             change.domain, change.at_ms
                         ),
-                    ));
+                    );
                 }
             }
             continue;
@@ -172,14 +170,14 @@ pub(in super::super) fn check(changes: &[(Mutation, Option<Bytes>)]) -> (Vec<Fin
             continue;
         };
         if let Some(earlier) = put.get(path).filter(|earlier| **earlier != content) {
-            findings.push((
+            judged.hit(
                 "ltx-fork",
                 format!(
                     "{} put {path} at {} with other pages than its earlier object (commit {} \
                      against {})",
                     change.domain, change.at_ms, content.commit, earlier.commit
                 ),
-            ));
+            );
         }
         put.insert(path.to_string(), content.clone());
         if level == "0000" {
@@ -192,7 +190,7 @@ pub(in super::super) fn check(changes: &[(Mutation, Option<Bytes>)]) -> (Vec<Fin
         let Some(inputs) = l0.get(&at).and_then(|history| chain(history, min, max, 0)) else {
             continue;
         };
-        l1_judged += 1;
+        judged.count("l1-judged");
         let mut merged: BTreeMap<u32, &Vec<u8>> = BTreeMap::new();
         for input in &inputs {
             merged.extend(input.pages.iter().map(|(pgno, data)| (*pgno, data)));
@@ -203,7 +201,7 @@ pub(in super::super) fn check(changes: &[(Mutation, Option<Bytes>)]) -> (Vec<Fin
             && merged.len() == content.pages.len()
             && (merged.iter()).all(|(pgno, data)| content.pages.get(pgno) == Some(*data));
         if !same {
-            findings.push((
+            judged.hit(
                 "ltx-l1-mismatch",
                 format!(
                     "{} put {path} at {} with {} pages and commit {}, but its {} L0 inputs merge \
@@ -215,7 +213,7 @@ pub(in super::super) fn check(changes: &[(Mutation, Option<Bytes>)]) -> (Vec<Fin
                     inputs.len(),
                     merged.len()
                 ),
-            ));
+            );
         }
     }
     for ((cell, epoch), objects) in &live {
@@ -231,11 +229,10 @@ pub(in super::super) fn check(changes: &[(Mutation, Option<Bytes>)]) -> (Vec<Fin
             && !garbage
             && !owner.is_some_and(|owner| declared.contains(owner))
         {
-            findings.push((
+            judged.hit(
                 "ltx-hole",
                 format!("{cell} e{epoch} (owned by {owner:?}) ends with a gap: {ranges:?}"),
-            ));
+            );
         }
     }
-    (findings, l1_judged)
 }

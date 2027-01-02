@@ -20,27 +20,14 @@
 //!   a page count or a page size other than the full restore of that plan.
 //!   No excuses: both read the same objects.
 
-use super::super::options::{Mutation as Planted, NodeOptions};
+use super::super::options::Mutation as Planted;
 use super::super::CELLS;
-use super::Op;
-use crate::sim::io::store::SimStore;
+use super::{Input, Judged};
 use celld_ltx::client::epochs::EpochChain;
 use celld_ltx::object_store::{memory::InMemory, path::Path, ObjectStore as _};
 use celld_ltx::{ObjectStoreClient, ObjectStoreConfig, TXID};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-
-/// What the audits found, and what they reached.
-#[derive(Default)]
-pub(super) struct Restored {
-    pub(super) findings: Vec<String>,
-    /// Cells restored from the bucket and judged against their acks.
-    pub(super) judged: u64,
-    /// Of those, cells whose LTX lost an object to GC after an ack.
-    pub(super) after_gc: u64,
-    /// Plans whose page map takes a page from an object before the last.
-    pub(super) paged_from_earlier: u64,
-}
 
 /// One cell's restore, as the audit thread saw it.
 enum Outcome {
@@ -54,16 +41,15 @@ enum Outcome {
     Unrestorable(String),
 }
 
-/// Restore every cell of `store` and judge it against `ops`. `declared`
-/// and `unowned` are `check`'s excuses.
-pub(super) fn audit(
-    store: &SimStore,
-    ops: &[Op],
-    declared: &[(String, i64)],
-    unowned: &BTreeSet<usize>,
-    options: NodeOptions,
-) -> Restored {
-    let mut restored = Restored::default();
+/// Restore every cell of the final bucket and judge it against the ops,
+/// with `check`'s excuses. Counts the cells restored and judged against
+/// their acks (`bucket-restore-judged`), those of them whose LTX lost an
+/// object to GC after an ack (`bucket-restore-after-gc`), and the plans
+/// whose page map takes a page from an object before the last
+/// (`paged-page-from-earlier-object`).
+pub(super) fn audit(input: &Input<'_>, judged: &mut Judged) {
+    let (store, ops, options) = (input.store, input.ops, input.options);
+    let (declared, unowned) = (input.declared, input.unowned);
     let objects: Vec<(String, bytes::Bytes)> = (store.keys("cells/").into_iter())
         .filter(|key| key.contains("/ltx/e"))
         .filter_map(|key| Some((key.clone(), store.object(&key)?)))
@@ -99,27 +85,33 @@ pub(super) fn audit(
                 diverged,
                 from_earlier,
             } => {
-                restored.findings.extend(diverged);
-                restored.paged_from_earlier += u64::from(from_earlier);
+                for finding in diverged {
+                    judged.hit("paged-diverged", finding);
+                }
+                judged.add("paged-page-from-earlier-object", u64::from(from_earlier));
                 if options.extras.bundles || acked.is_empty() {
                     continue;
                 }
-                restored.judged += 1;
+                judged.count("bucket-restore-judged");
                 let first_ack = acked.iter().map(|(_, at)| *at).min().unwrap_or_default();
                 let prefix = format!("cells/{cell}/ltx/");
-                restored.after_gc += u64::from(deletes.iter().any(|change| {
+                let after_gc = deletes.iter().any(|change| {
                     change.e_tag.is_none()
                         && change.path.starts_with(&prefix)
                         && change.at_ms > first_ack
-                }));
+                });
+                judged.add("bucket-restore-after-gc", u64::from(after_gc));
                 let held: BTreeSet<&str> = log.iter().map(String::as_str).collect();
                 for (value, acked_ms) in &acked {
                     if !held.contains(value) {
-                        restored.findings.push(format!(
-                            "bucket-lost-ack: {cell} acknowledged {value} at {acked_ms}, and a \
-                             restore from the final bucket lacks it ({} values restored)",
-                            log.len()
-                        ));
+                        judged.hit(
+                            "bucket-lost-ack",
+                            format!(
+                                "{cell} acknowledged {value} at {acked_ms}, and a restore from \
+                                 the final bucket lacks it ({} values restored)",
+                                log.len()
+                            ),
+                        );
                     }
                 }
             }
@@ -127,15 +119,17 @@ pub(super) fn audit(
                 if options.extras.bundles || acked.is_empty() {
                     continue;
                 }
-                restored.findings.push(format!(
-                    "bucket-unrestorable: {cell}, with {} acknowledged writes, does not \
-                     restore from the final bucket: {error}",
-                    acked.len()
-                ));
+                judged.hit(
+                    "bucket-unrestorable",
+                    format!(
+                        "{cell}, with {} acknowledged writes, does not restore from the final \
+                         bucket: {error}",
+                        acked.len()
+                    ),
+                );
             }
         }
     }
-    restored
 }
 
 /// Restore each cell from `objects`, on the audit's own runtime.
@@ -233,7 +227,7 @@ async fn restore_cell(
         .unwrap_or_default();
     if page_size == 0 || header_page_size != page_size || image.len() % page_size != 0 {
         diverged.push(format!(
-            "paged-diverged: {cell}'s page map has page size {page_size}, the full restore \
+            "{cell}'s page map has page size {page_size}, the full restore \
              {header_page_size} over {} bytes",
             image.len()
         ));
@@ -246,7 +240,7 @@ async fn restore_cell(
     let pages = (image.len() / page_size) as u32;
     if pages != map.commit {
         diverged.push(format!(
-            "paged-diverged: {cell}'s page map commits {} pages, the full restore {pages}",
+            "{cell}'s page map commits {} pages, the full restore {pages}",
             map.commit
         ));
     }
@@ -264,8 +258,8 @@ async fn restore_cell(
         };
         if !same {
             diverged.push(format!(
-                "paged-diverged: {cell} page {pgno} of {pages} differs: the paged reader \
-                 serves {}, the full restore {} bytes",
+                "{cell} page {pgno} of {pages} differs: the paged reader serves {}, the \
+                 full restore {} bytes",
                 paged.map_or("nothing".to_string(), |page| format!(
                     "{} bytes",
                     page.len()
