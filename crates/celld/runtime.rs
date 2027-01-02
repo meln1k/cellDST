@@ -1689,14 +1689,15 @@ impl RuntimeManager {
         }
         let result = receive.await.context("cell isolate dropped alarm result")?;
         match result {
-            // A handler that returned settled its claim inside its completion
-            // turn (`Answer::Alarm`), so the snapshot and the delta it replied
-            // with are already final and nothing below reads the drive's
-            // position. The drive itself runs on, because a completed cell
-            // event keeps its pending I/O (`completed_cell_event`), exactly as
-            // it does after a fetch answers. Waiting for it here held the
-            // core in `AlarmState::Firing` until the leftover I/O ended or the
-            // operation deadline expired the firing, so an `alarm()` that left
+            // A handler that returned or threw settled its claim inside its
+            // completion turn (`Answer::Alarm`, `InFlight::fail_thrown`), so
+            // the snapshot and the delta it replied with are already final and
+            // nothing below reads the drive's position. The drive itself runs
+            // on, because the object keeps the event's pending I/O
+            // (`object_owns_io`), exactly as it does after a fetch answers.
+            // Waiting for it here held the core in `AlarmState::Firing` until
+            // the leftover I/O ended or the operation deadline expired the
+            // firing, so an `alarm()` that left
             // one pending timer, such as a `setTimeout` it never cleared,
             // delayed every re-arm by up to `CELLD_OPERATION_DEADLINE_MS`,
             // and the core booked a handler that succeeded as a stuck one
@@ -1706,10 +1707,15 @@ impl RuntimeManager {
                 Ok((alarm, self.alarm_covered(&cell, alarm), wrote))
             }
             Err(error) => {
-                // A cancelled or failed alarm settles its claim in the drive's
-                // final isolate turn. The event reply is itself held behind
+                // A cancelled alarm, or one that failed other than by
+                // throwing, settles its claim in the drive's final isolate
+                // turn. The event reply is itself held behind
                 // every wake-entry arm, so waiting for the drive makes that
                 // final cache authoritative before the core sees completion.
+                // A settled alarm whose arm gate failed, or whose gate wait a
+                // shutdown cancelled, lands here too. Its error carries its
+                // delta, but the wait also runs whatever I/O the object kept,
+                // up to the operation deadline.
                 let final_write = drive.await.expect("cell alarm drive task panicked")?;
                 // The drive completed its final isolate turn before this
                 // branch. Its alarm cache is therefore authoritative even
@@ -1724,10 +1730,9 @@ impl RuntimeManager {
                 // the final turn wrote, are unproven writes the core must
                 // prove before a reader can reveal them; without a position
                 // the alarm settled at once and opened no barrier (#715).
-                // A handler that rejected settled its claim before its error
-                // left, so the error carries the whole delta; one that
-                // failed before or between turns had its record written by
-                // the final turn, whose sample is the later one.
+                // A handler that failed before or between turns had its
+                // record written by the final turn, whose sample is the later
+                // one.
                 let alarm = self.with_alarm_snapshot(&cell, |alarm| alarm);
                 Ok((
                     alarm,
@@ -3108,8 +3113,8 @@ fn watch_detached_alarm_drive(
 /// A handler that failed between turns, or threw before it suspended, has
 /// its retry record written by the final alarm turn, after its error left.
 /// That commit is as unproven as the handler's own, so `fire_alarm` gates on
-/// the position from here. `None` when the event settled its claim itself;
-/// its error then carries the position.
+/// the position from here. `None` when the event settled its claim itself:
+/// its answer, or its error, then carries the position.
 pub(crate) async fn drive_alarm(
     affiliation: crate::pool::Affiliation,
     job: CellJob,
