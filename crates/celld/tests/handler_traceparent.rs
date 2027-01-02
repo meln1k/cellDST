@@ -38,12 +38,21 @@ export class Probe {
 }
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const workerSeen = request.headers.get("traceparent");
     const echo = await (await fetch(`${env.ECHO}/echo`)).json();
     const name = new URL(request.url).searchParams.get("cell") ?? "p";
     const cell = await (await env.PROBE.get(env.PROBE.idFromName(name)).fetch(request)).json();
-    return Response.json({ workerSeen, outbound: echo.traceparent, ...cell });
+    // Read after the awaits, from a promise continuation.
+    const span = ctx.tracing.getActiveSpan();
+    return Response.json({
+      workerSeen,
+      outbound: echo.traceparent,
+      ...cell,
+      active: span.spanContext(),
+      traced: span.isTraced,
+      chains: span.setAttribute("k", "v") === span,
+    });
   },
 };
 "#;
@@ -188,6 +197,13 @@ fn check(collector: &Collector, port: u16, path: &str, caller: Option<&str>) -> 
     assert_eq!(outbound_trace, worker_trace, "{seen}");
     assert_ne!(outbound_span, worker_span, "{seen}");
     assert_ne!(cell_span, worker_span, "{seen}");
+    // ctx.tracing names the same span as the Request's traceparent.
+    let active = serde_json::json!({
+        "traceId": worker_trace, "spanId": worker_span, "traceFlags": 1,
+    });
+    assert_eq!(seen["active"], active, "{seen}");
+    assert_eq!(seen["traced"], true, "{seen}");
+    assert_eq!(seen["chains"], true, "{seen}");
     collector.assert_exported(&worker_span);
     collector.assert_exported(&cell_span);
     (worker_trace, cell_trace)
@@ -211,6 +227,29 @@ fn a_fetch_handler_sees_its_own_span() {
         // A Worker call to a cell stays in one trace.
         assert_eq!(worker, cell, "caller {caller:?}");
     }
+}
+
+/// Without telemetry, `ctx.tracing.getActiveSpan()` is workerd's no-op span:
+/// present, untraced, with an all-zero context that must not propagate.
+#[test]
+fn without_telemetry_the_active_span_is_a_no_op() {
+    let collector = Collector::start();
+    let project = tempfile::tempdir().expect("a project directory");
+    std::fs::write(project.path().join("index.js"), WORKER).unwrap();
+    std::fs::write(
+        project.path().join("wrangler.jsonc"),
+        wrangler(collector.port),
+    )
+    .unwrap();
+    let (_server, port) = servers::dev(project.path(), &[]);
+
+    let seen = request(port, "/", Some(CALLER));
+    assert_eq!(seen["workerSeen"], CALLER, "{seen}");
+    assert_eq!(seen["traced"], false, "{seen}");
+    let zero = serde_json::json!({
+        "traceId": "0".repeat(32), "spanId": "0".repeat(16), "traceFlags": 0,
+    });
+    assert_eq!(seen["active"], zero, "{seen}");
 }
 
 #[test]

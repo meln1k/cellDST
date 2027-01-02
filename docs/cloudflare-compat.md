@@ -79,6 +79,11 @@ Only the binding types in the [services table](#services) are available.
 
 - `passThroughOnException()` has no effect because celld has no CDN fallback.
 - `ctx.facets` is available only inside a Durable Object.
+- `ctx.tracing` has only `getActiveSpan()`. Its span's `spanContext()` names
+  the span celld exports for the handler, and its other methods record
+  nothing. `enterSpan()`, `startActiveSpan()`, `startSpan()` and
+  `withActiveSpan()` are unavailable. A Durable Object's `ctx` has no
+  `tracing`, as on Cloudflare.
 - A Durable Object request that runs past celld's handler budget drops the
   timers and subrequests it started, so a later request awaiting one of
   their promises hangs. One that throws, or whose client disconnects, keeps
