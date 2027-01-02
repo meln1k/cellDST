@@ -125,6 +125,7 @@ def generation(fleet, name, check, env=None):
 
 
 def run(fleet, fixed):
+    assert fleet.args.empty or not fleet.args.paged, '--paged needs --empty'
     old = copy.copy(fleet)
     old.binary = fleet.args.legacy.resolve()
     old.deploy(WORKER, WRANGLER)
@@ -153,6 +154,9 @@ def run(fleet, fixed):
     paged = {'CELLD_LTX_PAGED_MIN_MB': '0', 'CELLD_LTX_HYDRATE_MBPS': '0'} if fleet.args.paged else None
     before, after = generation(fleet, 'new' if fleet.args.empty else 'old', upgrade, paged)
     print(f'{fleet.bucket}: after the upgrade {before}, after a write {after}', flush=True)
+    if fleet.args.paged:
+        logs = ''.join(log.read_text() for log in fleet.project.glob('new-*.log'))
+        assert 'paged remote replica' in logs, 'the root was not paged in'
     if not fixed:
         assert before == {'root': ['a1', 'a2'], 'facet': []}, before
         return

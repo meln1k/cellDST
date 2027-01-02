@@ -735,10 +735,6 @@ pub fn open_with_compat(scope: &str, path: &str, sqlite_vec: bool) -> anyhow::Re
     open_at_epoch(scope, path, 1, false, None, sqlite_vec)
 }
 
-/// Open a production cell database with the epoch that authorized the
-/// activation. A paged restore leaves the file sparse behind a fault-in VFS,
-/// so the activation's `vfs` must reach every connection: a plain open reads
-/// the holes as zeros and SQLite reports a malformed database.
 /// A connection to the database at `path`, through `vfs` when it opened
 /// through one, such as paged restore's.
 fn open_db(path: &str, vfs: Option<&str>) -> rusqlite::Result<Connection> {
@@ -748,6 +744,10 @@ fn open_db(path: &str, vfs: Option<&str>) -> rusqlite::Result<Connection> {
     }
 }
 
+/// Open a production cell database with the epoch that authorized the
+/// activation. A paged restore leaves the file sparse behind a fault-in VFS,
+/// so the activation's `vfs` must reach every connection: a plain open reads
+/// the holes as zeros and SQLite reports a malformed database.
 pub(crate) fn open_at_epoch(
     scope: &str,
     path: &str,

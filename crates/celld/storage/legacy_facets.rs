@@ -20,9 +20,13 @@ use rusqlite::{Connection, OptionalExtension as _};
 /// copied through the WAL that capture watches, and capture recreates the
 /// control tables the copy replaces.
 ///
-/// The root keeps the image, because only the root's own connection writes
-/// the root behind its output gate. A facet stream lost with no copy in the
-/// bucket therefore starts again from its image, not empty.
+/// The converse does not hold: releases 0.6.0 to 0.8.1 opened such facets
+/// without importing them (their test was for an empty file, which capture
+/// never leaves), and gave them `_cf_` tables. Those facets keep reading
+/// what they hold; their images stay in the root.
+///
+/// The import does not write the root, so the image outlives it: a facet
+/// stream lost with no copy in the bucket rolls back to its 0.5.1 image.
 pub(super) fn import(
     connection: &mut Connection,
     parent: &StorageIdentity,

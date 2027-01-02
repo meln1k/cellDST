@@ -107,10 +107,22 @@ fn a_legacy_facet_image_imports_once_behind_capture() {
     let _installed = cells.install();
     // As `LtxRepl::activate_with` does, capture opens the file before storage.
     let mut capture = celld_ltx::db::Db::open(&facet_path).unwrap();
+    let opened = capture.pos().unwrap().txid;
     super::open_embedded("Child:1", &parent, "child", &facet_path, false).unwrap();
     assert_eq!(items(&facet_path), ["a1", "a2"]);
-    // The import replaced capture's control tables; capture goes on.
+    // The import replaced capture's control tables; capture recreates them
+    // and captures the import.
     capture.sync().unwrap();
+    assert!(capture.pos().unwrap().txid > opened);
+    let control: i64 = Connection::open(&facet_path)
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE name IN ('_litestream_seq', '_litestream_lock')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(control, 2);
 
     Connection::open(&facet_path)
         .unwrap()
@@ -144,13 +156,15 @@ impl celld_ltx::paged_vfs::PageReader for Pages {
 }
 
 /// A paged root's local file holds only the pages the root faulted in, so
-/// the facet reads the image through the root's paged VFS.
+/// the facet reads the image, and `ctx.facets.delete()` deletes it,
+/// through the root's paged VFS.
 #[test]
 fn a_legacy_facet_image_imports_from_a_paged_root() {
     let directory = tempfile::tempdir().unwrap();
     let root_path = directory.path().join("root.sqlite");
     let facet_path = directory.path().join("facet.sqlite");
-    // Past the image's pages, so none of them are in the local file.
+    // The image's pages come after the padding, so the root's first faults
+    // do not bring them in.
     let image = legacy_root(4 << 20)
         .serialize(rusqlite::DatabaseName::Main)
         .unwrap()
@@ -164,11 +178,36 @@ fn a_legacy_facet_image_imports_from_a_paged_root() {
     )
     .unwrap();
 
+    // The root's own connection faults its header and schema in.
+    let root = super::open_db(&root_path.to_string_lossy(), Some(&vfs)).unwrap();
+    root.query_row("SELECT count(*) FROM sqlite_schema", [], |_| Ok(()))
+        .unwrap();
+
     let cells = super::Cells::default();
     let _installed = cells.install();
     let parent = parent(&root_path, Some(&vfs));
     super::open_embedded("Child:1", &parent, "child", &facet_path, false).unwrap();
     assert_eq!(items(&facet_path), ["a1", "a2"]);
     super::close("Child:1");
+
+    super::legacy_facets::delete(&parent, "child").unwrap();
+    let images: i64 = root
+        .query_row("SELECT count(*) FROM _cf_FACETS", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(images, 0);
+    // A facet recreated after the delete starts empty.
+    let recreated = directory.path().join("recreated.sqlite");
+    super::open_embedded("Child:2", &parent, "child", &recreated, false).unwrap();
+    let tables: i64 = Connection::open(&recreated)
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE name = 'items'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(tables, 0);
+    super::close("Child:2");
+    drop(root);
     celld_ltx::paged_vfs::unregister_paged_vfs(&vfs).unwrap();
 }
