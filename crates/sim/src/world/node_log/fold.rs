@@ -149,10 +149,10 @@ impl World {
         }
         let writer = self.who_at(node, inc);
         for ((cell, epoch), content) in self.store.bundle_rows(&session, Some(cell)) {
-            self.land_upload(&writer, &cell, epoch, &content);
+            self.land_upload(World::node_of(&writer), &writer, &cell, epoch, &content);
         }
         for ((cell, epoch), content) in gathered.copies {
-            self.land_upload(&writer, &cell, epoch, &content);
+            self.land_upload(World::node_of(&writer), &writer, &cell, epoch, &content);
         }
         // Declared once what the fold restores is in, and of this cell
         // only: the process's other cells are still open or fold later.

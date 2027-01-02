@@ -69,7 +69,7 @@ impl World {
     pub(super) fn read_owner(&mut self, node: usize, op: OpId, cell: &str) -> Event {
         let record = self.store.read_owner(cell);
         let listing = self.listing(node);
-        let mut newest = self.store.newest_ltx_owner(cell, listing.as_ref());
+        let mut newest = self.store.view(listing.as_ref()).newest_ltx_owner(cell);
         if record.is_none() && self.config.faults.lost_records > 0.0 {
             self.lost_record_listed(listing.as_ref(), cell, newest.as_ref().map(|(e, _)| *e));
         }
@@ -142,7 +142,7 @@ impl World {
             return false;
         }
         let listing = self.listing(node);
-        let newest = self.store.newest_ltx_owner(cell, listing.as_ref());
+        let newest = self.store.view(listing.as_ref()).newest_ltx_owner(cell);
         self.lost_record_listed(listing.as_ref(), cell, newest.as_ref().map(|(e, _)| *e));
         newest.is_some() && self.config.mutation != Some(Mutation::HideLtx)
     }

@@ -285,10 +285,10 @@ impl World {
         }
         // Every bundle of the session, then what the followers hold.
         for ((cell, epoch), content) in self.store.bundle_rows(session, None) {
-            self.land_upload_from(&region, &dead, &cell, epoch, &content);
+            self.land_upload(&region, &dead, &cell, epoch, &content);
         }
         for ((cell, epoch), content) in gathered.copies {
-            self.land_upload_from(&region, &dead, &cell, epoch, &content);
+            self.land_upload(&region, &dead, &cell, epoch, &content);
         }
         // Declared once what the recovery restores is in, so it forgives
         // only what it could not restore.

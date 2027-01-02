@@ -221,22 +221,11 @@ impl World {
     }
 
     /// An upload of `content` into a cell epoch's prefix lands, written by
-    /// process `writer`. Every write into a prefix goes through here, so
-    /// the oracle sees each one: who wrote it, and how far the prefix grew.
+    /// process `writer` and sent from node `region`'s region: the writer's
+    /// own, or a recovery's, which uploads a dead writer's database from
+    /// its own. Every write into a prefix goes through here, so the oracle
+    /// sees each one: who wrote it, and how far the prefix grew.
     pub(super) fn land_upload(
-        &mut self,
-        writer: &str,
-        cell: &str,
-        epoch: Epoch,
-        content: &[WriteId],
-    ) {
-        let region = World::node_of(writer).to_string();
-        self.land_upload_from(&region, writer, cell, epoch, content);
-    }
-
-    /// `land_upload`, sent from node `region`'s region: a recovery uploads
-    /// a dead writer's database from its own.
-    pub(super) fn land_upload_from(
         &mut self,
         region: &str,
         writer: &str,
@@ -247,7 +236,7 @@ impl World {
         self.checker.upload_applied(self.t, writer, cell, epoch);
         let at_ms = WALL_EPOCH_MS + self.t;
         let owner = World::node_of(writer);
-        (self.store).put_from(region, cell, epoch, content, at_ms, owner);
+        (self.store).put(region, cell, epoch, content, at_ms, owner);
         self.checker.bucket_holds(self.t, cell, epoch, content);
         self.judge_discoverable(cell);
     }
@@ -607,7 +596,7 @@ impl World {
                 epoch,
                 content,
             } => {
-                self.land_upload(&sender, &cell, epoch, &content);
+                self.land_upload(World::node_of(&sender), &sender, &cell, epoch, &content);
                 Work::Replica(ReplicaWork::Uploaded {
                     cell,
                     epoch,
@@ -647,35 +636,35 @@ impl World {
                 // `epoch_chain` lists every epoch and refuses a restore into
                 // an epoch some later writer already uploaded at: this
                 // claim was superseded before its restore got here.
-                _ => Work::Replica(ReplicaWork::ChainRead {
-                    op,
-                    chain: match self
-                        .store
-                        .used_since(&cell, epoch, self.listing(node).as_ref())
-                    {
-                        true => Err(Failure::Definite),
-                        false => {
-                            let listing = self.listing(node);
-                            if let Some(listing) = &listing {
-                                self.listed_chain(&sender, &cell, epoch, took_over, listing);
+                _ => {
+                    let listing = self.listing(node);
+                    let used = self.store.view(listing.as_ref()).used_since(&cell, epoch);
+                    Work::Replica(ReplicaWork::ChainRead {
+                        op,
+                        chain: match used {
+                            true => Err(Failure::Definite),
+                            false => {
+                                if let Some(listing) = &listing {
+                                    self.listed_chain(&sender, &cell, epoch, took_over, listing);
+                                }
+                                let listing = listing.as_ref();
+                                self.stats.passed_by_source +=
+                                    self.store.view(listing).passed_by_source(&cell, epoch);
+                                self.store.read_chain(&cell, epoch, listing)
                             }
-                            let listing = listing.as_ref();
-                            self.stats.passed_by_source +=
-                                self.store.passed_by_source(&cell, epoch, listing);
-                            self.store.read_chain(&cell, epoch, listing)
-                        }
-                        .map_err(|NoBase| {
-                            // The restore fails. Production builds such a
-                            // chain, then fails the activation when its
-                            // restore plan finds no first position
-                            // (`calc_restore_plan`).
-                            self.checker.unrestorable(self.t, &name, &cell, epoch);
-                            Failure::Definite
-                        }),
-                    },
-                    cell,
-                    epoch,
-                }),
+                            .map_err(|NoBase| {
+                                // The restore fails. Production builds such a
+                                // chain, then fails the activation when its
+                                // restore plan finds no first position
+                                // (`calc_restore_plan`).
+                                self.checker.unrestorable(self.t, &name, &cell, epoch);
+                                Failure::Definite
+                            }),
+                        },
+                        cell,
+                        epoch,
+                    })
+                }
             },
             StoreReq::Gc(req) => self.gc_apply(node, req),
             StoreReq::Bundle {
