@@ -6847,9 +6847,11 @@ impl State {
         self.shed_one(effects);
     }
 
-    /// The cell's local database at `epoch` failed an I/O call. Serving on
-    /// it would answer from a database the node cannot read, or cannot
-    /// trust after a failed write or sync, so reset a resident cell: a
+    /// The cell's local database at `epoch` failed an I/O call, or a
+    /// destroyed transaction left it refusing every call until it reopens.
+    /// Serving on it would answer from a database the node cannot read, or
+    /// cannot trust after a failed write or sync, or only with that
+    /// refusal, so reset a resident cell: a
     /// failed proof's recovery, which restores from the bucket. In any
     /// other phase this changes nothing: the shell marks the database where
     /// it lives, so the start, proof or stop under way fails on storage by

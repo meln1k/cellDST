@@ -288,8 +288,10 @@ impl SimCellHost {
 
     /// What a job on a cell's database calls after its last call: if that
     /// call failed an I/O call, mark the database failed and report it, as
-    /// the engine's turn reporter does when the turn ends
-    /// (`storage::note_io_failure`, `runtime.rs`'s `turn_reporter`).
+    /// the engine's turn reporter does for an I/O failure when the turn
+    /// ends (`storage::report_failed_closed`, `runtime.rs`'s
+    /// `turn_reporter`). The scripted handler runs its SQL outside
+    /// `storage`, so no database here is failed closed for another reason.
     fn io_note(&self, cell: &str, epoch: u64) -> impl FnOnce(&rusqlite::Connection) + Send {
         let (ltx, observer) = (self.inner.ltx.clone(), self.inner.observer.clone());
         let cell = cell.to_string();

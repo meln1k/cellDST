@@ -75,9 +75,9 @@ pub struct Cells {
     sql_cursors: RefCell<BTreeMap<u64, SqlCursor>>,
     sql_statement_caches: RefCell<BTreeMap<String, SqlStatementCache>>,
     sql_critical_errors: RefCell<BTreeMap<String, String>>,
-    /// Root cells whose database, or a facet's, failed an I/O call since the
+    /// Root cells whose database, or a facet's, is failed closed since the
     /// last turn report, and the epoch it was open at
-    /// (`take_turn_report`).
+    /// ([`report_failed_closed`], `take_turn_report`).
     storage_failures: RefCell<BTreeMap<String, u64>>,
     /// The schema cookie last read for a cell, and what it was read against.
     schema_cookies: RefCell<BTreeMap<String, SchemaCookie>>,
@@ -893,7 +893,7 @@ fn with<T>(scope: &str, f: impl FnOnce(&Connection) -> T) -> Option<T> {
     dbs(|d| {
         d.borrow().get(scope).map(|cell| {
             let result = f(&cell.connection);
-            note_io_failure(scope, cell);
+            report_failed_closed(scope, cell);
             result
         })
     })
@@ -903,7 +903,7 @@ fn with_mut<T>(scope: &str, f: impl FnOnce(&mut Connection) -> T) -> Option<T> {
     dbs(|d| {
         d.borrow_mut().get_mut(scope).map(|cell| {
             let result = f(&mut cell.connection);
-            note_io_failure(scope, cell);
+            report_failed_closed(scope, cell);
             result
         })
     })
@@ -972,9 +972,10 @@ unsafe fn keep_io_failure_of(database: *mut rusqlite::ffi::sqlite3, failed: bool
 /// [`failed_io`] judges a connection, from an ltx read of the database
 /// that the device failed (`EIO`, as a capture's read of the WAL meets a
 /// bad sector) or that found a commit's frames lost to a failed writeback,
-/// or from a database the node marked failed (`DatabaseUnreadable`).
-/// A full disk, an `EIO` from any other file, or any other refusal is not
-/// one: it may pass on the next call, or it is not this database's.
+/// or from a database the node marked failed (`DatabaseUnreadable`), as it
+/// marks one a destroyed transaction left failed closed. A full disk, an
+/// `EIO` from any other file, or any other refusal is not one otherwise: it
+/// may pass on the next call, or it is not this database's.
 pub(crate) fn is_io_failure(error: &anyhow::Error) -> bool {
     // A context, as `release` adds it, is found by `downcast_ref`, not in
     // the chain.
@@ -1005,13 +1006,39 @@ fn io_code(code: std::ffi::c_int) -> bool {
         && code != celld_ltx::paged_vfs::SQLITE_IOERR_FETCH
 }
 
+/// Fail `scope` closed: every later call on its database answers `error`
+/// until the database reopens. The first error stays.
+fn fail_closed(scope: &str, error: impl FnOnce() -> String) {
+    sql_critical_errors(|errors| {
+        errors
+            .borrow_mut()
+            .entry(scope.to_string())
+            .or_insert_with(error);
+    });
+}
+
 /// After a call on `scope`'s database: if it failed an I/O call, fail the
-/// cell closed, as a destroyed transaction does, and record its root cell
-/// for the core, which resets the cell (`Event::StorageFailed`). A
-/// database the node cannot read or write answers nothing more, and a
-/// latent sector error would fail every later read of its page.
-fn note_io_failure(scope: &str, cell: &OpenCell) {
-    if !failed_io(&cell.connection) {
+/// cell closed, as a destroyed transaction does. A database the node cannot
+/// read or write answers nothing more, and a latent sector error would fail
+/// every later read of its page. Then, if the cell is failed closed for
+/// either reason, record its root cell for the core, which resets the cell
+/// (`Event::StorageFailed`). Only a reopen clears the failure: without the
+/// reset, a transaction that one full disk destroyed would fail every later
+/// request, reads included, long after the disk has room again.
+///
+/// The report is made here, not where a call fails the cell closed: those
+/// run under the borrow of the open databases that this call holds, and
+/// without the cell's root or epoch.
+///
+/// A failed-closed cell is reported after every call until it reopens, not
+/// only the first: the turn report collapses repeats, the host's mark is
+/// sticky, and the core resets a cell only while it is resident at the
+/// reported epoch.
+fn report_failed_closed(scope: &str, cell: &OpenCell) {
+    if failed_io(&cell.connection) {
+        fail_closed(scope, || format!("{scope}'s database failed an I/O call"));
+    }
+    if !sql_critical_errors(|errors| errors.borrow().contains_key(scope)) {
         return;
     }
     let root = match &cell.backing {
@@ -1019,12 +1046,6 @@ fn note_io_failure(scope: &str, cell: &OpenCell) {
             root_scope.clone()
         }
     };
-    sql_critical_errors(|errors| {
-        errors
-            .borrow_mut()
-            .entry(scope.to_string())
-            .or_insert_with(|| format!("{scope}'s database failed an I/O call"));
-    });
     cells(|c| c.storage_failures.borrow_mut().insert(root, cell.epoch));
 }
 
@@ -1483,7 +1504,7 @@ pub fn sync_sample(scope: &str) -> anyhow::Result<Option<SyncSample>> {
                         + schema_cookie(scope, &cell.connection),
                     epoch: cell.epoch,
                 };
-                note_io_failure(scope, cell);
+                report_failed_closed(scope, cell);
                 Ok(sample)
             })
             .transpose()
@@ -2223,8 +2244,8 @@ pub fn sql_cursor_next(
         // live until the cursor is removed.
         let started_in_transaction =
             unsafe { rusqlite::ffi::sqlite3_get_autocommit(cursor.database) == 0 };
-        // The step and its failure's handling run in `with`, which notes a
-        // failed I/O call on the cell's database as it does any other call's.
+        // The step and its failure's handling run in `with`, which reports a
+        // cell the step left failed closed as it does any other call's.
         let stepped = with(&cursor.scope, |_| {
             let step = unsafe { rusqlite::ffi::sqlite3_step(cursor.statement) };
             match step {
@@ -2953,15 +2974,6 @@ impl D1TransactionOperation {
     }
 }
 
-fn d1_poison_transaction(scope: &str, error: String) {
-    sql_critical_errors(|errors| {
-        errors
-            .borrow_mut()
-            .entry(scope.to_string())
-            .or_insert(error);
-    });
-}
-
 fn d1_rollback_after_commit_failure(scope: &str, connection: &Connection) -> Result<(), String> {
     without_sql_authorizer(connection, || connection.execute_batch("ROLLBACK")).map_err(|error| {
         if let rusqlite::Error::SqliteFailure(sqlite, _) = &error {
@@ -3008,10 +3020,9 @@ fn d1_transaction_control(
 
         if operation == D1TransactionOperation::Commit && !connection.is_autocommit() {
             if let Err(rollback) = d1_rollback_after_commit_failure(scope, connection) {
-                d1_poison_transaction(
-                    scope,
-                    format!("failed to roll back after COMMIT failure: {rollback}"),
-                );
+                fail_closed(scope, || {
+                    format!("failed to roll back after COMMIT failure: {rollback}")
+                });
             }
         }
 
@@ -3038,12 +3049,7 @@ fn d1_critical_transaction_failure(
         // A D1 call owns its transaction bracket and cannot hand an open or
         // ambiguous one back to application code. Fail closed even when
         // SQLite did not re-enable autocommit after the control failure.
-        sql_critical_errors(|errors| {
-            errors
-                .borrow_mut()
-                .entry(scope.to_string())
-                .or_insert_with(|| error.clone());
-        });
+        fail_closed(scope, || error.clone());
     }
     error
 }
@@ -3598,29 +3604,13 @@ fn record_sqlite_operation_failure(
             && celld_logic::sqlite::SQLITE_INTERRUPT == rusqlite::ffi::SQLITE_INTERRUPT,
     );
     // SAFETY: `database` is the live handle the failed call ran on.
-    let (now_autocommit, fetch) = unsafe {
-        (
-            rusqlite::ffi::sqlite3_get_autocommit(database) != 0,
-            rusqlite::ffi::sqlite3_extended_errcode(database)
-                == celld_ltx::paged_vfs::SQLITE_IOERR_FETCH,
-        )
-    };
-    let poisoned =
-        celld_logic::sqlite::poisons_actor(result_code, started_in_transaction, now_autocommit);
-    // Classify an I/O failure at the call that failed: the finalize, reset
-    // or rollback after it resets the code [`note_io_failure`] reads. A
-    // failed fetch is no bad sector, but one that destroyed a transaction
-    // leaves the cell refusing every request until it reopens, so it
-    // resets the cell as one does.
+    let now_autocommit = unsafe { rusqlite::ffi::sqlite3_get_autocommit(database) != 0 };
+    // Keep an I/O failure's code before the finalize, reset or rollback
+    // that follows resets it.
     // SAFETY: as above.
-    unsafe { keep_io_failure_of(database, poisoned && fetch) };
-    if poisoned {
-        sql_critical_errors(|errors| {
-            errors
-                .borrow_mut()
-                .entry(scope.to_string())
-                .or_insert_with(|| error.to_string());
-        });
+    unsafe { keep_io_failure_of(database, false) };
+    if celld_logic::sqlite::poisons_actor(result_code, started_in_transaction, now_autocommit) {
+        fail_closed(scope, || error.to_string());
     }
 }
 
@@ -3982,8 +3972,8 @@ pub fn delete_alarm(scope: &str) -> anyhow::Result<()> {
 pub struct TurnReport {
     /// The alarm moves the turn committed.
     pub alarm_moves: Vec<(String, celld_logic::wake::AlarmSnapshot)>,
-    /// The root cells whose database, or a facet's, failed an I/O call in
-    /// the turn, with the epoch each was open at.
+    /// The root cells whose database, or a facet's, the turn left failed
+    /// closed ([`report_failed_closed`]), with the epoch each was open at.
     pub storage_failures: Vec<(String, u64)>,
 }
 
@@ -3991,7 +3981,7 @@ pub struct TurnReport {
 /// isolate.
 ///
 /// Called at the end of every cell turn, under the isolate lock like all
-/// storage. Only an alarm mutation or a failed I/O call fills the maps, so
+/// storage. Only an alarm mutation or a failed-closed cell fills the maps, so
 /// the ordinary request path pays two empty-map reads and no SQLite.
 pub fn take_turn_report() -> TurnReport {
     cells(|c| TurnReport {

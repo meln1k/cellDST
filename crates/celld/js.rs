@@ -5939,7 +5939,7 @@ impl Worker {
     }
 
     /// Drain the alarm moves the last turn committed in this isolate, and
-    /// the cells whose database failed an I/O call in it.
+    /// the cells whose database it left failed closed.
     ///
     /// An alarm move is a turn output, exactly like the ops a turn starts:
     /// the drive that ran the turn reports it to the host, so a handler

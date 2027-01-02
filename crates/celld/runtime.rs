@@ -567,8 +567,9 @@ struct AdmittedCellRequest {
 /// How a turn's report reaches the host. `drive_cell` calls it with what
 /// `take_turn_report` drained. It caches each alarm move on the cell's
 /// handle and reports a real change to the cell observer, and marks each
-/// cell's database that failed an I/O call failed (`LtxRepl::mark_failed`)
-/// before it reports that too. Both
+/// cell's database that failed an I/O call, or that a destroyed transaction
+/// left failed closed, failed (`LtxRepl::mark_failed`) before it reports
+/// that too. Both
 /// send before the turn's activity can end, so the core resets the cell
 /// before it releases what may be the cell's last activity.
 #[doc(hidden)]
@@ -3032,8 +3033,8 @@ async fn drive_worker_on_cell(affiliation: crate::pool::Affiliation, job: crate:
     .await;
 }
 
-/// Report a turn's alarm moves, and the databases that failed an I/O call
-/// in it, to the host.
+/// Report a turn's alarm moves, and the databases it left failed closed,
+/// to the host.
 ///
 /// The host otherwise hears about a cell's alarm only when the request
 /// finishes, because `ActivityGuard` reports it on drop. That is too late

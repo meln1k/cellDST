@@ -73,7 +73,8 @@ impl std::error::Error for EvictionAbandoned {}
 
 /// The node cannot read or trust the cell's database: a cleanup's final
 /// capture failed an I/O call on it, or the database was marked failed
-/// (`LtxRepl::mark_failed`). Every attempt would fail the same way, so the
+/// (`LtxRepl::mark_failed`) after an I/O failure or a destroyed transaction
+/// that left it failed closed. Every attempt would fail the same way, so the
 /// shell reports the proof or stop failed on storage instead of retrying,
 /// and the core discards the database.
 #[derive(Debug)]

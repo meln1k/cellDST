@@ -514,11 +514,14 @@ the database, which `storage::is_io_failure` decides: an SQLite I/O
 error, an `EIO` from an ltx read of the database's files or lost frames,
 not a full disk, a timeout, a network error, a paged read whose page the
 bucket did not deliver (`SQLITE_IOERR_FETCH`,
-`a_failed_fetch_fails_the_read_with_its_own_code`; unless the failure
-destroyed a transaction, which leaves the cell refusing every request until
-it reopens, so it resets the cell:
-`a_failed_fetch_that_destroys_a_transaction_reports_the_cell`) or an `EIO`
-from any other file (`is_io_failure_counts_only_device_errors_on_the_database`). The stop
+`a_failed_fetch_fails_the_read_with_its_own_code`) or an `EIO`
+from any other file (`is_io_failure_counts_only_device_errors_on_the_database`).
+A failure that destroys a transaction (`SQLITE_FULL`, `IOERR`, `NOMEM` or
+`INTERRUPT`, `celld_logic::sqlite::poisons_actor`), a full disk or a failed
+fetch included, leaves the cell refusing every request until it reopens, so
+it resets the cell too
+(`a_failed_fetch_that_destroys_a_transaction_reports_the_cell`,
+`a_full_disk_that_destroys_a_transaction_reports_the_cell`). The stop
 loop reports it as `RuntimeStopFailed`
 (`an_unreadable_cleanup_reports_its_stop_failed`), and so does a facet's
 cleanup, which `FacetStreams::stop_root` otherwise retries until it
@@ -3136,7 +3139,12 @@ moves (`Rebalance`), the preserve shutdown and clean reload
 (`BeginPreserve`), the readiness gate that reads the drain token, paged
 restore, memory pressure, deploys, compaction, the bundle loop (only
 with the **bundles** extra), HTTP itself (hyper does not replay, so
-the wire carries requests in its own frame), and the ordered log stream.
+the wire carries requests in its own frame), the ordered log stream, and
+a full disk: no run gives a node's disk a capacity, the node disk's VFS
+answers `ENOSPC` as a failed write, and the scripted handler runs its SQL
+outside `storage`, so no cell is ever failed closed by a destroyed
+transaction (`a_full_disk_that_destroys_a_transaction_reports_the_cell`
+covers that reset).
 Peer handoff and the handoff shutdown run only with the **drain** extra.
 Moonpool's network and storage fault families run only with their extras.
 A node boots as `main` does, through `node_boot::boot_node`: once its
