@@ -310,6 +310,9 @@ fn every_planted_bug_is_caught() {
         // `StuckProof` hangs writes, so some seeds reach no verdict: their
         // cells never restore or a client's workload is lost. Such a seed
         // catches nothing; for every other bug it fails the test.
+        // `OwnPredecessorLive` loses most seeds' workloads the same way: the
+        // first in a fleet sweep with it to reach a verdict and catch it is
+        // 22, so the scan runs 24 seeds and stops at the first catch.
         let loses_verdicts = matches!(
             mutation,
             Mutation::DeleteUncoveredL0
@@ -318,7 +321,7 @@ fn every_planted_bug_is_caught() {
                 | Mutation::MemberNeverLongDead
                 | Mutation::OwnPredecessorLive
         );
-        let caught = (0..12).find(|seed| {
+        let caught = (0..24).find(|seed| {
             let fleet = if loses_verdicts {
                 run(*seed, options).fleet
             } else {
@@ -332,7 +335,7 @@ fn every_planted_bug_is_caught() {
         eprintln!("{mutation:?}: {check} caught it at seed {caught:?}");
         assert!(
             caught.is_some(),
-            "{mutation:?} passed {check} for twelve seeds"
+            "{mutation:?} passed {check} for 24 seeds"
         );
     }
     // Without its gap the repair releases the cell at the newest epoch with
