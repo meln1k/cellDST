@@ -33,42 +33,46 @@ pub(super) struct Gate {
     observed: Option<u64>,
     /// When the handler made the call.
     pub(super) opened: Time,
-    /// For an alarm handler's call: the write that set the alarm it
-    /// consumed, which names the installation across epochs.
-    consumed: Option<WriteId>,
-    /// The channel it is held on: `Fetch` for a call, `Response` for a
-    /// streaming handler's chunk and `Sync` for its `storage.sync()`.
-    pub(super) channel: Channel,
-    /// The streaming handler it is a chunk of, by its request.
-    pub(super) stream: Option<RequestId>,
+    pub(super) output: GateOutput,
+}
+
+/// What a gate request holds.
+#[derive(Clone, Copy)]
+pub(super) enum GateOutput {
+    /// A handler's call to a third party, on `Channel::Fetch`. An alarm
+    /// handler's names the write that set the alarm it `consumed`, which
+    /// names the installation across epochs.
+    Call { consumed: Option<WriteId> },
+    /// One of a streaming handler's outputs after its answer, by the
+    /// handler's request: a chunk on `Channel::Response`, or its
+    /// `storage.sync()` on `Channel::Sync`.
+    Stream {
+        handler: RequestId,
+        channel: Channel,
+    },
 }
 
 impl Gate {
-    /// An output a streaming handler of `cell` at `epoch` sends on
-    /// `channel`, sampled as `egress`.
-    pub(super) fn chunk(
-        reveal: Reveal,
-        egress: &Egress,
-        opened: Time,
-        channel: Channel,
-        stream: RequestId,
-    ) -> Self {
+    /// An output sampled as `egress` at `opened`.
+    pub(super) fn new(reveal: Reveal, egress: &Egress, opened: Time, output: GateOutput) -> Self {
         Self {
             reveal,
             position: egress.position,
             observed: egress.observed,
             opened,
-            consumed: None,
-            channel,
-            stream: Some(stream),
+            output,
         }
     }
 
     /// The `OutputAt` that holds it on its gate request.
     pub(super) fn output(&self, request: RequestId) -> Event {
+        let channel = match self.output {
+            GateOutput::Call { .. } => Channel::Fetch,
+            GateOutput::Stream { channel, .. } => channel,
+        };
         Event::OutputAt {
             request,
-            channel: self.channel,
+            channel,
             position: self.position,
             observed: self.observed,
             epoch: Some(self.reveal.epoch),
@@ -127,22 +131,15 @@ impl World {
         let Some(egress) = self.egress(node, &cell, epoch, committed.is_some()) else {
             return;
         };
-        let held = Gate {
-            reveal: Reveal {
-                cell: cell.clone(),
-                epoch,
-                committed,
-                seen: egress.seen,
-                sent_at,
-                leased: false,
-            },
-            position: egress.position,
-            observed: egress.observed,
-            opened: self.t,
-            consumed,
-            channel: Channel::Fetch,
-            stream: None,
+        let reveal = Reveal {
+            cell: cell.clone(),
+            epoch,
+            committed,
+            seen: egress.seen.clone(),
+            sent_at,
+            leased: false,
         };
+        let held = Gate::new(reveal, &egress, self.t, GateOutput::Call { consumed });
         let gate = self.pend(node, Pending::Gate(held));
         let event = Event::GateRequestAt {
             request: gate,
@@ -164,24 +161,21 @@ impl World {
         let p = self.machines[node].proc_mut();
         let gate = p.gate(request).expect("a gate request");
         let delay = self.net_rng.range(0, 2);
+        let output = gate.output;
         match result {
             Ok(Route::Local) => {
-                let (event, stream) = (gate.output(request), gate.stream);
+                let event = gate.output(request);
                 self.deliver(node, delay, event);
-                if let Some(stream) = stream {
-                    self.chunk_held(node, stream, request, delay);
-                }
+                self.gate_held_for_stream(node, output, delay);
             }
             Ok(Route::Remote { .. }) => {
-                let stream = gate.stream;
                 p.pending.remove(&request);
                 self.deliver(node, delay, Event::ActivityFinished { request });
-                self.stream_ended(node, stream);
+                self.gate_settled_for_stream(node, output, request, false);
             }
             Err(_) => {
-                let stream = gate.stream;
                 p.pending.remove(&request);
-                self.stream_ended(node, stream);
+                self.gate_settled_for_stream(node, output, request, false);
             }
         }
     }
@@ -199,14 +193,18 @@ impl World {
             return;
         };
         gate.reveal.leased = result == Ok(OwnershipBasis::Lease);
-        if result.is_ok() && gate.stream.is_none() {
-            self.stats.effects += 1;
-        }
+        let consumed = match gate.output {
+            GateOutput::Call { consumed } => {
+                self.stats.effects += u64::from(result.is_ok());
+                consumed
+            }
+            GateOutput::Stream { .. } => None,
+        };
         if result.is_ok() {
             let who = self.who(node);
             self.checker
                 .response_released(self.t, &self.store, &who, &gate.reveal);
-            if let (Some(set_by), Some((write, _))) = (gate.consumed, gate.reveal.committed) {
+            if let (Some(set_by), Some((write, _))) = (consumed, gate.reveal.committed) {
                 let cell = &gate.reveal.cell;
                 (self.checker).alarm_call_released(self.t, &who, cell, set_by, write);
             }
@@ -214,8 +212,6 @@ impl World {
         let delay = self.net_rng.range(0, 2);
         let cell = gate.reveal.cell;
         self.work(node, delay, Work::ActivityDone { request, cell });
-        if let Some(stream) = gate.stream {
-            self.chunk_settled(node, stream, request, gate.channel, result.is_ok());
-        }
+        self.gate_settled_for_stream(node, gate.output, request, result.is_ok());
     }
 }

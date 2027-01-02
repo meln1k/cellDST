@@ -629,11 +629,8 @@ impl World {
     /// left for the core to release or refuse.
     pub(super) fn abort_requests(&mut self, node: usize, requests: Vec<RequestId>) {
         for request in requests {
-            // A streaming handler's activity ends with its abort.
-            if let Some(stream) = self.machines[node].proc_mut().streams.remove(&request) {
-                let delay = self.net_rng.range(0, 3);
-                let cell = stream.cell().to_string();
-                self.work(node, delay, Work::ActivityDone { request, cell });
+            if self.stream_aborted(node, request) {
+                // Its client hears a failure unless it heard the answer.
                 let p = self.machines[node].proc_mut();
                 if p.client(request).is_some_and(|req| !req.answered) {
                     let req = p.take_client(request).unwrap();
@@ -834,7 +831,7 @@ impl World {
 
     /// The handler threw: the request fails and its activity ends.
     fn handler_failed(&mut self, node: usize, request: RequestId) {
-        self.machines[node].proc_mut().streams.remove(&request);
+        self.drop_stream(node, request);
         let req = self.machines[node].proc_mut().take_client(request).unwrap();
         self.settle(req.op, false);
         self.activity_done(node, request, &req.cell);
@@ -875,10 +872,7 @@ impl World {
                 now_mono_ms: 0,
             },
         );
-        // A streaming handler's activity lasts until its last output.
-        let streaming =
-            (self.machines[node].proc.as_ref()).is_some_and(|p| p.streams.contains_key(&request));
-        if !streaming {
+        if !self.stream_owns_activity(node, request) {
             self.activity_done(node, request, &cell);
         }
     }

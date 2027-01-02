@@ -3,7 +3,7 @@
 use celld_logic::{Channel, Epoch, Event, RequestId};
 
 use super::super::clients::ClientWork;
-use super::super::gates::Gate;
+use super::super::gates::{Gate, GateOutput};
 use super::super::{Pending, Time, Work, World};
 use crate::checks::Reveal;
 use crate::Mutation;
@@ -33,12 +33,6 @@ pub(in crate::world) struct Stream {
     counted: bool,
     /// The gate request of the chunk the gate still holds.
     held: Option<RequestId>,
-}
-
-impl Stream {
-    pub(in crate::world) fn cell(&self) -> &str {
-        &self.cell
-    }
 }
 
 impl World {
@@ -97,98 +91,122 @@ impl World {
 
     /// The streaming handler writes, maybe, and sends its next output.
     pub(in crate::world) fn stream_step(&mut self, node: usize, handler: RequestId) {
-        let mutation = self.config.mutation;
-        loop {
-            let Some(stream) = self.machines[node].proc().streams.get(&handler) else {
-                return;
-            };
-            let (cell, epoch, sync) = (stream.cell.clone(), stream.epoch, stream.sync);
-            let (start, sent_at) = (stream.start, stream.sent_at);
-            // Its first chunk follows a write; later ones do in half.
-            let first = stream.released <= 1 && !stream.wrote;
-            let write = !sync && (first || self.extra_rngs.stream.chance(0.5));
-            if write {
-                if self.commit_write(node, &cell, epoch).is_none() {
-                    return self.end_stream(node, handler);
-                }
-                let stream = self.machines[node].proc_mut().streams.get_mut(&handler);
-                stream.expect("streaming").wrote = true;
-            }
-            let Some((_, now)) = self.positions(node, &cell, epoch) else {
+        let Some(stream) = self.machines[node].proc().streams.get(&handler) else {
+            return;
+        };
+        let (cell, epoch, sync) = (stream.cell.clone(), stream.epoch, stream.sync);
+        let (start, sent_at) = (stream.start, stream.sent_at);
+        // Its first chunk follows a write; later ones do in half.
+        let first = stream.released <= 1 && !stream.wrote;
+        let write = !sync && (first || self.extra_rngs.stream.chance(0.5));
+        if write {
+            if self.commit_write(node, &cell, epoch).is_none() {
                 return self.end_stream(node, handler);
-            };
-            // `sync()` always tickets the committed position.
-            let wrote = sync || now > start;
-            let Some(egress) = self.egress(node, &cell, epoch, wrote) else {
-                return self.end_stream(node, handler);
-            };
-            let reveal = Reveal {
-                cell: cell.clone(),
-                epoch,
-                committed: None,
-                seen: egress.seen.clone(),
-                sent_at,
-                leased: false,
-            };
-            let t = self.t;
-            if mutation == Some(Mutation::StreamOneTicket) && !sync {
-                // The planted bug: the chunk leaves at once, ticketless.
-                let who = self.who(node);
-                self.checker.chunk_unticketed(t, &who, &cell, handler);
-                (self.checker).response_released(t, &self.store, &who, &reveal);
-                self.stats.chunks += 1;
-                let stream = self.machines[node].proc_mut().streams.get_mut(&handler);
-                let stream = stream.expect("streaming");
-                stream.left -= 1;
-                if stream.left == 0 {
-                    return self.end_stream(node, handler);
-                }
-                continue;
             }
-            let channel = if sync {
-                Channel::Sync
-            } else {
-                Channel::Response
-            };
-            let gate = Gate::chunk(reveal, &egress, t, channel, handler);
-            let two = mutation == Some(Mutation::TwoTicketsOneKey);
-            let p = self.machines[node].proc_mut();
-            let held = (p.streams[&handler].held).filter(|held| p.gate(*held).is_some());
-            if let Some(held) = held.filter(|_| two) {
-                // The planted bug: the next ticket on the held chunk's
-                // request. The shell keeps the newer output under the key.
-                let event = gate.output(held);
-                p.pending.insert(held, Pending::Gate(gate));
-                p.streams.get_mut(&handler).expect("streaming").left -= 1;
-                self.drive(node, event);
-                self.chunk_held(node, handler, held, 0);
-                return;
-            }
-            let request = self.pend(node, Pending::Gate(gate));
             let stream = self.machines[node].proc_mut().streams.get_mut(&handler);
-            let stream = stream.expect("streaming");
-            stream.held = Some(request);
-            if two {
-                stream.left -= 1;
-            }
-            let event = Event::GateRequestAt {
-                request,
-                cell,
-                now_mono_ms: 0,
-            };
-            return self.drive(node, event);
+            stream.expect("streaming").wrote = true;
+        }
+        let Some((_, now)) = self.positions(node, &cell, epoch) else {
+            return self.end_stream(node, handler);
+        };
+        // `sync()` always tickets the committed position.
+        let wrote = sync || now > start;
+        let Some(egress) = self.egress(node, &cell, epoch, wrote) else {
+            return self.end_stream(node, handler);
+        };
+        let reveal = Reveal {
+            cell: cell.clone(),
+            epoch,
+            committed: None,
+            seen: egress.seen.clone(),
+            sent_at,
+            leased: false,
+        };
+        let mutation = self.config.mutation;
+        if mutation == Some(Mutation::StreamOneTicket) && !sync {
+            return self.send_unticketed(node, handler, reveal);
+        }
+        let channel = if sync {
+            Channel::Sync
+        } else {
+            Channel::Response
+        };
+        let output = GateOutput::Stream { handler, channel };
+        let gate = Gate::new(reveal, &egress, self.t, output);
+        if mutation == Some(Mutation::TwoTicketsOneKey) {
+            return self.ticket_on_held(node, handler, cell, gate);
+        }
+        let request = self.pend(node, Pending::Gate(gate));
+        let stream = self.machines[node].proc_mut().streams.get_mut(&handler);
+        stream.expect("streaming").held = Some(request);
+        let event = Event::GateRequestAt {
+            request,
+            cell,
+            now_mono_ms: 0,
+        };
+        self.drive(node, event);
+    }
+
+    /// The planted `StreamOneTicket`: a chunk after the head leaves at once,
+    /// ticketless, and the next one follows it.
+    fn send_unticketed(&mut self, node: usize, handler: RequestId, reveal: Reveal) {
+        let (t, who) = (self.t, self.who(node));
+        self.checker
+            .chunk_unticketed(t, &who, &reveal.cell, handler);
+        (self.checker).response_released(t, &self.store, &who, &reveal);
+        self.stats.chunks += 1;
+        let stream = self.machines[node].proc_mut().streams.get_mut(&handler);
+        let stream = stream.expect("streaming");
+        stream.left -= 1;
+        if stream.left == 0 {
+            return self.end_stream(node, handler);
+        }
+        self.stream_step(node, handler);
+    }
+
+    /// The planted `TwoTicketsOneKey`: an output counts as sent once it has
+    /// its ticket, and the next takes its ticket on the previous output's
+    /// gate request while the gate still holds it. The shell keeps the
+    /// newer output under the key.
+    fn ticket_on_held(&mut self, node: usize, handler: RequestId, cell: String, gate: Gate) {
+        let p = self.machines[node].proc_mut();
+        let held = (p.streams[&handler].held).filter(|held| p.gate(*held).is_some());
+        if let Some(held) = held {
+            let event = gate.output(held);
+            p.pending.insert(held, Pending::Gate(gate));
+            p.streams.get_mut(&handler).expect("streaming").left -= 1;
+            self.drive(node, event);
+            self.chunk_held(node, handler, 0);
+            return;
+        }
+        let request = self.pend(node, Pending::Gate(gate));
+        let stream = self.machines[node].proc_mut().streams.get_mut(&handler);
+        let stream = stream.expect("streaming");
+        stream.held = Some(request);
+        stream.left -= 1;
+        let event = Event::GateRequestAt {
+            request,
+            cell,
+            now_mono_ms: 0,
+        };
+        self.drive(node, event);
+    }
+
+    /// A gate request's output reaches the gate `delay` from now.
+    pub(in crate::world) fn gate_held_for_stream(
+        &mut self,
+        node: usize,
+        output: GateOutput,
+        delay: u64,
+    ) {
+        if let GateOutput::Stream { handler, .. } = output {
+            self.chunk_held(node, handler, delay);
         }
     }
 
     /// A chunk's output reaches the gate `delay` from now. With the planted
     /// `TwoTicketsOneKey`, the next chunk does not wait for its release.
-    pub(in crate::world) fn chunk_held(
-        &mut self,
-        node: usize,
-        handler: RequestId,
-        _: RequestId,
-        delay: u64,
-    ) {
+    fn chunk_held(&mut self, node: usize, handler: RequestId, delay: u64) {
         if self.config.mutation != Some(Mutation::TwoTicketsOneKey) {
             return;
         }
@@ -205,10 +223,24 @@ impl World {
         }
     }
 
+    /// The gate released a gate request's output (`ok`), refused it, or the
+    /// request routed elsewhere, as when the cell left.
+    pub(in crate::world) fn gate_settled_for_stream(
+        &mut self,
+        node: usize,
+        output: GateOutput,
+        request: RequestId,
+        ok: bool,
+    ) {
+        if let GateOutput::Stream { handler, channel } = output {
+            self.chunk_settled(node, handler, request, channel, ok);
+        }
+    }
+
     /// The gate released one of a streaming handler's outputs, or refused
     /// it. The next one is taken only now: one ticket on a channel at a
     /// time, as production's body pump awaits each chunk.
-    pub(in crate::world) fn chunk_settled(
+    fn chunk_settled(
         &mut self,
         node: usize,
         handler: RequestId,
@@ -250,12 +282,28 @@ impl World {
         self.work(node, delay, work);
     }
 
-    /// A chunk's gate request did not route here: the cell left, and the
-    /// stream ends.
-    pub(in crate::world) fn stream_ended(&mut self, node: usize, handler: Option<RequestId>) {
-        if let Some(handler) = handler {
-            self.end_stream(node, handler);
-        }
+    /// Whether the handler of `request` streams: its activity lasts until
+    /// its last output, not its answer.
+    pub(in crate::world) fn stream_owns_activity(&self, node: usize, request: RequestId) -> bool {
+        (self.machines[node].proc.as_ref()).is_some_and(|p| p.streams.contains_key(&request))
+    }
+
+    /// The handler of `request` threw: it streams nothing more, and the
+    /// caller ends its activity.
+    pub(in crate::world) fn drop_stream(&mut self, node: usize, request: RequestId) {
+        self.machines[node].proc_mut().streams.remove(&request);
+    }
+
+    /// A handoff aborts the handler of `request`: whether it streams. A
+    /// streaming handler's activity ends with its abort.
+    pub(in crate::world) fn stream_aborted(&mut self, node: usize, request: RequestId) -> bool {
+        let Some(stream) = self.machines[node].proc_mut().streams.remove(&request) else {
+            return false;
+        };
+        let delay = self.net_rng.range(0, 3);
+        let cell = stream.cell;
+        self.work(node, delay, Work::ActivityDone { request, cell });
+        true
     }
 
     /// The streaming handler is done: its activity ends.
