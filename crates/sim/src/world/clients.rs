@@ -297,7 +297,7 @@ impl World {
 
         let (lo, hi) = self.config.request_gap_ms;
         let gap = self.work_rng.range(lo, hi);
-        if self.t + gap + CLIENTS_STOP_BEFORE_END_MS < self.config.duration_ms {
+        if self.t + gap + CLIENTS_STOP_BEFORE_END_MS < self.config.run_ms() {
             self.after(gap, Item::ClientNew);
         }
     }

@@ -95,13 +95,13 @@ pub(super) struct Departure {
 
 impl World {
     pub(super) fn start_extras(&mut self) {
-        if self.config.departure_ms.is_some() {
+        if self.config.extras.scale_in.is_some() {
             self.after(self.config.chaos_ms, Item::Depart);
         }
-        if let Some(at) = self.config.join_ms {
-            self.after(at, Item::Join);
+        if let Some(join) = self.config.extras.scale_out {
+            self.after(join.at_ms, Item::Join);
         }
-        if self.config.calm_crash_ms.is_some() {
+        if self.config.extras.calm_crash.is_some() {
             self.after(self.config.chaos_ms, Item::CalmCrash);
         }
     }
@@ -121,10 +121,12 @@ impl World {
     // Streaming handlers (`streamed-chunk-gated`)
 
     /// A handler of a client's request just started: it streams with
-    /// `SimConfig::stream_probability`.
+    /// `ExtraPlan::streams`.
     pub(super) fn draw_stream(&mut self, node: usize, request: RequestId) {
-        let chance = self.config.stream_probability;
-        if chance <= 0.0 || !self.extra_rngs.stream.chance(chance) {
+        let Some(streams) = self.config.extras.streams else {
+            return;
+        };
+        if !self.extra_rngs.stream.chance(streams.probability) {
             return;
         }
         let r = &mut self.extra_rngs.stream;
@@ -345,11 +347,11 @@ impl World {
     /// A node leaves for good once the fleet has settled: its process
     /// crashes, or drains and exits, and no supervisor starts it again.
     pub(super) fn depart(&mut self) {
-        let after = self.config.departure_ms.expect("scale-in");
+        let after = self.config.extras.scale_in.expect("scale-in").after_ms;
         if !self.calm_for(after, Item::Depart) {
             return;
         }
-        if self.t >= self.config.duration_ms {
+        if self.t >= self.config.run_ms() {
             // The fleet settled too late for it: the departure would fall
             // in the probe, and a crashed node's recovery claims hold its
             // log for longer than the probe waits (swarm 208).
@@ -364,7 +366,7 @@ impl World {
         // Someone must stay, and someone who can keep a lease: the
         // slow-mono node cannot (swarm 4434). Without a slow-mono node
         // this keeps every node up.
-        let slow = self.config.slow_mono_node;
+        let slow = self.config.extras.slow_mono.map(|slow| slow.node);
         let up: Vec<usize> = (up.iter().copied())
             .filter(|&n| up.iter().any(|&o| o != n && Some(o) != slow))
             .collect();
@@ -482,11 +484,11 @@ impl World {
     /// under way, and restarts as after any crash: `takeover-slow` judges
     /// how soon its cells are served elsewhere.
     pub(super) fn calm_crash(&mut self) {
-        let after = self.config.calm_crash_ms.expect("calm crash");
+        let after = self.config.extras.calm_crash.expect("calm crash").after_ms;
         if !self.calm_for(after, Item::CalmCrash) {
             return;
         }
-        if self.t >= self.config.duration_ms {
+        if self.t >= self.config.run_ms() {
             // The fleet settled too late for it: a crash now would fall in
             // the probe, which judges a fleet no fault disturbs (swarm 6677,
             // a slow-mono node fenced again and again).
@@ -510,7 +512,7 @@ impl World {
     // Clocks and memory
 
     /// A low monotonic origin for a process starting on `node` now
-    /// (`SimConfig::low_mono_origin`): its clock starts just above the
+    /// (`ExtraPlan::low_mono`): its clock starts just above the
     /// longest suspend, so a suspend never takes it below zero, and
     /// within a lease of it. The base is relative to simulated time zero,
     /// so it wraps (`World::mono`).
@@ -525,7 +527,8 @@ impl World {
     /// memory stays in the next one to three samples, and a share of it,
     /// which the allocator kept, until a trim a few samples later.
     pub(super) fn lag_memory(&mut self, node: usize) {
-        let Some(memory) = self.config.memory.filter(|_| self.config.lagged_memory) else {
+        let lagged = self.config.extras.lagged_memory.is_some();
+        let Some(memory) = self.config.memory_model().filter(|_| lagged) else {
             return;
         };
         let r = &mut self.extra_rngs.memory;
@@ -546,10 +549,10 @@ impl World {
     /// log-uniformly, a Zipf-like weight, so a few are hot and most are
     /// read once or never.
     pub(super) fn tail_cell(&mut self) -> Option<String> {
-        let n = self.config.tail_cells;
-        if n == 0
-            || self.t + crate::TAIL_STOP_MS >= self.config.duration_ms
-            || !self.extra_rngs.tail.chance(self.config.tail_share)
+        let tail = self.config.extras.many_cells?;
+        let n = tail.cells;
+        if self.t + crate::TAIL_STOP_MS >= self.config.run_ms()
+            || !self.extra_rngs.tail.chance(tail.share)
         {
             return None;
         }
@@ -561,13 +564,13 @@ impl World {
     /// Whether `cell` is one of the tail's.
     pub(super) fn tail_cell_named(&self, cell: &str) -> bool {
         let index = cell.strip_prefix('t').and_then(|i| i.parse::<usize>().ok());
-        index.is_some_and(|i| i < self.config.tail_cells)
+        index.is_some_and(|i| i < self.tail_names.len())
     }
 
     /// The ingress of request `op` forwards it: count the distinct cells it
     /// forwards, with the tail on.
     pub(super) fn forwarded_cell(&mut self, op: u64) {
-        if self.config.tail_cells == 0 {
+        if self.config.extras.many_cells.is_none() {
             return;
         }
         let (ingress, cell) = self.op_route(op);
@@ -619,7 +622,7 @@ impl World {
     /// the fleet settled, and before the clients stop.
     pub(super) fn quiet_sent(&self, sent_at: Time) -> bool {
         sent_at >= self.settled_from()
-            && sent_at + CLIENTS_STOP_BEFORE_END_MS < self.config.duration_ms
+            && sent_at + CLIENTS_STOP_BEFORE_END_MS < self.config.run_ms()
     }
 
     /// The core on `node` refused client request `op` with `error`.
@@ -697,7 +700,7 @@ impl World {
             .filter(|m| m.up())
             .map(|m| m.wall_offset_ms);
         let (low, high) = offsets.fold((i64::MAX, i64::MIN), |(l, h), o| (l.min(o), h.max(o)));
-        let apart = high.saturating_sub(low) >= (self.config.ttl_ms / 3) as i64;
+        let apart = high.saturating_sub(low) >= (self.config.longest_ttl() / 3) as i64;
         let lost = self.store.is_lost(&cell);
         if faulted || operated || sector || full || apart || lost {
             return;

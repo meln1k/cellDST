@@ -1,5 +1,8 @@
+mod common;
+
 use celld_sim::known::{Failure, KnownFailures, Verdict};
 use celld_sim::{run, Extra, Faults, Mutation, Operator, Outcome, SimConfig};
+use common::{swarm_before, Added};
 
 #[test]
 fn calm_fleet_serves_every_request_and_breaks_nothing() {
@@ -128,68 +131,6 @@ fn crashes_and_pauses_lose_no_acknowledged_write() {
     assert!(log_recoveries > 20, "only {log_recoveries} log recoveries");
     // A recovery failed and the cell waited to retry it.
     assert!(retried_recoveries > 0, "no failed log recovery");
-}
-
-/// What `SimConfig::swarm` drew only after a pinned seed was found, oldest
-/// first.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Added {
-    SlowStarts,
-    PublishFailures,
-    ReuseFailures,
-    RecoveryLimits,
-    BackgroundAlarms,
-    LostRecords,
-    Condemns,
-    DrainGrace,
-    StorageFailures,
-    AlarmResidency,
-    AmbiguousForwards,
-}
-
-/// A swarm seed's configuration as it was before `added`: without it and
-/// everything added since, always including the extras, mixed TTLs and
-/// misreported releases, the newest (`SimConfig::swarm_without_extras`).
-/// Each draws from streams of its own, so without them the seed runs
-/// exactly as it did when it was found. A new draw is a new last variant,
-/// undone here.
-fn swarm_before(seed: u64, added: Added) -> SimConfig {
-    let mut config = SimConfig::swarm_without_extras(seed);
-    if added <= Added::SlowStarts {
-        config.faults.slow_starts = 0.0;
-    }
-    if added <= Added::PublishFailures {
-        config.faults.publish_failures = 0.0;
-    }
-    if added <= Added::ReuseFailures {
-        config.faults.reuse_failures = 0.0;
-    }
-    if added <= Added::RecoveryLimits {
-        config.log_recovery_attempts = 240;
-    }
-    if added <= Added::BackgroundAlarms {
-        config.background_alarms = 0.0;
-    }
-    if added <= Added::LostRecords {
-        config.faults.lost_records = 0.0;
-    }
-    if added <= Added::Condemns {
-        config.faults.condemns = 0.0;
-    }
-    if added <= Added::DrainGrace {
-        config.drain_grace_ms = 0;
-    }
-    if added <= Added::StorageFailures {
-        config.faults.storage_failures = 0.0;
-    }
-    if added <= Added::AlarmResidency {
-        config.alarm_resident_ms = SimConfig::QUICK_ALARM_RESIDENT_MS;
-        config.far_alarms = 0.0;
-    }
-    if added <= Added::AmbiguousForwards {
-        config.faults.ambiguous_forwards = 0.0;
-    }
-    config
 }
 
 #[test]
@@ -374,7 +315,7 @@ fn a_covered_report_of_the_held_alarm_keeps_an_eviction_proof() {
     // proves it durable (147, 433). It is no new demand, so the eviction
     // goes on (`AlarmConfirmedEviction`).
     for seed in [147, 433] {
-        let outcome = run(seed, &SimConfig::swarm_without_extras(seed));
+        let outcome = run(seed, &swarm_before(seed, Added::Extras));
         assert!(outcome.passed(), "{seed}: {:?}", outcome.violations);
         let confirmed = outcome.probes[celld_logic::Probe::AlarmConfirmedEviction as usize];
         assert!(confirmed > 0, "{seed} no longer confirms an eviction");
@@ -1027,7 +968,7 @@ fn every_planted_bug_is_caught_by_its_check() {
             },
             // Only a node over its memory ceiling sheds: a swarm draw with the
             // memory model, ten cells and room for few of them.
-            Mutation::RetainedOnClose => SimConfig::swarm_without_extras(15),
+            Mutation::RetainedOnClose => swarm_before(15, Added::Extras),
             Mutation::LeaseNudgeEcho => SimConfig::calm(),
             // Only a streaming handler sends chunks after its answer.
             Mutation::StreamOneTicket | Mutation::TwoTicketsOneKey => {

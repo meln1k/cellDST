@@ -13,7 +13,7 @@ use super::clients::CLIENTS_STOP_BEFORE_END_MS;
 use super::judges::DEPLOY_SLACK_MS;
 use super::shutdown::{Mode, ShutdownWork};
 use super::{Item, Pending, Work, World};
-use crate::{Extra, Mutation};
+use crate::Mutation;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Act {
@@ -114,7 +114,7 @@ impl World {
     }
 
     pub(super) fn operator(&mut self, act: Act) {
-        if self.t + CLIENTS_STOP_BEFORE_END_MS >= self.config.duration_ms {
+        if self.t + CLIENTS_STOP_BEFORE_END_MS >= self.config.run_ms() {
             return;
         }
         let up: Vec<usize> = (0..self.machines.len())
@@ -122,7 +122,7 @@ impl World {
             .collect();
         // With the quiet extra, shutdowns end with the chaos: a drain or a
         // preserve holds the fleet unsettled for a while after it.
-        let held = self.config.extras.contains(&Extra::Quiet)
+        let held = self.config.extras.quiet
             && !self.in_chaos()
             && matches!(act, Act::Drain | Act::Preserve);
         if let Some(&node) = self.op_rng.pick(&up).filter(|_| !held) {

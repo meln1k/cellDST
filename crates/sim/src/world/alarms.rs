@@ -316,7 +316,7 @@ impl World {
         // The handler may leave a background task that writes the alarm
         // later, outside any activity (`SimConfig::background_alarms`),
         // from a stream of its own. The tail of cells clients only read
-        // (`SimConfig::tail_cells`) leaves none.
+        // (`ExtraPlan::many_cells`) leaves none.
         let chance = self.config.background_alarms;
         let epoch = self.machines[node].proc().published.get(cell).copied();
         let epoch = epoch.filter(|_| chance > 0.0 && !self.tail_cell_named(cell));

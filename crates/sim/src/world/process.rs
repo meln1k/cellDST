@@ -38,7 +38,7 @@ impl World {
         // Large enough that a suspend can hold the clock back without it
         // ever reaching zero.
         let mut mono_base = self.net_rng.range(1_000_000_000, 2_000_000_000);
-        if self.config.low_mono_origin {
+        if self.config.extras.low_mono {
             mono_base = self.low_mono_base(node);
         }
         let m = &mut self.machines[node];
@@ -83,7 +83,7 @@ impl World {
     /// sample to its core. Without a memory model it measures nothing, and
     /// only the cell count varies; the sample still drives idle eviction.
     fn fold_load_sample(&mut self, node: usize) {
-        let memory = self.config.memory.map_or(0, |m| {
+        let memory = self.config.memory_model().map_or(0, |m| {
             let p = self.machines[node].proc();
             let (heaps, open) = (p.isolates.heaps() as u64, p.replicas.len() as u64);
             let open = open + p.retained;

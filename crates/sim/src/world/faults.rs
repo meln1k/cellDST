@@ -10,6 +10,7 @@
 //! Slow follower disks, memory surges and condemned heaps have streams of
 //! their own.
 
+use super::liveness::RESTART_LEASES_MAX;
 use super::{mono_ms, Item, World};
 use crate::{Faults, Rng};
 
@@ -101,7 +102,7 @@ impl World {
             let gap = self.gray_gap();
             self.after(gap, Item::Gray);
         }
-        if self.config.faults.surges > 0.0 && self.config.memory.is_some() {
+        if self.config.faults.surges > 0.0 && self.config.memory_model().is_some() {
             let gap = self.surge_gap();
             self.after(gap, Item::Surge);
         }
@@ -336,12 +337,12 @@ impl World {
     /// expired by the time the new one starts, as with a real restart that
     /// takes a while. A preserved process's replacement starts at once.
     pub(super) fn schedule_restart(&mut self, node: usize) {
-        let ttl = self.config.ttl_ms;
+        let ttl = self.config.longest_ttl();
         let delay = if self.machines[node].reload.is_some() {
             // A planned replacement is already waiting to start.
             self.op_rng.range(10, 300)
         } else {
-            self.fault_rng.range(ttl, 3 * ttl)
+            self.fault_rng.range(ttl, RESTART_LEASES_MAX * ttl)
         };
         if self.t < self.config.chaos_ms {
             // A restart after the chaos is the system's own business, but

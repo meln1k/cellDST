@@ -358,7 +358,7 @@ impl World {
     /// Watched: in a quiet fleet, a process that is up holds its node
     /// lease or halts, within two lease periods and a retry or two.
     pub(super) fn judge_zombie(&mut self, node: usize) {
-        let (t, allowance) = (self.t, 2 * self.config.ttl_ms + 5_000);
+        let (t, allowance) = (self.t, 2 * self.config.longest_ttl() + 5_000);
         let settled = self.settled_from();
         let p = self.machines[node].proc_mut();
         if p.state.node_authoritative() || p.halting || p.shutdown.is_some() {
@@ -888,7 +888,7 @@ impl World {
     /// The bucket took a repair of `cell`'s record naming `owner` at
     /// `epoch`: an owner repair under watch landed.
     pub(super) fn lost_record_repaired(&mut self, cell: &str, owner: Option<&str>, epoch: Epoch) {
-        let bound = self.config.ttl_ms / 3 + OWNER_REPAIR_SLACK_MS;
+        let bound = self.config.longest_ttl() / 3 + OWNER_REPAIR_SLACK_MS;
         let t = self.t;
         let mut landed = Vec::new();
         self.lost_watch.retain(|watch| {
@@ -913,7 +913,7 @@ impl World {
     /// vouching, in the window.
     pub(super) fn judge_lost_repairs(&mut self) {
         let t = self.t;
-        let bound = self.config.ttl_ms / 3 + OWNER_REPAIR_SLACK_MS;
+        let bound = self.config.longest_ttl() / 3 + OWNER_REPAIR_SLACK_MS;
         let mut kept = Vec::new();
         for watch in std::mem::take(&mut self.lost_watch) {
             if t < watch.from + bound {
@@ -1032,7 +1032,7 @@ impl World {
     /// the window, and in the fleet posture any machine down, which can
     /// hold the dead session's log recovery.
     pub(super) fn judge_takeovers(&mut self) {
-        let (t, ttl) = (self.t, self.config.ttl_ms);
+        let (t, ttl) = (self.t, self.config.longest_ttl());
         // A machine that left for good holds a dead session's recovery
         // only until its member fate is decided (`Machine::gone_from`).
         let decided = |m: &super::Machine| m.gone_from.is_some_and(|gone| t >= gone);

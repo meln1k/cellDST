@@ -7,10 +7,13 @@
 //! same checks must fire. A core that leaves a monotonic stamp at zero
 //! ("long ago" in one run, "just now" in the other) shows up here.
 
+mod common;
+
 use std::collections::BTreeSet;
 
 use celld_logic::Probe;
-use celld_sim::{run, Extra, Outcome, SimConfig};
+use celld_sim::{run, Extra, Outcome};
+use common::{swarm_before, Added};
 
 /// What a run's clients and checks saw, apart from clock readings.
 fn seen(outcome: &Outcome) -> (Vec<(u64, &'static str)>, BTreeSet<&'static str>, bool) {
@@ -25,9 +28,9 @@ fn outcomes_do_not_depend_on_the_monotonic_origin() {
     let mut differ = Vec::new();
     let mut fenced = 0;
     for seed in 0..24 {
-        let high = SimConfig::swarm_without_extras(seed);
+        let high = swarm_before(seed, Added::Extras);
         let low = high.clone().with_extras(seed, &[Extra::LowMono]);
-        assert_eq!(high.duration_ms, low.duration_ms, "low-mono draws no time");
+        assert_eq!(high.run_ms(), low.run_ms(), "low-mono draws no time");
         let (a, b) = (run(seed, &high), run(seed, &low));
         // The one intended difference: an adopted lease whose expiry falls
         // within a TTL of the origin cannot be anchored, and fences.

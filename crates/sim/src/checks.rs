@@ -156,7 +156,7 @@ pub struct Checker {
     pub watched: Vec<Violation>,
     watched_keys: BTreeSet<(&'static str, String)>,
     /// The run's clocks can disagree by more than a lease's ownership
-    /// margin (`Faults::clocks_can_disagree`).
+    /// margin (`SimConfig::clocks_can_disagree`).
     clocks_faulty: bool,
     /// Writes acknowledged on the node lease in such a run: (cell, write).
     /// A takeover by a peer whose clock ran ahead can lose them.

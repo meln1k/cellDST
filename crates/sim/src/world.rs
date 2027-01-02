@@ -79,6 +79,7 @@ use faults::{Fault, Partition};
 use gates::Gate;
 use gc::GcWork;
 use handoff::{Adoption, HandoffWork, Offer};
+pub(crate) use liveness::latest_settle_ms;
 use liveness::Goal;
 use node_log::{Log, LogWork, Recovery, RecoveryStep, Session};
 use operator::{Act, OperatorWork};
@@ -632,7 +633,7 @@ pub struct World {
     extra_rngs: extras::Rngs,
     /// Nodes that left for good, while their departure is judged.
     departures: Vec<extras::Departure>,
-    /// The tail cells' names (`SimConfig::tail_cells`).
+    /// The tail cells' names (`ExtraPlan::many_cells`).
     tail_names: Vec<String>,
     /// Distinct cells each ingress forwarded, with the tail on.
     forwarded_cells: BTreeMap<usize, BTreeSet<String>>,
@@ -678,14 +679,11 @@ impl World {
         let core = core_config(&config);
         let store = Store::new(config.mutation);
         let cell_names = (0..config.cells).map(|c| format!("c{c}")).collect();
-        // A mixed fleet's clocks disagree past the shortest lease's margin.
-        let shortest_ttl = (0..config.nodes).map(|node| config.ttl_of(node)).min();
-        let shortest_ttl = shortest_ttl.unwrap_or(config.ttl_ms);
-        let slow = config.slow_mono_node.is_some();
-        let checker = Checker::new(config.faults.clocks_can_disagree(shortest_ttl) || slow);
+        let checker = Checker::new(config.clocks_can_disagree());
         // Seeded apart from `master`, so they shift none of its streams.
         let extra_rngs = extras::Rngs::new(seed);
-        let tail_names = (0..config.tail_cells).map(|c| format!("t{c}")).collect();
+        let tail_cells = config.extras.many_cells.map_or(0, |tail| tail.cells);
+        let tail_names = (0..tail_cells).map(|c| format!("t{c}")).collect();
         Self {
             seed,
             config,
@@ -801,7 +799,7 @@ impl World {
     }
 
     fn mono(&self, node: usize) -> u64 {
-        // Wrapping: a low origin (`SimConfig::low_mono_origin`) is below
+        // Wrapping: a low origin (`ExtraPlan::low_mono`) is below
         // the simulated time a later process starts at, so its base is
         // "negative". The clock itself never goes below its origin.
         (self.machines[node].proc().mono_base).wrapping_add(mono_ms(self.slow_mono(node), self.t))
@@ -809,9 +807,14 @@ impl World {
 
     /// Whether the monotonic clock of `node`'s processes runs slow: every
     /// node's with `Faults::slow_mono_clock`, one machine's with
-    /// `SimConfig::slow_mono_node`.
+    /// `ExtraPlan::slow_mono`.
     fn slow_mono(&self, node: usize) -> bool {
-        self.config.faults.slow_mono_clock || self.config.slow_mono_node == Some(node)
+        self.config.faults.slow_mono_clock
+            || self
+                .config
+                .extras
+                .slow_mono
+                .is_some_and(|slow| slow.node == node)
     }
 
     /// How long the agenda takes for the monotonic clock of `node`'s
@@ -1105,7 +1108,7 @@ impl World {
             stats: self.stats,
             coverage: self.coverage,
             probes: self.probes,
-            extras: self.config.extras,
+            extras: self.config.extras.extras(),
             answers: self.answers,
         }
     }
@@ -1130,7 +1133,10 @@ fn core_config(config: &SimConfig) -> Config {
         owner_log_recovery_attempts: config.log_recovery_attempts,
         alarm_resident_ms: config.alarm_resident_ms,
         idle_evict_ms: config.idle_evict_ms,
-        pressure: pressure::PressureConfig::from_limits(config.memory.map(|m| m.total), None),
+        pressure: pressure::PressureConfig::from_limits(
+            config.memory_model().map(|m| m.total),
+            None,
+        ),
     }
 }
 

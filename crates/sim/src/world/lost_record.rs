@@ -54,7 +54,7 @@ impl World {
                     format!("{cell}'s owner record is lost; it named {node:?} at {epoch}")
                 });
                 // A dead owner's record waits for its lease to lapse.
-                self.disturbed_until(self.t + 2 * self.config.ttl_ms);
+                self.disturbed_until(self.t + 2 * self.config.longest_ttl());
             }
         }
         let gap = self.lost_gap();

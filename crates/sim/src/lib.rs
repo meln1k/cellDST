@@ -15,6 +15,7 @@
 
 mod checks;
 pub mod coverage;
+mod extra;
 pub mod known;
 pub mod reach;
 mod rng;
@@ -22,6 +23,9 @@ mod store;
 mod world;
 
 pub use checks::Violation;
+pub use extra::{
+    CalmCrash, Extra, ExtraPlan, LaggedMemory, ManyCells, ScaleIn, ScaleOut, SlowMono, Streams,
+};
 pub use rng::Rng;
 
 /// One committed write. Every write in a run gets its own id, so whether a
@@ -125,38 +129,12 @@ pub struct SimConfig {
     /// `swarm` mixes TTLs in a quarter of the seeds (`SimConfig::mixed_ttl`),
     /// `--mixed-ttl` in every seed.
     pub node_ttl_ms: Vec<u64>,
-    /// The workload and clock additions this run makes (`Extra`): `swarm`
-    /// draws them, and `--extras` forces some on. Each sets the fields below
-    /// from a stream of its own (`SimConfig::with_extras`), and the world
-    /// draws what they need while it runs from streams of their own too,
-    /// so a run without them keeps its trace.
-    pub extras: Vec<Extra>,
-    /// Share of handlers that stream (`Extra::Streams`): after their
-    /// answer leaves, they write and send one to three more outputs, each
-    /// its own gate request, or call `storage.sync()`.
-    pub stream_probability: f64,
-    /// A node leaves for good this long after the fleet settles
-    /// (`Extra::ScaleIn`), and a node with a new name joins this long
-    /// after the run starts (`Extra::ScaleOut`).
-    pub departure_ms: Option<u64>,
-    pub join_ms: Option<u64>,
-    /// A process crashes this long after the fleet settles, and restarts
-    /// as after any crash (`Extra::CalmCrash`).
-    pub calm_crash_ms: Option<u64>,
-    /// The machine whose processes' monotonic clocks run at a quarter speed
-    /// (`Extra::SlowMono`), as `Faults::slow_mono_clock` runs every one's.
-    pub slow_mono_node: Option<usize>,
-    /// Every process's monotonic clock starts low, just above the longest
-    /// suspend, as a freshly booted host's does (`Extra::LowMono`).
-    pub low_mono_origin: bool,
-    /// The memory of a database a process closes leaves its samples late,
-    /// and part of it only at a later trim (`Extra::LaggedMemory`).
-    pub lagged_memory: bool,
-    /// Cells beyond the `cells` the workload keeps hot: this many more,
-    /// named `t0..`, that this share of client requests read, by a
-    /// Zipf-like weight (`Extra::ManyCells`).
-    pub tail_cells: usize,
-    pub tail_share: f64,
+    /// The workload and clock additions this run makes, each with its
+    /// settings (`ExtraPlan`): `swarm` draws them, and `--extras` forces
+    /// some on (`SimConfig::with_extras`). The world draws what they need
+    /// while it runs from streams of their own, so a run without them keeps
+    /// its trace.
+    pub extras: ExtraPlan,
     /// A bug planted in the simulated shell or bucket.
     pub mutation: Option<Mutation>,
     /// Keep a human-readable line for every event and effect.
@@ -471,110 +449,6 @@ impl Mutation {
     ];
 }
 
-/// A workload or clock addition a run may make (`SimConfig::with_extras`).
-/// `swarm` turns each on in its share of the seeds (`Extra::swarm_share`);
-/// `--extras NAME[,NAME…|all]` forces the named ones on in every seed, to
-/// bisect a failure. On, an extra takes its settings from a stream of its
-/// own.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Extra {
-    /// Handlers that stream, write after their answer left, and call
-    /// `storage.sync()` (`streamed-chunk-gated`).
-    Streams,
-    /// A node leaves for good in the calm window (`departed-member-released`).
-    ScaleIn,
-    /// A node with a new name joins mid-run.
-    ScaleOut,
-    /// A process crashes once the fleet has settled, with no other fault
-    /// (`takeover-within-bound`).
-    CalmCrash,
-    /// One machine's monotonic time runs at a quarter speed
-    /// (`clock-envelope-enforced`): its leases outlive their published
-    /// expiry, so its leased releases are judged with the clock excuse.
-    SlowMono,
-    /// Monotonic clocks start low (`mono-origin-invariant`).
-    LowMono,
-    /// A minute of client traffic after the fleet settles
-    /// (`no-false-failure-when-quiet`).
-    Quiet,
-    /// Freed memory leaves the samples late, and partly only at a trim
-    /// (`memory-walkdown-terminates`). Turns the memory model on.
-    LaggedMemory,
-    /// A long tail of cells clients read once in a while
-    /// (`core-state-bounded-by-live-work`).
-    ManyCells,
-}
-
-impl Extra {
-    pub const ALL: [Extra; 9] = [
-        Extra::Streams,
-        Extra::ScaleIn,
-        Extra::ScaleOut,
-        Extra::CalmCrash,
-        Extra::SlowMono,
-        Extra::LowMono,
-        Extra::Quiet,
-        Extra::LaggedMemory,
-        Extra::ManyCells,
-    ];
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Extra::Streams => "streams",
-            Extra::ScaleIn => "scale-in",
-            Extra::ScaleOut => "scale-out",
-            Extra::CalmCrash => "calm-crash",
-            Extra::SlowMono => "slow-mono",
-            Extra::LowMono => "low-mono",
-            Extra::Quiet => "quiet",
-            Extra::LaggedMemory => "lagged-memory",
-            Extra::ManyCells => "many-cells",
-        }
-    }
-
-    /// A comma-separated list of names, or `all`.
-    pub fn parse(list: &str) -> Result<Vec<Extra>, String> {
-        if list == "all" {
-            return Ok(Extra::ALL.to_vec());
-        }
-        let mut extras = Vec::new();
-        for name in list.split(',') {
-            let extra = (Extra::ALL.iter())
-                .find(|extra| extra.name() == name)
-                .ok_or_else(|| format!("no extra {name}: {:?}", Extra::ALL.map(Extra::name)))?;
-            if !extras.contains(extra) {
-                extras.push(*extra);
-            }
-        }
-        extras.sort();
-        Ok(extras)
-    }
-
-    /// The share of seeds `swarm` turns this extra on in. The ones that
-    /// cost most, or mostly raise the rate of a known core bug, less often:
-    /// many cells make runs slower and multiply `exceeds release ceiling`
-    /// fivefold, a departure triples it.
-    fn swarm_share(self) -> f64 {
-        match self {
-            Extra::ManyCells => 0.1,
-            Extra::ScaleIn => 0.2,
-            _ => 0.25,
-        }
-    }
-
-    /// The salt of this extra's streams: its settings', and, xor-ed with
-    /// one more bit, the run's, and, xor-ed with another, `swarm`'s choice
-    /// of it.
-    fn salt(self) -> u64 {
-        0x4558_5452_4100_0000 + ((self as u64) << 8)
-    }
-
-    /// The stream the world draws this extra's choices from while it runs.
-    pub(crate) fn stream(self, seed: u64) -> Rng {
-        Rng::new(seed ^ self.salt() ^ 0x80)
-    }
-}
-
 /// What happens to a node besides its requests and its faults, and how
 /// often. Rates are per simulated minute across the whole fleet; zero turns
 /// one off.
@@ -758,16 +632,7 @@ impl SimConfig {
             paged: 0.0,
             list_lag_ms: 0,
             node_ttl_ms: Vec::new(),
-            extras: Vec::new(),
-            stream_probability: 0.0,
-            departure_ms: None,
-            join_ms: None,
-            calm_crash_ms: None,
-            slow_mono_node: None,
-            low_mono_origin: false,
-            lagged_memory: false,
-            tail_cells: 0,
-            tail_share: 0.0,
+            extras: ExtraPlan::default(),
             mutation: None,
             trace: false,
         }
@@ -841,13 +706,12 @@ impl SimConfig {
     /// `swarm`'s configuration of `seed` with `forced` on as well as the
     /// extras it drew (`--swarm --extras`), to bisect a failure.
     pub fn swarm_forcing(seed: u64, forced: &[Extra]) -> Self {
-        Self::swarm_without_extras(seed).with_swarm_extras(seed, forced)
+        Self::swarm_base(seed).with_swarm_extras(seed, forced)
     }
 
     /// `swarm`'s draw before it turns on extras (`Extra`), mixed TTLs and
-    /// misreported releases: how a seed the suite pins from before they
-    /// joined the swarm runs.
-    pub fn swarm_without_extras(seed: u64) -> Self {
+    /// misreported releases (`with_swarm_extras`).
+    fn swarm_base(seed: u64) -> Self {
         let mut rng = Rng::new(seed ^ 0x5357_4152_4d00_0000);
         let r = &mut rng;
         let ttl_ms = *r.pick(&[2_000, 3_000, 5_000, 10_000]).unwrap();
@@ -965,15 +829,13 @@ impl SimConfig {
 
 impl SimConfig {
     /// This configuration with what `swarm` draws last, each from a stream
-    /// of its own, so a seed that draws none of them runs as
-    /// `swarm_without_extras`: mixed TTLs and misreported releases in a
-    /// quarter of the seeds each, and each extra in its share, or `forced`.
+    /// of its own, so a seed that draws none of them runs as `swarm`'s
+    /// base draw: mixed TTLs and misreported releases in a quarter of the
+    /// seeds each, and each extra in its share, or `forced`. Undoing them is
+    /// clearing `node_ttl_ms`, `Faults::misreported_releases` and `extras`.
     fn with_swarm_extras(self, seed: u64, forced: &[Extra]) -> Self {
         let extras: Vec<Extra> = (Extra::ALL.into_iter())
-            .filter(|extra| {
-                let drawn = Rng::new(seed ^ extra.salt() ^ 0x40).chance(extra.swarm_share());
-                drawn || forced.contains(extra)
-            })
+            .filter(|extra| extra.drawn_by_swarm(seed) || forced.contains(extra))
             .collect();
         let mut config = match Rng::new(seed ^ 0x4d49_5854_5357_0000).chance(0.25) {
             true => self.mixed_ttl(seed),
@@ -1004,72 +866,72 @@ impl SimConfig {
             })
             .collect();
         Self {
-            ttl_ms: long,
             node_ttl_ms,
             ..self
         }
     }
 
-    /// This configuration with `extras` on (`Extra`), each one's settings
-    /// drawn from `seed`'s stream of its own, so one extra moves no draw of
-    /// another, and none of the configuration's. A run that needs the
-    /// fleet calm for a while after it settles lasts long enough for it.
-    pub fn with_extras(mut self, seed: u64, extras: &[Extra]) -> Self {
-        // When the fleet settles at the latest, as `World::settled_from`
-        // reckons it: a lost bucket call's timeout after the chaos, or a
-        // restart the chaos caused, up to three leases after it.
-        let ttl = self.ttl_ms;
-        let settled = self.chaos_ms + (15_000_u64).max(3 * ttl);
-        let mut duration = self.duration_ms;
-        for &extra in extras {
-            let mut r = Rng::new(seed ^ extra.salt());
-            match extra {
-                Extra::Streams => {
-                    self.stream_probability = *r.pick(&[0.1, 0.3]).unwrap();
-                }
-                Extra::ScaleIn => {
-                    let after = r.range(0, 5_000);
-                    self.departure_ms = Some(after);
-                    duration = duration.max(settled + after + departure_bound_ms(ttl) + 4_000);
-                }
-                Extra::ScaleOut => {
-                    self.join_ms = Some(r.range(1_000, self.chaos_ms + 10_000));
-                }
-                Extra::CalmCrash => {
-                    let after = r.range(0, 2_000);
-                    self.calm_crash_ms = Some(after);
-                    // Its lease runs out, a request finds it, and the
-                    // takeover's bound passes, while clients still send.
-                    duration = duration.max(settled + after + 2 * ttl + 12_000);
-                }
-                Extra::SlowMono => {
-                    self.slow_mono_node = Some(r.below(self.nodes as u64) as usize);
-                }
-                Extra::LowMono => self.low_mono_origin = true,
-                Extra::Quiet => duration = duration.max(settled + 60_000),
-                Extra::LaggedMemory => {
-                    self.lagged_memory = true;
-                    if self.memory.is_none() {
-                        self.memory = Some(Memory::with_room(r.range(1, 4)));
-                    }
-                }
-                Extra::ManyCells => {
-                    self.tail_cells = 1_000;
-                    duration = duration.max(self.duration_ms + TAIL_STOP_MS);
-                    self.tail_share = *r.pick(&[0.2, 0.5]).unwrap();
-                }
-            }
-        }
+    /// This configuration with `extras` on (`ExtraPlan::draw`).
+    pub fn with_extras(self, seed: u64, extras: &[Extra]) -> Self {
         Self {
-            extras: extras.to_vec(),
-            duration_ms: duration,
+            extras: ExtraPlan::draw(seed, extras, self.nodes, self.chaos_ms),
             ..self
         }
     }
 
-    /// The lease TTL node `node` runs with.
+    /// How long the run lasts: `duration_ms`, or longer for an extra that
+    /// needs the fleet calm for a while after it settles.
+    pub fn run_ms(&self) -> u64 {
+        let ttl = self.longest_ttl();
+        let settled = world::latest_settle_ms(self.chaos_ms, ttl);
+        self.extras.run_ms(self.duration_ms, settled, ttl)
+    }
+
+    /// The memory model the run simulates, if any: `memory`, or the one
+    /// lagged memory turns on.
+    pub fn memory_model(&self) -> Option<Memory> {
+        self.extras.memory(self.memory)
+    }
+
+    /// The lease TTL node `node` runs with. A node that joins mid-run, past
+    /// `node_ttl_ms`, runs with the longest.
     pub fn ttl_of(&self, node: usize) -> u64 {
-        self.node_ttl_ms.get(node).copied().unwrap_or(self.ttl_ms)
+        (self.node_ttl_ms.get(node).copied()).unwrap_or_else(|| self.longest_ttl())
+    }
+
+    /// The longest lease TTL of any node: judges' windows and restarts use
+    /// it.
+    pub fn longest_ttl(&self) -> u64 {
+        self.node_ttl_ms
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(self.ttl_ms)
+    }
+
+    /// The shortest lease TTL of any node: clock excuses use it.
+    pub fn shortest_ttl(&self) -> u64 {
+        self.node_ttl_ms
+            .iter()
+            .copied()
+            .min()
+            .unwrap_or(self.ttl_ms)
+    }
+
+    /// Whether clocks may disagree by more than the ownership margin of the
+    /// shortest lease: skewed by at least the margin between two machines,
+    /// stepped, slowed, or suspended. A read the core released on its lease
+    /// may then be stale (`docs/guarantees.md`). Each machine's fixed skew
+    /// is within `max_skew_ms` either way, so two disagree by less than
+    /// twice that; a suspend happens only to a paused process; one slow
+    /// machine (`Extra::SlowMono`) slows its own leases.
+    pub fn clocks_can_disagree(&self) -> bool {
+        let faults = &self.faults;
+        2 * faults.max_skew_ms >= self.shortest_ttl() / 3
+            || faults.clock_steps > 0.0
+            || (faults.suspend_probability > 0.0 && faults.pauses > 0.0)
+            || faults.slow_mono_clock
+            || self.extras.slow_mono.is_some()
     }
 }
 
@@ -1094,19 +956,6 @@ fn drawn(seed: u64, salt: u64) -> Option<Rng> {
 }
 
 impl Faults {
-    /// Whether these faults let clocks disagree by more than the ownership
-    /// margin of a lease of `ttl_ms`: skewed by at least the margin between
-    /// two machines, stepped, slowed, or suspended. A read the core released
-    /// on its lease may then be stale (`docs/guarantees.md`). Each machine's
-    /// fixed skew is within `max_skew_ms` either way, so two disagree by
-    /// less than twice that; a suspend happens only to a paused process.
-    pub fn clocks_can_disagree(&self, ttl_ms: u64) -> bool {
-        2 * self.max_skew_ms >= ttl_ms / 3
-            || self.clock_steps > 0.0
-            || (self.suspend_probability > 0.0 && self.pauses > 0.0)
-            || self.slow_mono_clock
-    }
-
     /// A fault mix for one swarm seed: each fault on in about half the
     /// seeds, at a drawn strength. Pauses and partitions last up to three
     /// lease lifetimes, long enough for a peer to take cells over.

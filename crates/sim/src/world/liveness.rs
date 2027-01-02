@@ -26,6 +26,18 @@ pub(super) const PROBE_WINDOW_MS: u64 = 30_000;
 /// many-cells tail's reads to settle.
 const TAIL_DRAIN_MAX_MS: u64 = 120_000;
 
+/// The most lease lifetimes the supervisor waits to restart a process a
+/// fault killed (`schedule_restart`).
+pub(super) const RESTART_LEASES_MAX: u64 = 3;
+
+/// When the fleet settles at the latest, as `World::settled_from` reckons
+/// it for a run whose chaos ends at `chaos_ms`: a bucket call lost before
+/// then, waited out for a whole timeout, or a restart the chaos caused, up
+/// to `RESTART_LEASES_MAX` of the longest lease, `ttl_ms`, after it.
+pub(crate) fn latest_settle_ms(chaos_ms: u64, ttl_ms: u64) -> u64 {
+    chaos_ms + STORE_TIMEOUT_MS.max(RESTART_LEASES_MAX * ttl_ms)
+}
+
 /// One thing the fleet must manage before a deadline.
 pub(super) struct Goal {
     phase: &'static str,
@@ -41,7 +53,7 @@ impl World {
     /// The probe comes once the workload ends; each phase schedules the
     /// next when it begins.
     pub(super) fn start_liveness(&mut self) {
-        self.after(self.config.duration_ms, Item::Probe);
+        self.after(self.config.run_ms(), Item::Probe);
     }
 
     /// A fault, or the restart that follows it, still disturbs the fleet
@@ -68,8 +80,8 @@ impl World {
     /// fleet with one activation slot per node drains a backlog of tail
     /// reads for longer than the tail stops before the end (swarm 4951).
     fn tail_in_flight(&self) -> bool {
-        self.config.tail_cells > 0
-            && self.t < self.config.duration_ms + TAIL_DRAIN_MAX_MS
+        self.config.extras.many_cells.is_some()
+            && self.t < self.config.run_ms() + TAIL_DRAIN_MAX_MS
             && self
                 .ops
                 .values()
@@ -77,7 +89,7 @@ impl World {
     }
 
     fn audit_window(&self) -> u64 {
-        4 * self.config.ttl_ms + PROBE_WINDOW_MS
+        4 * self.config.longest_ttl() + PROBE_WINDOW_MS
     }
 
     pub(super) fn probe(&mut self) {
@@ -101,7 +113,7 @@ impl World {
             // A lost record is held for a lease from the read that first
             // finds it, and a dead owner's lease runs out within one too.
             let lost = self.store.is_lost(&format!("c{cell}"));
-            let cell_window = PROBE_WINDOW_MS + if lost { self.config.ttl_ms } else { 0 };
+            let cell_window = PROBE_WINDOW_MS + if lost { self.config.longest_ttl() } else { 0 };
             window = window.max(cell_window);
             self.add_goal("probe", cell, true, None, self.t + cell_window);
         }
