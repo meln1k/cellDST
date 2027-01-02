@@ -297,13 +297,9 @@ impl World {
     /// A handoff aborts the handler of `request`: whether it streams. A
     /// streaming handler's activity ends with its abort.
     pub(in crate::world) fn stream_aborted(&mut self, node: usize, request: RequestId) -> bool {
-        let Some(stream) = self.machines[node].proc_mut().streams.remove(&request) else {
-            return false;
-        };
-        let delay = self.net_rng.range(0, 3);
-        let cell = stream.cell;
-        self.work(node, delay, Work::ActivityDone { request, cell });
-        true
+        let streaming = self.machines[node].proc().streams.contains_key(&request);
+        self.end_stream(node, request);
+        streaming
     }
 
     /// The streaming handler is done: its activity ends.
